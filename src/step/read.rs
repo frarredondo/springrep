@@ -446,8 +446,24 @@ impl<'a> Assembly<'a> {
         Ok((src, origin.inverse().then(&target)))
     }
 
-    /// The motion placing `child`'s shape in its parent's and the parent's distance tolerance.
-    fn placement(&self, geo: &mut Geometry, child: u64, rel: u64) -> Result<(Placing, f64)> {
+    /// Every representation of `pd`'s shape, with those joined to them.
+    fn shape_reps(&self, pd: u64) -> Vec<u64> {
+        self.reps
+            .get(&pd)
+            .into_iter()
+            .flatten()
+            .flat_map(|&r| self.linked(r))
+            .collect()
+    }
+
+    /// The motion placing `child`'s shape in `parent`'s and the parent's distance tolerance.
+    fn placement(
+        &self,
+        geo: &mut Geometry,
+        parent: u64,
+        child: u64,
+        rel: u64,
+    ) -> Result<(Placing, f64)> {
         let e = self
             .file
             .get(rel)
@@ -465,18 +481,19 @@ impl<'a> Assembly<'a> {
                 Error::InvalidInput(format!("STEP #{rel}: expected a placing transformation"))
             })?;
         let op = geo.reference(rel, transformation.first())?;
-        let child_reps: Vec<u64> = self
-            .reps
-            .get(&child)
-            .into_iter()
-            .flatten()
-            .flat_map(|&r| self.linked(r))
-            .collect();
+        for r in [r1, r2] {
+            if representation(self.file, r).is_none() {
+                return Err(Error::InvalidInput(format!(
+                    "STEP #{rel}: expected a representation at #{r}"
+                )));
+            }
+        }
+        let child_reps = self.shape_reps(child);
         let child_is_r1 = match (child_reps.contains(&r1), child_reps.contains(&r2)) {
             (true, false) => true,
             (false, true) => false,
             // Nothing to check against: rep_1 is the related definition's shape (ISO 10303-41, 23.4.4).
-            _ if child_reps.is_empty() => true,
+            _ if child_reps.is_empty() && r1 != r2 => true,
             _ => {
                 return Err(Error::InvalidInput(format!(
                     "STEP #{rel}: representations #{r1} and #{r2} do not identify product #{child}"
@@ -489,6 +506,12 @@ impl<'a> Assembly<'a> {
         } else {
             (r2, r1, 3, 2)
         };
+        let parent_reps = self.shape_reps(parent);
+        if !parent_reps.is_empty() && !parent_reps.contains(&parent_rep) {
+            return Err(Error::InvalidInput(format!(
+                "STEP #{rel}: representation #{parent_rep} is not a shape of product #{parent}"
+            )));
+        }
         let placing = if let Some(it) = self
             .file
             .get(op)
@@ -512,6 +535,7 @@ impl<'a> Assembly<'a> {
     fn use_placing(
         &self,
         geo: &mut Geometry,
+        parent: u64,
         child: u64,
         used: u64,
         rels: &[(u64, Option<u64>)],
@@ -520,7 +544,7 @@ impl<'a> Assembly<'a> {
         for &(link, rel) in rels {
             let rel = rel
                 .ok_or_else(|| Error::InvalidInput(format!("STEP #{link}: unset relationship")))?;
-            let (placing, distance) = self.placement(geo, child, rel)?;
+            let (placing, distance) = self.placement(geo, parent, child, rel)?;
             found.push((rel, placing, distance));
         }
         let Some(&(chosen, placing, _)) = found.first() else {
@@ -579,7 +603,7 @@ impl<'a> Assembly<'a> {
             }
         }
         for &(child, ref rels, used) in self.children.get(&pd).into_iter().flatten() {
-            let child_at = at.and_then(|at| match self.use_placing(geo, child, used, rels) {
+            let child_at = at.and_then(|at| match self.use_placing(geo, pd, child, used, rels) {
                 Ok((t, adjustment)) => {
                     if let Some(adjustment) = adjustment {
                         out.adjustments.insert(used, adjustment);
