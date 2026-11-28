@@ -174,6 +174,41 @@ fn a_relationship_to_another_parts_shape_cannot_place_the_child() {
 }
 
 #[test]
+fn a_relationship_must_name_the_parents_shape() {
+    let text = written();
+    let relation = "=(REPRESENTATION_RELATIONSHIP('','',";
+    let mut links = text.lines().filter(|line| line.contains(relation));
+    let block = links.next().unwrap();
+    let (_, post_endpoints) = links.next().unwrap().split_once(relation).unwrap();
+    let (post_rep, _) = post_endpoints.split_once(',').unwrap();
+    let (start, endpoints) = block.split_once(relation).unwrap();
+    let (block_rep, rest) = endpoints.split_once(',').unwrap();
+    let (_, rest) = rest.split_once(')').unwrap();
+    let assembly_shape = text
+        .lines()
+        .rfind(|line| line.contains("=SHAPE_DEFINITION_REPRESENTATION("))
+        .unwrap();
+    let shapeless = text.replacen(&format!("{assembly_shape}\n"), "", 1);
+    for (text, parent) in [
+        (&text, "#999999"),
+        (&text, post_rep),
+        (&shapeless, "#999999"),
+    ] {
+        let input = text.replacen(
+            block,
+            &format!("{start}{relation}{block_rep},{parent}){rest}"),
+            1,
+        );
+        let import = step::read(input.as_bytes(), "in").unwrap();
+        let instances: Vec<_> = import.bodies.into_iter().map(|b| b.instance).collect();
+        let rejected = import.rejected;
+        assert_eq!(instances, [["post-a"], ["post-b"]], "{rejected:?}");
+        assert_eq!(rejected.len(), 1, "{rejected:?}");
+        assert!(rejected[0].contains(parent), "{rejected:?}");
+    }
+}
+
+#[test]
 fn a_relationship_can_place_the_child_in_rep_2() {
     let mut text = written();
     for entity in [
