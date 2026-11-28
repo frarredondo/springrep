@@ -276,6 +276,8 @@ struct Assembly<'a> {
     reps: HashMap<u64, Vec<u64>>,
     /// Each product definition's children: the child, the relations that place it, and the use.
     children: HashMap<u64, Vec<(u64, Rels, u64)>>,
+    /// Each assembly use's own shape representations, which lie in its parent's space.
+    use_reps: HashMap<u64, Vec<u64>>,
     related: HashSet<u64>,
 }
 
@@ -286,6 +288,7 @@ impl<'a> Assembly<'a> {
             links: HashMap::new(),
             reps: HashMap::new(),
             children: HashMap::new(),
+            use_reps: HashMap::new(),
             related: HashSet::new(),
         };
         let mut nauo_place: HashMap<u64, Rels> = HashMap::new();
@@ -337,9 +340,11 @@ impl<'a> Assembly<'a> {
                 ) else {
                     continue;
                 };
-                if let Some(rel) = nauo_place.remove(&id) {
-                    a.children.entry(parent).or_default().push((child, rel, id));
-                    a.related.insert(child);
+                let rel = nauo_place.remove(&id).unwrap_or_default();
+                a.children.entry(parent).or_default().push((child, rel, id));
+                a.related.insert(child);
+                if let Some(reps) = a.reps.remove(&id) {
+                    a.use_reps.insert(id, reps);
                 }
             }
         }
@@ -575,6 +580,108 @@ impl<'a> Assembly<'a> {
         Ok((placing, adjustment))
     }
 
+    /// The representations holding a solid that `seeds` reach through links without a
+    /// transformation and through maps.
+    fn solid_reps(&self, seeds: impl IntoIterator<Item = u64>) -> HashSet<u64> {
+        let second_reference = |id: u64, kind: &str| params(self.file, id, kind)?.get(1)?.as_ref();
+        let is_solid = |id: u64| {
+            self.file
+                .get(id)
+                .is_some_and(|e| SOLIDS.contains(&e.kind()))
+        };
+        let (mut reached, mut solid) = (HashSet::new(), HashSet::new());
+        let mut todo: Vec<u64> = seeds.into_iter().collect();
+        while let Some(rep) = todo.pop() {
+            if !reached.insert(rep) {
+                continue;
+            }
+            todo.extend(self.links.get(&rep).into_iter().flatten());
+            for item in representation(self.file, rep).map_or_else(Vec::new, |(items, _)| items) {
+                if is_solid(item) {
+                    solid.insert(rep);
+                }
+                let source = second_reference(item, "MAPPED_ITEM");
+                todo.extend(source.and_then(|map| second_reference(map, "REPRESENTATION_MAP")));
+            }
+        }
+        solid
+    }
+
+    /// The shape representations of `pd`, of the products below it and of the uses between them,
+    /// and the first use below it with a placing relationship.
+    fn reps_below(&self, pd: u64) -> (Vec<u64>, Option<u64>) {
+        let (mut products, mut seen, mut reps) = (vec![pd], HashSet::from([pd]), Vec::new());
+        let mut related_use = None;
+        while let Some(product) = products.pop() {
+            reps.extend(self.reps.get(&product).into_iter().flatten());
+            for &(child, ref rels, used) in self.children.get(&product).into_iter().flatten() {
+                reps.extend(self.use_reps.get(&used).into_iter().flatten());
+                if !rels.is_empty() {
+                    related_use.get_or_insert(used);
+                }
+                if seen.insert(child) {
+                    products.push(child);
+                }
+            }
+        }
+        (reps, related_use)
+    }
+
+    /// Reads the shapes that `pd`'s uses without a placing relationship give their children in
+    /// its space, each representation once. A use whose shape gives a solid apart from its
+    /// child's stands in for the child. Any other is reported if a map cannot carry a placing
+    /// relationship below it or a solid below it lies outside what `pd`'s shape and those reach.
+    fn place_uses_without_relationship(
+        &self,
+        geo: &mut Geometry,
+        pd: u64,
+        at: &Placing,
+        out: &mut Placements,
+    ) -> Result<()> {
+        let uses = || {
+            let children = self.children.get(&pd).into_iter().flatten();
+            children.filter(|(_, rels, _)| rels.is_empty())
+        };
+        if uses().next().is_none() {
+            return Ok(());
+        }
+        let own: HashSet<u64> = self.shape_reps(pd).into_iter().collect();
+        let use_shape = |used: u64| -> Vec<u64> {
+            let reps = self.use_reps.get(&used).into_iter().flatten();
+            reps.copied().filter(|rep| !own.contains(rep)).collect()
+        };
+        let shapes = uses().flat_map(|&(_, _, used)| use_shape(used));
+        let placed = self.solid_reps(own.iter().copied().chain(shapes));
+        let mut read = own.clone();
+        let mut below_children = HashMap::new();
+        for &(child, _, used) in uses() {
+            let shape = use_shape(used);
+            for &rep in &shape {
+                if !read.contains(&rep) {
+                    read.extend(self.linked(rep));
+                    self.rep_solids(geo, rep, at, &mut Vec::new(), out)?;
+                }
+            }
+            let (below, related_use) = below_children.entry(child).or_insert_with(|| {
+                let (reps, related_use) = self.reps_below(child);
+                (self.solid_reps(reps), related_use)
+            });
+            let shape_solids = self.solid_reps(shape);
+            if shape_solids.iter().any(|rep| !below.contains(rep)) {
+                continue;
+            }
+            let unplaced = below.iter().filter(|rep| !placed.contains(rep)).min();
+            let missing = match (*related_use, unplaced) {
+                (Some(inner), _) => format!("use #{inner}"),
+                (None, Some(rep)) => format!("#{rep}"),
+                (None, None) => continue,
+            };
+            let e = Error::InvalidInput(format!("STEP #{used}: nothing places {missing}"));
+            out.rejected.push(format!("#{used}: {e}"));
+        }
+        Ok(())
+    }
+
     /// Places `pd` and its children at `at`. `path` holds the products above it, so an assembly
     /// that contains itself is an error. With no placement, the walk only checks product links.
     fn walk(
@@ -601,8 +708,13 @@ impl<'a> Assembly<'a> {
             for p in &mut out.solids[own..] {
                 p.product = Some(pd);
             }
+            self.place_uses_without_relationship(geo, pd, at, out)?;
         }
         for &(child, ref rels, used) in self.children.get(&pd).into_iter().flatten() {
+            if rels.is_empty() {
+                self.walk(geo, child, None, path, seen, out)?;
+                continue;
+            }
             let child_at = at.and_then(|at| match self.use_placing(geo, pd, child, used, rels) {
                 Ok((t, adjustment)) => {
                     if let Some(adjustment) = adjustment {
