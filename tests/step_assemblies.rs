@@ -225,6 +225,29 @@ fn a_relationship_can_place_the_child_in_rep_2() {
 }
 
 #[test]
+fn a_use_without_a_placing_relationship_is_rejected() {
+    let text = written();
+    let link = "=CONTEXT_DEPENDENT_SHAPE_REPRESENTATION(";
+    let posts: Vec<&str> = text
+        .lines()
+        .filter(|line| line.contains(link))
+        .skip(1)
+        .collect();
+    let input = posts.iter().fold(text.clone(), |input, post| {
+        input.replacen(&format!("{post}\n"), "", 1)
+    });
+    let import = step::read(input.as_bytes(), "in").unwrap();
+    let instances: Vec<_> = import.bodies.into_iter().map(|b| b.instance).collect();
+    let rejected = import.rejected;
+    assert_eq!(instances, [["base"]], "{rejected:?}");
+    assert_eq!(rejected.len(), 2, "{rejected:?}");
+    assert!(
+        rejected.iter().all(|r| r.contains("nothing places")),
+        "{rejected:?}"
+    );
+}
+
+#[test]
 fn a_use_with_inconsistent_placement_links_is_rejected() {
     let text = written();
     let entity = "=CONTEXT_DEPENDENT_SHAPE_REPRESENTATION(";

@@ -2811,6 +2811,45 @@ fn a_map_to_a_missing_representation_is_reported() {
         import.rejected
     );
 }
+
+#[test]
+fn a_part_placed_by_a_map_is_read_once_where_the_map_puts_it() {
+    let part = block("b", [0.0, 0.0, 0.0], [1.0, 2.0, 3.0]);
+    let text = mapped_part(
+        &part,
+        9020,
+        "#9016=MAPPED_ITEM('',#9096,#9018);
+         #9018=CARTESIAN_TRANSFORMATION_OPERATOR_3D('','',#9023,#9024,#9031,1.,#9022);
+",
+    );
+    let part_definition = text
+        .lines()
+        .find(|l| l.contains("=PRODUCT_DEFINITION('design'"))
+        .and_then(|l| l.split('=').next())
+        .unwrap();
+    let occurrence =
+        format!("#9100=NEXT_ASSEMBLY_USAGE_OCCURRENCE('1','','',#9012,{part_definition},$);\n");
+    let occurrence_shape = "#9101=PRODUCT_DEFINITION_SHAPE('','',#9100);
+#9102=SHAPE_DEFINITION_REPRESENTATION(#9101,#9014);
+";
+    for links in [occurrence.clone(), occurrence + occurrence_shape] {
+        let input = text.replace("ENDSEC;\nEND-ISO", &format!("{links}ENDSEC;\nEND-ISO"));
+        let imp = read(input.as_bytes(), "imp").unwrap();
+        assert!(imp.rejected.is_empty(), "{:?}", imp.rejected);
+        assert_eq!(imp.bodies.len(), 1);
+        let bb = measure::bbox(&imp.brep);
+        // The map moves the block 10 mm along x.
+        assert!(
+            bb.min.dist(Point3::new(10.0, 0.0, 0.0)) <= crate::tol::LINEAR,
+            "{bb:?}"
+        );
+        assert!(
+            bb.max.dist(Point3::new(11.0, 2.0, 3.0)) <= crate::tol::LINEAR,
+            "{bb:?}"
+        );
+    }
+}
+
 fn block_with_off_centre_bore() -> Brep {
     let plate = Profile::rect(Vec2::new(0.5, 1.0), 1.0, 2.0);
     let bore = Profile::circle(Vec2::new(0.25, 0.5), 0.25);
