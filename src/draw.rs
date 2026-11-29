@@ -9,11 +9,11 @@
 //! another stroke ends on it. Each piece between cuts is then seen or hidden throughout, and the
 //! exact ray caster decides which at its middle, far from where the line of sight grazes anything.
 
-use std::f64::consts::TAU;
+use std::f64::consts::{PI, TAU};
 
 use crate::{
     error::{Error, Result},
-    geom::{Circle, Curve, Line, Surface},
+    geom::{Circle, Curve, Line, Surface, Torus},
     math::{Frame, Point3, Vec2, Vec3},
     measure::{bbox, in_face, uv_polygons},
     rays::Rays,
@@ -167,10 +167,11 @@ pub fn hidden_lines(b: &Brep, direction: Vec3, tolerance: f64) -> Result<Drawing
     Ok(out)
 }
 
-/// The drawing's strokes: every edge but a seam or one between faces that meet smoothly, and each
-/// outline trimmed to the stretches of it that lie on its face.
+/// The drawing's strokes: every edge but a seam or one between faces that meet smoothly where the
+/// line of sight does not graze them all along it, and each outline trimmed to the stretches of it
+/// that lie on its face and not along an edge drawn there.
 fn strokes(b: &Brep, d: Vec3, tolerance: f64) -> Vec<Stroke> {
-    let mut out = Vec::new();
+    let mut edges = Vec::new();
     for e in b.edge_ids() {
         let edge = b.edge(e);
         let Some(c) = &edge.curve else { continue };
@@ -184,30 +185,38 @@ fn strokes(b: &Brep, d: Vec3, tolerance: f64) -> Vec<Stroke> {
         }
         let (t0, t1) = edge.range;
         let mid = c.eval(0.5 * (t0 + t1));
-        if faces.len() == 2 && smooth(b, faces[0], faces[1], mid) {
+        if faces.len() == 2
+            && smooth(b, faces[0], faces[1], mid)
+            && !grazed_all_along(b, [faces[0], faces[1]], c, t0, t1, d, tolerance)
+        {
             continue;
         }
-        out.push(Stroke {
+        edges.push(Stroke {
             curve: c.clone(),
             t0,
             t1,
             faces,
         });
     }
+    let mut out = Vec::new();
     for f in b.face_ids() {
         let s = &b.face(f).surface;
         let polys = uv_polygons(b, f);
-        let on = |p: Point3| in_face(s, &polys, s.project(p)).is_some();
+        let face_edges: Vec<&Stroke> = edges.iter().filter(|e| e.faces.contains(&f)).collect();
         for (curve, t0, t1) in outlines(b, f, d) {
+            let on = |t: f64| {
+                let (p, along) = curve.d1(t);
+                in_face(s, &polys, s.project(p)).is_some() && !runs_along(p, along, &face_edges)
+            };
             let mut ts = Vec::new();
             sample(&|t| curve.eval(t), t0, t1, tolerance, 0, &mut ts);
             ts.push(t1);
-            let inside: Vec<bool> = ts.iter().map(|&t| on(curve.eval(t))).collect();
+            let inside: Vec<bool> = ts.iter().map(|&t| on(t)).collect();
             // Each change of membership pinned by bisection.
             let pin = |mut a: f64, mut z: f64, la: bool| {
                 for _ in 0..80 {
                     let m = 0.5 * (a + z);
-                    if on(curve.eval(m)) == la {
+                    if on(m) == la {
                         a = m;
                     } else {
                         z = m;
@@ -240,8 +249,53 @@ fn strokes(b: &Brep, d: Vec3, tolerance: f64) -> Vec<Stroke> {
             }
         }
     }
-    out.retain(|s| (s.t1 - s.t0).abs() > 0.0);
-    out
+    edges.extend(out);
+    edges.retain(|s| (s.t1 - s.t0).abs() > 0.0);
+    edges
+}
+
+/// Whether the line of sight along `d` grazes both faces at every sample of `c` over `[t0, t1]`.
+/// An edge seen end on would draw a point, and one between two planes would lie along their other
+/// edges, so neither counts.
+fn grazed_all_along(
+    b: &Brep,
+    faces: [FaceId; 2],
+    c: &Curve,
+    t0: f64,
+    t1: f64,
+    d: Vec3,
+    tolerance: f64,
+) -> bool {
+    let seen_end_on = matches!(c, Curve::Line(l) if l.dir.cross(d).norm() <= tol::ANGULAR);
+    let between_planes = faces
+        .iter()
+        .all(|&f| matches!(b.face(f).surface, Surface::Plane(_)));
+    if seen_end_on || between_planes {
+        return false;
+    }
+    let mut ts = Vec::new();
+    sample(&|t| c.eval(t), t0, t1, tolerance, 0, &mut ts);
+    ts.push(t1);
+    ts.into_iter().all(|t| {
+        let p = c.eval(t);
+        faces
+            .iter()
+            .all(|&f| outward(b, f, p).dot(d).abs() <= tol::ANGULAR)
+    })
+}
+
+fn runs_along(p: Point3, along: Vec3, edges: &[&Stroke]) -> bool {
+    let Some(along) = along.unit() else {
+        return false;
+    };
+    edges.iter().any(|e| {
+        let t = e.curve.project(p, e.t0.min(e.t1), e.t0.max(e.t1));
+        let (q, tangent) = e.curve.d1(t);
+        q.dist(p) <= tol::LINEAR
+            && tangent
+                .unit()
+                .is_some_and(|u| u.cross(along).norm() <= tol::TANGENT)
+    })
 }
 
 /// Face `f`'s outward unit normal at its point nearest `p`.
@@ -273,7 +327,9 @@ fn grazing_angles(view: Vec3, half_angle: f64) -> Option<[f64; 2]> {
 
 /// The curves on face `f`'s surface where the line of sight along `d` grazes it, each over a
 /// parameter range that covers the face: generators of a cylinder or cone, the great circle of a
-/// ball. Other surfaces have none drawn.
+/// ball, circles of a ring torus. A torus has them only seen along or square to its axis within
+/// `tol::ANGULAR`: tilted any further, a round draws no outline. Spindle and horn tori and other
+/// surfaces have none drawn.
 fn outlines(b: &Brep, f: FaceId, d: Vec3) -> Vec<(Curve, f64, f64)> {
     let s = &b.face(f).surface;
     let angles = match s {
@@ -289,6 +345,7 @@ fn outlines(b: &Brep, f: FaceId, d: Vec3) -> Vec<(Curve, f64, f64)> {
             };
             return vec![(Curve::Circle(circle), 0.0, TAU)];
         }
+        Surface::Torus(t) if t.major > t.minor => return torus_outlines(t, d),
         _ => return Vec::new(),
     };
     let Some(angles) = angles else {
@@ -308,6 +365,39 @@ fn outlines(b: &Brep, f: FaceId, d: Vec3) -> Vec<(Curve, f64, f64)> {
             Some((Curve::Line(line), 0.0, len))
         })
         .collect()
+}
+
+fn torus_outlines(t: &Torus, d: Vec3) -> Vec<(Curve, f64, f64)> {
+    let axis = t.frame.z;
+    let whole = |frame, radius| (Curve::Circle(Circle { frame, radius }), 0.0, TAU);
+    if axis.cross(d).norm() <= tol::ANGULAR {
+        return vec![
+            whole(t.frame, t.major + t.minor),
+            whole(t.frame, t.major - t.minor),
+        ];
+    }
+    if axis.dot(d).abs() > tol::ANGULAR {
+        return Vec::new();
+    }
+    let across = axis.cross(d).unit_or_zero();
+    let mut out = Vec::new();
+    for side in [-1.0, 1.0] {
+        out.push(whole(t.frame.translated(axis * (side * t.minor)), t.major));
+        let tube = Curve::Circle(Circle {
+            frame: Frame {
+                origin: t.frame.origin + across * (side * t.major),
+                x: axis,
+                y: across,
+                z: axis.cross(across),
+            },
+            radius: t.minor,
+        });
+        // Split where the tube touches the offset circles, which in projection is tangential, so
+        // no crossing would cut it there.
+        out.push((tube.clone(), 0.0, PI));
+        out.push((tube, PI, TAU));
+    }
+    out
 }
 
 /// The parameters on a circle and a line segment where their projections cross.
