@@ -16,7 +16,7 @@ use std::collections::{BTreeMap, HashMap};
 
 use super::{MeshOptions, edge_params, tessellate};
 use crate::{
-    Result,
+    Error, Result,
     boolean::same_domain,
     math::Point3,
     tol,
@@ -82,6 +82,11 @@ pub fn display(b: &Brep) -> Result<Display> {
 /// `b` as a viewer draws it, its faces within `linear` mm of the surface and its edges within
 /// `edge_linear` mm of their curves, each turning by at most [`ANGLE`] across a piece.
 pub fn display_within(b: &Brep, linear: f64, edge_linear: f64) -> Result<Display> {
+    if !(edge_linear > 0.0 && edge_linear.is_finite()) {
+        return Err(Error::InvalidInput(format!(
+            "display edge deflection must be positive and finite: {edge_linear}"
+        )));
+    }
     let mesh = tessellate(
         b,
         &MeshOptions {
