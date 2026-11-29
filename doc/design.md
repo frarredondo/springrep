@@ -2506,7 +2506,8 @@ is meshed on the calling thread alone, being less work than starting the others.
 [`display`](../src/mesh/display.rs) makes what a viewer draws from that mesh: each face's triangles
 with nodes of its own, so shading creases where faces meet, each node's normal the exact surface's
 there, faces in the order the STEP writer writes them, each with the id of the face it draws; and
-the edges between faces as polylines, each with the faces it joins, the least and greatest angle
+the edges between faces as polylines, each with the id of the edge it draws, the faces it joins,
+the least and greatest angle
 between their outward normals along it (positive where the edge is convex, 0 where the faces meet
 smoothly), and whether the two lie on one surface, as where a face was cut in two. It reports what
 it measured and leaves to the viewer which edges count as creases. Seams, where a face meets itself,

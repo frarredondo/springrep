@@ -44,10 +44,13 @@ pub struct Face {
 #[non_exhaustive]
 pub struct Display {
     pub faces: Vec<Face>,
-    /// The face of the solid each of `faces` draws.
+    /// The face of the solid each of `faces` draws, in the solid passed in: after an edit the ids
+    /// name other faces or none.
     pub ids: Vec<FaceId>,
     /// Each edge between faces as a polyline.
     pub edges: Vec<Vec<Point3>>,
+    /// The edge of the solid each of `edges` draws, in the solid passed in, as `ids` is.
+    pub edge_ids: Vec<EdgeId>,
     /// For each edge, the indices in `faces` of the faces it joins, one for each use.
     pub edge_faces: Vec<Vec<usize>>,
     /// For each edge between two distinct faces, the least and greatest signed angle between
@@ -198,6 +201,7 @@ pub fn display_within(b: &Brep, linear: f64, edge_linear: f64) -> Result<Display
             range
         });
         out.edges.push(points);
+        out.edge_ids.push(e);
         out.edge_faces.push(
             used.iter()
                 .filter_map(|(f, _)| index.get(f).copied())
