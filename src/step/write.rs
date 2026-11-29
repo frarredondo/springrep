@@ -1895,7 +1895,18 @@ pub fn write_faces(b: &Brep, name: &str) -> Result<(String, Vec<FaceId>)> {
     faces_with(b, name, &WriteOptions::default())
 }
 
+fn refuse_sheets(b: &Brep, name: &str) -> Result<()> {
+    if let Some(sheet) = b.shell_ids().find(|&sh| b.shell(sh).solid.is_none()) {
+        return Err(Error::Unsupported(format!(
+            "STEP: shell {} of {name:?} is a sheet, in no solid, and only solids are written",
+            sheet.index()
+        )));
+    }
+    Ok(())
+}
+
 fn faces_with(b: &Brep, name: &str, options: &WriteOptions) -> Result<(String, Vec<FaceId>)> {
+    refuse_sheets(b, name)?;
     let mut w = Writer::with(options);
     let n = encode_string(name);
     let shared = w.shared();
@@ -1957,6 +1968,9 @@ pub fn write_assembly_with(
             i.part,
             parts.len()
         )));
+    }
+    for part in parts {
+        refuse_sheets(part.brep, part.name)?;
     }
     let mut w = Writer::with(options);
     let n = encode_string(name);

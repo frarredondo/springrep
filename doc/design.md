@@ -2123,7 +2123,8 @@ solid never pinches.
 ([`part21.rs`](../src/step/part21.rs)).
 
 - **Writing** puts every solid of the arena in one part's advanced B-rep, in millimetres and
-  radians. Each face's STEP name is its names joined by `;`, and the header names the kernel as the
+  radians. A sheet, whose shells are in no solid, is an explicit error rather than left out.
+  Each face's STEP name is its names joined by `;`, and the header names the kernel as the
   originating system, so a read gives those names back. Every curve and surface type has an exact
   STEP form: a cone narrowing along its axis is written about the reversed axis, an intersection
   curve as its spline, and a ruled surface as the B-spline surface between its rails (two polynomial
