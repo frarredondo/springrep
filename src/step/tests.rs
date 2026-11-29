@@ -6529,3 +6529,51 @@ fn a_degenerate_toroidal_surface_needs_a_sheet_it_has_and_a_plain_one_reads_too(
         imp.rejected
     );
 }
+
+#[test]
+fn every_writer_refuses_a_sheet_naming_its_shell() {
+    use super::write::{Instance, Part, write_assembly, write_assembly_with, write_faces};
+    let can = crate::primitive::cylinder(&Frame::WORLD, 10.0, 10.0, "can").unwrap();
+    let side = can
+        .face_ids()
+        .find(|&f| matches!(can.face(f).surface, Surface::Cylinder(_)))
+        .unwrap();
+    let sheet = crate::sheet::from_faces(&can, &[side]).unwrap();
+    assert!(check::check_sheet(&sheet).is_empty());
+    let solid = block("b", [0.0, 0.0, 0.0], [1.0, 1.0, 1.0]);
+    let no_pcurves = WriteOptions::default().pcurves(false);
+    let parts = [
+        Part::new("b", &solid, None),
+        Part::new("bob's plate", &sheet, None),
+    ];
+    let instances = [Instance::new("i", 1, crate::math::Transform::IDENTITY)];
+    for refused in [
+        write(&sheet, "bob's plate"),
+        write_with(&sheet, "bob's plate", &no_pcurves),
+        write_faces(&sheet, "bob's plate").map(|(text, _)| text),
+        write_assembly("a", &parts, &instances),
+        write_assembly_with("a", &parts, &instances, &no_pcurves),
+    ] {
+        assert!(
+            matches!(
+                &refused,
+                Err(crate::Error::Unsupported(why)) if why.contains("shell 0 of \"bob's plate\"")
+            ),
+            "{refused:?}"
+        );
+    }
+
+    let sheet_shell = solid.shell_ids().count();
+    let mut mixed = solid;
+    mixed.append(&sheet);
+    let refused = write(&mixed, "mixed");
+    assert!(
+        matches!(
+            &refused,
+            Err(crate::Error::Unsupported(why))
+                if why.contains(&format!("shell {sheet_shell} of \"mixed\""))
+        ),
+        "{refused:?}"
+    );
+    assert!(write(&Brep::new(), "empty").is_ok());
+}
