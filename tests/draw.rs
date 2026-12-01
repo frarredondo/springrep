@@ -5,7 +5,7 @@ use std::f64::consts::{FRAC_PI_2, PI, TAU};
 use springrep::{
     blend::fillet,
     boolean::union,
-    draw::hidden_lines,
+    draw::{Drawing, hidden_lines},
     geom::Surface,
     math::{Frame, Point3, Vec3},
     primitive::{block, cylinder, torus},
@@ -226,6 +226,54 @@ fn assert_seen_along_its_axis(frame: &Frame, major: f64, minor: f64, d: Vec3) {
     assert!(drawing.hidden.is_empty(), "{:?}", drawing.hidden);
 }
 
+/// The outer and the inner point at spine angle `u` where the line of sight along `d` grazes a
+/// torus about `frame`.
+fn grazing_points(frame: &Frame, major: f64, minor: f64, d: Vec3, u: f64) -> [Point3; 2] {
+    let spine = frame.origin + frame.radial(u) * major;
+    let across = frame.radial(u + FRAC_PI_2).cross(d).unit().unwrap() * minor;
+    let outward = across * across.dot(frame.radial(u)).signum();
+    [spine + outward, spine - outward]
+}
+
+/// The spine angle from `x` of the first cusp of the inner outline of a ring torus about the world
+/// `z` axis seen along `d`, square to `x`: where the spine, an ellipse of semi-axes `a` and `b` in
+/// projection, has radius of curvature `(a²·sin²ψ + b²·cos²ψ)^(3/2) / (a·b) = minor`.
+fn cusp_angle(major: f64, minor: f64, d: Vec3) -> f64 {
+    let (a, b) = (major, major * d.z.abs());
+    (((a * b * minor).cbrt().powi(2) - b * b) / (a * a - b * b))
+        .sqrt()
+        .asin()
+}
+
+fn ends_at(lines: &[Vec<Point3>], p: Point3) -> bool {
+    lines.iter().any(|line| {
+        [line[0], line[line.len() - 1]]
+            .iter()
+            .any(|end| end.dist(p) <= tol::LINEAR)
+    })
+}
+
+fn assert_seen_obliquely(frame: &Frame, major: f64, minor: f64, d: Vec3) -> Vec<Vec<Point3>> {
+    let d = d.unit().unwrap();
+    let ring = torus(frame, major, minor, "ring").unwrap();
+    let drawing = hidden_lines(&ring, d, CHORD).unwrap();
+    let lines = [drawing.visible, drawing.hidden].concat();
+    for p in lines.iter().flatten() {
+        let local = frame.to_local(*p);
+        let from_spine = local - Vec3::new(local.x, local.y, 0.0).unit().unwrap() * major;
+        assert!((from_spine.norm() - minor).abs() <= tol::LINEAR, "{p:?}");
+        let grazing = from_spine.unit().unwrap().dot(frame.dir_to_local(d));
+        assert!(grazing.abs() < 1e-14, "{p:?}");
+    }
+    for k in 0..64 {
+        let u = TAU * f64::from(k) / 64.0;
+        for p in grazing_points(frame, major, minor, d, u) {
+            assert!(distance(&lines, p) <= CHORD, "{p:?} is not drawn");
+        }
+    }
+    lines
+}
+
 fn assert_seen_square_to_its_axis(frame: &Frame, major: f64, minor: f64, d: Vec3) {
     let ring = torus(frame, major, minor, "ring").unwrap();
     let drawing = hidden_lines(&ring, d, CHORD).unwrap();
@@ -284,20 +332,78 @@ fn a_ring_torus_off_the_world_frame_draws_its_outlines_in_its_own_frame() {
     .unwrap();
     assert_seen_along_its_axis(&frame, 6.0, 1.5, frame.z);
     assert_seen_square_to_its_axis(&frame, 6.0, 1.5, frame.radial(0.3));
+    assert_seen_obliquely(&frame, 6.0, 1.5, frame.radial(0.3) - frame.z * 2.0);
+}
+
+fn below_the_world_plane(degrees: f64) -> Vec3 {
+    let tilt = degrees.to_radians();
+    Vec3::new(0.0, tilt.cos(), -tilt.sin())
 }
 
 #[test]
-fn a_view_just_outside_aligned_draws_no_torus_outline() {
+fn a_ring_torus_seen_obliquely_draws_both_branches_of_its_outline() {
+    let (major, minor) = (10.0, 2.0);
+    assert_seen_obliquely(&Frame::WORLD, major, minor, below_the_world_plane(30.0));
+    let d = below_the_world_plane(20.0);
+    let lines = assert_seen_obliquely(&Frame::WORLD, major, minor, d);
+    let cusp = cusp_angle(major, minor, d);
+    for u in [-cusp, cusp, PI - cusp, PI + cusp] {
+        let [_, inner] = grazing_points(&Frame::WORLD, major, minor, d, u);
+        assert!(ends_at(&lines, inner), "{inner:?} is not a stroke's end");
+    }
+}
+
+#[test]
+fn a_bar_crossing_a_torus_outline_beside_a_cusp_hides_it_from_there() {
+    let major = 10.0;
+    for (minor, degrees) in [(2.0, 20.0), (7.0, 50.0)] {
+        let d = below_the_world_plane(degrees);
+        let u = -cusp_angle(major, minor, d) - 1e-3;
+        let [_, crossing] = grazing_points(&Frame::WORLD, major, minor, d, u);
+        // Seen along d, the bar's lower edge passes over the crossing and the bar covers the inner
+        // branch from there to the cusp.
+        let in_front = Frame::new(crossing - d * 30.0 + Vec3::X, d, -Vec3::X).unwrap();
+        let mut scene = torus(&Frame::WORLD, major, minor, "ring").unwrap();
+        scene.append(&block(&in_front, Vec3::new(2.0, 1.0, 1.0), "bar").unwrap());
+        let drawing = hidden_lines(&scene, d, CHORD).unwrap();
+        assert!(ends_at(&drawing.visible, crossing), "{degrees}°");
+        assert!(ends_at(&drawing.hidden, crossing), "{degrees}°");
+    }
+}
+
+#[test]
+fn a_view_just_outside_aligned_draws_what_one_just_inside_draws_with_about_as_many_points() {
     let ring = torus(&Frame::WORLD, 10.0, 2.0, "ring").unwrap();
-    for (tilt, drawn) in [(0.5 * tol::ANGULAR, true), (2.0 * tol::ANGULAR, false)] {
-        for d in [
+    let views = |tilt: f64| {
+        [
             Vec3::new(tilt.sin(), 0.0, -tilt.cos()),
             Vec3::new(tilt.cos(), 0.0, tilt.sin()),
+        ]
+    };
+    let points = |drawing: &Drawing| -> usize {
+        drawing
+            .visible
+            .iter()
+            .chain(&drawing.hidden)
+            .map(Vec::len)
+            .sum()
+    };
+    for (inside, outside) in views(0.5 * tol::ANGULAR)
+        .into_iter()
+        .zip(views(2.0 * tol::ANGULAR))
+    {
+        let [inside, outside] = [inside, outside].map(|d| hidden_lines(&ring, d, CHORD).unwrap());
+        for (a, b) in [
+            (&inside.visible, &outside.visible),
+            (&inside.hidden, &outside.hidden),
+            (&outside.visible, &inside.visible),
+            (&outside.hidden, &inside.hidden),
         ] {
-            let drawing = hidden_lines(&ring, d, CHORD).unwrap();
-            let blank = drawing.visible.is_empty() && drawing.hidden.is_empty();
-            assert_eq!(blank, !drawn, "{d:?}");
+            for p in a.iter().flatten() {
+                assert!(distance(b, *p) <= CHORD, "{p:?} is drawn on one side only");
+            }
         }
+        assert!(2 * points(&outside) <= 3 * points(&inside));
     }
 }
 
@@ -366,12 +472,32 @@ fn a_filleted_can_seen_from_above_draws_the_rim_of_its_round_once() {
 }
 
 #[test]
-fn a_concave_round_seen_from_the_side_draws_its_tube_arcs() {
+fn a_filleted_can_seen_obliquely_draws_the_outline_of_its_round() {
+    let d = below_the_world_plane(30.0);
+    let drawing = hidden_lines(&filleted_can(), d, CHORD).unwrap();
+    let spine = Frame::WORLD.translated(Vec3::Z * 8.0);
+    // From (10, 0, 8) over (0, 9, 8 + √3) to (−10, 0, 8).
+    for k in 0..=32 {
+        let u = PI * f64::from(k) / 32.0;
+        let [outer, _] = grazing_points(&spine, 8.0, 2.0, d, u);
+        assert!(
+            distance(&drawing.visible, outer) <= CHORD,
+            "{outer:?} is not drawn"
+        );
+    }
+}
+
+fn filleted_boss() -> Brep {
     let plate = cylinder(&Frame::WORLD, 20.0, 5.0, "plate").unwrap();
     let boss_frame = Frame::new(Point3::new(0.0, 0.0, 5.0), Vec3::Z, Vec3::X).unwrap();
     let boss = cylinder(&boss_frame, 8.0, 10.0, "boss").unwrap();
     let body = union(&plate, &boss).unwrap();
-    let rounded = fillet(&body, &[("plate.end", "boss.side")], 2.0, "round").unwrap();
+    fillet(&body, &[("plate.end", "boss.side")], 2.0, "round").unwrap()
+}
+
+#[test]
+fn a_concave_round_seen_from_the_side_draws_its_tube_arcs() {
+    let rounded = filleted_boss();
     assert!(rounded.face_ids().any(|f| {
         let face = rounded.face(f);
         face.reversed && matches!(face.surface, Surface::Torus(_))
@@ -391,6 +517,21 @@ fn a_concave_round_seen_from_the_side_draws_its_tube_arcs() {
         ..right
     };
     assert_covered(&drawing.visible, &[right, left]);
+}
+
+#[test]
+fn a_concave_round_seen_obliquely_draws_its_outline() {
+    let d = below_the_world_plane(30.0);
+    let drawing = hidden_lines(&filleted_boss(), d, CHORD).unwrap();
+    let lines = [drawing.visible, drawing.hidden].concat();
+    let spine = Frame::WORLD.translated(Vec3::Z * 7.0);
+    // The round is the quarter of the tube inside and below the spine, where the inner branch runs
+    // from u = 0 to π.
+    for k in 1..32 {
+        let u = PI * f64::from(k) / 32.0;
+        let [_, inner] = grazing_points(&spine, 10.0, 2.0, d, u);
+        assert!(distance(&lines, inner) <= CHORD, "{inner:?} is not drawn");
+    }
 }
 
 #[test]
