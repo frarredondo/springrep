@@ -80,26 +80,63 @@ fn f32s(p: Point3) -> [f32; 3] {
     [p.x as f32, p.y as f32, p.z as f32]
 }
 
+/// How finely [`display_with`] draws a solid. The default draws as [`display`] does.
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[non_exhaustive]
+pub struct DisplayOptions {
+    /// The faces' mesh.
+    pub faces: MeshOptions,
+    /// The polylines of the edges and seams.
+    pub edges: MeshOptions,
+}
+
+impl DisplayOptions {
+    /// These options with [`faces`](DisplayOptions::faces) set to `faces`.
+    pub const fn faces(self, faces: MeshOptions) -> DisplayOptions {
+        DisplayOptions { faces, ..self }
+    }
+
+    /// These options with [`edges`](DisplayOptions::edges) set to `edges`.
+    pub const fn edges(self, edges: MeshOptions) -> DisplayOptions {
+        DisplayOptions { edges, ..self }
+    }
+}
+
+impl Default for DisplayOptions {
+    fn default() -> DisplayOptions {
+        DisplayOptions {
+            faces: MeshOptions::new(DEFLECTION_MM, ANGLE),
+            edges: MeshOptions::new(EDGE_DEFLECTION_MM, ANGLE),
+        }
+    }
+}
+
 /// `b` as a viewer draws it.
 pub fn display(b: &Brep) -> Result<Display> {
-    display_within(b, DEFLECTION_MM, EDGE_DEFLECTION_MM)
+    display_with(b, &DisplayOptions::default())
 }
 
 /// `b` as a viewer draws it, its faces within `linear` mm of the surface and its edges within
 /// `edge_linear` mm of their curves, each turning by at most [`ANGLE`] across a piece.
+/// [`display_with`] sets the turn as well.
 pub fn display_within(b: &Brep, linear: f64, edge_linear: f64) -> Result<Display> {
-    if !(edge_linear > 0.0 && edge_linear.is_finite()) {
+    let options = DisplayOptions::default()
+        .faces(MeshOptions::new(linear, ANGLE))
+        .edges(MeshOptions::new(edge_linear, ANGLE));
+    display_with(b, &options)
+}
+
+/// `b` as a viewer draws it, its faces meshed and its edges sampled as `options` say.
+pub fn display_with(b: &Brep, options: &DisplayOptions) -> Result<Display> {
+    let positive = |x: f64| x > 0.0 && x.is_finite();
+    let edges = options.edges;
+    if !positive(edges.linear) || !positive(edges.angular) {
         return Err(Error::InvalidInput(format!(
-            "display edge deflection must be positive and finite: {edge_linear}"
+            "display edge deflections must be positive and finite: linear {}, angular {}",
+            edges.linear, edges.angular
         )));
     }
-    let mesh = tessellate(
-        b,
-        &MeshOptions {
-            linear,
-            angular: ANGLE,
-        },
-    )?;
+    let mesh = tessellate(b, &options.faces)?;
     let ranges: HashMap<FaceId, std::ops::Range<usize>> = mesh.faces.iter().cloned().collect();
     let order = shell_order(b);
     let index: HashMap<FaceId, usize> = order.iter().enumerate().map(|(k, &f)| (f, k)).collect();
@@ -176,10 +213,6 @@ pub fn display_within(b: &Brep, linear: f64, edge_linear: f64) -> Result<Display
             }
         }
     }
-    let edge_opt = MeshOptions {
-        linear: edge_linear,
-        angular: ANGLE,
-    };
     let outward = |f: FaceId, p: Point3| {
         let face = b.face(f);
         let uv = place(f, p);
@@ -199,7 +232,7 @@ pub fn display_within(b: &Brep, linear: f64, edge_linear: f64) -> Result<Display
         let x = b.edge(e);
         let Some(curve) = &x.curve else { continue };
         let used = uses.get(&e).cloned().unwrap_or_default();
-        let ts = edge_params(curve, x.range.0, x.range.1, &edge_opt);
+        let ts = edge_params(curve, x.range.0, x.range.1, &edges);
         let points: Vec<Point3> = ts.iter().map(|&t| curve.eval(t)).collect();
         let pair = match used[..] {
             [(f, _), (g, _)] if f == g => {

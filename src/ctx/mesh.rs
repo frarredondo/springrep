@@ -45,7 +45,7 @@ pub mod display {
     use crate::{
         Result,
         ctx::Ctx,
-        mesh::display::{Display, Face},
+        mesh::display::{Display, DisplayOptions, Face},
         topo::Brep,
     };
 
@@ -59,6 +59,12 @@ pub mod display {
     pub fn display_within(ctx: &Ctx, b: &Brep, linear: f64, edge_linear: f64) -> Result<Display> {
         ctx.poll()?;
         ctx.finish(crate::mesh::display::display_within(b, linear, edge_linear))
+    }
+
+    /// [`crate::mesh::display::display_with`], under `ctx`.
+    pub fn display_with(ctx: &Ctx, b: &Brep, options: &DisplayOptions) -> Result<Display> {
+        ctx.poll()?;
+        ctx.finish(crate::mesh::display::display_with(b, options))
     }
 
     /// [`crate::mesh::display::glb`], under `ctx`.

@@ -2808,7 +2808,8 @@ are listed apart, and poles are left out. It packs the faces as one binary glTF 
 it again; `glb_with_edges` adds the edges as lines, each node with its edge's index as `_EDGE` into
 a table of faces, turns and splits in the mesh's `extras`, and the seams and split edges as lines of
 their own.
-`display_within` takes the mesh's fineness, coarser for a part that is only context.
+`display_within` takes the mesh's fineness, coarser for a part that is only context, and
+`display_with` the turn across a triangle or segment as well.
 
 Each face is a constrained Delaunay triangulation of its boundary samples in its parameter plane
 ([`cdt.rs`](../src/mesh/cdt.rs), with an exact orientation test in
