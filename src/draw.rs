@@ -9,7 +9,7 @@
 //! another stroke ends on it. Each piece between cuts is then seen or hidden throughout, and the
 //! exact ray caster decides which at its middle, far from where the line of sight grazes anything.
 
-use std::f64::consts::{PI, TAU};
+use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
 use crate::{
     error::{Error, Result},
@@ -32,10 +32,71 @@ pub struct Drawing {
 /// One curve of the drawing over `[t0, t1]`, and the faces it lies on: an edge's two, or the one
 /// an outline grazes.
 struct Stroke {
-    curve: Curve,
+    curve: StrokeCurve,
     t0: f64,
     t1: f64,
     faces: Vec<FaceId>,
+}
+
+#[derive(Clone, Debug)]
+enum StrokeCurve {
+    Kernel(Curve),
+    TorusOutline(TorusOutline),
+}
+
+impl StrokeCurve {
+    fn eval(&self, t: f64) -> Point3 {
+        match self {
+            StrokeCurve::Kernel(c) => c.eval(t),
+            StrokeCurve::TorusOutline(o) => o.d1(t).0,
+        }
+    }
+
+    fn d1(&self, t: f64) -> (Point3, Vec3) {
+        match self {
+            StrokeCurve::Kernel(c) => c.d1(t),
+            StrokeCurve::TorusOutline(o) => o.d1(t),
+        }
+    }
+}
+
+/// Where the line of sight grazes a ring torus seen off its axis and off square to it: the points
+/// `(u, v)` of `torus` with `tan v = −slope·sin(u − u0)`, the radial at `u0` square to the view.
+#[derive(Clone, Debug)]
+struct TorusOutline {
+    torus: Surface,
+    u0: f64,
+    slope: f64,
+    parameter: OutlineParameter,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum OutlineParameter {
+    /// The spine angle `u`, with `v` on the outer or the inner half of the tube.
+    SpineAngle { inner: bool },
+    /// The tube angle `v`, near `u0`, where the outline turns round the tube faster than `u` turns.
+    TubeAngle,
+}
+
+impl TorusOutline {
+    fn d1(&self, t: f64) -> (Point3, Vec3) {
+        let ((u, du), (v, dv)) = match self.parameter {
+            OutlineParameter::SpineAngle { inner } => {
+                let (sin, cos) = (t - self.u0).sin_cos();
+                let tan_v = -self.slope * sin;
+                let half = if inner { PI } else { 0.0 };
+                let dv = -self.slope * cos / (1.0 + tan_v * tan_v);
+                ((t, 1.0), (tan_v.atan() + half, dv))
+            }
+            OutlineParameter::TubeAngle => {
+                let sin = -t.tan() / self.slope;
+                let du = -1.0 / (self.slope * t.cos().powi(2) * (1.0 - sin * sin).sqrt());
+                ((self.u0 + sin.asin(), du), (t, 1.0))
+            }
+        };
+        let (p, su, sv) = self.torus.d1(u, v);
+        (p, su * du + sv * dv)
+    }
 }
 
 /// The drawing of `b` looking along `direction`, every chord within `tolerance` of its curve.
@@ -192,7 +253,7 @@ fn strokes(b: &Brep, d: Vec3, tolerance: f64) -> Vec<Stroke> {
             continue;
         }
         edges.push(Stroke {
-            curve: c.clone(),
+            curve: StrokeCurve::Kernel(c.clone()),
             t0,
             t1,
             faces,
@@ -289,8 +350,11 @@ fn runs_along(p: Point3, along: Vec3, edges: &[&Stroke]) -> bool {
         return false;
     };
     edges.iter().any(|e| {
-        let t = e.curve.project(p, e.t0.min(e.t1), e.t0.max(e.t1));
-        let (q, tangent) = e.curve.d1(t);
+        let StrokeCurve::Kernel(curve) = &e.curve else {
+            return false;
+        };
+        let t = curve.project(p, e.t0.min(e.t1), e.t0.max(e.t1));
+        let (q, tangent) = curve.d1(t);
         q.dist(p) <= tol::LINEAR
             && tangent
                 .unit()
@@ -327,10 +391,9 @@ fn grazing_angles(view: Vec3, half_angle: f64) -> Option<[f64; 2]> {
 
 /// The curves on face `f`'s surface where the line of sight along `d` grazes it, each over a
 /// parameter range that covers the face: generators of a cylinder or cone, the great circle of a
-/// ball, circles of a ring torus. A torus has them only seen along or square to its axis within
-/// `tol::ANGULAR`: tilted any further, a round draws no outline. Spindle and horn tori and other
-/// surfaces have none drawn.
-fn outlines(b: &Brep, f: FaceId, d: Vec3) -> Vec<(Curve, f64, f64)> {
+/// ball, circles of a ring torus seen along or square to its axis within `tol::ANGULAR`, and its
+/// two branches from any other view. Spindle and horn tori and other surfaces have none drawn.
+fn outlines(b: &Brep, f: FaceId, d: Vec3) -> Vec<(StrokeCurve, f64, f64)> {
     let s = &b.face(f).surface;
     let angles = match s {
         Surface::Cylinder(c) => grazing_angles(c.frame.dir_to_local(d), 0.0),
@@ -343,7 +406,7 @@ fn outlines(b: &Brep, f: FaceId, d: Vec3) -> Vec<(Curve, f64, f64)> {
                 frame,
                 radius: sp.radius,
             };
-            return vec![(Curve::Circle(circle), 0.0, TAU)];
+            return vec![(StrokeCurve::Kernel(Curve::Circle(circle)), 0.0, TAU)];
         }
         Surface::Torus(t) if t.major > t.minor => return torus_outlines(t, d),
         _ => return Vec::new(),
@@ -362,14 +425,17 @@ fn outlines(b: &Brep, f: FaceId, d: Vec3) -> Vec<(Curve, f64, f64)> {
         .into_iter()
         .filter_map(|u| {
             let (line, len) = Line::through(s.eval(u, vlo), s.eval(u, vhi))?;
-            Some((Curve::Line(line), 0.0, len))
+            Some((StrokeCurve::Kernel(Curve::Line(line)), 0.0, len))
         })
         .collect()
 }
 
-fn torus_outlines(t: &Torus, d: Vec3) -> Vec<(Curve, f64, f64)> {
+fn torus_outlines(t: &Torus, d: Vec3) -> Vec<(StrokeCurve, f64, f64)> {
     let axis = t.frame.z;
-    let whole = |frame, radius| (Curve::Circle(Circle { frame, radius }), 0.0, TAU);
+    let whole = |frame, radius| {
+        let circle = Curve::Circle(Circle { frame, radius });
+        (StrokeCurve::Kernel(circle), 0.0, TAU)
+    };
     if axis.cross(d).norm() <= tol::ANGULAR {
         return vec![
             whole(t.frame, t.major + t.minor),
@@ -377,7 +443,7 @@ fn torus_outlines(t: &Torus, d: Vec3) -> Vec<(Curve, f64, f64)> {
         ];
     }
     if axis.dot(d).abs() > tol::ANGULAR {
-        return Vec::new();
+        return oblique_torus_outlines(t, d);
     }
     let across = axis.cross(d).unit_or_zero();
     let mut out = Vec::new();
@@ -394,15 +460,77 @@ fn torus_outlines(t: &Torus, d: Vec3) -> Vec<(Curve, f64, f64)> {
         });
         // Split where the tube touches the offset circles, which in projection is tangential, so
         // no crossing would cut it there.
-        out.push((tube.clone(), 0.0, PI));
-        out.push((tube, PI, TAU));
+        out.push((StrokeCurve::Kernel(tube.clone()), 0.0, PI));
+        out.push((StrokeCurve::Kernel(tube), PI, TAU));
+    }
+    out
+}
+
+fn oblique_torus_outlines(t: &Torus, d: Vec3) -> Vec<(StrokeCurve, f64, f64)> {
+    let view = t.frame.dir_to_local(d);
+    let slope = view.x.hypot(view.y) / view.z;
+    let u0 = view.y.atan2(view.x) - FRAC_PI_2;
+    // `ψ = u − u0`. Along the outline `dv/dψ = −slope·cos ψ / (1 + slope²·sin²ψ)`, which is ±1
+    // where `sin²ψ = (√(5 + 4·slope²) − 3) / (2·slope²)`, and steeper nearer `ψ = 0` and `π`.
+    let turning_reach = (slope.abs() > 1.0).then(|| {
+        let slope2 = slope * slope;
+        (((5.0 + 4.0 * slope2).sqrt() - 3.0) / (2.0 * slope2))
+            .sqrt()
+            .asin()
+    });
+    // Seen along `d`, the spine is an ellipse of semi-axes `a` and `b`, and the inner branch its
+    // inward offset by `minor`. That has a cusp where the ellipse's radius of curvature
+    // `(a²·sin²ψ + b²·cos²ψ)^(3/2) / (a·b)` equals `minor`.
+    let (a, b) = (t.major, t.major * view.z.abs());
+    let cusp_sin2 = ((a * b * t.minor).cbrt().powi(2) - b * b) / (a * a - b * b);
+    let cusp = (cusp_sin2 > 0.0 && cusp_sin2 < 1.0).then(|| cusp_sin2.sqrt().asin());
+    let torus = Surface::Torus(t.clone());
+    let piece = |u0, slope, parameter, t0, t1| {
+        let outline = TorusOutline {
+            torus: torus.clone(),
+            u0,
+            slope,
+            parameter,
+        };
+        (StrokeCurve::TorusOutline(outline), t0, t1)
+    };
+    let mut out = Vec::new();
+    for inner in [false, true] {
+        let spine_angle = OutlineParameter::SpineAngle { inner };
+        let tube_angle = |psi: f64| (-slope * psi.sin()).atan() + if inner { PI } else { 0.0 };
+        let mut cuts: Vec<f64> = turning_reach
+            .into_iter()
+            .chain(cusp.filter(|_| inner))
+            .flat_map(|psi| [-psi, psi, PI - psi, PI + psi])
+            .collect();
+        cuts.sort_by(f64::total_cmp);
+        cuts.dedup();
+        let Some(&first) = cuts.first() else {
+            out.push(piece(u0, slope, spine_angle, u0, u0 + TAU));
+            continue;
+        };
+        cuts.push(first + TAU);
+        for w in cuts.windows(2) {
+            let middle = 0.5 * (w[0] + w[1]);
+            let turn = PI * (middle / PI).round();
+            if turning_reach.is_some_and(|reach| (middle - turn).abs() < reach) {
+                // The same curve, written about the nearer of `u0` and `u0 + π`.
+                let slope = if turn == 0.0 { slope } else { -slope };
+                let (t0, t1) = (tube_angle(w[0]), tube_angle(w[1]));
+                out.push(piece(u0 + turn, slope, OutlineParameter::TubeAngle, t0, t1));
+            } else {
+                out.push(piece(u0, slope, spine_angle, u0 + w[0], u0 + w[1]));
+            }
+        }
     }
     out
 }
 
 /// The parameters on a circle and a line segment where their projections cross.
 fn circle_line_crossings(circle: &Stroke, line: &Stroke, view: &Frame) -> Option<Vec<(f64, f64)>> {
-    let (Curve::Circle(c), Curve::Line(line_curve)) = (&circle.curve, &line.curve) else {
+    let (StrokeCurve::Kernel(Curve::Circle(c)), StrokeCurve::Kernel(Curve::Line(line_curve))) =
+        (&circle.curve, &line.curve)
+    else {
         return None;
     };
     let flat = |v: Vec3| Vec2::new(v.dot(view.x), v.dot(view.y));
@@ -444,7 +572,9 @@ fn circle_parameter(stroke: &Stroke, angle: f64) -> Option<f64> {
 
 /// The projected crossings of circles in parallel planes seen from off those planes.
 fn parallel_circle_crossings(a: &Stroke, b: &Stroke, view: &Frame) -> Option<Vec<f64>> {
-    let (Curve::Circle(first), Curve::Circle(second)) = (&a.curve, &b.curve) else {
+    let (StrokeCurve::Kernel(Curve::Circle(first)), StrokeCurve::Kernel(Curve::Circle(second))) =
+        (&a.curve, &b.curve)
+    else {
         return None;
     };
     let normal = first.frame.z;
@@ -607,11 +737,16 @@ mod tests {
             .unwrap()
     }
 
-    fn lateral_outlines(body: &Brep, direction: Vec3) -> Vec<(Curve, f64, f64)> {
+    fn lateral_outlines(body: &Brep, direction: Vec3) -> Vec<(StrokeCurve, f64, f64)> {
         outlines(body, lateral_face(body), direction)
     }
 
-    fn assert_generators(outlines: &[(Curve, f64, f64)], angles: [f64; 2], bottom: f64, top: f64) {
+    fn assert_generators(
+        outlines: &[(StrokeCurve, f64, f64)],
+        angles: [f64; 2],
+        bottom: f64,
+        top: f64,
+    ) {
         assert_eq!(outlines.len(), angles.len(), "{outlines:?}");
         for angle in angles {
             let radial = Frame::WORLD.radial(angle);
