@@ -1,6 +1,7 @@
 //! Planar profiles in sketch coordinates: closed loops of named segments, the first loop the
 //! outer boundary and the rest holes. A sweep names each face it makes after its segment.
 
+mod crossing;
 pub mod region;
 
 use std::collections::BTreeSet;
@@ -9,7 +10,7 @@ use std::f64::consts::TAU;
 use crate::{
     Result,
     error::invalid,
-    geom::{BSpline, Circle, Curve, Ellipse, Line},
+    geom::{BSpline, Circle, Curve, Ellipse, Line, MAX_NURBS_DEGREE},
     math::{Frame, Vec2, Vec3},
     tol,
 };
@@ -632,8 +633,8 @@ impl Profile {
         self
     }
 
-    /// Checks every loop is closed and orients the outer loop counter-clockwise and each hole
-    /// clockwise.
+    /// Checks every loop is closed and that no two segments meet but at a vertex they share, and
+    /// orients the outer loop counter-clockwise and each hole clockwise.
     pub fn normalized(&self) -> Result<Profile> {
         if self.loops.is_empty() {
             return invalid("a profile needs a loop");
@@ -641,6 +642,20 @@ impl Profile {
         let mut out = self.clone();
         for (i, lp) in out.loops.iter_mut().enumerate() {
             for seg in &lp.segments {
+                if let Segment::Bezier { ctrl, weights } = &seg.segment {
+                    if !(2..=MAX_NURBS_DEGREE + 1).contains(&ctrl.len()) {
+                        return invalid(format!(
+                            "a Bézier of {} points: it has 2 to {}",
+                            ctrl.len(),
+                            MAX_NURBS_DEGREE + 1
+                        ));
+                    }
+                    if weights.len() != ctrl.len()
+                        || weights.iter().any(|&w| !(w > 0.0 && w.is_finite()))
+                    {
+                        return invalid("a Bézier's weights must be positive, one for each point");
+                    }
+                }
                 let pts: Vec<Vec2> = (0..=seg.segment.samples())
                     .map(|k| seg.segment.at(k as f64 / seg.segment.samples() as f64))
                     .collect();
@@ -664,6 +679,7 @@ impl Profile {
                 lp.reverse();
             }
         }
+        crossing::refuse_crossings(self)?;
         Ok(out)
     }
 }

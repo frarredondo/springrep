@@ -423,9 +423,9 @@ fn plane_zeros(
             let r = bc.hypot(bs);
             let phase = bs.atan2(bc);
             let roots: Vec<f64> = if (a + r).abs() <= tau {
-                vec![phase + PI]
-            } else if (a - r).abs() <= tau {
                 vec![phase]
+            } else if (a - r).abs() <= tau {
+                vec![phase + PI]
             } else if a.abs() < r {
                 let half = (-a / r).acos();
                 vec![phase - half, phase + half]

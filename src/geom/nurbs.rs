@@ -21,7 +21,7 @@ use crate::{
     tol,
 };
 
-pub(super) const MAX_DEGREE: usize = 15;
+pub(crate) const MAX_DEGREE: usize = 15;
 /// How near the surface, as a share of the seed spacing, a local projection is taken as nearest.
 const NEAR_SHARE: f64 = 0.05;
 const M: usize = MAX_DEGREE + 1;

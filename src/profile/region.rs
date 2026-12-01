@@ -262,7 +262,7 @@ fn carrier_crossings(g: &Geom, h: &Geom) -> Vec<Vec2> {
 }
 
 /// Parameters on `g` and on `h` where the two segments meet, ends included.
-fn meetings(g: &Geom, h: &Geom) -> Vec<(f64, f64)> {
+pub(super) fn meetings(g: &Geom, h: &Geom) -> Vec<(f64, f64)> {
     let mut pts = carrier_crossings(g, h);
     pts.extend([g.start(), g.end(), h.start(), h.end()]);
     let mut out = Vec::new();
@@ -547,6 +547,35 @@ impl Region {
 }
 
 impl Geom {
+    /// The line, arc or whole circle `segment` is, or `None` for another curve.
+    pub(super) fn of(segment: &Segment) -> Option<Geom> {
+        match *segment {
+            Segment::Line { a, b } => Some(Geom::Line { a, b }),
+            Segment::Arc {
+                center,
+                radius,
+                start,
+                sweep,
+            } => Some(Geom::Arc {
+                c: center,
+                r: radius,
+                a0: start,
+                sweep,
+            }),
+            Segment::Circle {
+                center,
+                radius,
+                ccw,
+            } => Some(Geom::Arc {
+                c: center,
+                r: radius,
+                a0: 0.0,
+                sweep: if ccw { TAU } else { -TAU },
+            }),
+            _ => None,
+        }
+    }
+
     fn segment(&self) -> Segment {
         match *self {
             Geom::Line { a, b } => Segment::Line { a, b },
@@ -594,32 +623,8 @@ impl Region {
         for lp in &profile.normalized()?.loops {
             let mut segs = Vec::new();
             for s in &lp.segments {
-                let geom = match s.segment {
-                    Segment::Line { a, b } => Geom::Line { a, b },
-                    Segment::Arc {
-                        center,
-                        radius,
-                        start,
-                        sweep,
-                    } => Geom::Arc {
-                        c: center,
-                        r: radius,
-                        a0: start,
-                        sweep,
-                    },
-                    Segment::Circle {
-                        center,
-                        radius,
-                        ccw,
-                    } => Geom::Arc {
-                        c: center,
-                        r: radius,
-                        a0: 0.0,
-                        sweep: if ccw { TAU } else { -TAU },
-                    },
-                    _ => {
-                        return unsupported("a region bounded by a curve other than a line or arc");
-                    }
+                let Some(geom) = Geom::of(&s.segment) else {
+                    return unsupported("a region bounded by a curve other than a line or arc");
                 };
                 segs.push(Seg {
                     geom,
