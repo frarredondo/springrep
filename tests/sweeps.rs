@@ -538,3 +538,397 @@ fn a_disc_off_a_spline_path_that_fits_within_the_tolerance_at_the_limit_is_swept
         "volume {v} vs {volume}"
     );
 }
+
+/// Asserts `r` is refused as invalid input saying `words` at a point within 1e-6 of `at`, for one
+/// of `meetings`.
+fn refused_where_segments_meet(r: springrep::Result<Brep>, meetings: &[(&str, Vec2)]) {
+    let Err(Error::InvalidInput(m)) = &r else {
+        panic!("{:?}", r.map(|b| b.face_count()));
+    };
+    let (words, point) = m.split_once(" at (").expect("a point");
+    let xy: Vec<f64> = point
+        .trim_end_matches(')')
+        .split(", ")
+        .map(|x| x.parse().unwrap())
+        .collect();
+    let at = Vec2::new(xy[0], xy[1]);
+    assert!(
+        meetings
+            .iter()
+            .any(|&(w, q)| words == w && at.dist(q) < 1e-6),
+        "{m}"
+    );
+}
+
+fn extruded(profile: &Profile) -> springrep::Result<Brep> {
+    extrude(profile, &Frame::WORLD, 5.0, "p")
+}
+
+fn spline(knots: Vec<f64>, xy: &[f64]) -> Segment {
+    let ctrl = xy.chunks(2).map(|q| Vec3::new(q[0], q[1], 0.0)).collect();
+    let curve = springrep::geom::BSpline::new(3, knots, ctrl).unwrap();
+    Segment::Spline {
+        curve,
+        reversed: false,
+    }
+}
+
+fn cubic(xy: &[f64]) -> Segment {
+    spline(vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0], xy)
+}
+
+fn bezier(xy: &[f64], weights: Vec<f64>) -> Segment {
+    let ctrl = xy.chunks(2).map(|q| Vec2::new(q[0], q[1])).collect();
+    Segment::Bezier { ctrl, weights }
+}
+
+/// `first` closed by straight sides through `corners` back to its start.
+fn closed_by_lines(first: Segment, corners: &[f64]) -> Profile {
+    let mut points = vec![first.end()];
+    points.extend(corners.chunks(2).map(|q| Vec2::new(q[0], q[1])));
+    points.push(first.start());
+    let mut segments = vec![NamedSegment::new(first, "s")];
+    segments.extend(
+        points
+            .windows(2)
+            .map(|w| NamedSegment::line(w[0], w[1], "side")),
+    );
+    Profile::outline(segments)
+}
+
+#[test]
+fn a_profile_whose_sides_cross_its_arc_is_refused() {
+    // The half circle (x - 0.2)² + y² = 0.04, y ≥ 0, meets y = 4x/3 again at x = 36/250, 0.24
+    // from the vertex they share, and y = 1.6 - 4x again at x = 64/170.
+    let p = Vec2::new;
+    let profile = Profile::outline(vec![
+        NamedSegment::line(p(0.0, 0.0), p(0.3, 0.4), "a"),
+        NamedSegment::line(p(0.3, 0.4), p(0.4, 0.0), "b"),
+        NamedSegment::arc(p(0.2, 0.0), 0.2, 0.0, PI, "arch"),
+    ]);
+    refused_where_segments_meet(
+        extruded(&profile),
+        &[
+            ("profile segments a and arch meet", p(0.144, 0.192)),
+            (
+                "profile segments b and arch meet",
+                p(64.0 / 170.0, 16.0 / 170.0),
+            ),
+        ],
+    );
+}
+
+#[test]
+fn a_profile_whose_cubic_loops_across_itself_is_refused() {
+    // y = 6t(1 - t), so the loop meets itself where s = 1 - t; there x(t) = x(1 - t) gives
+    // t(1 - t) = 1/7, so y = 6/7, and x = 9t - 21t² + 14t³ = 1.
+    let looped = bezier(&[0.0, 0.0, 3.0, 2.0, -1.0, 2.0, 2.0, 0.0], vec![1.0; 4]);
+    refused_where_segments_meet(
+        extruded(&closed_by_lines(looped, &[])),
+        &[("profile segment s meets itself", Vec2::new(1.0, 6.0 / 7.0))],
+    );
+}
+
+#[test]
+fn a_profile_whose_cubic_dips_under_its_closing_line_is_refused() {
+    // x = 10t, y = 1000t(t - 0.07)(t - 0.11) = 7.7t - 180t² + 1000t³, whose Bernstein
+    // coefficients are 0, 7.7/3, 2·7.7/3 - 180/3 and 7.7 - 180 + 1000. It is below y = 0 between
+    // t = 0.07 and 0.11, x = 0.7 and 1.1.
+    let dip = cubic(&[
+        0.0,
+        0.0,
+        10.0 / 3.0,
+        7.7 / 3.0,
+        20.0 / 3.0,
+        15.4 / 3.0 - 60.0,
+        10.0,
+        827.7,
+    ]);
+    refused_where_segments_meet(
+        extruded(&closed_by_lines(dip, &[10.0, 0.0])),
+        &[
+            ("profile segments s and side meet", Vec2::new(0.7, 0.0)),
+            ("profile segments s and side meet", Vec2::new(1.1, 0.0)),
+        ],
+    );
+}
+
+#[test]
+fn a_profile_whose_arcs_of_one_circle_overlap_is_refused() {
+    // Round the unit circle from angle 0 to 1.2π, back to 0.8π and on to 2π: the first two arcs and
+    // the last two overlap from 0.8π to 1.2π, where each one's far end lies on the other.
+    let arc = |start: f64, sweep: f64, name| NamedSegment::arc(Vec2::ZERO, 1.0, start, sweep, name);
+    let profile = Profile::outline(vec![
+        arc(0.0, 1.2 * PI, "first"),
+        arc(1.2 * PI, -0.4 * PI, "back"),
+        arc(0.8 * PI, 1.2 * PI, "on"),
+    ]);
+    let polar = |a: f64| Vec2::new(a.cos(), a.sin());
+    refused_where_segments_meet(
+        extruded(&profile),
+        &[
+            ("profile segments first and back meet", polar(0.8 * PI)),
+            ("profile segments back and on meet", polar(1.2 * PI)),
+            ("profile segments first and on meet", polar(0.8 * PI)),
+            ("profile segments first and on meet", polar(1.2 * PI)),
+        ],
+    );
+}
+
+#[test]
+fn splines_crossing_themselves_at_their_knots_are_refused() {
+    // Through x = r sin t, y = r sin t cos t at t = 2πk/40, a figure of eight with lobes of r = 3
+    // and r = 1.5: its points at t = 0 and t = π, both knots, are the origin.
+    let points: Vec<Vec3> = (0..40)
+        .map(|k| {
+            let t = 2.0 * PI * k as f64 / 40.0;
+            let r = if t.sin() > 0.0 { 3.0 } else { 1.5 };
+            Vec3::new(r * t.sin(), r * t.sin() * t.cos(), 0.0)
+        })
+        .collect();
+    let curve = springrep::geom::BSpline::interpolate_periodic(&points).unwrap();
+    let eight = Segment::Spline {
+        curve,
+        reversed: false,
+    };
+    refused_where_segments_meet(
+        extruded(&Profile::outline(vec![NamedSegment::new(eight, "s")])),
+        &[("profile segment s meets itself", Vec2::ZERO)],
+    );
+    // A uniform cubic is (P₍ⱼ₋₃₎ + 4P₍ⱼ₋₂₎ + P₍ⱼ₋₁₎)/6 at knot j: the origin at knot 4, going along x,
+    // and its span from knot 8 to 9 runs down x = 0 from y = 5/6 to -8/3, across it.
+    let points = [
+        -6.0, 0.0, -3.0, 0.0, 0.0, 0.0, 3.0, 0.0, 3.0, 4.0, 0.0, 4.0, 0.0, 1.0, 0.0, -3.0, 0.0,
+        -5.0,
+    ];
+    let uniform = spline((0..13).map(f64::from).collect(), &points);
+    refused_where_segments_meet(
+        extruded(&closed_by_lines(uniform, &[-3.0, -8.0 / 3.0])),
+        &[("profile segment s meets itself", Vec2::ZERO)],
+    );
+    // Three Bézier spans; the middle of the first, (2, 3.75), is the middle of the straight third.
+    let points = [
+        0.0,
+        0.0,
+        0.0,
+        5.0,
+        4.0,
+        5.0,
+        4.0,
+        0.0,
+        4.0,
+        -1.0,
+        3.0,
+        -1.0,
+        2.0,
+        -1.0,
+        2.0,
+        13.0 / 6.0,
+        2.0,
+        16.0 / 3.0,
+        2.0,
+        8.5,
+    ];
+    let knots = [
+        0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 2.0, 2.0, 2.0, 3.0, 3.0, 3.0, 3.0,
+    ];
+    let spans = spline(knots.to_vec(), &points);
+    refused_where_segments_meet(
+        extruded(&closed_by_lines(spans, &[-1.0, 8.5, -1.0, 0.0])),
+        &[("profile segment s meets itself", Vec2::new(2.0, 3.75))],
+    );
+}
+
+#[test]
+fn segments_closing_on_themselves_are_refused() {
+    let past_a_turn = NamedSegment::arc(Vec2::ZERO, 1.0, 0.0, 2.5 * PI, "s");
+    let back = NamedSegment::line(Vec2::new(0.0, 1.0), Vec2::new(1.0, 0.0), "side");
+    refused_where_segments_meet(
+        extruded(&Profile::outline(vec![past_a_turn, back])),
+        &[("profile segment s meets itself", Vec2::new(1.0, 0.0))],
+    );
+    let drop = |x: f64, y: f64| bezier(&[0.0, 0.0, x, y, x, -y, 0.0, 0.0], vec![1.0; 4]);
+    let eight = Profile::outline(vec![
+        NamedSegment::new(drop(3.0, 3.0), "s"),
+        NamedSegment::new(drop(-2.0, -2.0), "t"),
+    ]);
+    refused_where_segments_meet(
+        extruded(&eight),
+        &[("profile segment s meets itself", Vec2::ZERO)],
+    );
+}
+
+#[test]
+fn a_bezier_with_too_few_or_many_points_or_bad_weights_is_invalid_input() {
+    let ring: Vec<f64> = (0..17)
+        .flat_map(|k| [f64::from(k).cos(), f64::from(k).sin()])
+        .collect();
+    let bad = [
+        (
+            Profile::outline(vec![NamedSegment::new(bezier(&[], vec![]), "s")]),
+            "points",
+        ),
+        (closed_by_lines(bezier(&ring, vec![1.0; 17]), &[]), "points"),
+        (
+            closed_by_lines(
+                bezier(&[0.0, 0.0, 1.0, 1.0, 2.0, 0.0], vec![1.0, -0.4, 1.0]),
+                &[],
+            ),
+            "weights",
+        ),
+        (
+            closed_by_lines(bezier(&[0.0, 0.0, 1.0, 1.0, 2.0, 0.0], vec![1.0; 2]), &[]),
+            "weights",
+        ),
+    ];
+    for (profile, why) in bad {
+        let r = profile.normalized();
+        assert!(
+            matches!(&r, Err(Error::InvalidInput(m)) if m.contains(why)),
+            "{r:?}"
+        );
+    }
+}
+
+#[test]
+fn profiles_whose_segments_meet_tangent_at_their_vertices_are_kept() {
+    let p = Vec2::new;
+    let turn = 0.37f64;
+    let (along, across) = (p(turn.cos(), turn.sin()), p(-turn.sin(), turn.cos()));
+    let slot = Profile::outline(vec![
+        NamedSegment::line(along * -5.0 - across, along * 5.0 - across, "bottom"),
+        NamedSegment::arc(along * 5.0, 1.0, turn - PI / 2.0, PI, "right"),
+        NamedSegment::line(along * 5.0 + across, along * -5.0 + across, "top"),
+        NamedSegment::arc(along * -5.0, 1.0, turn + PI / 2.0, PI, "left"),
+    ]);
+    // The spline leaves the bottom line along it: its first two control points lie on the line.
+    let bend = cubic(&[4.0, 0.0, 6.0, 0.0, 8.0, 2.0, 8.0, 4.0]);
+    let spline_off_a_line = Profile::outline(vec![
+        NamedSegment::line(p(0.0, 0.0), p(4.0, 0.0), "bottom"),
+        NamedSegment::new(bend, "bend"),
+        NamedSegment::line(p(8.0, 4.0), p(0.0, 4.0), "top"),
+        NamedSegment::line(p(0.0, 4.0), p(0.0, 0.0), "left"),
+    ]);
+    // A slot 10 long and 2 wide, turned 0.37 rad. Of the spline's outline only the cubic,
+    // x = 4 + 6t - 2t³ and y = 6t² - 2t³, adds to ∮x dy: 28.2.
+    for (profile, area) in [(slot, 20.0 + PI), (spline_off_a_line, 28.2)] {
+        let b = extruded(&profile).unwrap();
+        assert!(check::check(&b).is_empty(), "{:?}", check::check(&b));
+        let v = measure::volume(&b);
+        assert!(
+            (v - 5.0 * area).abs() < 1e-9 * v,
+            "volume {v} vs {}",
+            5.0 * area
+        );
+    }
+}
+
+#[test]
+fn smooth_splines_whose_pieces_differ_greatly_in_size_are_kept() {
+    // A cubic span 1.5e-7 long, then one turning through 200 degrees; cubics whose first weight is
+    // 1e9, or all of whose weights are 1e308; a bump 2e-7 high on a knot span 8e-8 long; and a
+    // uniform cubic along y = 0 through the origin that comes down x = 0 and stops at y = 13/12.
+    let points = [
+        0.0, 0.0, 5e-8, 0.0, 1e-7, 0.0, 1.5e-7, 0.0, 10.0, 0.0, 10.0, 20.0, -5.0, 10.0,
+    ];
+    let knots = vec![0.0, 0.0, 0.0, 0.0, 0.5, 0.5, 0.5, 1.0, 1.0, 1.0, 1.0];
+    let turn = [0.0, 0.0, 10.0, 0.0, 10.0, 20.0, -5.0, 10.0];
+    let small = [0.0, 0.0, 1.0, 0.0, 1.0, 1.0, -0.5, 0.5];
+    let bump = [
+        -5.0, 0.0, -3.0, 0.0, -1.0, 0.0, 0.0, 0.0, 2e-8, 2e-7, 6e-8, 2e-7, 8e-8, 0.0, 1.0, 0.0,
+        3.0, 0.0, 5.0, 0.0,
+    ];
+    let bump_knots = [
+        0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 2.0, 2.0, 2.0, 3.0, 3.0, 3.0, 3.0,
+    ];
+    let corners = [-5.0, 0.0];
+    let short = [
+        -6.0, 0.0, -3.0, 0.0, 0.0, 0.0, 3.0, 0.0, 3.0, 4.0, 0.0, 4.0, 0.0, 2.0, 0.0, 1.0, 0.0, 0.5,
+    ];
+    let uniform = spline((0..13).map(f64::from).collect(), &short);
+    let kept = [
+        closed_by_lines(spline(knots, &points), &corners),
+        closed_by_lines(bezier(&turn, vec![1e9, 1.0, 1.0, 1.0]), &corners),
+        closed_by_lines(bezier(&small, vec![1e308; 4]), &[-0.5, 0.0]),
+        closed_by_lines(spline(bump_knots.to_vec(), &bump), &[5.0, -5.0, -5.0, -5.0]),
+        closed_by_lines(uniform, &[-3.0, 13.0 / 12.0]),
+    ];
+    for profile in kept {
+        assert!(profile.normalized().is_ok());
+    }
+}
+
+#[test]
+fn holes_meeting_the_outline_are_refused() {
+    let p = Vec2::new;
+    let outline = Profile::polygon(
+        &[p(-5.0, 0.0), p(5.0, 0.0), p(5.0, 10.0), p(-5.0, 10.0)],
+        &["b", "r", "t", "l"],
+    );
+    let square = Profile::polygon(
+        &[p(4.0, -1.0), p(6.0, -1.0), p(6.0, 1.0), p(4.0, 1.0)],
+        &["hb", "hr", "ht", "hl"],
+    );
+    refused_where_segments_meet(
+        extruded(&outline.clone().with_holes(square.loops)),
+        &[
+            ("profile segments b and hl meet", p(4.0, 0.0)),
+            ("profile segments r and ht meet", p(5.0, 1.0)),
+        ],
+    );
+    let ellipse = |center: Vec2, minor: f64, start: f64, sweep: f64, name| {
+        let segment = Segment::Ellipse {
+            center,
+            rotation: 0.0,
+            major: 3.0,
+            minor,
+            start,
+            sweep,
+        };
+        NamedSegment::new(segment, name)
+    };
+    // The ellipse about (0, 2) with semi-axes 3 and 2 touches y = 0 at the origin. Either way round
+    // the outline, the ellipse lies on either side of its bottom's direction.
+    let touching = ProfileLoop {
+        segments: vec![
+            ellipse(p(0.0, 2.0), 2.0, 0.0, PI, "upper"),
+            ellipse(p(0.0, 2.0), 2.0, PI, PI, "lower"),
+        ],
+    };
+    let mut clockwise = outline.clone();
+    clockwise.loops[0].reverse();
+    for around in [outline.clone(), clockwise] {
+        refused_where_segments_meet(
+            extruded(&around.with_holes([touching.clone()])),
+            &[("profile segments b and lower meet", p(0.0, 0.0))],
+        );
+    }
+    // A crescent between two half ellipses about (0, 5e-8), whose ends lie 5e-8 above y = 0.
+    let crescent = ProfileLoop {
+        segments: vec![
+            ellipse(p(0.0, 5e-8), 2.0, 0.0, PI, "outer"),
+            ellipse(p(0.0, 5e-8), 1.0, PI, -PI, "inner"),
+        ],
+    };
+    refused_where_segments_meet(
+        extruded(&outline.with_holes([crescent])),
+        &[
+            ("profile segments b and outer meet", p(3.0, 0.0)),
+            ("profile segments b and outer meet", p(-3.0, 0.0)),
+        ],
+    );
+    // A straight cubic along y = 0 from x = 0 to 10 lies over the outline's side from 2 to 8.
+    let flat = cubic(&[10.0, 0.0, 7.0, 0.0, 3.0, 0.0, 0.0, 0.0]);
+    let over = Profile::outline(vec![
+        NamedSegment::line(p(2.0, 0.0), p(8.0, 0.0), "b"),
+        NamedSegment::arc(p(5.0, 0.0), 3.0, 0.0, PI, "arch"),
+    ]);
+    let hole = closed_by_lines(flat, &[0.0, -1.0, 10.0, -1.0]);
+    refused_where_segments_meet(
+        extruded(&over.with_holes(hole.loops)),
+        &[
+            ("profile segments b and s meet", p(2.0, 0.0)),
+            ("profile segments b and s meet", p(8.0, 0.0)),
+        ],
+    );
+}
