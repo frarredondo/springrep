@@ -507,7 +507,7 @@ fn pack(faces: &[Face], colors: Option<&[String]>, edges: Option<&Display>) -> V
 
 #[cfg(test)]
 mod tests {
-    use std::f64::consts::FRAC_PI_2;
+    use std::f64::consts::{FRAC_PI_2, TAU};
 
     use super::*;
     use crate::{
@@ -969,12 +969,73 @@ mod tests {
     fn an_edge_deflection_that_is_not_positive_and_finite_is_refused() {
         let frame = Frame::new(Vec3::ZERO, Vec3::Z, Vec3::X).unwrap();
         let b = crate::primitive::cylinder(&frame, 50.0, 50.0, "can").unwrap();
-        for edge_linear in [0.0, -1.0, f64::NAN, f64::INFINITY] {
-            let r = display_within(&b, DEFLECTION_MM, edge_linear);
-            assert!(
-                matches!(&r, Err(crate::Error::InvalidInput(m)) if m.contains("edge deflection")),
-                "{edge_linear} gave points per edge {:?}",
-                r.map(|d| d.edges.iter().map(Vec::len).collect::<Vec<_>>())
+        for bad in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            for r in [
+                display_within(&b, DEFLECTION_MM, bad),
+                display_with(
+                    &b,
+                    &DisplayOptions::default().edges(MeshOptions::new(bad, ANGLE)),
+                ),
+                display_with(
+                    &b,
+                    &DisplayOptions::default().edges(MeshOptions::new(EDGE_DEFLECTION_MM, bad)),
+                ),
+            ] {
+                assert!(
+                    matches!(&r, Err(crate::Error::InvalidInput(m)) if m.contains("edge deflection")),
+                    "{bad} gave points per edge {:?}",
+                    r.map(|d| d.edges.iter().map(Vec::len).collect::<Vec<_>>())
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_cylinder_s_rims_and_side_are_as_fine_as_the_display_options_ask() {
+        let radius = 50.0;
+        let b = crate::primitive::cylinder(&Frame::WORLD, radius, 50.0, "can").unwrap();
+        let default = DisplayOptions::default();
+        assert_eq!(
+            glb_with_edges(&display_with(&b, &default).unwrap(), None),
+            glb_with_edges(&display(&b).unwrap(), None),
+        );
+        let within = default
+            .faces(MeshOptions::new(1.0, ANGLE))
+            .edges(MeshOptions::new(0.05, ANGLE));
+        assert_eq!(
+            glb_with_edges(&display_within(&b, 1.0, 0.05).unwrap(), None),
+            glb_with_edges(&display_with(&b, &within).unwrap(), None),
+        );
+        // A circle is cut into equal arcs, each turning by no more than the angular deflection
+        // nor than the arc whose chord sags by the linear one.
+        let arcs = |o: MeshOptions| {
+            let sagging = 2.0 * (1.0 - o.linear / radius).acos();
+            (TAU / o.angular.min(sagging)).ceil() as usize
+        };
+        let fine = MeshOptions::new(1.0, 0.1);
+        let coarse = MeshOptions::new(1.0, 0.5);
+        for (faces, edges, options) in [
+            (
+                MeshOptions::new(DEFLECTION_MM, ANGLE),
+                MeshOptions::new(EDGE_DEFLECTION_MM, ANGLE),
+                default,
+            ),
+            (fine, coarse, default.faces(fine).edges(coarse)),
+            (coarse, fine, default.edges(fine).faces(coarse)),
+        ] {
+            assert_eq!((options.faces, options.edges), (faces, edges));
+            let d = display_with(&b, &options).unwrap();
+            let rim_segments: Vec<usize> = d.edges.iter().map(|e| e.len() - 1).collect();
+            assert_eq!(rim_segments, [arcs(edges); 2], "{options:?}");
+            let side = d
+                .ids
+                .iter()
+                .position(|&f| matches!(b.face(f).surface, Surface::Cylinder(_)))
+                .expect("a side face");
+            assert_eq!(
+                d.faces[side].triangles.len(),
+                2 * arcs(faces),
+                "{options:?}"
             );
         }
     }
