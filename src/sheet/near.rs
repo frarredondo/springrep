@@ -24,8 +24,9 @@ use crate::{
     topo::{Brep, EdgeId, FaceId, FaceName, VertexId},
 };
 
-/// The feature of the names that mark, while a thicken runs, the faces lying on sheet face `i`.
-pub(super) const ON_SHEET: &str = "#sheet";
+/// The feature of the names that mark, while a thicken runs, the faces lying on sheet face `i`: no
+/// design's feature.
+pub(super) const ON_SHEET: &str = "\u{1}sheet";
 
 fn unsupported<T>(why: &str) -> Result<T> {
     Err(Error::Unsupported(why.to_string()))
