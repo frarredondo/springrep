@@ -106,6 +106,37 @@ fn an_angle_thickened_outside_inside_and_rounded() {
 }
 
 #[test]
+fn a_sheet_named_under_the_feature_sheet_thickens_as_any_other() {
+    let (side, height, t) = (10.0, 4.0, 1.0);
+    let p = Vec2::new;
+    let profile = Profile::outline(vec![
+        NamedSegment::line(p(0.0, 0.0), p(side, 0.0), "1"),
+        NamedSegment::line(p(side, 0.0), p(side, side), "0"),
+        NamedSegment::line(p(side, side), p(0.0, side), "back"),
+        NamedSegment::line(p(0.0, side), p(0.0, 0.0), "left"),
+    ]);
+    let b = extrude(&profile, &Frame::WORLD, height, "#sheet").unwrap();
+    let s = from_faces(&b, &named(&b, &["#sheet.1", "#sheet.0"])).unwrap();
+    // The faces at y = 0 and x = 10 moved out: two slabs joined by a square (sharp, 8 faces) or a
+    // quarter cylinder (rounded, 9 faces).
+    let sharp = (side + side + t) * height * t;
+    let round = (side + side) * height * t + height * PI * t * t / 4.0;
+    for (corners, want, faces) in [(Corners::Sharp, sharp, 8), (Corners::Rounded, round, 9)] {
+        for feature in ["t", "#sheet"] {
+            let out = thicken(&s, t, 0.0, corners, feature).unwrap();
+            close(measure::volume(&out), want);
+            assert_eq!(out.face_count(), faces);
+            let (at_y, at_x) = (faces_named(&out, "#sheet.1"), faces_named(&out, "#sheet.0"));
+            assert_eq!((at_y.len(), at_x.len()), (2, 2));
+            let centroid = |f| measure::face_centroid(&out, f);
+            assert!(at_y.iter().all(|&f| centroid(f).y <= 1e-9));
+            assert!(at_x.iter().all(|&f| centroid(f).x >= side - 1e-9));
+            assert!(!faces_named(&out, &format!("{feature}.side")).is_empty());
+        }
+    }
+}
+
+#[test]
 fn an_open_box_thickened_out_rounded_is_the_cube_grown_below_its_top() {
     // Steiner's formula over five faces, eight edges and four corners: 5a²t + 8·(π/4)t²a +
     // 4·(π/6)t³.
