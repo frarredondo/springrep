@@ -6,6 +6,7 @@ mod curve;
 mod intersection;
 mod nurbs;
 mod plane_cut;
+pub(crate) mod spline_crossing;
 mod steady;
 #[cfg(test)]
 pub(crate) use nurbs::tests::octant;

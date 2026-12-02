@@ -26,7 +26,8 @@ use crate::{
 #[non_exhaustive]
 pub struct ReadOptions {
     /// Keep only solids whose geometry the file already gives agreeing with itself within
-    /// [`tol::LINEAR`], and that do not pass through themselves. A solid the default read would
+    /// [`tol::LINEAR`], and that do not pass through themselves, two faces through each other or a
+    /// face's own edges meeting away from the vertices they share. A solid the default read would
     /// heal, keep with local tolerances, or keep while it passes through itself is rejected
     /// instead, with the reason: so `healed` and `tolerant` stay empty, every solid kept is the
     /// file's own geometry, and `crossed` holds only places where a solid touches itself. Coincident
@@ -111,7 +112,8 @@ pub struct Body {
     pub colour: Option<[f64; 3]>,
 }
 
-/// Two faces of one placed solid that share no edge but meet.
+/// Two faces of one placed solid that share no edge but meet, or one face, given twice, whose own
+/// edges meet away from the vertices they share.
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 pub struct Crossed {
@@ -123,7 +125,8 @@ pub struct Crossed {
     pub faces: (FaceId, FaceId),
     /// Where they meet, placed as the solid is.
     pub at: Point3,
-    /// How far one passes through the other, in mm: zero where they only touch.
+    /// How far one passes through the other, in mm: zero where they only touch. Zero too for one
+    /// face given twice, where how deep it passes through itself isn't measured.
     pub depth: f64,
 }
 
@@ -902,6 +905,15 @@ pub(super) fn read_in(
                     .or_insert_with(|| check::self_crossings(b))
                     .clone();
                 if options.strict {
+                    if let Some(own) = found.iter().find(|x| x.a == x.b) {
+                        rejected.push(format!(
+                            "#{}: the edges of a face meet at ({:.6}, {:.6}, {:.6}), not at a vertex \
+                             they share, and a strict read keeps only solids that do not pass \
+                             through themselves",
+                            pl.solid, own.at.x, own.at.y, own.at.z
+                        ));
+                        continue;
+                    }
                     let through = found.iter().filter(|x| x.depth > tol::LINEAR);
                     if let Some(deepest) = through.clone().map(|x| x.depth).reduce(f64::max) {
                         rejected.push(format!(

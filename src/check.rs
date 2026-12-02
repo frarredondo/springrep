@@ -6,6 +6,8 @@ use std::hash::{BuildHasherDefault, Hasher};
 
 use std::fmt;
 
+mod boundary;
+
 use crate::{
     boolean::{
         classify,
@@ -320,21 +322,32 @@ pub(crate) fn check_oriented(b: &Brep) -> Vec<Issue> {
 }
 
 /// Where two faces of one solid of `b` that share no edge meet, and how far they pass through each
-/// other there: an imported mesh stitched with small folds passes through itself by microns.
+/// other there: an imported mesh stitched with small folds passes through itself by microns. Then
+/// where a face's own edges meet away from the vertices they share, as the face with itself.
 pub fn self_crossings(b: &Brep) -> Vec<SelfCrossing> {
-    crossings(b, true, &mut PairCache::default(), None, &|_| false)
+    let mut cache = PairCache::default();
+    let faces = crossings(b, true, &mut cache, None, &|_| false)
         .into_iter()
         .map(|x| SelfCrossing {
             a: x.a,
             b: x.b,
             at: x.at,
             depth: depth(b, x.a, x.b).max(depth(b, x.b, x.a)),
-        })
-        .collect()
+        });
+    let boundaries = boundary::boundary_meetings(b, &mut cache, false)
+        .into_iter()
+        .map(|x| SelfCrossing {
+            a: x.face,
+            b: x.face,
+            at: x.at,
+            depth: 0.0,
+        });
+    faces.chain(boundaries).collect()
 }
 
 /// Two faces of one solid that share no edge but meet at `at`, and how deep one passes through
-/// the other in mm: zero where they only touch.
+/// the other in mm: zero where they only touch. Where `a` and `b` are one face, its own edges meet
+/// at `at`, and how deep it passes through itself is not measured: `depth` is zero.
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[non_exhaustive]
 pub struct SelfCrossing {
@@ -866,6 +879,25 @@ fn checked(
                     x.at.z
                 ),
             });
+        }
+        if !(first && !out.is_empty()) {
+            for x in boundary::boundary_meetings(b, &mut cache, first) {
+                let (p, f) = (x.at, x.face.index());
+                let at = format!("({:.6}, {:.6}, {:.6})", p.x, p.y, p.z);
+                let what = match x.edges {
+                    (e, g) if e == g => {
+                        format!("edge {} of face {f} meets itself at {at}", e.index())
+                    }
+                    (e, g) => format!(
+                        "edges {} and {} of face {f} meet at {at}, not at a vertex they share",
+                        e.index(),
+                        g.index()
+                    ),
+                };
+                out.push(Issue {
+                    message: format!("{what}: the solid passes through itself"),
+                });
+            }
         }
     }
     if out.is_empty() {
