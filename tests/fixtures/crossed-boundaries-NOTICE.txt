@@ -1,0 +1,5 @@
+crossed-boundary-line-across-arc.step, crossed-boundary-looped-cubic.step,
+crossed-boundary-dipping-cubic.step and crossed-boundary-three-arcs.step were written for
+springrep by its contributors, entity by entity from the ISO 10303-42 definitions by a short
+script, from closed-form points and control points, with no CAD program and from no other file.
+They are under springrep's licence, MIT OR Apache-2.0, as the rest of the repository is.
