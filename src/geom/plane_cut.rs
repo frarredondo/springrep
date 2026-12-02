@@ -878,6 +878,21 @@ mod tests {
     }
 
     #[test]
+    fn a_circle_touching_a_plane_meets_it_where_it_touches() {
+        let c = Curve::Circle(crate::geom::Circle {
+            frame: crate::math::Frame::WORLD,
+            radius: 1.0,
+        });
+        for side in [1.0, -1.0] {
+            let plane = (Point3::new(0.0, side, 0.0), Vec3::Y);
+            let zeros = plane_zeros(&c, (0.0, TAU), plane, tol::LINEAR, true);
+            let touches: Vec<Point3> = zeros.iter().map(|&t| c.eval(t)).collect();
+            assert_eq!(touches.len(), 1, "{touches:?}");
+            assert!(touches[0].dist(plane.0) < 1e-12, "{touches:?}");
+        }
+    }
+
+    #[test]
     fn a_spline_ending_within_the_tolerance_of_a_plane_meets_it_only_where_ends_count() {
         let c = bezier([1.0, 1.0, 1.0, 1e-8]);
         let plane = (Point3::ZERO, Vec3::Z);

@@ -932,3 +932,161 @@ fn holes_meeting_the_outline_are_refused() {
         ],
     );
 }
+
+/// The root in `(lo, hi)` of `f`, which changes sign there, by bisection.
+fn root(f: impl Fn(f64) -> f64, (mut lo, mut hi): (f64, f64)) -> f64 {
+    for _ in 0..100 {
+        let mid = 0.5 * (lo + hi);
+        if (f(mid) > 0.0) == (f(lo) > 0.0) {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    lo
+}
+
+#[test]
+fn curved_segments_crossing_each_other_are_refused() {
+    let v = Vec2::new;
+    let bez = |c: Vec<Vec2>, name: &str| {
+        NamedSegment::new(
+            Segment::Bezier {
+                weights: vec![1.0; c.len()],
+                ctrl: c,
+            },
+            name,
+        )
+    };
+    // A Bézier crossing the half circle it shares a vertex with: x = 2t + 2t², y = 6t - 2t² meets
+    // x² - 4x + y² = 0 where t³ - 2t² + 4t - 1 = 0.
+    let arched = Profile::outline(vec![
+        bez(vec![v(0.0, 0.0), v(1.0, 3.0), v(4.0, 4.0)], "a"),
+        NamedSegment::line(v(4.0, 4.0), v(4.0, 0.0), "b"),
+        NamedSegment::arc(v(2.0, 0.0), 2.0, 0.0, PI, "arch"),
+    ]);
+    let t = root(|t| t * t * t - 2.0 * t * t + 4.0 * t - 1.0, (0.0, 1.0));
+    refused_where_segments_meet(
+        extruded(&arched),
+        &[(
+            "profile segments a and arch meet",
+            v(2.0 * t + 2.0 * t * t, 6.0 * t - 2.0 * t * t),
+        )],
+    );
+    // Two Béziers crossing after the vertex they share: p, a distance u back from its end, is
+    // (16u - 16u², 4 - 4u²), and q is (16s - 12s², 4 - 8s + 2s²), so u = 3s - 5s²/4 and
+    // 25s³ - 120s² + 152s - 32 = 0.
+    let after = Profile::outline(vec![
+        bez(vec![v(0.0, 0.0), v(8.0, 4.0), v(0.0, 4.0)], "p"),
+        bez(vec![v(0.0, 4.0), v(8.0, 0.0), v(4.0, -2.0)], "q"),
+        NamedSegment::line(v(4.0, -2.0), v(0.0, 0.0), "r"),
+    ]);
+    let s = root(|s| ((25.0 * s - 120.0) * s + 152.0) * s - 32.0, (0.0, 1.0));
+    refused_where_segments_meet(
+        extruded(&after),
+        &[(
+            "profile segments p and q meet",
+            v(16.0 * s - 12.0 * s * s, 4.0 - 8.0 * s + 2.0 * s * s),
+        )],
+    );
+    // An ellipse about (4, 0) with semi-axes 3 and 1 across the circle x² + y² = 25: there
+    // 8x² + 8x - 232 = 0, so x = (√117 - 1)/2.
+    let ellipse = |start: f64, name| {
+        let segment = Segment::Ellipse {
+            center: v(4.0, 0.0),
+            rotation: 0.0,
+            major: 3.0,
+            minor: 1.0,
+            start,
+            sweep: PI,
+        };
+        NamedSegment::new(segment, name)
+    };
+    let hole = ProfileLoop {
+        segments: vec![ellipse(0.0, "upper"), ellipse(PI, "lower")],
+    };
+    let rim = Profile::named_circle(Vec2::ZERO, 10.0, "rim").with_holes([hole]);
+    let x = (117f64.sqrt() - 1.0) / 2.0;
+    let y = (25.0 - x * x).sqrt();
+    refused_where_segments_meet(
+        extruded(&rim),
+        &[
+            ("profile segments rim and upper meet", v(x, y)),
+            ("profile segments rim and lower meet", v(x, -y)),
+        ],
+    );
+    // A straight cubic along y = 3 across the ellipse about (0, 3) with semi-axes 2 and 1, at x = ±2,
+    // within the halves of the ellipse either side of x = 0.
+    let top = cubic(&[4.0, 3.0, 1.0, 3.0, -2.0, 3.0, -4.0, 3.0]);
+    let ellipse = |start: f64, name| {
+        let segment = Segment::Ellipse {
+            center: v(0.0, 3.0),
+            rotation: 0.0,
+            major: 2.0,
+            minor: 1.0,
+            start,
+            sweep: PI,
+        };
+        NamedSegment::new(segment, name)
+    };
+    let hole = ProfileLoop {
+        segments: vec![ellipse(PI / 2.0, "left"), ellipse(1.5 * PI, "right")],
+    };
+    let crossed = closed_by_lines(top, &[-4.0, 0.0, 4.0, 0.0]).with_holes([hole]);
+    refused_where_segments_meet(
+        extruded(&crossed),
+        &[
+            ("profile segments s and left meet", v(-2.0, 3.0)),
+            ("profile segments s and right meet", v(2.0, 3.0)),
+        ],
+    );
+    // An arc of the circle x² + y² = 25 across the ellipse about (0, 5) turned a quarter turn, with
+    // semi-axes 2 along y and 1 along x: there 3y² + 10y - 121 = 0, so y = (√1552 - 10)/6.
+    let arch = Profile::outline(vec![
+        NamedSegment::arc(Vec2::ZERO, 5.0, 0.0, PI, "arch"),
+        NamedSegment::line(v(-5.0, 0.0), v(5.0, 0.0), "base"),
+    ]);
+    let upright = |start: f64, name| {
+        let segment = Segment::Ellipse {
+            center: v(0.0, 5.0),
+            rotation: PI / 2.0,
+            major: 2.0,
+            minor: 1.0,
+            start,
+            sweep: PI,
+        };
+        NamedSegment::new(segment, name)
+    };
+    let hole = ProfileLoop {
+        segments: vec![upright(0.0, "left"), upright(PI, "right")],
+    };
+    let y = (1552f64.sqrt() - 10.0) / 6.0;
+    let x = (25.0 - y * y).sqrt();
+    refused_where_segments_meet(
+        extruded(&arch.with_holes([hole])),
+        &[
+            ("profile segments arch and left meet", v(-x, y)),
+            ("profile segments arch and right meet", v(x, y)),
+        ],
+    );
+    // p bends out towards (8, 4) and back to (5e-8, 4), then over a bump 1e-6 high to its end at
+    // (0, 4). q crosses the bump within the tolerance of the vertex they share, and p again 0.95
+    // from it, which is the crossing that counts.
+    let knots = vec![0.0, 0.0, 0.0, 0.0, 0.5, 0.5, 0.5, 1.0, 1.0, 1.0, 1.0];
+    let p = spline(
+        knots,
+        &[
+            0.0, 0.0, 4.0, 2.0, 8.0, 4.0, 5e-8, 4.0, 4e-8, 4.000001, 2e-8, 4.000001, 0.0, 4.0,
+        ],
+    );
+    let q = bezier(&[0.0, 4.0, 2.0, 5.0, 4.0, -1.0, 2.0, -2.0], vec![1.0; 4]);
+    let near = Profile::outline(vec![
+        NamedSegment::new(p, "p"),
+        NamedSegment::new(q, "q"),
+        NamedSegment::line(v(2.0, -2.0), v(0.0, 0.0), "r"),
+    ]);
+    let r = near.normalized();
+    let far =
+        |m: &str| m.starts_with("profile segments p and q meet") && !m.contains("(0.000000, 4.0");
+    assert!(matches!(&r, Err(Error::InvalidInput(m)) if far(m)), "{r:?}");
+}
