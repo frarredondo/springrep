@@ -1,8 +1,8 @@
 //! Where the segments of a profile meet away from the vertices they share. Lines, arcs and circles
 //! meet in closed form, as a region's do; an ellipse or a spline meets a line where it meets planes
-//! through the line; a segment whose ends meet, or a conic past a full turn, meets itself; and a
-//! spline crossing itself is found by subdivision. An arc against an ellipse or a spline, two of
-//! those against each other, and a spline touching itself without crossing over are not searched.
+//! through the line; a segment whose ends meet, or a conic past a full turn, meets itself; and any
+//! other two curves, or a spline and itself, are refused where subdivision proves they cross. Two
+//! curves that touch without crossing over are not searched.
 
 use std::f64::consts::{PI, TAU};
 
@@ -38,15 +38,19 @@ pub(super) fn refuse_crossings(profile: &Profile) -> Result<()> {
     for (i, j) in pairs_of_meeting_boxes(&boxes) {
         let ((la, ia, a), (lb, ib, b)) = (segments[i], segments[j]);
         let loop_len = profile.loops[la].segments.len();
+        let (a_then_b, b_then_a) = (
+            la == lb && ib == (ia + 1) % loop_len,
+            la == lb && ia == (ib + 1) % loop_len,
+        );
         let mut shared = Vec::new();
-        if la == lb && ib == (ia + 1) % loop_len {
+        if a_then_b {
             shared.extend([a.segment.end(), b.segment.start()]);
         }
-        if la == lb && ia == (ib + 1) % loop_len {
+        if b_then_a {
             shared.extend([b.segment.end(), a.segment.start()]);
         }
         let off_shared = |p: &Vec2| shared.iter().all(|v| v.dist(*p) > tol::LINEAR);
-        if let Some(p) = meeting_points(&a.segment, &b.segment)
+        if let Some(p) = meeting_points(&a.segment, &b.segment, (a_then_b, b_then_a), &off_shared)
             .into_iter()
             .find(off_shared)
         {
@@ -112,13 +116,28 @@ fn pairs_of_meeting_boxes(boxes: &[Aabb]) -> Vec<(usize, usize)> {
     out
 }
 
-/// The points where two segments meet, their ends included, for the pairs that are searched.
-fn meeting_points(a: &Segment, b: &Segment) -> Vec<Vec2> {
+/// The points where two segments meet, their ends included, for lines and arcs; where a line meets
+/// a curve; and where two other curves are proven to cross at a point `keep` takes, the first's
+/// end the second's start when `joins` says so.
+fn meeting_points(
+    a: &Segment,
+    b: &Segment,
+    joins: (bool, bool),
+    keep: &dyn Fn(&Vec2) -> bool,
+) -> Vec<Vec2> {
     match (Geom::of(a), Geom::of(b)) {
         (Some(g), Some(h)) => meetings(&g, &h).into_iter().map(|(s, _)| g.at(s)).collect(),
-        (Some(Geom::Line { a: p, b: q }), None) => line_meetings(p, q, b),
-        (None, Some(Geom::Line { a: p, b: q })) => line_meetings(p, q, a),
-        _ => Vec::new(),
+        (Some(Geom::Line { a: p, b: q }), _) => line_meetings(p, q, b),
+        (_, Some(Geom::Line { a: p, b: q })) => line_meetings(p, q, a),
+        _ => {
+            let (x, y) = (Spline::of(a), Spline::of(b));
+            let pair = match joins {
+                (true, _) => Search::Pair(x.whole(), y.whole(), true),
+                (_, true) => Search::Pair(y.whole(), x.whole(), true),
+                _ => Search::Pair(x.whole(), y.whole(), false),
+            };
+            search(vec![pair], keep).into_iter().collect()
+        }
     }
 }
 
@@ -150,20 +169,8 @@ fn self_crossing(segment: &Segment) -> Option<Vec2> {
         Segment::Arc { sweep, .. } | Segment::Ellipse { sweep, .. } if sweep.abs() >= TAU => {
             Some(segment.start())
         }
-        Segment::Spline { curve, .. } => Spline::of(curve).crossing(),
-        Segment::Bezier { ctrl, weights } => {
-            let (degree, most) = (ctrl.len() - 1, weights.iter().copied().fold(0.0, f64::max));
-            let points = ctrl.iter().zip(weights).map(|(q, w)| {
-                let w = w / most;
-                [w * q.x, w * q.y, 0.0, w]
-            });
-            Spline {
-                degree,
-                knots: [vec![0.0; degree + 1], vec![1.0; degree + 1]].concat(),
-                points: points.collect(),
-                domain: (0.0, 1.0),
-            }
-            .crossing()
+        Segment::Spline { .. } | Segment::Bezier { .. } => {
+            search(vec![Search::Alone(Spline::of(segment).whole())], &|_| true)
         }
         _ => None,
     }
@@ -177,10 +184,11 @@ struct Spline {
     domain: (f64, f64),
 }
 
-/// A stretch of a spline: its parameters, its control points with their box and strip, and how
+/// A stretch of a spline: the spline, its parameters, its control points with their box and strip, and how
 /// many splits made it.
 #[derive(Clone)]
-struct Stretch {
+struct Stretch<'a> {
+    spline: &'a Spline,
     range: (f64, f64),
     points: Vec<Vec2>,
     bounds: Aabb,
@@ -223,7 +231,7 @@ impl Strip {
     }
 }
 
-impl Stretch {
+impl Stretch<'_> {
     fn ends(&self) -> (Vec2, Vec2) {
         (self.points[0], self.points[self.points.len() - 1])
     }
@@ -277,10 +285,10 @@ fn proven_crossing(x: &Stretch, y: &Stretch) -> Option<Vec2> {
     Some(p + r * ((q - p).cross(s) / r.cross(s)))
 }
 
-enum Search {
-    Alone(Stretch),
+enum Search<'a> {
+    Alone(Stretch<'a>),
     /// Two stretches, the first's end the second's start when joined.
-    Pair(Stretch, Stretch, bool),
+    Pair(Stretch<'a>, Stretch<'a>, bool),
 }
 
 /// A stretch is split this far along its parameters: a transcendental fraction, so no knot, seam
@@ -292,9 +300,92 @@ const SPLIT: f64 = PI / 7.0;
 const MOST_SPLITS: u32 = 64;
 
 impl Spline {
-    /// A closed spline is unrolled over two periods and searched over one starting `SPLIT` of a
-    /// period in, so its seam, where a design may put a crossing, is never a split.
-    fn of(curve: &BSpline) -> Spline {
+    /// The spline `segment` is, running its way, or a rational quadratic one through each quarter
+    /// turn of a conic; a closed spline unrolled over two periods and taken over one starting
+    /// `SPLIT` of a period in, and a whole circle from `SPLIT` of a turn, so a seam, where a design
+    /// may put a crossing, is never a split.
+    fn of(segment: &Segment) -> Spline {
+        let polar = |r: f64| (Vec2::new(r, 0.0), Vec2::new(0.0, r));
+        match *segment {
+            Segment::Arc {
+                center,
+                radius,
+                start,
+                sweep,
+            } => Spline::conic(center, polar(radius), start, sweep),
+            Segment::Circle {
+                center,
+                radius,
+                ccw,
+            } => Spline::conic(
+                center,
+                polar(radius),
+                TAU * SPLIT,
+                if ccw { TAU } else { -TAU },
+            ),
+            Segment::Ellipse {
+                center,
+                rotation,
+                major,
+                minor,
+                start,
+                sweep,
+            } => {
+                let m = Vec2::new(rotation.cos(), rotation.sin());
+                Spline::conic(center, (m * major, m.perp() * minor), start, sweep)
+            }
+            Segment::Spline {
+                ref curve,
+                reversed,
+            } => Spline::bspline(curve, reversed),
+            Segment::Bezier {
+                ref ctrl,
+                ref weights,
+            } => {
+                let (degree, most) = (ctrl.len() - 1, weights.iter().copied().fold(0.0, f64::max));
+                let points = ctrl.iter().zip(weights).map(|(q, w)| {
+                    let w = w / most;
+                    [w * q.x, w * q.y, 0.0, w]
+                });
+                Spline {
+                    degree,
+                    knots: [vec![0.0; degree + 1], vec![1.0; degree + 1]].concat(),
+                    points: points.collect(),
+                    domain: (0.0, 1.0),
+                }
+            }
+            Segment::Line { .. } => unreachable!("a line is met in closed form"),
+        }
+    }
+
+    /// `center + u cos θ + v sin θ` from `start` through `sweep`, each piece of a quarter turn or
+    /// less a rational quadratic whose middle point is the tangents' meeting, weighted by the
+    /// cosine of half the piece's turn.
+    fn conic(center: Vec2, (u, v): (Vec2, Vec2), start: f64, sweep: f64) -> Spline {
+        let pieces = (sweep.abs() / (PI / 2.0)).ceil().max(1.0) as usize;
+        let turn = sweep / pieces as f64;
+        let w = (turn / 2.0).cos();
+        let at = |a: f64, w: f64| {
+            let p = center + (u * a.cos() + v * a.sin()) * (1.0 / w);
+            [w * p.x, w * p.y, 0.0, w]
+        };
+        let mut points = vec![at(start, 1.0)];
+        let mut knots = vec![0.0; 3];
+        for k in 0..pieces {
+            let a = start + turn * k as f64;
+            points.extend([at(a + turn / 2.0, w), at(a + turn, 1.0)]);
+            knots.extend([(k + 1) as f64; 2]);
+        }
+        knots.push(pieces as f64);
+        Spline {
+            degree: 2,
+            knots,
+            points,
+            domain: (0.0, pieces as f64),
+        }
+    }
+
+    fn bspline(curve: &BSpline, reversed: bool) -> Spline {
         let (p, (lo, hi)) = (curve.degree(), curve.domain());
         let (mut knots, mut ctrl) = (curve.knots().to_vec(), curve.control_points().to_vec());
         let mut domain = (lo, hi);
@@ -308,16 +399,24 @@ impl Spline {
             ctrl.extend_from_within(p..);
             domain = (lo + period * SPLIT, lo + period * (1.0 + SPLIT));
         }
-        let points = ctrl.iter().map(|q| [q.x, q.y, 0.0, 1.0]).collect();
+        if reversed {
+            knots = knots.iter().rev().map(|k| -k).collect();
+            ctrl.reverse();
+            domain = (-domain.1, -domain.0);
+        }
         Spline {
             degree: p,
             knots,
-            points,
+            points: ctrl.iter().map(|q| [q.x, q.y, 0.0, 1.0]).collect(),
             domain,
         }
     }
 
-    fn stretch(&self, (s, e): (f64, f64), depth: u32) -> Stretch {
+    fn whole(&self) -> Stretch<'_> {
+        self.stretch(self.domain, 0)
+    }
+
+    fn stretch(&self, (s, e): (f64, f64), depth: u32) -> Stretch<'_> {
         let p = self.degree;
         let first = self.knots.partition_point(|&k| k <= s).max(p + 1) - 1;
         let last = (self.knots.partition_point(|&k| k < e) - 1).min(self.points.len() - 1);
@@ -328,6 +427,7 @@ impl Spline {
             .map(|h| Vec2::new(h[0] / h[3], h[1] / h[3]))
             .collect();
         Stretch {
+            spline: self,
             range: (s, e),
             bounds: box_of(points.iter().copied()),
             strip: Strip::about(&points),
@@ -335,66 +435,69 @@ impl Spline {
             depth,
         }
     }
+}
 
-    fn split(&self, x: &Stretch) -> Option<(Stretch, Stretch)> {
-        let (s, e) = x.range;
+impl<'a> Stretch<'a> {
+    fn split(&self) -> Option<(Stretch<'a>, Stretch<'a>)> {
+        let (s, e) = self.range;
         let m = s + (e - s) * SPLIT;
-        (x.depth < MOST_SPLITS && s < m && m < e).then(|| {
+        (self.depth < MOST_SPLITS && s < m && m < e).then(|| {
             (
-                self.stretch((s, m), x.depth + 1),
-                self.stretch((m, e), x.depth + 1),
+                self.spline.stretch((s, m), self.depth + 1),
+                self.spline.stretch((m, e), self.depth + 1),
             )
         })
     }
+}
 
-    /// Where the spline crosses itself, by subdivision. A stretch whose control steps all point
-    /// forward along one direction runs forward along it, so it can't meet itself: a B-spline's
-    /// derivative is a positive sum of its steps, and so is a rational Bézier's (M. S. Floater,
-    /// "Derivatives of rational Bézier curves", CAGD 9, 1992). Two joined stretches whose steps
-    /// together do meet only at their join, and stretches whose boxes, or strips, part can't meet.
-    /// The larger stretch of any other pair is split, until a crossing is proven, or both lie within
-    /// the tolerance of their chords, where a touch is left unsearched.
-    fn crossing(&self) -> Option<Vec2> {
-        let mut searches = vec![Search::Alone(self.stretch(self.domain, 0))];
-        let mut finest: Option<(f64, Vec2)> = None;
-        while let Some(search) = searches.pop() {
-            match search {
-                Search::Alone(x) => {
-                    if x.is_flat() || steps_point_one_way(&[&x]) {
-                        continue;
-                    }
-                    if let Some((a, b)) = self.split(&x) {
-                        searches.push(Search::Alone(a.clone()));
-                        searches.push(Search::Alone(b.clone()));
-                        searches.push(Search::Pair(a, b, true));
-                    }
+/// Where the stretches in `searches` cross, alone or in pairs, at a point `keep` takes, by
+/// subdivision. A stretch whose
+/// control steps all point forward along one direction runs forward along it, rational or not, so
+/// it can't meet itself: inserting knots keeps its pieces' steps among positive sums of its steps,
+/// and a rational Bézier's derivative is a positive sum of its steps (M. S. Floater, "Derivatives
+/// of rational Bézier curves", CAGD 9, 1992). Two joined stretches whose steps together do meet
+/// only at their join, and stretches whose boxes, or strips, part can't meet. The larger stretch of
+/// any other pair is split, until a crossing is proven, or both lie within the tolerance of their
+/// chords, where a touch is left unsearched.
+fn search(mut searches: Vec<Search>, keep: &dyn Fn(&Vec2) -> bool) -> Option<Vec2> {
+    let mut finest: Option<(f64, Vec2)> = None;
+    while let Some(search) = searches.pop() {
+        match search {
+            Search::Alone(x) => {
+                if x.is_flat() || steps_point_one_way(&[&x]) {
+                    continue;
                 }
-                Search::Pair(x, y, joined) => {
-                    if apart(&x, &y) || (joined && steps_point_one_way(&[&x, &y])) {
-                        continue;
+                if let Some((a, b)) = x.split() {
+                    searches.push(Search::Alone(a.clone()));
+                    searches.push(Search::Alone(b.clone()));
+                    searches.push(Search::Pair(a, b, true));
+                }
+            }
+            Search::Pair(x, y, joined) => {
+                if apart(&x, &y) || (joined && steps_point_one_way(&[&x, &y])) {
+                    continue;
+                }
+                let both_flat = x.is_flat() && y.is_flat();
+                match proven_crossing(&x, &y).filter(|p| !joined && keep(p)) {
+                    Some(p) if both_flat => return Some(p),
+                    Some(p) => {
+                        let size = x.bounds.diagonal().max(y.bounds.diagonal());
+                        finest = finest.filter(|&(s, _)| s <= size).or(Some((size, p)));
                     }
-                    let both_flat = x.is_flat() && y.is_flat();
-                    match proven_crossing(&x, &y).filter(|_| !joined) {
-                        Some(p) if both_flat => return Some(p),
-                        Some(p) => {
-                            let size = x.bounds.diagonal().max(y.bounds.diagonal());
-                            finest = finest.filter(|&(s, _)| s <= size).or(Some((size, p)));
-                        }
-                        None if both_flat => continue,
-                        None => {}
+                    None if both_flat => continue,
+                    None => {}
+                }
+                if x.bounds.diagonal() >= y.bounds.diagonal() {
+                    if let Some((a, b)) = x.split() {
+                        searches.push(Search::Pair(a, y.clone(), false));
+                        searches.push(Search::Pair(b, y, joined));
                     }
-                    if x.bounds.diagonal() >= y.bounds.diagonal() {
-                        if let Some((a, b)) = self.split(&x) {
-                            searches.push(Search::Pair(a, y.clone(), false));
-                            searches.push(Search::Pair(b, y, joined));
-                        }
-                    } else if let Some((c, d)) = self.split(&y) {
-                        searches.push(Search::Pair(x.clone(), d, false));
-                        searches.push(Search::Pair(x, c, joined));
-                    }
+                } else if let Some((c, d)) = y.split() {
+                    searches.push(Search::Pair(x.clone(), d, false));
+                    searches.push(Search::Pair(x, c, joined));
                 }
             }
         }
-        finest.map(|(_, p)| p)
     }
+    finest.map(|(_, p)| p)
 }
