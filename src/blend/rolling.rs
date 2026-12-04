@@ -138,6 +138,11 @@ const SAMPLES: [usize; 10] = [8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096];
 /// Even steps along an edge, or between two bounds, at which the edge's or the contacts' face
 /// parameters are read, to find where they cross a knot line of the face.
 const KNOT_STEPS: usize = 32;
+
+/// The sine between a ball's two contact normals below which, toward an end where its blend dies
+/// out, the plane of a section square to the centres' path turns toward the plane square to the
+/// chain ([`Roll::path_way`]).
+const CLOSING: f64 = 0.5;
 /// How near a knot line, relative to its parameter, a contact counts as on it.
 const KNOT_EPS: f64 = 1e-10;
 /// How near both contacts of another bound a knot's cut gives way to it: a face that narrow would
@@ -1006,6 +1011,25 @@ impl Roll<'_> {
             return unsupported("on an edge with no tangent");
         };
         Ok((p, along))
+    }
+
+    /// The way the centres' path runs where the ball's contact normals are `na` and `nb`: along
+    /// their cross product. Where the blend dies out at an end ([`Vanish`]) the two normals close
+    /// on each other there and their cross product comes to nothing: below [`CLOSING`], the sine
+    /// between them, the way turns from it to the chain's tangent `along`, which the path runs
+    /// along at that end, as the sine falls.
+    fn path_way(&self, na: Vec3, nb: Vec3, along: Vec3) -> Vec3 {
+        let x = na.cross(nb);
+        let sine = x.norm();
+        if sine >= CLOSING || self.vanish.iter().all(Option::is_none) {
+            return x.unit_or_zero();
+        }
+        // Smoothly, to the third derivative where the turn begins and where it ends, so the
+        // sections kink nowhere a fit through them has to follow.
+        let t = sine / CLOSING;
+        let w = t.powi(4) * (35.0 - 84.0 * t + 70.0 * t * t - 20.0 * t.powi(3));
+        let along = if x.dot(along) < 0.0 { -along } else { along };
+        (x.unit_or_zero() * w + along * (1.0 - w)).unit_or_zero()
     }
 
     /// The chain's point and unit tangent at `s`, and the link it lies on. Past an open chain's
@@ -1901,8 +1925,12 @@ impl Roll<'_> {
             let c = p + n * (self.side * r);
             let (q, m, _) = self.foot(i, 1 - k, c);
             let third = if self.spine {
-                let d = if k == 1 { m.cross(n) } else { n.cross(m) };
-                (c - e).dot(d.unit_or_zero())
+                let d = if k == 1 {
+                    self.path_way(m, n, along)
+                } else {
+                    self.path_way(n, m, along)
+                };
+                (c - e).dot(d)
             } else {
                 (c - e).dot(along)
             };
@@ -2029,7 +2057,7 @@ impl Roll<'_> {
                     search(k, q).1
                 }
             };
-            (q - e).dot(n(0).cross(n(1)).unit_or_zero())
+            (q - e).dot(self.path_way(n(0), n(1), along))
         };
         let third = |q: Point3, face: [FaceId; 2], uv: [Vec2; 2], carried: bool| {
             if self.spine {
@@ -2149,7 +2177,7 @@ impl Roll<'_> {
         let off_plane = |q: Point3| {
             let (_, na, _) = foot(0, q);
             let (_, nb, _) = foot(1, q);
-            (q - e).dot(na.cross(nb).unit_or_zero())
+            (q - e).dot(self.path_way(na, nb, along))
         };
         let third = |q: Point3| {
             if self.spine {
@@ -4498,7 +4526,7 @@ fn rolled(
             if !super::tangent(a, b) {
                 continue;
             }
-            if !matches!(shape, Shape::Ball { .. }) || spine || square.is_some() {
+            if !matches!(shape, Shape::Ball { .. }) || square.is_some() {
                 return unsupported(&format!(
                     "whose faces become tangent where its chain ends, at ({:.6}, {:.6}, {:.6}): \
                      its section would shrink to nothing there, and a blend that dies out to a \

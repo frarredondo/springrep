@@ -1728,13 +1728,13 @@ fn a_rolling_ball_as_big_as_a_valley_round_run_on_into_an_end_wall_is_the_ball_i
 }
 
 /// A floor against a wall bowed in plan (a spline through points of y = 5 + `bow`·x²) and an end
-/// wall that leans back from it by 0.29 a unit of height, the floor rounded `r` into both: the two
+/// wall whose face leans by `lean` a unit of height (back from the floor where negative), the
+/// floor rounded `r` into both: the two
 /// rounds run on into each other's walls and meet in a crease down to the floor. Then the walls'
 /// corner is rounded 0.6, smaller than the floor's round, on down that crease: along the corner
 /// edge, the short edge where the wall meets the end wall's round, and the crease between the two
 /// rounds, where it dies out at the floor, the two rounds tangent to each other there.
-fn corner_round_run_down_a_floor_crease(bow: f64, r: f64) {
-    let lean = -0.29;
+fn corner_round_run_down_a_floor_crease(bow: f64, r: f64, lean: f64) {
     let base = extrude(
         &Profile::rect(Vec2::new(-1.0, 0.0), 22.0, 24.0),
         &up(-5.0),
@@ -1838,10 +1838,26 @@ fn corner_round_run_down_a_floor_crease(bow: f64, r: f64) {
 
 #[test]
 fn a_corner_round_smaller_than_the_floor_s_runs_on_down_the_crease_between_its_rounds() {
-    corner_round_run_down_a_floor_crease(0.002, 1.0);
+    corner_round_run_down_a_floor_crease(0.002, 1.0, -0.29);
 }
 
 #[test]
 fn a_corner_round_dies_out_where_a_wider_floor_s_rounds_come_tangent() {
-    corner_round_run_down_a_floor_crease(0.003, 1.5);
+    corner_round_run_down_a_floor_crease(0.003, 1.5, -0.29);
+}
+
+/// The end wall upright: the corner's edge is a straight line, and the crease between the floor's
+/// rounds leaves its foot along it and curls away, tighter than the corner's ball rolls. Square to
+/// that chain the sections lean back as it curls, the ball they hold goes back up the walls and
+/// comes down again, and the round folds over itself; square to the centres' path they do not, and
+/// the round dies out at the floor so too, its plane turning to the chain's as the faces close.
+#[test]
+fn a_corner_round_down_a_floor_crease_that_curls_tighter_than_its_ball_does_not_fold() {
+    corner_round_run_down_a_floor_crease(0.002, 1.0, 0.0);
+}
+
+/// The end wall leaning forward over the floor.
+#[test]
+fn a_corner_round_runs_down_the_floor_crease_under_a_wall_that_leans_over_it() {
+    corner_round_run_down_a_floor_crease(0.002, 1.0, 0.29);
 }
