@@ -91,3 +91,42 @@ fn rounded(band: &Brep) -> Brep {
 fn a_band_s_round_whose_contact_leads_its_chain_by_a_hair_has_a_sliver_segment() {
     rounded(&band(0.15, 0.087, 0.8));
 }
+
+/// The kink slight (2.3°) and on the rise, the arc's centre 12 off: the two runs' rounds are both
+/// tangent to the rise, so they are tangent to each other where their contacts with it cross, and
+/// the curve they cross along is traced to that point only to within the reach there. The edge of
+/// one round's contact and the other round's face meet at that same point, found from the edge:
+/// the two are one vertex, where the rise and both rounds meet.
+#[test]
+fn two_runs_rounds_tangent_to_one_face_meet_where_their_contacts_cross_on_it() {
+    let out = rounded(&band(12.0, 0.04, 0.4));
+    let mut found = 0;
+    for v in out.vertex_ids() {
+        let mut rise = false;
+        let mut rounds = std::collections::BTreeSet::new();
+        for e in out.edge_ids() {
+            if out.edge(e).start != v && out.edge(e).end != v {
+                continue;
+            }
+            for &u in out.edge_uses(e) {
+                for n in &out.face(out.coedge_face(u)).names {
+                    rise |= n.feature == "across" && n.face == "rise";
+                    if n.feature == "under" {
+                        rounds.insert(n.face.clone());
+                    }
+                }
+            }
+        }
+        // Past the line where the flat meets the rise, where the first run's own two segments
+        // meet on it: at the kink.
+        let p = out.vertex(v).point;
+        if rise && rounds.len() == 2 && p.x > 0.2 {
+            // On the rise, to within the reach the vertex holds as its tolerance.
+            let off = (Vec3::new(p.x, 0.0, p.z - 3.0).norm() - 3.0).abs();
+            assert!(off <= out.vertex_tolerance(v), "{off:e} off the rise");
+            assert!(out.vertex_tolerance(v) < 1e-3);
+            found += 1;
+        }
+    }
+    assert_eq!(found, 1);
+}

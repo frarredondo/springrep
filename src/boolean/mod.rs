@@ -1785,10 +1785,24 @@ impl<'a> Work<'a> {
                         });
                         let unplaced =
                             on.is_some() && self.unplaced.get(&i).is_some_and(|&r| d <= r);
+                        // A vertex where the cut's two faces are tangent and its branches cross,
+                        // as where two rounds' contacts cross on a face both are tangent to, is
+                        // on the cut though its trace passes it only to within the reach there.
+                        let branch = || {
+                            on.is_some_and(|ci| {
+                                let cut = &self.bases[ci];
+                                let BaseKind::Cut { fa, fb, .. } = cut.kind else {
+                                    return false;
+                                };
+                                let c = cut.curve.as_ref().expect("cuts have curves");
+                                let (dc, _) = csi::curve_distance(c, cut.range, q);
+                                self.branch_point(Some((fa, fb)), i, dc)
+                            })
+                        };
                         if near(off)
                             && near(csi::signed_distance(surface, q))
                             && along
-                            && (unplaced || on_cut(q))
+                            && (unplaced || on_cut(q) || branch())
                         {
                             best = Some((d, i));
                             placed_here = unplaced && !on_cut(q);
