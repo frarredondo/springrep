@@ -16,9 +16,11 @@
 //!   deeper. A gunwale's top round passes so where the transom meets the rounds of the sides, the
 //!   plan turning only a few degrees there.
 //! - **Across a crease** ([`super::rolled_cross`]), where the two runs share one face and their
-//!   walls, each a plane or a cylinder, meet at an edge that bends the other way from the chain's:
-//!   each run stops on the other's wall, cut by that wall's own surface, and what both share past
-//!   both walls is joined to the first. A rod's foot round crosses so where the rod stands through
+//!   walls meet at an edge that bends the other way from the chain's, each wall a plane, a
+//!   cylinder, or a spline surface or a spline stood along a line: each run stops on the other's
+//!   wall, cut by that wall's own surface (a spline's by the solid made beside it, [`beside`],
+//!   the surface carried on past its edges where the run passes them, [`carried_on`]), and what
+//!   both share past both walls is joined to the first. A rod's foot round crosses so where the rod stands through
 //!   a plane wall into a cylindrical deck above it.
 //!   Adding material, that is an eave's corner, under a house's convex corner; taking it away it is
 //!   the same turned inside out, a rim round over a concave corner of its walls.
@@ -42,10 +44,11 @@ use crate::{
     boolean::domain::Where,
     check,
     ctx::Ctx,
-    geom::Surface,
+    geom::{Curve, NurbsSurface, Surface},
     hash::HashMap,
     math::{Aabb, Point3, Vec3},
     rays::{Rays, Side},
+    sew::{Piece, Span, sew},
     topo::{Brep, FaceId, FaceName, VertexId},
 };
 
@@ -53,6 +56,256 @@ fn unsupported<T>(why: &str) -> Result<T> {
     Err(Error::Unsupported(format!(
         "a rolling-ball fillet along a chain whose sharp corners differ in kind, {why}"
     )))
+}
+
+/// Face `f`'s surface as a spline surface, where it is one or is a spline stood along a line (an
+/// extrusion, over its face's extent along the line), carried on past its edges within `reach`
+/// of the point `about` ([`carried_on`]). None of a surface closed round a parameter: no solid
+/// lies beside the whole of it ([`beside`]).
+fn spline_of(body: &Brep, f: FaceId, about: Option<(Point3, f64)>) -> Option<NurbsSurface> {
+    let own = match &body.face(f).surface {
+        Surface::Nurbs(n) => {
+            (n.u_period().is_none() && n.v_period().is_none()).then(|| (**n).clone())?
+        }
+        Surface::Extrusion(e) => {
+            let (degree, knots, ctrl, weights): (usize, Vec<f64>, Vec<Point3>, Option<Vec<f64>>) =
+                match &e.curve {
+                    Curve::BSpline(b) if !b.is_periodic() => (
+                        b.degree(),
+                        b.knots().to_vec(),
+                        b.control_points().to_vec(),
+                        None,
+                    ),
+                    Curve::Nurbs(c) if c.period().is_none() => (
+                        c.degree(),
+                        c.knots().to_vec(),
+                        c.control_points().to_vec(),
+                        c.weights().map(<[f64]>::to_vec),
+                    ),
+                    _ => return None,
+                };
+            let (lo, hi) = crate::measure::face_uv_bounds(body, f);
+            let (v0, v1) = (lo.y, hi.y);
+            if !(v0.is_finite() && v1.is_finite() && v1 > v0) {
+                return None;
+            }
+            let n = ctrl.len();
+            let net = ctrl
+                .iter()
+                .flat_map(|&p| [p + e.dir * v0, p + e.dir * v1])
+                .collect();
+            let weights = weights.map(|w| w.iter().flat_map(|&x| [x, x]).collect());
+            NurbsSurface::new(
+                (degree, 1),
+                (knots, vec![v0, v0, v1, v1]),
+                (n, 2),
+                net,
+                weights,
+            )
+            .ok()?
+        }
+        _ => return None,
+    };
+    match about {
+        Some((p, reach)) => carried_on(&own, p, reach),
+        None => Some(own),
+    }
+}
+
+/// The spline surface `s` carried on about `reach` past each of its four edges that lies within
+/// `reach` of the point `p`: the same surface over wider parameters, its end spans' own
+/// polynomials run on. Each such end's parameters are widened by `reach` over the surface's rate
+/// there, at the middle of the edge, and by no more than its own width. With no edge that near,
+/// the surface is given as it is, so that a face of it lies on the body's own to the bit.
+fn carried_on(s: &NurbsSurface, p: Point3, reach: f64) -> Option<NurbsSurface> {
+    // Whether the surface's edge at `at` across (along v where `along_v`) lies within reach.
+    let near = |along_v: bool, at: f64| {
+        let line = s.iso_curve(along_v, at);
+        let (a, b) = line.domain();
+        (0..=64).any(|i| line.eval(a + (b - a) * i as f64 / 64.0).dist(p) <= reach)
+    };
+    let ((u0, u1), (v0, v1)) = s.domain();
+    let ends = [
+        near(true, u0),
+        near(true, u1),
+        near(false, v0),
+        near(false, v1),
+    ];
+    if ends == [false; 4] {
+        return Some(s.clone());
+    }
+    let (pu, pv) = s.degrees();
+    let (nu, nv) = s.counts();
+    let (ku, kv) = s.knots();
+    let w = s.weights();
+    let mut net: Vec<[f64; 4]> = s
+        .control_points()
+        .iter()
+        .enumerate()
+        .map(|(i, p)| {
+            let w = w.map_or(1.0, |w| w[i]);
+            [p.x * w, p.y * w, p.z * w, w]
+        })
+        .collect();
+    let wider = |lo: f64, hi: f64, rate_lo: f64, rate_hi: f64, ends: [bool; 2]| {
+        let by = |rate: f64, end: bool| {
+            if end {
+                (reach / rate.max(1e-300)).min(hi - lo)
+            } else {
+                0.0
+            }
+        };
+        (lo - by(rate_lo, ends[0]), hi + by(rate_hi, ends[1]))
+    };
+    let (um, vm) = (0.5 * (u0 + u1), 0.5 * (v0 + v1));
+    let (a, b) = wider(
+        u0,
+        u1,
+        s.d1(u0, vm).1.norm(),
+        s.d1(u1, vm).1.norm(),
+        [ends[0], ends[1]],
+    );
+    let mut ku_new = ku.to_vec();
+    for j in 0..nv {
+        let line: Vec<[f64; 4]> = (0..nu).map(|i| net[i * nv + j]).collect();
+        let (knots, line) = polynomial_ends(pu, ku, &line, a, b)?;
+        for (i, q) in line.into_iter().enumerate() {
+            net[i * nv + j] = q;
+        }
+        ku_new = knots;
+    }
+    let (a, b) = wider(
+        v0,
+        v1,
+        s.d1(um, v0).2.norm(),
+        s.d1(um, v1).2.norm(),
+        [ends[2], ends[3]],
+    );
+    let mut kv_new = kv.to_vec();
+    for i in 0..nu {
+        let line: Vec<[f64; 4]> = net[i * nv..(i + 1) * nv].to_vec();
+        let (knots, line) = polynomial_ends(pv, kv, &line, a, b)?;
+        net[i * nv..(i + 1) * nv].copy_from_slice(&line);
+        kv_new = knots;
+    }
+    let ctrl = net
+        .iter()
+        .map(|q| Point3::new(q[0] / q[3], q[1] / q[3], q[2] / q[3]))
+        .collect();
+    let weights = w.map(|_| net.iter().map(|q| q[3]).collect());
+    NurbsSurface::new((pu, pv), (ku_new, kv_new), (nu, nv), ctrl, weights).ok()
+}
+
+/// The clamped spline of degree `p` on `knots` with the homogeneous control points `pts`, over
+/// the wider parameters from `lo` to `hi`: its knots with their ends moved there, and the
+/// control points of the same curve on them, its first and last spans' polynomials run on. Each
+/// is the span's polar form at its new knots (Ramshaw, Blossoming: a connect-the-dots approach
+/// to splines, 1987), taken by de Boor's steps with a knot of its own at each. None where the
+/// spline has more than one span and fewer than twice its degree in control points, a control
+/// point then answering to both ends' spans.
+fn polynomial_ends(
+    p: usize,
+    knots: &[f64],
+    pts: &[[f64; 4]],
+    lo: f64,
+    hi: f64,
+) -> Option<(Vec<f64>, Vec<[f64; 4]>)> {
+    let n = pts.len();
+    if n < p + 1 || knots.len() != n + p + 1 || (n > p + 1 && n < 2 * p) {
+        return None;
+    }
+    let mut wide = knots.to_vec();
+    for k in wide.iter_mut().take(p + 1) {
+        *k = lo;
+    }
+    for k in wide.iter_mut().skip(n) {
+        *k = hi;
+    }
+    // The polar form of span `k`'s polynomial at `args`.
+    let polar = |k: usize, args: &[f64]| -> Option<[f64; 4]> {
+        let mut d: Vec<[f64; 4]> = pts[k - p..=k].to_vec();
+        for r in 1..=p {
+            for j in (r..=p).rev() {
+                let i = k - p + j;
+                let width = knots[i + p - r + 1] - knots[i];
+                if width <= 0.0 {
+                    return None;
+                }
+                let a = (args[r - 1] - knots[i]) / width;
+                let (lo, hi) = (d[j - 1], d[j]);
+                d[j] = std::array::from_fn(|c| lo[c] * (1.0 - a) + hi[c] * a);
+            }
+        }
+        Some(d[p])
+    };
+    let mut out = pts.to_vec();
+    for i in (0..p.min(n)).chain(n.saturating_sub(p)..n) {
+        let span = if i < p && n >= 2 * p { p } else { n - 1 };
+        let span = if n == p + 1 { p } else { span };
+        out[i] = polar(span, &wide[i + 1..=i + p])?;
+    }
+    Some((wide, out))
+}
+
+/// The solid beside the spline surface `wall` away from `keep`, a unit vector at the wall's
+/// point `p`: the surface, a face ruled against `keep` from each of its four edges, and the flat
+/// face they bound, square to `keep`, past the surface's furthest pole that way. What a piece
+/// cut at the wall loses is what it has in this solid. Where `wall` is a patch of the surface
+/// `own`, written as a spline, the solid's face there is given `own` for its surface.
+fn beside(
+    wall: &NurbsSurface,
+    own: Option<Surface>,
+    p: Point3,
+    keep: Vec3,
+    feature: &str,
+) -> Result<Brep> {
+    let t = -keep;
+    let depth = wall
+        .control_points()
+        .iter()
+        .fold(0.0f64, |d, &q| d.max((q - p).dot(t)));
+    let ((u0, u1), (v0, v1)) = wall.domain();
+    let size = wall.hull_box();
+    let base = p + t * (depth + 0.1 * (size.max - size.min).norm());
+    let mut pieces = Vec::new();
+    let mut rim = Vec::new();
+    let mut floor = Vec::new();
+    // Round the surface's edges as [`Piece::whole`] goes round them.
+    for (along_v, at, from, to) in [
+        (false, v0, u0, u1),
+        (true, u1, v0, v1),
+        (false, v1, u1, u0),
+        (true, u0, v1, v0),
+    ] {
+        let edge = wall.iso_curve(along_v, at);
+        rim.push(Span::new(Curve::Nurbs(Box::new(edge.clone())), from, to));
+        let poles = edge.control_points();
+        let down: Vec<Point3> = poles.iter().map(|&q| q + t * (base - q).dot(t)).collect();
+        let n = poles.len();
+        let ctrl = poles.iter().chain(&down).copied().collect();
+        let weights = edge.weights().map(|w| w.iter().chain(w).copied().collect());
+        let side = NurbsSurface::new(
+            (1, edge.degree()),
+            (vec![0.0, 0.0, 1.0, 1.0], edge.knots().to_vec()),
+            (2, n),
+            ctrl,
+            weights,
+        )?;
+        floor.push(Span::new(
+            Curve::Nurbs(Box::new(side.iso_curve(true, 1.0))),
+            from,
+            to,
+        ));
+        pieces.push(Piece::whole(side, "side")?);
+    }
+    pieces.push(Piece::planar(vec![floor], "floor")?);
+    // The wall's face: the spline surface whole, or the same patch of the surface `own` it was
+    // taken from.
+    pieces.push(match own {
+        Some(surface) => Piece::bounded(surface, vec![rim], "wall"),
+        None => Piece::whole(wall.clone(), "wall")?,
+    });
+    sew(&pieces, 0.0, feature)
 }
 
 /// The point `p` written to three places, for a refusal.
@@ -73,7 +326,8 @@ enum End {
     Into,
     /// Carried on into the air past a convex edge between plane walls, taking material away.
     Past,
-    /// Across a crease between the run's wall and the next run's, both planes meeting at a convex
+    /// Across a crease between the run's wall and the next run's, each one a run can be cut at
+    /// (a plane, a cylinder or a spline's surface), meeting at a convex
     /// edge, under the face the two runs share: the next run's picked edge.
     Cross(usize),
     /// Cut by the plane of the one other face at a free end.
@@ -165,12 +419,13 @@ pub(super) fn blend(
         })
     };
     let plane = |f: FaceId| matches!(body.face(f).surface, Surface::Plane(_));
-    // A wall a crease's runs can be cut at: a plane, or a cylinder, cut by its own surface.
+    // A wall a crease's runs can be cut at, by its own surface: a plane, a cylinder, or a spline
+    // surface or a spline stood along a line, which a solid can be made beside ([`beside`]).
     let cuttable = |f: FaceId| {
         matches!(
             body.face(f).surface,
             Surface::Plane(_) | Surface::Cylinder(_)
-        )
+        ) || spline_of(body, f, None).is_some()
     };
     // The wall of picked edge `i` that `j` does not share.
     let wall = |i: usize, j: usize| {
@@ -234,7 +489,8 @@ pub(super) fn blend(
                 if !crease {
                     return unsupported(&format!(
                         "turning a corner at {} whose walls neither close round the groove nor \
-                         are planes or cylinders meeting at an edge that bends the other way",
+                         are planes, cylinders or splines' surfaces meeting at an edge that bends \
+                         the other way",
                         at(point(v))
                     ));
                 }
@@ -299,6 +555,7 @@ pub(super) fn blend(
     // Each run made as a solid, run on past each end far enough for its whole section to pass
     // behind the walls there, across the next run's strip, or past the plane that cuts it.
     let mut tools: Vec<Brep> = Vec::with_capacity(runs.len());
+    let mut runs_on = 0.0f64;
     let mut keeps: Vec<Option<usize>> = Vec::with_capacity(runs.len());
     let mut totals: Vec<f64> = Vec::with_capacity(runs.len());
     let count = runs.len() as f64;
@@ -385,6 +642,7 @@ pub(super) fn blend(
                 End::Cut(_) => far = far.max(2.0 * (width(i, p) + 2.0 * lift)),
             }
         }
+        runs_on = runs_on.max(far + 0.25 * radius);
         let spec = rolling::tool::Spec {
             run: far + 0.25 * radius,
             keep,
@@ -426,8 +684,37 @@ pub(super) fn blend(
         }
     }
     let reach = 2.0 * (bb.max - bb.min).norm();
+    // How far past a wall's own edges a run cut at it may pass: its run on past the corner, and
+    // its strip's width across.
+    let past = runs_on + 4.0 * radius;
     let clip = |tool: &Brep, origin: Point3, keep: Vec3| {
         clipped(tool, &Clip::Plane { origin, keep }, origin, reach, feature)
+    };
+    // The solid beside wall `f`, a spline's surface, through `p`, away from the side its outward
+    // normal there, times `sign`, points to: what a piece cut at the wall loses.
+    let beside_wall = |f: FaceId, p: Point3, sign: f64| -> Result<Brep> {
+        let keep = outward(body, f, p) * sign;
+        let Some(wall) = spline_of(body, f, Some((p, past))) else {
+            return Err(Error::Unsupported(
+                "a rolling-ball fillet cut at a wall no solid can be made beside".into(),
+            ));
+        };
+        // An extrusion whose curve was not carried on is the same surface however far along its
+        // line the spline of it runs: the solid's face is given the wall's own surface, so the
+        // two are known for one where a piece's cut face lies on the wall's.
+        let own = match (&body.face(f).surface, spline_of(body, f, None)) {
+            (s @ Surface::Extrusion(_), Some(plain)) if plain.domain().0 == wall.domain().0 => {
+                Some(s.clone())
+            }
+            _ => None,
+        };
+        beside(&wall, own, p, keep, feature)
+    };
+    // `x` less `y`, the boolean told which edges of each lie on the other's faces: a run's
+    // contact on a wall is an edge of it that lies in the wall's surface, its round tangent to
+    // the surface there, where the boolean would find the two only touching.
+    let less = |x: &Brep, y: &Brep| {
+        boolean::boolean_in(ctx, x, y, boolean::Op::Difference, &shared_edges(x, y))
     };
     // Cut at wall `f` through `p`, keeping the side its outward normal there, times `sign`,
     // points to: by its plane, or by the cylinder it lies on, its inside or its outside.
@@ -446,7 +733,11 @@ pub(super) fn blend(
                 };
                 clipped(tool, &cut, p, reach, feature)
             }
-            _ => clip(tool, p, keep),
+            Surface::Plane(_) => clip(tool, p, keep),
+            // By the wall's own surface: less the solid beside it, away from the kept side. A
+            // run reaches no further past its corner than its own length there, which the box
+            // about every run bounds.
+            _ => less(tool, &beside_wall(f, p, sign)?),
         }
     };
     let refused = |what: &str, v: VertexId, e: Error| -> Error {
@@ -466,6 +757,8 @@ pub(super) fn blend(
     // Taking material away is the same turned inside out: the walls' outward sides swap.
     let side = if concave { 1.0 } else { -1.0 };
     let mut pieces: Vec<Brep> = Vec::with_capacity(runs.len());
+    // The creases whose first run's piece holds what the two runs share past them.
+    let mut whole: BTreeSet<VertexId> = BTreeSet::new();
     for (r, members) in runs.iter().enumerate() {
         let mut piece = tools[r].clone();
         for (i, v, end) in ends_of(members) {
@@ -480,21 +773,61 @@ pub(super) fn blend(
                 }
                 End::Cross(j) => {
                     let f = wall(j, i).expect("checked above");
-                    piece = clip_at_wall(&piece, f, p, -side)
-                        .map_err(|e| refused("its piece", v, e))?;
+                    // Taking material away between walls that are splines' surfaces, the first
+                    // run at the crease is cut at the other's wall with the other's round taken
+                    // out of it: the wall's solid less the other run's. The piece then holds
+                    // what the two share past the crease, and every face of it meets its
+                    // neighbours across an edge or as a round meets its wall. That part cut out
+                    // alone has an edge where a round and its own wall close on each other at no
+                    // angle, which no boolean cuts cleanly between surfaces known only by
+                    // their splines.
+                    let spline = |f: FaceId| {
+                        !matches!(
+                            body.face(f).surface,
+                            Surface::Plane(_) | Surface::Cylinder(_)
+                        )
+                    };
+                    // Of the two runs, the one cut at the plainer wall holds it: its round
+                    // then passes through that wall's surface, and the boolean with the body
+                    // has that surface to cross, not the other's.
+                    let rank = |f: FaceId| match body.face(f).surface {
+                        Surface::Plane(_) => 0,
+                        Surface::Cylinder(_) => 1,
+                        Surface::Nurbs(_) => 3,
+                        _ => 2,
+                    };
+                    let own = wall(i, j).expect("checked above");
+                    let holds = match rank(f).cmp(&rank(own)) {
+                        std::cmp::Ordering::Less => true,
+                        std::cmp::Ordering::Greater => false,
+                        std::cmp::Ordering::Equal => at_v[&v].first() == Some(&i),
+                    };
+                    let both = (!concave && holds && (spline(f) || spline(own))).then(|| {
+                        let wrong = beside_wall(f, p, -side)?;
+                        less(&piece, &less(&wrong, &tools[run_index(j)])?)
+                    });
+                    piece = match both {
+                        Some(Ok(piece)) => {
+                            whole.insert(v);
+                            piece
+                        }
+                        Some(Err(Error::Canceled)) => return Err(Error::Canceled),
+                        _ => clip_at_wall(&piece, f, p, -side)
+                            .map_err(|e| refused("its piece", v, e))?,
+                    };
                 }
             }
         }
         pieces.push(piece);
     }
     // What each two runs that cross at a crease share past it joins the first of them, which it
-    // meets face to face on the other's wall: the same solid three ways, as
+    // meets face to face on the other's wall: the same solid several ways, as
     // [`super::rolled_cross`] makes it, the first that comes out taken.
     let mut crossed: BTreeSet<VertexId> = BTreeSet::new();
     let mut corners: Vec<(usize, Brep)> = Vec::new();
     for &v in &stops {
         let [a, b] = at_v[&v][..] else { continue };
-        if ends.get(&(a, v)) != Some(&End::Cross(b)) || !crossed.insert(v) {
+        if ends.get(&(a, v)) != Some(&End::Cross(b)) || !crossed.insert(v) || whole.contains(&v) {
             continue;
         }
         ctx.poll()?;
@@ -506,51 +839,84 @@ pub(super) fn blend(
         );
         let past_a = |x: &Brep| clip_at_wall(x, wa, p, side);
         let past_b = |x: &Brep| clip_at_wall(x, wb, p, side);
-        let inter = |x: &Brep, y: &Brep| boolean::boolean(x, y, boolean::Op::Intersection);
-        let ways: [&dyn Fn() -> Result<Brep>; 3] = [
+        // Each run's contact lies on its own wall, which the other run is cut at: where its
+        // round touches that cut face along the contact, the boolean is told the edge lies on
+        // the face.
+        let inter = |x: &Brep, y: &Brep| {
+            boolean::boolean_in(ctx, x, y, boolean::Op::Intersection, &shared_edges(x, y))
+        };
+        let ways: [&dyn Fn() -> Result<Brep>; 5] = [
             &|| inter(&past_b(&tools[ra])?, &past_a(&tools[rb])?),
             &|| past_a(&inter(&past_b(&tools[ra])?, &tools[rb])?),
             &|| past_b(&inter(&tools[ra], &past_a(&tools[rb])?)?),
+            // What the two runs share, whole, and then cut at each wall: between walls that are
+            // splines' surfaces a run cut at a wall first may meet the other only along a
+            // contact, where the two whole cross cleanly.
+            &|| past_a(&past_b(&inter(&tools[ra], &tools[rb])?)?),
+            &|| past_b(&past_a(&inter(&tools[ra], &tools[rb])?)?),
         ];
-        let mut corner = Err(Error::Canceled);
-        for way in ways {
-            ctx.poll()?;
-            corner = way();
-            if corner.is_ok() {
-                break;
-            }
-        }
-        let mut corner =
-            corner.map_err(|e| refused("what the two runs share past the crease", v, e))?;
         // Past both walls, neither run's kept side lies on its wall: the corner's pieces of them
         // are named as no face of the body, so nothing joins them to one.
-        for f in corner.face_ids().collect::<Vec<FaceId>>() {
-            if corner
-                .face(f)
-                .names
-                .iter()
-                .any(|n| n.feature == rolling::tool::MARK && n.face == "keep")
-            {
-                corner.face_mut(f).names = BTreeSet::new();
+        let unnamed = |mut corner: Brep| {
+            for f in corner.face_ids().collect::<Vec<FaceId>>() {
+                if corner
+                    .face(f)
+                    .names
+                    .iter()
+                    .any(|n| n.feature == rolling::tool::MARK && n.face == "keep")
+                {
+                    corner.face_mut(f).names = BTreeSet::new();
+                }
             }
-        }
+            corner
+        };
         // The corner joins the first run's piece face to face on the other's wall, or where the
         // boolean does not close round the crease between them there, the second's on the
-        // first's wall. Where it joins neither (the walls meeting at a slight angle, and the
-        // corner a sliver along a piece's face), it is joined to the body alone, after both
+        // first's wall. The same solid comes out of each way with its faces cut differently,
+        // and one way's may join where another's does not: the first that joins is taken. Where
+        // none joins (the walls meeting at a slight angle, and the corner a sliver along a
+        // piece's face), the first that came out is joined to the body alone, after both
         // pieces, to the same effect.
         let union = |x: &Brep, y: &Brep| {
             let facts = shared_edges(x, y);
             boolean::boolean_in(ctx, x, y, boolean::Op::Union, &facts)
         };
-        match union(&pieces[ra], &corner) {
-            Ok(joined) => pieces[ra] = joined,
-            Err(Error::Canceled) => return Err(Error::Canceled),
-            Err(_) => match union(&pieces[rb], &corner) {
-                Ok(joined) => pieces[rb] = joined,
+        let mut first: Result<Brep> = Err(Error::Canceled);
+        let mut joined = false;
+        for way in ways {
+            ctx.poll()?;
+            let corner = match way() {
+                Ok(corner) => unnamed(corner),
                 Err(Error::Canceled) => return Err(Error::Canceled),
-                Err(_) => corners.push((ra, corner)),
-            },
+                Err(e) => {
+                    if first.is_err() {
+                        first = Err(e);
+                    }
+                    continue;
+                }
+            };
+            for r in [ra, rb] {
+                match union(&pieces[r], &corner) {
+                    Ok(with) => {
+                        pieces[r] = with;
+                        joined = true;
+                        break;
+                    }
+                    Err(Error::Canceled) => return Err(Error::Canceled),
+                    Err(_) => {}
+                }
+            }
+            if joined {
+                break;
+            }
+            if first.is_err() {
+                first = Ok(corner);
+            }
+        }
+        if !joined {
+            let corner =
+                first.map_err(|e| refused("what the two runs share past the crease", v, e))?;
+            corners.push((ra, corner));
         }
     }
 
@@ -731,6 +1097,97 @@ fn circumcentre(a: Point3, b: Point3, c: Point3) -> Option<Point3> {
 #[cfg(test)]
 mod tests {
     use std::f64::consts::PI;
+
+    use super::{carried_on, polynomial_ends};
+    use crate::geom::NurbsSurface;
+
+    #[test]
+    fn a_spline_s_ends_run_on_are_the_same_polynomials_over_wider_parameters() {
+        // A cubic of three spans, rational: its points at parameters within it are the wider
+        // spline's too, and past its ends the wider spline is its end spans' own cubics.
+        let knots = [0.0, 0.0, 0.0, 0.0, 1.0, 2.0, 3.0, 3.0, 3.0, 3.0];
+        let pts: Vec<[f64; 4]> = [
+            (0.0, 0.0, 1.0),
+            (1.0, 2.0, 0.8),
+            (2.5, 2.5, 1.2),
+            (4.0, 1.0, 1.0),
+            (5.0, -1.0, 0.9),
+            (6.0, 0.5, 1.0),
+        ]
+        .iter()
+        .map(|&(x, y, w)| [x * w, y * w, 0.3 * x * w, w])
+        .collect();
+        // A point of the spline of degree 3 on `knots` at `t`, by de Boor's steps, `t` taken in
+        // the span `k` whichever span it lies in: that span's polynomial there.
+        let at = |knots: &[f64], pts: &[[f64; 4]], k: usize, t: f64| {
+            let mut d: Vec<[f64; 4]> = pts[k - 3..=k].to_vec();
+            for r in 1..=3 {
+                for j in (r..=3).rev() {
+                    let i = k - 3 + j;
+                    let a = (t - knots[i]) / (knots[i + 3 - r + 1] - knots[i]);
+                    let (lo, hi) = (d[j - 1], d[j]);
+                    d[j] = std::array::from_fn(|c| lo[c] * (1.0 - a) + hi[c] * a);
+                }
+            }
+            [d[3][0] / d[3][3], d[3][1] / d[3][3], d[3][2] / d[3][3]]
+        };
+        let (wide, moved) = polynomial_ends(3, &knots, &pts, -0.7, 3.4).expect("run on");
+        assert_eq!(wide[..4], [-0.7; 4]);
+        assert_eq!(wide[6..], [3.4; 4]);
+        for (span, t) in [
+            (3, -0.7),
+            (3, -0.2),
+            (3, 0.5),
+            (4, 1.5),
+            (5, 2.5),
+            (5, 3.2),
+            (5, 3.4),
+        ] {
+            let (a, b) = (at(&knots, &pts, span, t), at(&wide, &moved, span, t));
+            for c in 0..3 {
+                assert!((a[c] - b[c]).abs() < 1e-12, "{t}: {a:?} {b:?}");
+            }
+        }
+        // One span alone, a Bézier, answers to both its ends at once.
+        let bezier = [0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
+        let (wide, moved) = polynomial_ends(3, &bezier, &pts[..4], -0.5, 1.5).expect("run on");
+        for t in [-0.5, 0.0, 0.3, 1.0, 1.5] {
+            let (a, b) = (at(&bezier, &pts[..4], 3, t), at(&wide, &moved, 3, t));
+            for c in 0..3 {
+                assert!((a[c] - b[c]).abs() < 1e-12, "{t}: {a:?} {b:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_surface_is_carried_on_only_past_the_edges_near_the_point() {
+        // A bicubic patch over the unit square, lifted in the middle.
+        let bezier = vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
+        let ctrl = (0..4)
+            .flat_map(|i| {
+                (0..4).map(move |j| {
+                    let lift = if (1..3).contains(&i) && (1..3).contains(&j) {
+                        0.5
+                    } else {
+                        0.0
+                    };
+                    crate::math::Vec3::new(i as f64 / 3.0, j as f64 / 3.0, lift)
+                })
+            })
+            .collect();
+        let s = NurbsSurface::new((3, 3), (bezier.clone(), bezier), (4, 4), ctrl, None).unwrap();
+        // Far from every edge, the surface itself, to the bit.
+        let same = carried_on(&s, crate::math::Vec3::new(0.5, 0.5, 0.0), 0.1).unwrap();
+        assert!(same.same_bits(&s));
+        // By the corner at (1, 1): wider past u = 1 and v = 1 only, and the same surface within.
+        let wide = carried_on(&s, crate::math::Vec3::new(1.0, 1.0, 0.0), 0.2).unwrap();
+        let ((u0, u1), (v0, v1)) = wide.domain();
+        assert_eq!((u0, v0), (0.0, 0.0));
+        assert!(u1 > 1.1 && v1 > 1.1, "{u1} {v1}");
+        for (u, v) in [(0.0, 0.0), (0.3, 0.8), (1.0, 1.0), (0.5, 0.5)] {
+            assert!(wide.eval(u, v).dist(s.eval(u, v)) < 1e-12);
+        }
+    }
 
     use crate::{
         blend::{fillet, force_rolling},
