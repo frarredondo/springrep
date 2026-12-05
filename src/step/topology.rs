@@ -1646,13 +1646,24 @@ impl Builder {
         sign: Option<f64>,
     ) -> Option<Vec<Track>> {
         let samples: Vec<(Vec<f64>, Vec<Point3>)> = uses.iter().map(|&u| self.samples(u)).collect();
-        let start = s.project(samples[0].1[0]);
+        let mut start = s.project(samples[0].1[0]);
+        // Where a spline passes through itself the loop's first point has a foot on each sheet,
+        // and the nearest is either. From the wrong one the loop comes back to the other, and
+        // the search is run once more from there.
+        let mut other: Option<Vec2> = None;
+        let mut again = open_spline(s);
         // A search over each use's choices in turn, backing up where a later use finds none, kept
         // on a stack of its own: a loop of hundreds of edges, as a gear's outline is, would
         // otherwise nest a call per edge, past the 1 MiB a WebAssembly program's stack holds.
         let mut acc: Vec<Track> = Vec::with_capacity(uses.len());
         let mut choices = vec![self.choices(s, on, uses, &samples, &acc, start).into_iter()];
-        while let Some(next) = choices.last_mut() {
+        loop {
+            let Some(next) = choices.last_mut() else {
+                let foot = other.take().filter(|_| again)?;
+                (start, again) = (foot, false);
+                choices.push(self.choices(s, on, uses, &samples, &acc, start).into_iter());
+                continue;
+            };
             let Some(track) = next.next() else {
                 // Every choice for this use failed: back up to the one before.
                 choices.pop();
@@ -1667,13 +1678,17 @@ impl Builder {
                 continue;
             }
             let (last, first) = (acc[k - 1].uvs[acc[k - 1].uvs.len() - 1], acc[0].uvs[0]);
-            let closed = closes(s, last, first) || gap_is_pole(s, last, first);
+            let pole = gap_is_pole(s, last, first);
+            let apart = open_spline(s) && !pole && apart(s, last, first);
+            if apart {
+                other = other.or(Some(last));
+            }
+            let closed = (closes(s, last, first) || pole) && !apart;
             if closed && sign.is_none_or(|w| area2(&acc) * w > 0.0) {
                 return Some(acc);
             }
             acc.pop();
         }
-        None
     }
 
     /// The samples use `acc.len()` may take, starting near `hint` where the uses before it end, in
@@ -1717,6 +1732,7 @@ impl Builder {
             starts.sort_by(|a, b| a.dist(hint).total_cmp(&b.dist(hint)));
         }
         let curve = self.b.edge(self.edges[uses[k].edge]).curve.as_ref();
+        let within = self.b.edge_tolerance(self.edges[uses[k].edge]);
         let (mut plain, mut slits) = (Vec::new(), Vec::new());
         // A seam's two pcurves are both on its surface: one read back over the other's
         // parameters is a slit, as a projection's would be.
@@ -1727,7 +1743,7 @@ impl Builder {
                 .iter()
                 .filter(|(id, _)| *id == on)
             {
-                if let Some(track) = file_track(s, c, pc, ts, pts, first, hint) {
+                if let Some(track) = file_track(s, c, pc, ts, pts, first, hint, within) {
                     if coincides_with_twin(uses, acc, k, &track.uvs) {
                         file_slits.push(track);
                     } else {
@@ -1744,6 +1760,25 @@ impl Builder {
                 uvs.push(s.project_near(*p, prev));
             }
             let n = uvs.len();
+            // On a spline that passes through itself a use's first point has a foot on each
+            // sheet. Followed from the other sheet's, the use leaps to its own at its first step,
+            // and the surface over that step strays from the edge, farther than over the step
+            // from the foot its next point is followed back to. That is no image of the use:
+            // the uses before it are tried another way, and the loop's first use, with none
+            // before it, starts at the nearer foot.
+            if n > 1 && open_spline(s) && free == (false, false) {
+                let from = s.project_near(pts[0], uvs[1]);
+                let strays = |a: Vec2| strays(s, a, uvs[1], pts[0], pts[1]);
+                if from.dist(uvs[0]) > 1e-6
+                    && tol::within(s.eval(from.x, from.y).dist(pts[0]), within, pts[0])
+                    && strays(uvs[0]) > 2.0 * strays(from) + 2.0 * heal::MAX_HEAL
+                {
+                    if k > 0 {
+                        continue;
+                    }
+                    uvs[0] = from;
+                }
+            }
             // At a pole the free parameter is the one the edge leaves it by, found as the
             // checker and every later reader of the pcurve finds it.
             if let Some(c) = curve.filter(|_| n > 1) {
@@ -1758,6 +1793,16 @@ impl Builder {
             // where something touched it; a seam's second use runs a period away, so that is tried
             // first.
             let slit = coincides_with_twin(uses, acc, k, &uvs);
+            // Where a spline passes through itself, the curve it does so along has two images,
+            // and a face that stops there uses the edge twice, once on each. Followed from the
+            // end they share, the second use runs back over the first; followed from its other
+            // end, or from the shared one the other way, it finds its own.
+            if slit
+                && let Some(other) = other_image(s, curve, ts, pts, &uvs, within)
+                && !coincides_with_twin(uses, acc, k, &other.uvs)
+            {
+                plain.push(other);
+            }
             let track = Track {
                 ts: ts.clone(),
                 uvs,
@@ -1773,6 +1818,132 @@ impl Builder {
         plain.extend(slits);
         plain
     }
+}
+
+/// The other image of a use on the spline `s`, where following its samples `pts` at `ts` point
+/// to point gave `fwd`, which runs back over an earlier use of its edge. Two walks are tried: the
+/// samples followed from the use's other end, from the point of the surface nearest that; and
+/// followed from the start again, the first step taken from `fwd`'s first step turned about the
+/// start, as two sheets that part at a point leave it opposite ways. `None` where neither starts
+/// where `fwd` does, as the surface carries the step between them, and ends elsewhere.
+///
+/// Both images leave the end they share, so a point followed from there may take either. This one
+/// is kept as a curve of its own through its points, with points added between them until the
+/// surface over that curve keeps within `within` of the edge's curve `c`, or as near it as the
+/// curve's own feet on the surface are; where it does not, the track is left to be followed.
+fn other_image(
+    s: &Surface,
+    c: Option<&Curve>,
+    ts: &[f64],
+    pts: &[Point3],
+    fwd: &[Vec2],
+    within: f64,
+) -> Option<Track> {
+    let n = pts.len();
+    if !matches!(s, Surface::Nurbs(_)) || n < 2 {
+        return None;
+    }
+    let (st, end) = (fwd[0], fwd[n - 1]);
+    let from_end = || {
+        let mut back = vec![s.project(pts[n - 1])];
+        for p in pts[..n - 1].iter().rev() {
+            let prev = back[back.len() - 1];
+            back.push(s.project_near(*p, prev));
+        }
+        back.reverse();
+        back
+    };
+    let turned = || {
+        let mut uvs = vec![st, s.project_near(pts[1], st * 2.0 - fwd[1])];
+        for p in &pts[2..] {
+            let prev = uvs[uvs.len() - 1];
+            uvs.push(s.project_near(*p, prev));
+        }
+        uvs
+    };
+    let other = |uvs: &Vec<Vec2>| {
+        check::carried(s, uvs[0], st) <= 10.0 * tol::LINEAR + 2.0 * (within - tol::LINEAR)
+            && uvs[n - 1].dist(end) > 1e-6
+    };
+    let back = Some(from_end())
+        .filter(other)
+        .or_else(|| Some(turned()).filter(other))?;
+    let pcurve = c.and_then(|c| {
+        let mut at: Vec<(f64, Vec2)> = ts.iter().copied().zip(back.iter().copied()).collect();
+        if at[0].0 > at[n - 1].0 {
+            at.reverse();
+        }
+        for _ in 0..40 {
+            let params: Vec<f64> = at.iter().map(|a| a.0).collect();
+            let points: Vec<crate::math::Vec3> = at
+                .iter()
+                .map(|a| crate::math::Vec3::new(a.1.x, a.1.y, 0.0))
+                .collect();
+            let uv = crate::geom::BSpline::interpolate_at(&points, &params).ok()?;
+            let mut worst = 0.0f64;
+            let mut more = Vec::with_capacity(2 * at.len());
+            for w in at.windows(2) {
+                let m = 0.5 * (w[0].0 + w[1].0);
+                let q = crate::topo::pcurve::spline_uv(&uv, m);
+                let want = c.eval(m);
+                let off = s.eval(q.x, q.y).dist(want);
+                worst = worst.max(off);
+                more.push(w[0]);
+                if !tol::within(off, within, want) {
+                    // Where the edge's curve itself lies off this image, the curve through its
+                    // feet can do no better than they do, and the edge's tolerance is the
+                    // tolerant read's to give.
+                    let foot = s.project_near(want, (w[0].1 + w[1].1) * 0.5);
+                    if off > 1.5 * s.eval(foot.x, foot.y).dist(want) {
+                        more.push((m, foot));
+                    }
+                }
+            }
+            more.push(at[at.len() - 1]);
+            if more.len() == at.len() {
+                return Some(PCurve::Spline { uv });
+            }
+            at = more;
+        }
+        None
+    });
+    Some(Track {
+        ts: ts.to_vec(),
+        uvs: back,
+        pcurve,
+    })
+}
+
+/// Whether `s` is a spline closed in neither parameter: one on which a point's feet a long way
+/// apart in the parameter plane are on different sheets, not a period apart.
+fn open_spline(s: &Surface) -> bool {
+    matches!(s, Surface::Nurbs(_)) && s.u_period().is_none() && s.v_period().is_none()
+}
+
+/// Whether two feet `a` and `b` of one point on `s` are on different sheets of a surface that
+/// passes through itself: the straight step between them in its parameters is carried farther
+/// from the point than healing may move anything.
+fn apart(s: &Surface, a: Vec2, b: Vec2) -> bool {
+    check::carried(s, a, b) > 2.0 * heal::MAX_HEAL
+}
+
+/// How far the surface over the straight step from `a` to `b` in `s`'s parameters strays from
+/// the chord from `p` to `q`, sampled.
+fn strays(s: &Surface, a: Vec2, b: Vec2, p: Point3, q: Point3) -> f64 {
+    const STEPS: usize = 8;
+    let d = q - p;
+    (1..STEPS)
+        .map(|k| {
+            let at = a + (b - a) * (k as f64 / STEPS as f64);
+            let x = s.eval(at.x, at.y) - p;
+            let along = if d.norm2() > 0.0 {
+                (x.dot(d) / d.norm2()).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            (x - d * along).norm()
+        })
+        .fold(0.0, f64::max)
 }
 
 /// Whether an earlier use of the same edge in this loop runs back over the same parameters: a slit,
@@ -1892,9 +2063,11 @@ fn shift_into(s: &Surface, tracks: &mut [Track], lo: Vec2, hi: Vec2) {
 /// The samples of a use read off `pc`, a pcurve the file gives its edge on a spline surface `s`,
 /// moved by whole periods to start nearest `hint`; `None` where they do not start at `first`,
 /// where the use before ends, or where the surface over them, or between them, leaves the edge's
-/// curve `c` by more than the kernel tolerance. Such a pcurve is the curve's own place on the
-/// surface, which a projection cannot find where the surface's map nearly drops rank: there its
-/// nearest point runs off along the map's kernel.
+/// curve `c` by more than `within`, the edge's tolerance: the kernel's, or one a tolerant read
+/// gave it to hold the file's pcurves (`heal::pcurve_gap`). Such a pcurve is the curve's own
+/// place on the surface, which a projection cannot find where the surface's map nearly drops
+/// rank: there its nearest point runs off along the map's kernel.
+#[allow(clippy::too_many_arguments)]
 fn file_track(
     s: &Surface,
     c: &Curve,
@@ -1903,6 +2076,7 @@ fn file_track(
     pts: &[Point3],
     first: Option<Vec2>,
     hint: Vec2,
+    within: f64,
 ) -> Option<Track> {
     let Surface::Nurbs(n) = s else {
         return None;
@@ -1928,7 +2102,7 @@ fn file_track(
     let on = |t: f64, want: Point3| {
         let uv = at(t).map(|q| q + d)?;
         let got = s.eval(uv.x, uv.y);
-        tol::within(got.dist(want), tol::LINEAR, want).then_some(uv)
+        tol::within(got.dist(want), within, want).then_some(uv)
     };
     let mut uvs = Vec::with_capacity(ts.len());
     for (i, (&t, &p)) in ts.iter().zip(pts).enumerate() {
@@ -2701,6 +2875,18 @@ thread_local! {
     /// loose heal of a solid that would not reach it.
     pub(super) static LOOSE_PROBE: std::cell::RefCell<Option<Vec<Option<heal::Healed>>>> =
         const { std::cell::RefCell::new(None) };
+    /// Where set, each solid this thread reads is taken by its last resort alone, healed loosely
+    /// and held by tolerances, whatever healing it or keeping it as the file has it would give:
+    /// so tests can read that way a solid that would not come to it.
+    pub(super) static ONLY_LOOSE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether a test has set [`ONLY_LOOSE`].
+fn only_loose() -> bool {
+    #[cfg(test)]
+    return ONLY_LOOSE.get();
+    #[cfg(not(test))]
+    false
 }
 
 /// The checked solid of the shells of `raw`, as [`solid`] reads them, with its faces' STEP ids and
@@ -2720,10 +2906,10 @@ fn built(
     #[cfg(test)]
     LOOSE_PROBE.with_borrow_mut(|probe| {
         if let Some(found) = probe {
-            found.push(heal::heal_loosely(
-                &mut file.clone(),
-                &mut heal::Held::default(),
-            ));
+            found.push(
+                heal::heal_loosely(&Ctx::NONE, &mut file.clone(), &mut heal::Held::default())
+                    .expect("a context no one can cancel"),
+            );
         }
     });
     if strict {
@@ -2735,14 +2921,14 @@ fn built(
         // A file that agrees with itself is left exactly as it is.
         let mut raw = file.clone();
         let (ranges, _) = heal::heal(&mut raw)?;
-        return assemble(&raw, &ranges, None).map(|b| (b, names(), None, turned));
+        return assemble(ctx, &raw, &ranges, None).map(|b| (b, names(), None, turned));
     }
     // What healing found where faces touch, for each time it is tried.
     let mut memo = heal::Held::default();
     let mut exact = || {
         let mut raw = file.clone();
         heal::heal_remembering(ctx, &mut raw, &mut memo)
-            .and_then(|(ranges, healed)| assemble(&raw, &ranges, None).map(|b| (b, healed)))
+            .and_then(|(ranges, healed)| assemble(ctx, &raw, &ranges, None).map(|b| (b, healed)))
     };
     let within = uncertainty.filter(|&u| u > tol::LINEAR);
     // This kernel states an uncertainty above its own only for geometry it kept with local
@@ -2756,7 +2942,8 @@ fn built(
     } else {
         match exact() {
             Ok((b, healed))
-                if within.is_none_or(|w| healed.as_ref().is_none_or(|h| h.moved <= w)) =>
+                if !only_loose()
+                    && within.is_none_or(|w| healed.as_ref().is_none_or(|h| h.moved <= w)) =>
             {
                 return Ok((b, names(), healed, turned));
             }
@@ -2770,34 +2957,35 @@ fn built(
     // states.
     let tolerant = |raw: &Raw| {
         let mut raw = raw.clone();
-        heal::tolerate(&mut raw, within)
+        heal::tolerate(ctx, &mut raw, within)
             .map_err(|t| format!("kept as the file has it, {t}"))
             .and_then(|t| {
-                assemble(&raw, &t.ranges, Some(&t))
+                assemble(ctx, &raw, &t.ranges, Some(&t))
                     .map(|b| (b, t.moved))
                     .map_err(|e| format!("kept as the file has it, with local tolerances: {e}"))
             })
     };
     let t = match tolerant(&file) {
-        Ok((b, moved)) => return Ok((b, names(), moved, turned)),
+        Ok((b, moved)) if !only_loose() => return Ok((b, names(), moved, turned)),
+        Ok(_) => String::from("kept as the file has it, which the test sets aside"),
         Err(t) => t,
     };
     ctx.poll()?;
     match why.unwrap_or_else(exact) {
-        Ok((b, healed)) => Ok((b, names(), healed, turned)),
-        Err(e) => {
+        Ok((b, healed)) if !only_loose() => Ok((b, names(), healed, turned)),
+        last => {
+            let e = last.err().map_or_else(
+                || String::from("healed, which the test sets aside"),
+                |e| e.to_string(),
+            );
             // Healed where it can be, and held by tolerances where it cannot.
             let mut loose = file.clone();
-            let healed = heal::heal_loosely(&mut loose, &mut memo);
-            let l = match (tolerant(&loose), healed.as_ref(), within) {
-                (Ok(_), Some(h), Some(within)) if h.moved > within => format!(
-                    "healing would move {} {:.1e} mm, more than the file's {within:.1e} mm",
-                    h.what, h.moved
-                ),
-                (Ok((b, moved)), _, _) => {
-                    return Ok((b, names(), farther(healed, moved), turned));
-                }
-                (Err(l), _, _) => l,
+            let healed = heal::heal_loosely(ctx, &mut loose, &mut memo)?;
+            // A move past what the file states is reported, as an exact heal's is: only
+            // [`heal::MAX_HEAL`] refuses one.
+            let l = match tolerant(&loose) {
+                Ok((b, moved)) => return Ok((b, names(), farther(healed, moved), turned)),
+                Err(l) => l,
             };
             Err(Error::InvalidInput(format!(
                 "{e}; {t}; healed where it can be and {l}"
@@ -2808,21 +2996,79 @@ fn built(
 
 /// The checked arena of a solid read as `raw`, its edges over `ranges`, and its vertices and edges
 /// given the local tolerances of `tolerated` where it is given.
-fn assemble(raw: &Raw, ranges: &[(f64, f64)], tolerated: Option<&heal::Tolerated>) -> Result<Brep> {
+fn assemble(
+    ctx: &Ctx,
+    raw: &Raw,
+    ranges: &[(f64, f64)],
+    tolerated: Option<&heal::Tolerated>,
+) -> Result<Brep> {
     let mut b = build(raw, ranges, tolerated)?;
+    if tolerated.is_some()
+        && let Some(stated) = raw.stated
+    {
+        hold_images(&mut b, stated);
+    }
+    let refused = |issues: Vec<check::Issue>| {
+        Error::InvalidResult(issues.into_iter().map(|i| i.to_string()).collect())
+    };
+    // What the check finds but for each solid's sense is found the same whichever way its shells
+    // face, and refuses a solid before the volume integral below, which on a broken one may take
+    // long and mean nothing.
+    let issues = check::check_oriented(&b);
+    if !issues.is_empty() {
+        return Err(refused(issues));
+    }
     // Some systems write a void's faces facing into it and turn its shell as well, which reads
     // inside out: a shell is the way the volume it encloses says, outer positive, void negative.
-    let turned = check::turned_shells(&b);
+    let turned = check::turned_shells(ctx, &b)?;
     if !turned.is_empty() {
         b = build(&turned_round(raw, &turned), ranges, tolerated)?;
+        // The check integrates over the new arena's faces afresh: here, where a cancel stops it,
+        // and its memos then keep what the check asks for.
+        check::turned_shells(ctx, &b)?;
     }
     let issues = check::check_structure(&b);
     if !issues.is_empty() {
-        return Err(Error::InvalidResult(
-            issues.into_iter().map(|i| i.to_string()).collect(),
-        ));
+        return Err(refused(issues));
     }
     Ok(b)
+}
+
+/// Gives each edge and vertex of a tolerantly read `b` the tolerance its coedges' images need
+/// ([`check::image_gaps`]), where that is within `stated`, the file's uncertainty: an edge the
+/// largest gap times [`heal::GAP_MARGIN`], a vertex half the largest step between two images of
+/// it, the check's own allowance for rounding taken off, times the same. The file is accurate to
+/// that, and the edge or vertex is kept as accurate as the file. A gap past it, or a tolerance
+/// past [`heal::MAX_SHARE`] of an edge it would hold, is left for the check to refuse.
+fn hold_images(b: &mut Brep, stated: f64) {
+    let (edges, vertices) = check::image_gaps(b);
+    // Each edge's length, and the shortest edge ending at each vertex.
+    let mut lengths: HashMap<EdgeId, f64> = HashMap::default();
+    let mut shortest: HashMap<VertexId, f64> = HashMap::default();
+    for e in b.edge_ids() {
+        let edge = b.edge(e);
+        let Some(curve) = &edge.curve else { continue };
+        let length = heal::edge_length(curve, edge.range);
+        lengths.insert(e, length);
+        for v in [edge.start, edge.end] {
+            let least = shortest.entry(v).or_insert(f64::INFINITY);
+            *least = least.min(length);
+        }
+    }
+    let room = |length: Option<&f64>| heal::MAX_SHARE * length.copied().unwrap_or(f64::INFINITY);
+    for (e, gap) in edges {
+        let want = (heal::GAP_MARGIN * gap).min(stated);
+        if gap <= stated && want > b.edge_tolerance(e) && want <= room(lengths.get(&e)) {
+            b.set_edge_tolerance(e, want);
+        }
+    }
+    for (v, step) in vertices {
+        let need = tol::LINEAR + 0.5 * (step - 10.0 * tol::LINEAR);
+        let want = (heal::GAP_MARGIN * need).min(stated);
+        if need <= stated && want > b.vertex_tolerance(v) && want <= room(shortest.get(&v)) {
+            b.set_vertex_tolerance(v, want);
+        }
+    }
 }
 
 /// `raw` with the faces of each of `turned`'s shells facing the other way.
@@ -2875,6 +3121,12 @@ fn build(raw: &Raw, ranges: &[(f64, f64)], tolerated: Option<&heal::Tolerated>) 
     // A solid that touches itself along an edge uses it four times; the file does not say which
     // faces pair across the material there, the faces round it do.
     b.pair_radial();
+    // The tracks above follow each edge's samples point to point, the arena its curve; where
+    // the two part, on a spline, a coedge starts where the one before it ends in the arena.
+    let loops: Vec<_> = b.face_ids().flat_map(|f| b.face(f).loops.clone()).collect();
+    for lp in loops {
+        b.rejoin_loop(lp);
+    }
     Ok(b)
 }
 
@@ -3234,7 +3486,7 @@ fn sew_raw(ctx: &Ctx, mut raw: Raw, tolerance: f64) -> Result<Brep> {
     }
     raw.shells = vec![(0..raw.faces.len()).collect()];
     let (ranges, _) = heal::heal_remembering(ctx, &mut raw, &mut heal::Held::default())?;
-    assemble(&raw, &ranges, None)
+    assemble(ctx, &raw, &ranges, None)
 }
 
 /// `b` with each vertex at `points[v]`, each edge on `curves[e]` and each face on `surfaces[f]`,
@@ -3311,7 +3563,7 @@ pub(crate) fn rebuilt(
         );
     }
     let (ranges, _) = heal::heal(&mut raw)?;
-    let mut out = assemble(&raw, &ranges, None)?;
+    let mut out = assemble(&Ctx::NONE, &raw, &ranges, None)?;
     for (g, &f) in out.face_ids().collect::<Vec<_>>().into_iter().zip(&faces) {
         out.set_face_names(g, b.face(f).names.clone());
     }
@@ -3400,7 +3652,7 @@ pub(crate) fn parts_of(b: &Brep) -> Result<Parts> {
 pub(crate) fn solid_of(parts: &Parts) -> Result<Brep> {
     let (mut raw, order) = raw_of(parts);
     let (ranges, _) = heal::heal(&mut raw)?;
-    let mut out = assemble(&raw, &ranges, None)?;
+    let mut out = assemble(&Ctx::NONE, &raw, &ranges, None)?;
     named(&mut out, parts, &order);
     Ok(out)
 }

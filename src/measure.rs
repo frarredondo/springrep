@@ -144,7 +144,9 @@ fn inner_rule<const K: usize>(
 
 /// `∬ F du dv` over the face's trimmed parameter domain, through Green's theorem, each value to
 /// its own tolerance in `tol`. `inner` is the integral along the inner parameter, from `lo` to
-/// `to` at `at`.
+/// `to` at `at`. Once `halted` says so, the coedges left are not integrated, and the sum means
+/// nothing.
+#[allow(clippy::too_many_arguments)]
 fn face_sum<const K: usize>(
     b: &Brep,
     f: FaceId,
@@ -153,12 +155,16 @@ fn face_sum<const K: usize>(
     polar: Option<&Polar<'_, K>>,
     tol: [f64; K],
     rel: f64,
+    halted: &dyn Fn() -> bool,
 ) -> [f64; K] {
     let mut total = [0.0; K];
     let tables = pcurve_tables(b, f);
     for (&lp, tables) in b.face(f).loops.iter().zip(tables) {
         for (&co, table) in b.lp(lp).coedges.iter().zip(tables) {
-            let v = coedge_integral(b, co, table, inner, inner_v, polar, tol, rel);
+            if halted() {
+                return total;
+            }
+            let v = coedge_integral(b, co, table, inner, inner_v, polar, tol, rel, halted);
             for i in 0..K {
                 total[i] += v[i];
             }
@@ -169,23 +175,59 @@ fn face_sum<const K: usize>(
 
 /// The face's area and its contribution `⅓∬ (p − c)·n dA` to the volume of its solid.
 fn face_integrals(b: &Brep, f: FaceId, c: Point3, scale: f64, rel: f64) -> (f64, f64) {
+    face_integrals_in(&Ctx::NONE, b, f, c, scale, rel).expect("a context never canceled")
+}
+
+/// [`face_integrals`] under `ctx`: [`Error::Canceled`] once it is canceled, and nothing kept.
+fn face_integrals_in(
+    ctx: &Ctx,
+    b: &Brep,
+    f: FaceId,
+    c: Point3,
+    scale: f64,
+    rel: f64,
+) -> Result<(f64, f64)> {
     let key = IntegralKey::new(c, scale, rel, b.face(f).reversed);
     if let Some((k, v)) = *b.memo(f).integrals.lock().unwrap()
         && k == key
     {
-        return v;
+        return Ok(v);
     }
-    let v = face_integrals_anew(b, f, c, scale, rel);
+    let v = face_integrals_anew(ctx, b, f, c, scale, rel)?;
     *b.memo(f).integrals.lock().unwrap() = Some((key, v));
-    v
+    Ok(v)
 }
 
-fn face_integrals_anew(b: &Brep, f: FaceId, c: Point3, scale: f64, rel: f64) -> (f64, f64) {
+/// How many values of an integrand are worked out between polls of the run's context.
+const POLL_EVERY: u32 = 64;
+
+fn face_integrals_anew(
+    ctx: &Ctx,
+    b: &Brep,
+    f: FaceId,
+    c: Point3,
+    scale: f64,
+    rel: f64,
+) -> Result<(f64, f64)> {
+    // Every rule below asks the integrand for its values, so it is the integrand that polls. Once
+    // the run is canceled every value is zero: each rule then agrees with its halves at once, and
+    // the integral unwinds in a moment, to be thrown away.
+    // Its parameter curves' tables are worked out before any value is asked for.
+    ctx.poll()?;
+    let (calls, stopped) = (std::cell::Cell::new(0u32), std::cell::Cell::new(false));
+    let stop = || {
+        let n = calls.get();
+        calls.set(n.wrapping_add(1));
+        if !stopped.get() && n % POLL_EVERY == 0 && ctx.poll().is_err() {
+            stopped.set(true);
+        }
+        stopped.get()
+    };
     let face = b.face(f);
     let s = &face.surface;
     let sigma = if face.reversed { -1.0 } else { 1.0 };
     let Some((inner_v, lo, v_span)) = inner_start(b, f) else {
-        return (0.0, 0.0);
+        return Ok((0.0, 0.0));
     };
     // Along the inner parameter a plane's and an extrusion's integrands are at most linear.
     // A rough integral settles only a sign, which a shorter rule along a smooth piece cannot flip.
@@ -198,6 +240,9 @@ fn face_integrals_anew(b: &Brep, f: FaceId, c: Point3, scale: f64, rel: f64) -> 
     };
     let density = |p: Point3, n: Vec3| [n.norm(), (p - c).dot(n) / 3.0];
     let inner = |at: f64, to: f64| -> [f64; 2] {
+        if stop() {
+            return [0.0; 2];
+        }
         let h = to - lo;
         match (s, inner_v) {
             // Along a plane's u and an extrusion's generators the normal is constant and the
@@ -251,6 +296,7 @@ fn face_integrals_anew(b: &Brep, f: FaceId, c: Point3, scale: f64, rel: f64) -> 
     // A cone, sphere or torus in closed form; a surface turned from any other curve by the rules
     // along `v`, and then `u`, that its moments take.
     let across = |pole: f64, u: f64, v: f64| match meridian_from(s, pole, v) {
+        _ if stop() => [0.0; 2],
         Some((f, j)) => {
             let (su, cu) = u.sin_cos();
             axial(f, c, [1.0, cu, su, cu * cu, su * cu, su * su], j)
@@ -258,6 +304,7 @@ fn face_integrals_anew(b: &Brep, f: FaceId, c: Point3, scale: f64, rel: f64) -> 
         None => inner_rule(s, None, true, 24, (pole, u, v), &density),
     };
     let corner = |pole: f64, u: f64, v: f64| match meridian_from(s, pole, v) {
+        _ if stop() => [0.0; 2],
         Some((f, j)) => axial(f, c, round_terms(lo, u), j),
         None => turn_rule(lo, u, 24, &|x| across(pole, x, v)),
     };
@@ -268,8 +315,13 @@ fn face_integrals_anew(b: &Brep, f: FaceId, c: Point3, scale: f64, rel: f64) -> 
     };
     let rel = rel.max(noise_floor(c, scale));
     let tol = [rel * scale * scale, rel * scale * scale * scale];
-    let [a, v] = face_sum(b, f, inner_v, &inner, Some(&polar), tol, rel);
-    (sigma * a, v)
+    let [a, v] = face_sum(b, f, inner_v, &inner, Some(&polar), tol, rel, &|| {
+        stopped.get()
+    });
+    if stopped.get() {
+        return Err(Error::Canceled);
+    }
+    Ok((sigma * a, v))
 }
 
 /// The circle a cylinder, cone, sphere or torus turns round its axis at the parameter `v`: its
@@ -607,7 +659,7 @@ fn face_moments_anew(b: &Brep, f: FaceId, c: Point3, scale: f64) -> [f64; 11] {
         across: &across,
         corner: &corner,
     };
-    face_sum(b, f, inner_v, &inner, Some(&polar), tol, rel)
+    face_sum(b, f, inner_v, &inner, Some(&polar), tol, rel, &|| false)
 }
 
 /// [`face_moments_anew`]'s inner integrals, `∫ F` from `lo` to `to` at `at`, along a straight
@@ -947,6 +999,7 @@ fn coedge_integral<const K: usize>(
     polar: Option<&Polar<'_, K>>,
     tol: [f64; K],
     rel: f64,
+    halted: &dyn Fn() -> bool,
 ) -> [f64; K] {
     let coedge = b.coedge(co);
     let edge = b.edge(coedge.edge);
@@ -989,7 +1042,11 @@ fn coedge_integral<const K: usize>(
             }
         }
     };
+    // Once halted, every value is zero, and none projects the edge's point first.
     let f = |t: f64| -> [f64; K] {
+        if halted() {
+            return [0.0; K];
+        }
         let (uv, rate) = uv_and_rate(t);
         if inner_v {
             inner(uv.x, uv.y).map(|g| -g * rate.x)
@@ -1046,7 +1103,7 @@ fn coedge_integral<const K: usize>(
             (n.u_period().is_none() && (p.x <= u0 || p.x >= u1))
                 || (n.v_period().is_none() && (p.y <= v0 || p.y >= v1))
         };
-        if !to_pole && iso_line(table).is_none() && table.iter().any(side) {
+        if !to_pole && iso_line(surface, table).is_none() && table.iter().any(side) {
             let curve = edge.curve.as_ref().expect("projected pcurves have curves");
             let hold = |t: f64| {
                 let p = curve.eval(t);
@@ -1078,7 +1135,7 @@ fn coedge_integral<const K: usize>(
         }
     }
     cuts.push(t1);
-    let mut sum = match iso_line(table) {
+    let mut sum = match iso_line(surface, table) {
         Some((v_fixed, at)) => {
             // Along a parameter line of the surface the integral runs along that parameter
             // between the edge's two ends, and no point of the edge is projected. Beside a cusp of
@@ -1144,6 +1201,50 @@ fn coedge_integral<const K: usize>(
                     n.dot(n) < share * su.dot(su) * sv.dot(sv)
                 };
                 let folded = |t: f64| below(t, FOLD);
+                // A curve that lies off its spline, as a fitted one does by its tolerance, has a
+                // foot that is a smooth function of its point only while the Hessian of half the
+                // squared distance, the first fundamental form plus the miss against the second
+                // derivatives, stays positive definite. Toward a fold the form's least eigenvalue
+                // falls to nothing, and where it is within twice the largest miss along the
+                // coedge times the second derivatives' size the Hessian may have lost that: the
+                // foot there can leap along the map's kernel, its rate with it, at a rounding of
+                // the point. Such an end lies on the fold for this curve, however far its rates
+                // are from running together by rounding alone.
+                let unsure = |t: f64| {
+                    let (Surface::Nurbs(n), Some(curve)) = (surface, &edge.curve) else {
+                        return false;
+                    };
+                    if !folded(t) {
+                        return false;
+                    }
+                    // The miss at the table's entries, and through the table's step at this end,
+                    // where a curve fitted through its end's vertex leaves the surface again.
+                    let step = (z - a) / TABLE as f64;
+                    let toward = if (t - a).abs() <= (t - z).abs() {
+                        step
+                    } else {
+                        -step
+                    };
+                    let near_end = (1..16).map(|k| {
+                        let at = t + toward * k as f64 / 16.0;
+                        let uv = uv_and_rate(at).0;
+                        n.eval(uv.x, uv.y).dist(curve.eval(at))
+                    });
+                    let miss = table
+                        .iter()
+                        .enumerate()
+                        .map(|(k, uv)| {
+                            let at = a + step * k as f64;
+                            n.eval(uv.x, uv.y).dist(curve.eval(at))
+                        })
+                        .chain(near_end)
+                        .fold(0.0, f64::max);
+                    let uv = uv_and_rate(t).0;
+                    let [_, su, sv, suu, suv, svv] = n.d2(uv.x, uv.y);
+                    let (e, f, g) = (su.dot(su), su.dot(sv), sv.dot(sv));
+                    let least = 0.5 * (e + g) - (0.5 * (e - g)).hypot(f);
+                    least <= 2.0 * miss * (suu.norm() + 2.0 * suv.norm() + svv.norm())
+                };
                 let g = |uv: Vec2| {
                     if inner_v {
                         inner(uv.x, uv.y)
@@ -1155,7 +1256,7 @@ fn coedge_integral<const K: usize>(
                 let (mut lo, mut hi) = (t0, t1);
                 for at_start in [true, false] {
                     let (end, toward) = if at_start { (t0, hi) } else { (t1, lo) };
-                    if !projected || end == toward || !below(end, ON_FOLD) {
+                    if !projected || end == toward || !(below(end, ON_FOLD) || unsure(end)) {
                         continue;
                     }
                     // Where the stretch from the end that lies along the fold stops, by bisection.
@@ -1195,7 +1296,7 @@ fn coedge_integral<const K: usize>(
     // ends miss the vertices' feet, where the coedges beside it end, by as much: the straight
     // steps between them close the loop the face's integral runs round, through the same points
     // for every face and every solid that shares the vertex.
-    if matches!(coedge.pcurve, PCurve::Projected { .. }) && iso_line(table).is_none() {
+    if matches!(coedge.pcurve, PCurve::Projected { .. }) && iso_line(surface, table).is_none() {
         let step = |p: Vec2, q: Vec2| -> [f64; K] {
             let d = q - p;
             let mut out = [0.0; K];
@@ -1300,16 +1401,45 @@ fn past_poles<const K: usize>(
 
 /// Whether a projected coedge's table runs along one parameter line of its surface: `v` the same
 /// at every entry (`true`) or `u`, and that value.
-fn iso_line(table: &[Vec2]) -> Option<(bool, f64)> {
+///
+/// Or, on a spline, along a side of its domain: the point of the side at each entry's other
+/// parameter within [`tol::LINEAR`](crate::tol::LINEAR) of the entry's own. A curve running
+/// along a side, within its tolerance of it, has feet on the side and just inside it by turns,
+/// and where the surface nearly drops rank, as toward a corner its side shrinks into, the feet
+/// just inside it wander across by far more in the parameter than in space. Their rate then
+/// jumps from the side's along it to the inside's, a quotient of two small numbers, at every
+/// turn, and an adaptive rule can settle it only by halving to rounding. The region along the
+/// side differs from the one the feet bound by a sliver within the tolerance.
+fn iso_line(surface: &Surface, table: &[Vec2]) -> Option<(bool, f64)> {
     let first = *table.first()?;
     let same = |x: f64, y: f64| (x - y).abs() <= 1e-12 * (1.0 + y.abs());
     if table.iter().all(|p| same(p.y, first.y)) {
-        Some((true, first.y))
-    } else if table.iter().all(|p| same(p.x, first.x)) {
-        Some((false, first.x))
-    } else {
-        None
+        return Some((true, first.y));
     }
+    if table.iter().all(|p| same(p.x, first.x)) {
+        return Some((false, first.x));
+    }
+    let Surface::Nurbs(n) = surface else {
+        return None;
+    };
+    let ((u0, u1), (v0, v1)) = n.domain();
+    let sides = [
+        (true, v0, n.v_period()),
+        (true, v1, n.v_period()),
+        (false, u0, n.u_period()),
+        (false, u1, n.u_period()),
+    ];
+    sides.into_iter().find_map(|(v_fixed, at, period)| {
+        let on = |p: &Vec2| {
+            let q = if v_fixed {
+                Vec2::new(p.x, at)
+            } else {
+                Vec2::new(at, p.y)
+            };
+            (n.eval(q.x, q.y) - n.eval(p.x, p.y)).norm() <= crate::tol::LINEAR
+        };
+        (period.is_none() && table.iter().all(on)).then_some((v_fixed, at))
+    })
 }
 
 /// `∫ f` over the pieces between successive `cuts`, each value to its own tolerance in `tol`.
@@ -1495,7 +1625,7 @@ pub(crate) fn loop_area(b: &Brep, lp: LoopId) -> f64 {
         .map(|&co| {
             let table = pcurve_table(b, co);
             let inner = |_, to| [to - corner.x];
-            coedge_integral(b, co, &table, &inner, false, None, tol, EXACT)[0]
+            coedge_integral(b, co, &table, &inner, false, None, tol, EXACT, &|| false)[0]
         })
         .sum()
 }
@@ -1651,23 +1781,26 @@ pub fn solid_volume_sign(b: &Brep, s: SolidId) -> f64 {
 /// The volume the closed surface of `faces` encloses, outward normals positive, where its sign is
 /// all that matters: [`solid_volume_sign`] for any set of faces.
 pub(crate) fn enclosed_volume_sign(b: &Brep, faces: &[FaceId]) -> f64 {
+    enclosed_volume_sign_in(&Ctx::NONE, b, faces).expect("a context never canceled")
+}
+
+/// [`enclosed_volume_sign`] under `ctx`: [`Error::Canceled`] once it is canceled, with no face's
+/// memo given a share the cancellation cut short.
+pub(crate) fn enclosed_volume_sign_in(ctx: &Ctx, b: &Brep, faces: &[FaceId]) -> Result<f64> {
     let (c, scale) = reference(b);
-    let rough: f64 = faces
-        .iter()
-        .map(|&f| {
-            let fv = face_volume(b, f);
-            fv.volume + (fv.anchor - c).dot(fv.vector_area) / 3.0
-        })
-        .sum();
-    if rough.abs() > 1e4 * ROUGH * scale * scale * scale {
-        rough
-    } else {
-        let rel = EXACT;
-        faces
-            .iter()
-            .map(|&f| face_integrals(b, f, c, scale, rel).1)
-            .sum()
+    let mut rough = 0.0;
+    for &f in faces {
+        let fv = face_volume_in(ctx, b, f)?;
+        rough += fv.volume + (fv.anchor - c).dot(fv.vector_area) / 3.0;
     }
+    if rough.abs() > 1e4 * ROUGH * scale * scale * scale {
+        return Ok(rough);
+    }
+    let mut exact = 0.0;
+    for &f in faces {
+        exact += face_integrals_in(ctx, b, f, c, scale, EXACT)?.1;
+    }
+    Ok(exact)
 }
 
 /// Works out face `f`'s rough volume share now, in its memo: a copy moved rigidly keeps it.
@@ -1676,14 +1809,22 @@ pub(crate) fn prime_face_volume(b: &Brep, f: FaceId) {
 }
 
 fn face_volume(b: &Brep, f: FaceId) -> FaceVolume {
-    *b.memo(f).volume.get_or_init(|| {
-        let (anchor, scale) = face_reference(b, f);
-        FaceVolume {
-            anchor,
-            volume: face_integrals(b, f, anchor, scale, ROUGH).1,
-            vector_area: vector_area(b, f, anchor, scale),
-        }
-    })
+    face_volume_in(&Ctx::NONE, b, f).expect("a context never canceled")
+}
+
+/// [`face_volume`] under `ctx`, kept in the face's memo only when worked out whole.
+fn face_volume_in(ctx: &Ctx, b: &Brep, f: FaceId) -> Result<FaceVolume> {
+    let memo = &b.memo(f).volume;
+    if let Some(v) = memo.get() {
+        return Ok(*v);
+    }
+    let (anchor, scale) = face_reference(b, f);
+    let v = FaceVolume {
+        anchor,
+        volume: face_integrals_in(ctx, b, f, anchor, scale, ROUGH)?.1,
+        vector_area: vector_area(b, f, anchor, scale),
+    };
+    Ok(*memo.get_or_init(|| v))
 }
 
 /// [`reference`] for one face, from the vertices its edges end at and three points along each
@@ -3340,6 +3481,48 @@ mod tests {
             })
         };
         assert_eq!(bits(&one, 1), bits(&many, 8));
+    }
+
+    // A volume's sign worked out under a context canceled at any of its polls is canceled, and
+    // leaves no face's memo holding a share it cut short: worked out again whole afterwards, it is
+    // to the bit what it is in an arena that was never canceled. A cancel at the first poll leaves
+    // every memo empty.
+    #[test]
+    fn a_volume_sign_canceled_at_any_poll_keeps_nothing_it_cut_short() {
+        // Built, the prism is checked, which measures it: each face is given an empty memo.
+        let fresh = || {
+            let mut b = spline_prisms(1);
+            for f in b.face_ids().collect::<Vec<_>>() {
+                b.share_memo(f, std::sync::Arc::default());
+            }
+            b
+        };
+        let plain = fresh();
+        let faces: Vec<FaceId> = plain.face_ids().collect();
+        let counting = Ctx::canceling_at(u64::MAX);
+        let whole = enclosed_volume_sign_in(&counting, &plain, &faces).unwrap();
+        assert!(whole > 0.0, "{whole}");
+        let polls = counting.polls();
+        assert!(polls >= 8, "{polls} polls");
+        for n in 1..=polls {
+            let b = fresh();
+            let ctx = Ctx::canceling_at(n);
+            assert!(
+                matches!(
+                    enclosed_volume_sign_in(&ctx, &b, &faces),
+                    Err(Error::Canceled)
+                ),
+                "poll {n}"
+            );
+            if n == 1 {
+                for &f in &faces {
+                    assert!(b.memo(f).volume.get().is_none(), "face {f:?}");
+                    assert!(b.memo(f).integrals.lock().unwrap().is_none(), "face {f:?}");
+                }
+            }
+            let again = enclosed_volume_sign(&b, &faces);
+            assert_eq!(again.to_bits(), whole.to_bits(), "poll {n}");
+        }
     }
 
     #[test]

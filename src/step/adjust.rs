@@ -12,6 +12,7 @@ use crate::hash::HashMap;
 
 use super::topology::Raw;
 use crate::{
+    ctx::Ctx,
     geom::{NurbsSurface, Surface},
     math::{Point3, Transform, Vec2, Vec3},
     numeric::solve_dense,
@@ -562,6 +563,7 @@ impl System {
 /// or until the rounds run out. Returns where each target vertex went, and whether the targets
 /// all lie on their faces within a small part of the tolerance.
 pub(super) fn adjust(
+    ctx: &Ctx,
     raw: &mut Raw,
     faces: &[usize],
     targets: &mut [Target],
@@ -571,7 +573,7 @@ pub(super) fn adjust(
         .map(|&f| raw.faces[f].surface.clone())
         .collect();
     let points: Vec<Point3> = targets.iter().map(|t| t.at).collect();
-    let mut met = gauss_newton(raw, faces, targets);
+    let mut met = gauss_newton(ctx, raw, faces, targets);
     // A B-spline face's own control points often cannot follow a curve of another surface
     // closely enough (a cubic along a circle), so where they fall short the surfaces get more.
     // Only then: more control points also let a surface bend locally between the targets.
@@ -592,7 +594,7 @@ pub(super) fn adjust(
             }
         }
         if more {
-            met = gauss_newton(raw, faces, targets);
+            met = gauss_newton(ctx, raw, faces, targets);
         }
     }
     let at = targets
@@ -603,8 +605,9 @@ pub(super) fn adjust(
 }
 
 /// Damped Gauss–Newton steps on the surfaces of `faces` and on `targets`; whether every target
-/// ends on its faces.
-fn gauss_newton(raw: &mut Raw, faces: &[usize], targets: &mut [Target]) -> bool {
+/// ends on its faces. Polls `ctx` at each step and each damping it tries, and stops at a cancel
+/// with the targets unmet, which its caller's next poll reports.
+fn gauss_newton(ctx: &Ctx, raw: &mut Raw, faces: &[usize], targets: &mut [Target]) -> bool {
     let mut vars: HashMap<usize, Vars> = HashMap::default();
     let mut next = 3 * targets.len();
     for &f in faces {
@@ -646,6 +649,9 @@ fn gauss_newton(raw: &mut Raw, faces: &[usize], targets: &mut [Target]) -> bool 
     let mut state = linearize(raw, targets, &vars, &mut hints);
     let mut converged = false;
     for _round in 0..ROUNDS {
+        if ctx.poll().is_err() {
+            return false;
+        }
         if state.worst <= 0.05 * tol::LINEAR {
             converged = true;
             break;
@@ -664,6 +670,9 @@ fn gauss_newton(raw: &mut Raw, faces: &[usize], targets: &mut [Target]) -> bool 
             }
         }
         for (damp, scale) in TRIALS {
+            if ctx.poll().is_err() {
+                return false;
+            }
             if !steps.iter().any(|s| s.0 == damp) {
                 steps.push((damp, sys.solve(damp)));
             }

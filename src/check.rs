@@ -9,6 +9,7 @@ use std::fmt;
 mod boundary;
 
 use crate::{
+    Result,
     boolean::{
         classify,
         csi::{
@@ -18,6 +19,7 @@ use crate::{
         domain::{Domain, Where},
         face_domain,
     },
+    ctx::Ctx,
     geom::{Curve, NurbsSurface, Surface, distance_to, plane_crossings, side_leaving},
     math::{Aabb, Point3, Vec2, Vec3},
     measure,
@@ -244,16 +246,65 @@ fn uv_gap(b: &Brep, face: FaceId, p: Vec2, q: Vec2) -> f64 {
     (p.x - q.x).abs() * wu + (p.y - q.y).abs() * wv
 }
 
-/// Whether the two images `p` and `q` of the tolerant vertex that coedge `c` ends at are apart by
-/// no more than its diameter, as the surface carries the step between them. Each parameter's own
-/// speed overstates that step where the parameters run askew, as on a blend's spline: there the
-/// two speeds partly cancel.
+/// How far the images of `b`'s coedges in their faces' parameter planes leave their edges, as
+/// the check below measures it: for each edge, the largest distance from its curve to its faces'
+/// surfaces at the image of the same point, sampled at four times the check's steps; and for each
+/// vertex, the largest step, as the surface carries it, between the images of two coedges of a
+/// loop that meet there.
+///
+/// A tolerant read gives these to the edges and vertices it keeps, where the file's own accuracy
+/// covers them: an image is a foot of the curve's point, and where a spline's map nearly drops
+/// rank, toward a fold, the surface passes within a fraction of a tolerance of the point at feet
+/// far apart, the image no nearer to it than that.
+pub(crate) fn image_gaps(b: &Brep) -> (HashMap<EdgeId, f64>, HashMap<VertexId, f64>) {
+    let (mut edges, mut vertices) = (HashMap::default(), HashMap::default());
+    for f in b.face_ids() {
+        let face = b.face(f);
+        for &lp in &face.loops {
+            let cs = &b.lp(lp).coedges;
+            let mut ends = Vec::with_capacity(cs.len());
+            for &c in cs {
+                let ts = coedge_params(b, c, 4 * SAMPLES);
+                let uvs = b.coedge_uvs(c, &ts);
+                let e = b.coedge(c).edge;
+                if let Some(curve) = &b.edge(e).curve {
+                    let gap = ts
+                        .iter()
+                        .zip(&uvs)
+                        .map(|(&t, uv)| face.surface.eval(uv.x, uv.y).dist(curve.eval(t)))
+                        .fold(0.0, f64::max);
+                    let worst = edges.entry(e).or_insert(0.0f64);
+                    *worst = worst.max(gap);
+                }
+                ends.push((uvs[0], uvs[uvs.len() - 1]));
+            }
+            for k in 0..cs.len() {
+                let (end, start) = (ends[k].1, ends[(k + 1) % cs.len()].0);
+                let step = carried(&face.surface, end, start);
+                let worst = vertices.entry(b.coedge_end(cs[k])).or_insert(0.0f64);
+                *worst = worst.max(step);
+            }
+        }
+    }
+    (edges, vertices)
+}
+
+/// Whether the two images `p` and `q` of the vertex that coedge `c` ends at are apart by no more
+/// than its diameter, as the surface carries the step between them. Each parameter's own speed
+/// overstates that step where the parameters run askew, as on a blend's spline or toward a fold:
+/// there the two speeds partly cancel. At a pole, where one parameter stands still, a step in it
+/// is carried nowhere and still opens the loop, so only a tolerant vertex's sphere answers there.
 fn within_vertex(b: &Brep, face: FaceId, c: CoedgeId, p: Vec2, q: Vec2) -> bool {
     let tol = b.vertex_tolerance(b.coedge_end(c));
+    let surface = &b.face(face).surface;
     if tol <= tol::LINEAR {
-        return false;
+        let (_, su, sv) = surface.d1(p.x, p.y);
+        let (a, c) = (su.norm(), sv.norm());
+        if a <= 1e-9 * c || c <= 1e-9 * a {
+            return false;
+        }
     }
-    carried(&b.face(face).surface, p, q) <= 2.0 * (tol - tol::LINEAR) + 10.0 * tol::LINEAR
+    carried(surface, p, q) <= 2.0 * (tol - tol::LINEAR).max(0.0) + 10.0 * tol::LINEAR
 }
 
 /// Whether loop `lp` of face `f` runs only along slits and back: each coedge's edge is run the
@@ -277,10 +328,19 @@ fn slit_loop(b: &Brep, f: FaceId, lp: LoopId) -> bool {
     })
 }
 
-/// The length of the step from `p` to `q` in parameters as the surface carries it at `p`.
-fn carried(s: &Surface, p: Vec2, q: Vec2) -> f64 {
-    let (_, su, sv) = s.d1(p.x, p.y);
-    (su * (q.x - p.x) + sv * (q.y - p.y)).norm()
+/// How far the surface carries the straight step from `p` to `q` in parameters away from its
+/// point at `p`: the farthest of the step's points, sampled. Across a fold of a spline, where its
+/// map nearly drops rank, the step leaves the point and comes back to it, by far less than the
+/// surface's rates at `p` say; round a period it leaves and comes back too, by the surface's width.
+pub(crate) fn carried(s: &Surface, p: Vec2, q: Vec2) -> f64 {
+    const STEPS: usize = 8;
+    let from = s.eval(p.x, p.y);
+    (1..=STEPS)
+        .map(|k| {
+            let at = p + (q - p) * (k as f64 / STEPS as f64);
+            s.eval(at.x, at.y).dist(from)
+        })
+        .fold(0.0, f64::max)
 }
 
 /// Checks every solid of `b` as one shape: solids of one result may touch, at vertices or along
@@ -484,8 +544,8 @@ fn remembered(
 /// Both give the same issues: a ray settles only a solid whose volume is positive, and whenever
 /// any issue is found after a ray settled a solid, the whole check is made again by the integral.
 /// With `first`, the search for faces passing through each other ends at the first pair found.
-/// Without `signed`, no solid's volume is tested for its sign: for a caller that has proved it
-/// positive.
+/// Without `signed`, no solid's volume is tested for its sign, nor any shell for the way it
+/// faces: for a caller that has proved both.
 fn checked(
     b: &Brep,
     each: bool,
@@ -815,8 +875,9 @@ fn checked(
             }
         }
     }
-    if out.is_empty() {
-        for (s, sh, outer) in turned_shells_but(b, &outward) {
+    if out.is_empty() && signed {
+        let turned = turned_shells_but(&Ctx::NONE, b, &outward);
+        for (s, sh, outer) in turned.expect("a context never canceled") {
             let what = if outer { "an outer sheet" } else { "a void" };
             out.push(Issue {
                 message: format!(
@@ -1329,24 +1390,28 @@ fn stray_voids(b: &Brep, domains: &Domains) -> Vec<(SolidId, ShellId)> {
 
 /// The shells, with their solids and whether each is an outer sheet, whose faces enclose volume of
 /// the wrong sign: an outer sheet's is positive, a void's negative.
-pub(crate) fn turned_shells(b: &Brep) -> Vec<(SolidId, ShellId, bool)> {
-    turned_shells_but(b, &IdSet::default())
+pub(crate) fn turned_shells(ctx: &Ctx, b: &Brep) -> Result<Vec<(SolidId, ShellId, bool)>> {
+    turned_shells_but(ctx, b, &IdSet::default())
 }
 
 /// [`turned_shells`] of every solid but those of `settled`.
-fn turned_shells_but(b: &Brep, settled: &IdSet<SolidId>) -> Vec<(SolidId, ShellId, bool)> {
+fn turned_shells_but(
+    ctx: &Ctx,
+    b: &Brep,
+    settled: &IdSet<SolidId>,
+) -> Result<Vec<(SolidId, ShellId, bool)>> {
     let mut out = Vec::new();
     for s in b.solid_ids().filter(|s| !settled.contains(s)) {
         let solid = b.solid(s);
         for (k, &sh) in solid.shells.iter().enumerate() {
             let outer = k < solid.outer;
-            let v = measure::enclosed_volume_sign(b, &b.shell(sh).faces);
+            let v = measure::enclosed_volume_sign_in(ctx, b, &b.shell(sh).faces)?;
             if (v > 0.0) != outer {
                 out.push((s, sh, outer));
             }
         }
     }
-    out
+    Ok(out)
 }
 
 /// How many edges of a sheet a ray is started from that must cross nothing, and how many of
@@ -3417,6 +3482,47 @@ mod tests {
         // Each speed alone, as the strict test of a vertex weighs a gap, overstates it twentyfold.
         let each = (q.x - p.x).abs() * su.norm() + (q.y - p.y).abs() * sv.norm();
         assert!(each > 20.0 * apart);
+    }
+
+    #[test]
+    fn a_step_across_a_fold_is_measured_by_how_far_the_surface_carries_it() {
+        // S(u, v) = (u², v, 0) over −1 ≤ u ≤ 1 folds along u = 0: S(−a, v) = S(a, v). The straight
+        // step from (−a, v) to (a, v) leaves the point by a² at most, at u = 0, and comes back.
+        // The surface's rate at its start, 2a, says the step's 2a carries it 4a².
+        let net: Vec<Vec3> = [1.0, -1.0, 1.0]
+            .iter()
+            .flat_map(|&x| [Vec3::new(x, 0.0, 0.0), Vec3::new(x, 1.0, 0.0)])
+            .collect();
+        let s = Surface::Nurbs(Box::new(
+            crate::geom::NurbsSurface::new(
+                (2, 1),
+                (
+                    vec![-1.0, -1.0, -1.0, 1.0, 1.0, 1.0],
+                    vec![0.0, 0.0, 1.0, 1.0],
+                ),
+                (3, 2),
+                net,
+                None,
+            )
+            .unwrap(),
+        ));
+        let a = 0.25;
+        let (p, q) = (Vec2::new(-a, 0.5), Vec2::new(a, 0.5));
+        assert!(s.eval(p.x, p.y).dist(s.eval(q.x, q.y)) < 1e-15);
+        assert!((carried(&s, p, q) - a * a).abs() < 1e-15);
+        let (_, su, _) = s.d1(p.x, p.y);
+        assert!((su.norm() * (q.x - p.x) - 4.0 * a * a).abs() < 1e-12);
+        // A whole period round a cylinder comes back too, by its width: no step to close a loop.
+        let cyl = Surface::Cylinder(crate::geom::Cylinder {
+            frame: Frame::new(Point3::ZERO, Vec3::Z, Vec3::X).unwrap(),
+            radius: 2.0,
+        });
+        let round = carried(
+            &cyl,
+            Vec2::new(0.0, 0.0),
+            Vec2::new(std::f64::consts::TAU, 0.0),
+        );
+        assert!((round - 4.0).abs() < 1e-12, "{round}");
     }
 
     #[test]

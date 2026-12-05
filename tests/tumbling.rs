@@ -197,8 +197,8 @@ fn coedges_on_their_surfaces(b: &Brep, what: &str) {
 }
 
 /// The sweep of `t` from `from` to `to` degrees: valid, its spline faces' knots apart and its
-/// coedges on their surfaces, and read back from the STEP it writes whole, with nothing rejected,
-/// to the volume and area it has.
+/// coedges on their surfaces, and read back from the STEP it writes whole, with nothing rejected
+/// and nothing healed or held by local tolerances, to the volume and area it has.
 fn tumbles_and_reads_back(t: &Tumble, from: f64, to: f64, what: &str) {
     let b = t.sweep(from, to, what);
     knots_apart(&b, what);
@@ -207,6 +207,10 @@ fn tumbles_and_reads_back(t: &Tumble, from: f64, to: f64, what: &str) {
     let text = step::write(&b, "tumble").unwrap();
     let back = step::read(text.as_bytes(), "back").unwrap();
     assert!(back.rejected.is_empty(), "{what}: {:?}", back.rejected);
+    // Its edges lie on its faces as it wrote them, though a walk along one from its middle cannot
+    // reach a swallowtail at its end, where the sheet's map drops rank: nothing is healed.
+    assert!(back.healed.is_empty(), "{what}: {:?}", back.healed);
+    assert!(back.tolerant.is_empty(), "{what}: {:?}", back.tolerant);
     valid(&back.brep, what);
     let off = |got: f64, want: f64| (got - want).abs() / want;
     let v = off(measure::volume(&back.brep), volume);

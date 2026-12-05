@@ -2628,6 +2628,9 @@ solid never pinches.
      wider than the uncertainty they state, and a file that states none can still be kept. What
      bounds it is the model: a tolerance past a quarter of an edge it holds leaves that edge's ends
      indistinct, and is an error; where there is one and healing succeeded, the healed solid stands.
+     A solid that only a loose heal closes, its remaining gaps held by tolerances, stands the same
+     way: a move past the stated uncertainty is reported, never a reason to reject, and only
+     `MAX_HEAL` bounds it. A strict read is the one that refuses a solid for being moved.
      `Import::tolerant` lists each such solid, with the uncertainty the file states and how many of
      its tolerances are past it. The writer gives a file holding local tolerances the widest of them
      as its uncertainty, which is what other kernels read; reading such a file of its own, the

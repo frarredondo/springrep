@@ -317,6 +317,13 @@ pub(crate) fn project_past(s: &Surface, p: Point3, hint: Vec2) -> Vec2 {
 /// pole itself turns `u` by half a period at once, in a step that cannot be halved, and either
 /// way round is as near: it turns the way of the sign `side` gives at the parameters before it,
 /// which only the face's loops can tell.
+///
+/// The nearest point to `curve(t1)` found from `hint` is the curve's image only where the step is
+/// short enough for the search to stay on the image's track. On a spline a long step can stop on
+/// another, near a side or a ridge of the surface, and the walk then keeps to it: so a step whose
+/// end lies farther from its point than twice its start does from its own, and past the linear
+/// tolerance, is halved too. Where the curve leaves the surface, its distance grows by less over
+/// each half, so the halving stops within a few levels.
 pub(crate) fn follow(
     s: &Surface,
     curve: &Curve,
@@ -327,8 +334,12 @@ pub(crate) fn follow(
     let uv = project_past(s, curve.eval(t1), hint);
     let jumps = |per: Option<f64>, d: f64| per.is_some_and(|p| d.abs() > 0.25 * p);
     let turned = jumps(s.u_period(), uv.x - hint.x) || jumps(s.v_period(), uv.y - hint.y);
+    let lost = || {
+        let off = (s.eval(uv.x, uv.y) - curve.eval(t1)).norm();
+        off > tol::LINEAR && off > 2.0 * (s.eval(hint.x, hint.y) - curve.eval(t0)).norm()
+    };
     let mid = 0.5 * (t0 + t1);
-    if !turned || mid == t0 || mid == t1 {
+    if mid == t0 || mid == t1 || !(turned || lost()) {
         // A step that cannot be halved and still turns `u` by over a quarter passes the pole
         // within rounding, on whichever side rounding put it: it turns the way the face needs.
         // Taking the other image of the step's end turns the whole passage by the other half.
