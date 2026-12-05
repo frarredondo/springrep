@@ -3760,22 +3760,39 @@ fn fit_or_slow(roll: &Roll, a: f64, b: f64, hasty: bool) -> Result<Option<Segmen
         }
     });
     let dies_out = dies_at != [false; 2];
-    let mut guess = None;
     let mut best: Option<(f64, Segment)> = None;
     let mut last: Option<f64> = None;
+    // The sections of the count before, and those found halfway between them to measure its
+    // fit: together, in turn, the sections of this count, each count being twice the last. They
+    // are kept where the first of them stood as it was found. Where it was moved to the ball on
+    // its own faces, below, the next count's sections are sought anew from it, one after another,
+    // and follow that ball where two stand near the end.
+    let mut before: Option<(Vec<Section>, Vec<Section>)> = None;
+    let mut from: Option<Guess> = None;
     for (step, &n) in SAMPLES.iter().enumerate() {
         let params: Vec<f64> = (0..=n).map(|i| a + (b - a) * i as f64 / n as f64).collect();
-        let mut secs = Vec::with_capacity(n + 1);
-        for &t in &params {
-            let s = roll.section_at(roll.place_in(link, t), guess)?;
-            guess = Some(s.guess());
-            secs.push(s);
-        }
-        guess = Some(secs[0].guess());
-        let mid = roll.section_at(
-            roll.place_in(link, 0.5 * (a + b)),
-            Some(secs[n / 2].guess()),
-        )?;
+        let found: Vec<Section> = match before.take() {
+            Some((at, halfway)) if at.len() + halfway.len() == n + 1 => {
+                let mut all = Vec::with_capacity(n + 1);
+                for (s, h) in at.iter().zip(&halfway) {
+                    all.extend([*s, *h]);
+                }
+                all.extend(at.last());
+                all
+            }
+            _ => {
+                let mut all = Vec::with_capacity(n + 1);
+                let mut guess = from;
+                for &t in &params {
+                    let s = roll.section_at(roll.place_in(link, t), guess)?;
+                    guess = Some(s.guess());
+                    all.push(s);
+                }
+                all
+            }
+        };
+        let mut secs = found.clone();
+        let mid = found[n / 2];
         // A ball's end section at a junction or a vertex where the faces either side meet, and
         // the chain runs on, tangent only to within the tolerance (an outline whose line and arc
         // are given to six figures) is the ball on the faces beyond, square to the link beyond:
@@ -3895,9 +3912,11 @@ fn fit_or_slow(roll: &Roll, a: f64, b: f64, hasty: bool) -> Result<Option<Segmen
                 }
             }
         }
+        let mut halfway = Vec::with_capacity(n);
         for (i, near) in secs[..n].iter().enumerate() {
             let t = a + (b - a) * (i as f64 + 0.5) / n as f64;
             let s = roll.section_at(roll.place_in(link, t), Some(near.guess()))?;
+            halfway.push(s);
             if s.face != mid.face {
                 return unsupported("whose contact changes face inside a segment");
             }
@@ -3929,6 +3948,9 @@ fn fit_or_slow(roll: &Roll, a: f64, b: f64, hasty: bool) -> Result<Option<Segmen
                 );
             }
         }
+        from = Some(secs[0].guess());
+        let moved = secs[0].centre != found[0].centre || secs[0].face != found[0].face;
+        before = (!moved).then_some((found, halfway));
         for (&t, s) in params.iter().zip(&secs) {
             if roll.folds(roll.place_in(link, t), s)? {
                 return unsupported(
