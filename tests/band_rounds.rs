@@ -117,10 +117,11 @@ fn two_runs_rounds_tangent_to_one_face_meet_where_their_contacts_cross_on_it() {
                 }
             }
         }
-        // Past the line where the flat meets the rise, where the first run's own two segments
-        // meet on it: at the kink.
+        // Where the first run's round of the rise and the arc meets the second's of the rise and
+        // the line: at the kink. (A run's own rounds meet on the rise too, where its contact
+        // crosses onto it or off it.)
         let p = out.vertex(v).point;
-        if rise && rounds.len() == 2 && p.x > 0.2 {
+        if rise && rounds.contains("round_1") && rounds.contains("round_2") {
             // On the rise, to within the reach the vertex holds as its tolerance.
             let off = (Vec3::new(p.x, 0.0, p.z - 3.0).norm() - 3.0).abs();
             assert!(off <= out.vertex_tolerance(v), "{off:e} off the rise");
@@ -129,4 +130,25 @@ fn two_runs_rounds_tangent_to_one_face_meet_where_their_contacts_cross_on_it() {
         }
     }
     assert_eq!(found, 1);
+}
+
+/// A round is one face for each pair of faces its contacts touch. Along the band whose contact
+/// leads its chain by a hair, the contact on the underside crosses from the flat onto the rise
+/// just before the chain's edges change there, and from the rise onto the ramp likewise: each
+/// round's face ends where its contact changes face, is named for the pair it touches, and runs
+/// on through the chain's vertex beside it, where nothing of the ball's changes.
+#[test]
+fn a_round_is_one_face_for_each_pair_of_faces_its_contacts_touch() {
+    let out = rounded(&band(0.15, 0.087, 0.8));
+    let mut faces = std::collections::BTreeMap::new();
+    for f in out.face_ids() {
+        for name in &out.face(f).names {
+            if name.feature == "under" {
+                *faces.entry(name.face.clone()).or_insert(0) += 1;
+            }
+        }
+    }
+    let each: Vec<(String, i32)> = faces.into_iter().collect();
+    let one = |k: usize| (format!("round_{k}"), 1);
+    assert_eq!(each, [one(0), one(1), one(2), one(3)]);
 }

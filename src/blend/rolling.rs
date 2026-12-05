@@ -1728,6 +1728,24 @@ impl Roll<'_> {
         Some(out)
     }
 
+    /// The names of segment `sg`'s face, `names` being each picked edge's: those of the picked
+    /// edge between the two faces its contacts touch, where there is one, and else of the edge
+    /// it runs beside. A round is named for the pair of faces it rounds; a contact changes face
+    /// where it crosses onto the next, which along a tangent chain is a little before the
+    /// chain's vertex or after it, and the round's name changes there with it.
+    fn names_over(&self, sg: &Segment, names: &[BTreeSet<FaceName>]) -> BTreeSet<FaceName> {
+        let touched = |l: &&Link| {
+            (l.faces[0] == sg.face[0] && l.faces[1] == sg.face[1])
+                || (l.faces[0] == sg.face[1] && l.faces[1] == sg.face[0])
+        };
+        let link = self
+            .links
+            .iter()
+            .find(touched)
+            .unwrap_or(&self.links[sg.link]);
+        names[link.pk].clone()
+    }
+
     /// Whether side `k`'s contact in `sec` rides a [`Rim`] of the own face `own`
     /// ([`Roll::rim_foot`]).
     fn rides(&self, k: usize, own: FaceId, sec: &Section) -> bool {
@@ -4033,6 +4051,10 @@ fn trims_of(ctx: &Ctx, roll: &Roll, ends: &mut [End]) -> Result<Vec<Trim>> {
 /// at each panel's first point that the point before it, if any, was not its neighbour: the
 /// points run from `q` down to `p`, so one panel's first lies a whole panel or more from the
 /// last point of the panel before it.
+///
+/// A panel no wider than `narrow` is taken as it is where its series' tail times its width, the
+/// most the length can be off by over it, is below 1e-13: across a width that small the rate is
+/// known only to its rounding, which no halving brings a series' tail under.
 #[allow(clippy::too_many_arguments)]
 fn piece(
     link: usize,
@@ -4041,6 +4063,7 @@ fn piece(
     l0: f64,
     f: &mut dyn FnMut(usize, f64, bool) -> Result<f64>,
     depth: u32,
+    narrow: f64,
     out: &mut Vec<Panel>,
 ) -> Result<f64> {
     let (m, h) = (0.5 * (p + q), 0.5 * (q - p));
@@ -4051,7 +4074,8 @@ fn piece(
         })
         .collect::<Result<Vec<f64>>>()?;
     let (panel, tail) = Panel::new(link, p, q, l0, &rates);
-    if tail <= 1e-13 || (depth >= 12 && tail <= 1e-9) {
+    let slight = q - p <= narrow && tail * (q - p) <= 1e-13;
+    if tail <= 1e-13 || (depth >= 12 && tail <= 1e-9) || slight {
         let l1 = panel.l1;
         out.push(panel);
         return Ok(l1);
@@ -4059,8 +4083,8 @@ fn piece(
     if depth >= 12 {
         return unsupported("whose centres' path has no settled length");
     }
-    let l = piece(link, p, m, l0, f, depth + 1, out)?;
-    piece(link, m, q, l, f, depth + 1, out)
+    let l = piece(link, p, m, l0, f, depth + 1, narrow, out)?;
+    piece(link, m, q, l, f, depth + 1, narrow, out)
 }
 
 /// The stretch of raw chain parameters from cut `lo` to cut `hi` (`±∞` past an open chain's first
@@ -4172,16 +4196,23 @@ fn stretch(
             spans[j].1 = raw;
         }
     }
+    // The panels over raw `p` to `q` on `link` from length `l0`, split at the knots of the link's
+    // curve between, where the rate turns, and the length at `q`.
+    let mut split = |link: usize, p: f64, q: f64, l0: f64, out: &mut Vec<Panel>| -> Result<f64> {
+        let mut at = vec![p];
+        at.extend(roll.knots(link, p, q));
+        at.push(q);
+        let mut l = l0;
+        for w in at.windows(2) {
+            l = piece(link, w[0], w[1], l, &mut f, 0, 1e-3 * roll.radius, out)?;
+        }
+        Ok(l)
+    };
     let mut panels: Vec<Panel> = Vec::new();
     let mut l = 0.0;
     for &(link, p, q) in &spans {
         if p.is_finite() && q.is_finite() {
-            let mut at = vec![p];
-            at.extend(roll.knots(link, p, q));
-            at.push(q);
-            for w in at.windows(2) {
-                l = piece(link, w[0], w[1], l, &mut f, 0, &mut panels)?;
-            }
+            l = split(link, p, q, l, &mut panels)?;
         }
     }
     // The open sides grow outward a chunk of the end link's length at a time, from the raw end and
@@ -4202,7 +4233,7 @@ fn stretch(
         if to_left {
             let (q, lq) = *edge;
             let p = q - roll.links[0].len;
-            let l1 = piece(0, p, q, 0.0, &mut f, 0, &mut chunk)?;
+            let l1 = split(0, p, q, 0.0, &mut chunk)?;
             for c in &mut chunk {
                 (c.l0, c.l1) = (c.l0 + lq - l1, c.l1 + lq - l1);
             }
@@ -4212,7 +4243,7 @@ fn stretch(
         } else {
             let (p, lp) = *edge;
             let q = p + roll.links[last].len;
-            let l1 = piece(last, p, q, lp, &mut f, 0, &mut chunk)?;
+            let l1 = split(last, p, q, lp, &mut chunk)?;
             *edge = (q, l1);
             panels.append(&mut chunk);
         }
@@ -4294,11 +4325,11 @@ fn along_of(roll: &Roll, from: Option<Point3>) -> Result<Option<Along>> {
     };
     let (e0, e1) = (roll.links[0].len, roll.links[last].len);
     let mut panels = Vec::new();
-    let mut l = piece(0, -e0, 0.0, 0.0, &mut rate, 0, &mut panels)?;
+    let mut l = piece(0, -e0, 0.0, 0.0, &mut rate, 0, 0.0, &mut panels)?;
     for (i, lk) in roll.links.iter().enumerate() {
-        l = piece(i, lk.s0, lk.s0 + lk.len, l, &mut rate, 0, &mut panels)?;
+        l = piece(i, lk.s0, lk.s0 + lk.len, l, &mut rate, 0, 0.0, &mut panels)?;
     }
-    piece(last, total, total + e1, l, &mut rate, 0, &mut panels)?;
+    piece(last, total, total + e1, l, &mut rate, 0, 0.0, &mut panels)?;
     let length = Stretch {
         lo: -e0,
         hi: total + e1,
@@ -5269,9 +5300,12 @@ fn rolled(
         }
     }
     // The cuts: every crossing, and each inner vertex the blend does not run on through. It runs
-    // on through a vertex where the chain is tangent, the edges either side name the blend alike,
-    // the sections lie square to the chain about no exactly known pipe, and no contact slides
-    // over an edge off the chain's vertices ([`Stretch`]).
+    // on through a vertex where the chain is tangent, the sections lie square to the chain about
+    // no exactly known pipe, and no contact slides over an edge off the chain's vertices
+    // ([`Stretch`]). The edges either side may name the blend differently, as two picked by
+    // different pairs of faces do: the ball's contacts change face where they cross onto the
+    // next, not at the chain's vertex, and each face is named for the pair its contacts touch
+    // ([`Roll::names_over`]).
     let at_vertex_s = |i: usize| roll.links[(i + 1) % n].s0;
     let runs_on = |i: usize| {
         let (l, m) = (&roll.links[i], &roll.links[(i + 1) % n]);
@@ -5279,7 +5313,6 @@ fn rolled(
             && !sliding
             && past == Past::Curve
             && roll.exact.is_none()
-            && names[l.pk] == names[m.pk]
             && (tangent(l, false) + tangent(m, true)).norm() <= tol::TANGENT
     };
     let mut anchors: Vec<f64> = crossing.iter().flatten().flatten().copied().collect();
@@ -6388,7 +6421,7 @@ fn rolled(
         if !alive[j] {
             continue;
         }
-        let pk = roll.links[sg.link].pk;
+        let named = roll.names_over(sg, names);
         let row = |k: usize, e: EdgeId, reversed: bool, out: &Brep| match sg.exact() {
             Some(ex) => ex.piece.row(k, &|| {
                 let x = out.edge(e);
@@ -6418,7 +6451,7 @@ fn rolled(
             Some(ex) => (ex.piece.surface(roll.radius), !convex),
             None => (Surface::Nurbs(Box::new(sg.surface().clone())), true),
         };
-        let bf = out.add_face(surface.clone(), reversed, names[pk].iter().cloned());
+        let bf = out.add_face(surface.clone(), reversed, named.iter().cloned());
         let mut specs = Vec::new();
         let on_face = |e: EdgeId, reversed: bool, hint: Vec2, out: &Brep| -> CoedgeSpec {
             let x = out.edge(e);
@@ -7312,7 +7345,7 @@ mod tests {
         let mut rate = |_: usize, s: f64, _: bool| Ok(s.exp());
         let mut l = 0.0;
         for w in [0.0, 1.0, 3.0].windows(2) {
-            l = piece(0, w[0], w[1], l, &mut rate, 0, &mut panels).unwrap();
+            l = piece(0, w[0], w[1], l, &mut rate, 0, 0.0, &mut panels).unwrap();
         }
         assert!((l - (3.0f64.exp() - 1.0)).abs() < 1e-12, "{l}");
         let st = Stretch {

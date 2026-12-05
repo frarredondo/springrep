@@ -295,13 +295,12 @@ pub(super) fn solid(
         blend.push((hi.arc, false, arc_col(b)));
         blend.extend(back(c1, row(1.0)));
         blend.push((lo.arc, true, arc_col(a)));
-        let pk = roll.links[sg.link].pk;
         faces.push(spline_face(
             &mut out,
             surface,
             (mid, inside.centre - x),
             blend,
-            names[pk].iter().cloned(),
+            roll.names_over(sg, names),
         )?);
         // Behind the lifted contact, and across to the kept side, each facing away from the
         // section's middle.
@@ -671,7 +670,7 @@ fn lifted(
             });
         }
         let inside = behind(mid, None)?;
-        let pk = roll.links[sg.link].pk;
+        let named = roll.names_over(sg, names);
         // The blend face, facing the ball.
         let surface = Surface::Nurbs(Box::new(sg.surface().clone()));
         let x = surface.eval(mid, 0.5);
@@ -701,12 +700,7 @@ fn lifted(
                     (lo.arc, true, None),
                 ]
             };
-            faces.push(ball_face(
-                &mut out,
-                sphere,
-                uses,
-                names[pk].iter().cloned(),
-            )?);
+            faces.push(ball_face(&mut out, sphere, uses, named.iter().cloned())?);
         } else {
             let arc_col = |u: f64| {
                 Some(PCurve::Affine {
@@ -725,7 +719,7 @@ fn lifted(
                 surface,
                 (mid, inside.centre - x),
                 blend,
-                names[pk].iter().cloned(),
+                named.iter().cloned(),
             )?);
         }
         // Round behind the section, each face facing away from its middle.
