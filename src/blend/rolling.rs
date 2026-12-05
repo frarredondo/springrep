@@ -121,6 +121,8 @@ use crate::{
 
 /// How far a sampled blend may stray from the true one, as a fraction of the linear tolerance.
 const FIT: f64 = 0.1;
+/// How many steps of a [`Rim`]'s edge its kept points stand at.
+const RIM_POINTS: usize = 64;
 /// How far apart, as a fraction of the fit's tolerance, the rows of two fitted pieces may lie
 /// where the pieces meet for the two to be joined as one face ([`joined_pieces`]): each is then
 /// moved by a quarter of that tolerance at most.
@@ -287,6 +289,27 @@ struct Slide {
     onto: FaceId,
     /// Whether the own face uses the edge against its parameter.
     reversed: bool,
+}
+
+/// A concave edge of a side's own face, away from the chain's vertices, where a ball rolling
+/// inside the body finds the body opening out past the face: the rim of a bore cut through a
+/// wall above the edge being rounded. Where the strip is wider than the face there, no surface
+/// stops the ball past the edge, and it leans over until it touches the edge itself, which its
+/// contact then rides ([`Roll::rim_foot`]).
+struct Rim {
+    edge: EdgeId,
+    /// The side whose contact may ride the edge.
+    k: usize,
+    /// The link's own face on that side, and the face across the edge from it.
+    own: FaceId,
+    other: FaceId,
+    /// The stretch of the chain, in its raw parameter, whose points lie within the ball's reach
+    /// of the edge: the contact rides it nowhere else.
+    span: (f64, f64),
+    /// Points of the edge at even steps of its parameter, each with its parameter, from the
+    /// nearest of which a nearest point's search starts; and the box about them.
+    points: Vec<(f64, Point3)>,
+    bounds: Aabb,
 }
 
 /// Where a contact passes from one slide's far face straight onto another's, over the edge
@@ -664,6 +687,8 @@ struct Roll<'a> {
     joints: Vec<[Option<Junction>; 2]>,
     /// The tangent edges a side's contact may slide over, off the chain's vertices.
     slides: Vec<Slide>,
+    /// The sharp edges a side's contact may ride, off the chain's vertices.
+    rims: Vec<Rim>,
     /// The trimmed domain of every face a side has, to tell whether a foot lies in the face.
     domains: HashMap<FaceId, Domain>,
     /// The curves the ball's centres run along beside some edges, as the caller knows them.
@@ -1502,6 +1527,11 @@ impl Roll<'_> {
     fn foot_at(&self, i: usize, k: usize, q: Point3) -> (Point3, Vec3, FaceId, Vec2) {
         let own = self.links[i].faces[k];
         let (p, nrm, uv) = self.foot_on_at(own, q);
+        if self.rims.iter().any(|r| r.k == k && r.own == own)
+            && let Some(foot) = self.rim_foot(k, own, q, (p, uv))
+        {
+            return foot;
+        }
         let in_face = |f: FaceId, p: Point3, uv: Vec2| self.on_face_at(f, p, Some(uv));
         // A foot on the own face's surface can lie in another face only where the two surfaces meet,
         // along the curve between them: far from every such curve it is the contact.
@@ -1535,7 +1565,12 @@ impl Roll<'_> {
             .flat_map(|&l| self.near(l, k))
             .filter(|j| !j.seam)
             .all(|j| far_from(j.edge))
-            && slides().all(|sl| far_from(sl.edge));
+            && slides().all(|sl| far_from(sl.edge))
+            && self
+                .rims
+                .iter()
+                .filter(|r| r.k == k && r.own == own)
+                .all(|r| far_from(r.edge));
         // With no other face on this side about the link, or a foot in the link's own face, that
         // is the contact: a foot lies inside at most one face.
         // A foot is the nearest point only where the way to `q` stands square to the surface:
@@ -1570,6 +1605,172 @@ impl Roll<'_> {
             Some((_, p, nrm, f, uv)) => (p, nrm, f, uv),
             None => (p, nrm, own, uv),
         }
+    }
+
+    /// Side `k`'s contact for a centre `q` where the ball rides a [`Rim`] of the own face `own`,
+    /// `near` being the centre's foot on the face's surface: the rim's nearest point, where the
+    /// ball touching the edge there cuts into neither face at it. That is where the way from the
+    /// point to `q`, on the ball's side, lies between the two faces' outward normals: a ball
+    /// leaning further would cut into the face it leans toward, and one leaning less, short of
+    /// the own face's normal, touches the face within the rim. The normal given is that way's, as
+    /// a face's foot gives its surface's: the distance to the edge falls along it.
+    ///
+    /// The point is the edge's as it lies on the own face's surface, which the edge's curve
+    /// follows only as nearly as it was found: so where the ball comes onto the rim, the way to
+    /// `q` the face's normal there, the point is the centre's foot on the face, and the contact's
+    /// path is unbroken.
+    fn rim_foot(
+        &self,
+        k: usize,
+        own: FaceId,
+        q: Point3,
+        near: (Point3, Vec2),
+    ) -> Option<(Point3, Vec3, FaceId, Vec2)> {
+        let (near, near_uv) = near;
+        let surface = self.surface(own);
+        let flip = if self.body.face(own).reversed {
+            -1.0
+        } else {
+            1.0
+        };
+        let mut best: Option<(f64, Point3, Vec3, Vec2)> = None;
+        for rim in self.rims.iter().filter(|r| r.k == k && r.own == own) {
+            // The ball's contact has not left the face far behind: a rim far round the face is
+            // none of this contact's.
+            let (lo, hi) = (rim.bounds.min, rim.bounds.max);
+            let r = self.radius;
+            if near.x < lo.x - r
+                || near.x > hi.x + r
+                || near.y < lo.y - r
+                || near.y > hi.y + r
+                || near.z < lo.z - r
+                || near.z > hi.z + r
+            {
+                continue;
+            }
+            let x = self.body.edge(rim.edge);
+            let c = x.curve.as_ref()?;
+            let t = rim_nearest(c, &rim.points, q, x.range);
+            let (on_curve, along) = c.d1(t);
+            if on_curve.dist(near) > r {
+                continue;
+            }
+            let (e, _, uv) = self.foot_near(own, on_curve, near_uv);
+            if e.dist(on_curve) > tol::LINEAR {
+                continue;
+            }
+            let d = q - e;
+            let dist = d.norm();
+            let (Some(way), Some(along)) = (d.unit(), along.unit()) else {
+                continue;
+            };
+            // Nearest within the edge, not at an end of it: square to the edge there.
+            if way.dot(along).abs() > 1e-6 {
+                continue;
+            }
+            let v = way * self.side;
+            let na = surface.normal(uv.x, uv.y) * flip;
+            let nb = outward(self.body, rim.other, e);
+            // v = α na + β nb: β more than nothing, the ball leaning past the own face's normal,
+            // and α no less, not past the other's.
+            let g = na.dot(nb);
+            let det = 1.0 - g * g;
+            if det <= 1e-12 {
+                continue;
+            }
+            let (va, vb) = (v.dot(na), v.dot(nb));
+            let (alpha, beta) = ((va - g * vb) / det, (vb - g * va) / det);
+            if alpha < 0.0 || beta <= 0.0 {
+                continue;
+            }
+            if best.is_none_or(|b| dist < b.0) {
+                best = Some((dist, e, v, uv));
+            }
+        }
+        let (_, e, v, uv) = best?;
+        Some((e, v, own, uv))
+    }
+
+    /// The way a run's solid is carried off side `k`'s contact in `sec`, behind it, to a point
+    /// `lift` away ([`tool`]): from the ball's centre through the contact, which off a face is
+    /// its normal. On a [`Rim`] or within four lifts of one that way may lead into the opening
+    /// past the rim, where the face across it leans over the contact's own: there it is turned
+    /// toward that face's outward normal, by as much as takes it 0.3 clear of the face at the rim
+    /// itself and by less, evenly, out to four lifts from it, so the way turns smoothly as the
+    /// contact comes onto the rim.
+    fn behind_way(&self, k: usize, sec: &Section, lift: f64) -> Option<Vec3> {
+        let away = (sec.contact[k] - sec.centre).unit()?;
+        let reach = 4.0 * lift;
+        let mut out = away;
+        let mut nearest = reach;
+        for rim in self
+            .rims
+            .iter()
+            .filter(|r| r.k == k && r.own == sec.face[k])
+        {
+            let x = self.body.edge(rim.edge);
+            let Some(c) = x.curve.as_ref() else {
+                continue;
+            };
+            let Ok(t) = nearest_param(c, sec.contact[k], x.range) else {
+                continue;
+            };
+            let e = c.eval(t.clamp(x.range.0, x.range.1));
+            let d = e.dist(sec.contact[k]);
+            if d >= nearest {
+                continue;
+            }
+            nearest = d;
+            let across = outward(self.body, rim.other, e);
+            let turn = ((-away.dot(across)).max(0.0) + 0.3) * (1.0 - d / reach);
+            out = (away + across * turn).unit()?;
+        }
+        Some(out)
+    }
+
+    /// Whether side `k`'s contact in `sec` rides a [`Rim`] of the own face `own`
+    /// ([`Roll::rim_foot`]).
+    fn rides(&self, k: usize, own: FaceId, sec: &Section) -> bool {
+        if sec.face[k] != own || !self.rims.iter().any(|r| r.k == k && r.own == own) {
+            return false;
+        }
+        let (p, _, uv) = self.foot_on_at(own, sec.centre);
+        self.rim_foot(k, own, sec.centre, (p, uv))
+            .is_some_and(|r| r.0.dist(sec.contact[k]) <= tol::LINEAR)
+    }
+
+    /// Where between `lo` and `hi` side `k`'s contact comes onto a [`Rim`] of the own face `own`
+    /// or leaves one: there the contact's path turns from the face's surface onto the edge, and
+    /// the sections lose their smoothness. Each is found by halving.
+    fn rode(&self, k: usize, own: FaceId, lo: f64, hi: f64) -> Result<Vec<f64>> {
+        let steps = (((hi - lo) / (0.25 * self.radius)).ceil() as usize).clamp(8, 1024);
+        let guess = std::cell::Cell::new(None);
+        let on = |t: f64| -> Result<bool> {
+            let sec = self.raw_section(t, guess.get())?;
+            guess.set(Some(sec.guess()));
+            Ok(self.rides(k, own, &sec))
+        };
+        let step = (hi - lo) / steps as f64;
+        let mut out = Vec::new();
+        let mut before = on(lo)?;
+        for m in 1..=steps {
+            let t = lo + step * m as f64;
+            let here = on(t)?;
+            if here != before {
+                let (mut a, mut b) = (t - step, t);
+                for _ in 0..48 {
+                    let mid = 0.5 * (a + b);
+                    if on(mid)? == before {
+                        a = mid;
+                    } else {
+                        b = mid;
+                    }
+                }
+                out.push(0.5 * (a + b));
+            }
+            before = here;
+        }
+        Ok(out)
     }
 
     /// What side `k`'s contact does between `lo` and `hi` about the slides of the own face
@@ -3389,7 +3590,11 @@ fn fit_or_slow(roll: &Roll, a: f64, b: f64, hasty: bool) -> Result<Option<Segmen
         // segment ends instead on the ball on its own faces, square to its own link, which stands
         // off the section it shares with the next by as much, within the tolerance. Made again
         // with its ends as limits, every end that differs so is taken ([`Roll::limits`]).
-        if roll.limits && roll.shape.ball() && roll.ring.is_none() {
+        // (A segment whose contact rides a rim ends where the contact comes onto the rim or leaves
+        // it, on the section found there: its limit on the face's surface run on is the ball that
+        // does not ride.)
+        let riding = [0, 1].map(|k| roll.rides(k, mid.face[k], &mid));
+        if roll.limits && roll.shape.ball() && roll.ring.is_none() && riding == [false; 2] {
             roll.limits(link, (a, b), mid.face, &mut secs)?;
         } else if roll.shape.ball() && roll.ring.is_none() {
             for idx in [0, n] {
@@ -4421,41 +4626,55 @@ fn swept_past(
     #[cfg(not(test))]
     let join = past == Past::Curve;
     let join = join && shape.ball() && square.is_none_or(|s| s.join);
-    let roll = |spine: bool, join: bool, joined: &mut bool| {
-        rolled(
-            ctx, body, picked, shape, from, names, spine, join, joined, spines, past, square, false,
-        )
+    // Whether a side's contact has a rim to ride ([`Rim`]), as the first attempt finds.
+    let rimmed = std::cell::Cell::new(false);
+    let mut attempt = |ride: bool| {
+        let roll = |spine: bool, join: bool, joined: &mut bool| {
+            rolled(
+                ctx, body, picked, shape, from, names, spine, join, joined, spines, past, square,
+                false, ride, &rimmed,
+            )
+        };
+        let limited = |join: bool, joined: &mut bool| {
+            rolled(
+                ctx, body, picked, shape, from, names, false, join, joined, spines, past, square,
+                true, ride, &rimmed,
+            )
+        };
+        roll(false, join, &mut joined)
+            .or_else(|e| {
+                if joined {
+                    #[cfg(test)]
+                    FELL_BACK.set(true);
+                    roll(false, false, &mut joined)
+                } else {
+                    Err(e)
+                }
+            })
+            .or_else(|e| {
+                if shape.ball() {
+                    roll(true, false, &mut joined).map_err(|fallback| both_refused(e, fallback))
+                } else {
+                    Err(e)
+                }
+            })
+            .or_else(|e| {
+                if e == Error::Canceled || !shape.ball() {
+                    return Err(e);
+                }
+                limited(join, &mut joined)
+                    .or_else(|_| limited(false, &mut joined))
+                    .map_err(|_| e)
+            })
     };
-    let limited = |join: bool, joined: &mut bool| {
-        rolled(
-            ctx, body, picked, shape, from, names, false, join, joined, spines, past, square, true,
-        )
-    };
-    roll(false, join, &mut joined)
-        .or_else(|e| {
-            if joined {
-                #[cfg(test)]
-                FELL_BACK.set(true);
-                roll(false, false, &mut joined)
-            } else {
-                Err(e)
-            }
-        })
-        .or_else(|e| {
-            if shape.ball() {
-                roll(true, false, &mut joined).map_err(|fallback| both_refused(e, fallback))
-            } else {
-                Err(e)
-            }
-        })
-        .or_else(|e| {
-            if e == Error::Canceled || !shape.ball() {
-                return Err(e);
-            }
-            limited(join, &mut joined)
-                .or_else(|_| limited(false, &mut joined))
-                .map_err(|_| e)
-        })
+    // With a rim to ride, the ball rides it; where that blend does not come out, the ball rolls
+    // on its face's surface run on past the rim, and the faces beyond trim the blend.
+    attempt(true).or_else(|e| {
+        if e == Error::Canceled || !rimmed.get() {
+            return Err(e);
+        }
+        attempt(false)
+    })
 }
 
 /// The refusal where a ball's sections square to the chain refuse with `first` and those square
@@ -4555,6 +4774,8 @@ fn rolled(
     past: Past,
     square: Option<&tool::Spec>,
     limits: bool,
+    ride: bool,
+    rimmed: &std::cell::Cell<bool>,
 ) -> Result<Brep> {
     *joined = false;
     if tolerant_near(body, picked, shape, square) {
@@ -4687,6 +4908,7 @@ fn rolled(
     // The tangent edges of each side's own faces its contact may slide over: off the chain's
     // vertices and within the ball's reach of the chain, the face across each no side's own.
     let mut slides: Vec<Slide> = Vec::new();
+    let mut rims: Vec<Rim> = Vec::new();
     if shape.ball() {
         let reach = 4.0 * shape.reach();
         let ends_of = |e: EdgeId| [body.edge(e).start, body.edge(e).end];
@@ -4716,12 +4938,13 @@ fn rolled(
                         {
                             continue;
                         }
-                        let near = along.iter().any(|&p| {
+                        let beside = |p: Point3| {
                             nearest_param(curve, p, x.range).is_ok_and(|t| {
                                 let t = t.clamp(x.range.0, x.range.1);
                                 curve.eval(t).dist(p) <= reach + 0.5 * gap
                             })
-                        });
+                        };
+                        let near = along.iter().any(|&p| beside(p));
                         if near && run::convex(body, c).is_none() {
                             slides.push(Slide {
                                 edge: co.edge,
@@ -4731,10 +4954,57 @@ fn rolled(
                                 reversed: co.reversed,
                             });
                         }
+                        // (Outside the body, a strip wider than its face runs on over the
+                        // face's convex edge on the face's surface, and the faces beyond trim
+                        // it: [`super::over_rounds`].)
+                        if near && ride && convex && run::convex(body, c) == Some(false) {
+                            // The chain's samples near the edge, each by how far along its link.
+                            let beside: Vec<f64> = along
+                                .iter()
+                                .enumerate()
+                                .filter(|&(_, &p)| beside(p))
+                                .map(|(m, _)| {
+                                    let f = m as f64 / 16.0;
+                                    l.s0 + l.len * if l.forward { f } else { 1.0 - f }
+                                })
+                                .collect();
+                            let pad = l.len / 16.0;
+                            let lo = beside.iter().copied().fold(f64::MAX, f64::min) - pad;
+                            let hi = beside.iter().copied().fold(f64::MIN, f64::max) + pad;
+                            match rims.iter_mut().find(|r| r.edge == co.edge && r.k == k) {
+                                Some(r) => r.span = (r.span.0.min(lo), r.span.1.max(hi)),
+                                None => {
+                                    let points: Vec<(f64, Point3)> = (0..=RIM_POINTS)
+                                        .map(|m| {
+                                            let t = x.range.0
+                                                + (x.range.1 - x.range.0) * m as f64
+                                                    / RIM_POINTS as f64;
+                                            (t, curve.eval(t))
+                                        })
+                                        .collect();
+                                    let mut bounds = Aabb::EMPTY;
+                                    for &(_, p) in &points {
+                                        bounds.add(p);
+                                    }
+                                    rims.push(Rim {
+                                        edge: co.edge,
+                                        k,
+                                        own,
+                                        other: onto,
+                                        span: (lo, hi),
+                                        points,
+                                        bounds,
+                                    })
+                                }
+                            }
+                        }
                     }
                 }
             }
         }
+    }
+    if ride {
+        rimmed.set(!rims.is_empty());
     }
     let mut roll = Roll {
         body,
@@ -4764,6 +5034,7 @@ fn rolled(
             .collect(),
         joints,
         slides,
+        rims,
         spines,
         exact: None,
         stretches: Vec::new(),
@@ -4964,6 +5235,39 @@ fn rolled(
         }
     }
     let sliding = onto_far.contains(&true);
+    // Where each side's contact comes onto a rim of its own face or leaves one.
+    let mut rode: Vec<f64> = Vec::new();
+    for rim in &roll.rims {
+        let v = rim.k as f64;
+        let seam = 0.5 * roll.links[n - 1].len;
+        let (lo, hi) = match square {
+            _ if closed => (-seam, total - seam),
+            Some((_, span)) => span,
+            None => (
+                end_s(&roll, &ends, &trims, true, v),
+                end_s(&roll, &ends, &trims, false, v),
+            ),
+        };
+        // Round a closed chain the stretch may lie across the scan's seam: the whole is scanned.
+        let (from, to) = if closed {
+            (lo, hi)
+        } else {
+            (lo.max(rim.span.0), hi.min(rim.span.1))
+        };
+        if to <= from {
+            continue;
+        }
+        let margin = 1e-9 * total.max(1.0);
+        for t in roll.rode(rim.k, rim.own, from, to)? {
+            if (closed || (t > lo + margin && t < hi - margin))
+                && !rode
+                    .iter()
+                    .any(|&r: &f64| (r - roll.wrap(t)).abs() <= margin)
+            {
+                rode.push(roll.wrap(t));
+            }
+        }
+    }
     // The cuts: every crossing, and each inner vertex the blend does not run on through. It runs
     // on through a vertex where the chain is tangent, the edges either side name the blend alike,
     // the sections lie square to the chain about no exactly known pipe, and no contact slides
@@ -4981,6 +5285,7 @@ fn rolled(
     let mut anchors: Vec<f64> = crossing.iter().flatten().flatten().copied().collect();
     anchors.extend((0..inner).filter(|&i| !runs_on(i)).map(at_vertex_s));
     anchors.extend(slid.iter().flatten().copied());
+    anchors.extend(rode.iter().copied());
     anchors.extend(hops.iter().map(|h| h.at));
     // Run on straight, an open chain's own ends are cuts too: the sections' turning kinks there.
     if !closed && past == Past::Straight {
@@ -6719,6 +7024,31 @@ fn met_through(
 
 /// The parameter of curve `c` nearest `p`: a line's or circle's in closed form (a circle's within
 /// a turn of `range`), any other's by sampling `range` and refining with Newton steps.
+/// The parameter in `range` of the point of `c` nearest `p`, sought by Newton from the nearest
+/// of `points`, the curve's own at their parameters.
+fn rim_nearest(c: &Curve, points: &[(f64, Point3)], p: Point3, range: (f64, f64)) -> f64 {
+    let mut t = points
+        .iter()
+        .min_by(|a, b| a.1.dist(p).total_cmp(&b.1.dist(p)))
+        .map_or(range.0, |x| x.0);
+    let h = 1e-6 * (range.1 - range.0).max(1e-9);
+    for _ in 0..50 {
+        let (q, d) = c.d1(t);
+        let d2 = (c.d1(t + h).1 - c.d1(t - h).1) / (2.0 * h);
+        let f = (q - p).dot(d);
+        let df = d.dot(d) + (q - p).dot(d2);
+        if df.abs() <= 1e-300 {
+            break;
+        }
+        let step = f / df;
+        t = (t - step).clamp(range.0, range.1);
+        if step.abs() <= 1e-15 * (1.0 + t.abs()) {
+            break;
+        }
+    }
+    t
+}
+
 fn nearest_param(c: &Curve, p: Point3, range: (f64, f64)) -> Result<f64> {
     match c {
         Curve::Line(l) => Ok((p - l.origin).dot(l.dir)),

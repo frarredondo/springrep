@@ -98,8 +98,10 @@ pub(super) fn solid(
         let (p, d, _) = roll.frame(roll.place(t))?;
         let (ck, cl) = (sec.contact[kk], sec.contact[kl]);
         let arc_normal = (sec.contact[0] - sec.centre).cross(sec.contact[1] - sec.centre);
-        let (Some(off), Some(on)) = ((cl - sec.centre).unit(), arc_normal.cross(n_keep).unit())
-        else {
+        let (Some(off), Some(on)) = (
+            roll.behind_way(kl, &sec, lift),
+            arc_normal.cross(n_keep).unit(),
+        ) else {
             return unsupported("made as a solid whose section closes up");
         };
         let on = if on.dot(p - ck) < 0.0 { -on } else { on };
@@ -455,8 +457,11 @@ fn lifted(
         };
         let p = p - normal * (p - sec.centre).dot(normal);
         let away = |from: Point3| (from - sec.centre).unit();
-        let (Some(a0), Some(a1), Some(ap)) = (away(sec.contact[0]), away(sec.contact[1]), away(p))
-        else {
+        let (Some(a0), Some(a1), Some(ap)) = (
+            roll.behind_way(0, &sec, lift),
+            roll.behind_way(1, &sec, lift),
+            away(p),
+        ) else {
             return unsupported("made as a solid whose section closes up");
         };
         Ok(Behind {
