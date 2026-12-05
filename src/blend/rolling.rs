@@ -4006,7 +4006,7 @@ fn fit_or_slow(roll: &Roll, a: f64, b: f64, hasty: bool) -> Result<Option<Segmen
 /// meet, found afresh for each, so their rows there agree only as nearly as the section's search
 /// settles: the joined face's row is midway between the two. None where the pieces do not touch
 /// the same faces, or those rows differ by more than half the fit's tolerance.
-fn joined_pieces(roll: &Roll, pieces: &[Segment]) -> Option<Segment> {
+fn joined_pieces(roll: &Roll, pieces: &[&Segment]) -> Option<Segment> {
     let first = pieces.first()?;
     if pieces.len() < 2 {
         return None;
@@ -4040,9 +4040,16 @@ fn joined_pieces(roll: &Roll, pieces: &[Segment]) -> Option<Segment> {
             surface: Box::new(surface),
             contact: Box::new(contact),
         },
+        // Each piece's own pieces where it was joined from some already.
         pieces: pieces
             .iter()
-            .map(|sg| (sg.a, sg.b, sg.contact()[0].control_points().len()))
+            .flat_map(|sg| {
+                if sg.pieces.is_empty() {
+                    vec![(sg.a, sg.b, sg.contact()[0].control_points().len())]
+                } else {
+                    sg.pieces.clone()
+                }
+            })
             .collect(),
     })
 }
@@ -5762,7 +5769,20 @@ fn rolled(
     // faces' normals' cross product, which closes to nothing there. A stretch that would run on
     // to such an end is cut short halfway from its last vertex to the end, and the blend runs on
     // from there in the raw parameter, in which nothing kinks.
-    let mut halfway: Vec<f64> = Vec::new();
+    // The cuts made for the blend's parameter alone, and for nothing in the faces it touches.
+    // A vertex a contact crosses onto its next face at, or slides or rides or hops at, is cut
+    // for that too.
+    let own: Vec<f64> = (crossing.iter().flatten().flatten().copied())
+        .chain(slid.iter().flatten().copied())
+        .chain(rode.iter().copied())
+        .chain(hops.iter().map(|h| h.at))
+        .collect();
+    let mut parted: Vec<f64> = (0..inner)
+        .filter(|&i| !runs_on(i))
+        .map(at_vertex_s)
+        .filter(|&t| !chorded(t))
+        .filter(|&t| !own.iter().any(|&a| (a - t).abs() <= 1e-9 * total.max(1.0)))
+        .collect();
     for (w, end) in roll.vanish.iter().enumerate() {
         let Some(end) = end else {
             continue;
@@ -5781,7 +5801,7 @@ fn rolled(
             .min_by(|a, b| (a - end.s).abs().total_cmp(&(b - end.s).abs()));
         if let Some(t) = nearest {
             anchors.push(0.5 * (t + end.s));
-            halfway.push(0.5 * (t + end.s));
+            parted.push(0.5 * (t + end.s));
         }
     }
     anchors.sort_by(f64::total_cmp);
@@ -6092,7 +6112,7 @@ fn rolled(
                 from = t;
             }
             if pieces.len() == every.len() + 1
-                && let Some(whole) = joined_pieces(&roll, &pieces)
+                && let Some(whole) = joined_pieces(&roll, &pieces.iter().collect::<Vec<_>>())
             {
                 segments.push(whole);
                 continue;
@@ -6110,21 +6130,94 @@ fn rolled(
             from = t;
         }
         // The pieces are one face: a spline whose knots stand where they meet.
-        match joined_pieces(&roll, &pieces) {
+        match joined_pieces(&roll, &pieces.iter().collect::<Vec<_>>()) {
             Some(whole) => segments.push(whole),
             None => segments.extend(pieces),
         }
     }
-    // The cut halfway to an end the blend dies out at is made for the blend's parameter, which
-    // changes there, and for nothing in the faces: the segments either side of it touch the same
-    // two faces and meet on one section. They are one face, a spline whose knots stand where
-    // they meet, as the pieces between a span's knots are.
-    for &t in &halfway {
-        let at = (0..segments.len().saturating_sub(1)).find(|&j| close(segments[j].b, t));
-        if let Some(j) = at
-            && let Some(whole) = joined_pieces(&roll, &segments[j..=j + 1])
+    // A cut at a chain vertex the blend does not run on through, or halfway to an end it dies out
+    // at, is made for the blend's parameter, which changes there, and for nothing in the faces:
+    // the ball's contacts change face where they cross onto the next, a little way off the
+    // vertex wherever the seam between two faces does not meet the chain square. So the
+    // segments either side of such a cut that touch the same two faces, meeting on one section,
+    // are one face, a spline whose knots stand where they meet, as the pieces between a span's
+    // knots are: left apart, the stretch from the vertex to the crossing is a face of its own as
+    // narrow as the seam leans, a sliver beside the face it belongs to.
+    // Two closed-form segments are one where the piece over both is one ([`piece::exact_of`]).
+    // Round a closed chain the last segment and the first meet at its start, and the one face
+    // runs on past the chain's end by the first's length.
+    let one = |before: &Segment, after: &Segment, lap: f64| -> Option<Segment> {
+        if before.face != after.face {
+            return None;
+        }
+        let (a, b) = (before.a, after.b + lap);
+        match (before.exact(), after.exact()) {
+            (Some(_), Some(_)) => piece::exact_of(&roll, a, b).map(|p| Segment {
+                a,
+                b,
+                link: roll.link_at(0.5 * (a + b)),
+                face: p.piece.face(),
+                form: Form::Exact(Box::new(p)),
+                pieces: Vec::new(),
+            }),
+            (None, None) if lap == 0.0 => joined_pieces(&roll, &[before, after]),
+            // Round the chain's start the first segment's parameters are a lap behind the last's.
+            (None, None) => {
+                let later = |k: &[f64]| k.iter().map(|x| x + lap).collect::<Vec<f64>>();
+                let surface = after.surface();
+                let (ku, kv) = surface.knots();
+                let moved = NurbsSurface::new(
+                    surface.degrees(),
+                    (later(ku), kv.to_vec()),
+                    surface.counts(),
+                    surface.control_points().to_vec(),
+                    surface.weights().map(<[f64]>::to_vec),
+                )
+                .ok()?;
+                let contact = after.contact();
+                let curve = |c: &BSpline| {
+                    BSpline::new(c.degree(), later(c.knots()), c.control_points().to_vec()).ok()
+                };
+                let on = Segment {
+                    a: after.a + lap,
+                    b: after.b + lap,
+                    link: after.link,
+                    face: after.face,
+                    form: Form::Fitted {
+                        surface: Box::new(moved),
+                        contact: Box::new([curve(&contact[0])?, curve(&contact[1])?]),
+                    },
+                    pieces: after
+                        .pieces
+                        .iter()
+                        .map(|&(a, b, n)| (a + lap, b + lap, n))
+                        .collect(),
+                };
+                joined_pieces(&roll, &[before, &on])
+            }
+            _ => None,
+        }
+    };
+    // A piece asked for cut at each vertex ([`tool::Spec::join`]) keeps every cut as an edge:
+    // what it is cut and kept by afterwards runs along them.
+    let whole_faces = square.is_none_or(|(spec, _)| spec.join);
+    for &t in parted.iter().filter(|_| whole_faces) {
+        let count = segments.len();
+        if count < 2 {
+            break;
+        }
+        let inside = (0..count - 1).find(|&j| close(segments[j].b, roll.wrap(t)));
+        if let Some(j) = inside {
+            if let Some(whole) = one(&segments[j], &segments[j + 1], 0.0) {
+                segments.splice(j..=j + 1, [whole]);
+            }
+        } else if closed
+            && close(segments[0].a, roll.wrap(t))
+            && let Some(whole) = one(&segments[count - 1], &segments[0], total)
         {
-            segments.splice(j..=j + 1, [whole]);
+            segments.pop();
+            segments.remove(0);
+            segments.push(whole);
         }
     }
     // The bounds, the segments' own.
@@ -7972,10 +8065,13 @@ mod tests {
 
     #[test]
     fn a_vanes_round_through_its_tangent_vertices_takes_what_it_took_cut_at_each() {
-        // Cut at every vertex as before, the round round a vane's foot has a sliver face between
-        // each tangent vertex and the nearby crossing of its wall contact from a flat side onto a
-        // round end: ten faces. Run on through the vertices it is six, and the two take the same
-        // material and skin to within the fit's tolerance.
+        // Cut at every vertex, the round round a vane's foot is fitted in ten segments: one more
+        // between each tangent vertex and the nearby crossing of its wall contact from a flat
+        // side onto a round end. A cut at a vertex is for the blend's parameter and no face's
+        // edge, so the segment either side of it that touches the same two faces is one face
+        // with its neighbour: six faces, as where the round runs on through the vertices, and
+        // the two take the same material and skin to within the fit's tolerance. Left apart,
+        // each of those four segments was a sliver of a face.
         let rounds = |b: &Brep| {
             b.face_ids()
                 .filter(|&f| b.face(f).names.iter().any(|n| n.feature == "round"))
@@ -7984,7 +8080,7 @@ mod tests {
         let cut = vane(true);
         let run = vane(false);
         assert!(check::check(&cut).is_empty() && check::check(&run).is_empty());
-        assert_eq!((rounds(&cut), cut.face_count()), (10, 18));
+        assert_eq!((rounds(&cut), cut.face_count()), (6, 14));
         assert_eq!((rounds(&run), run.face_count()), (6, 14));
         let (a, b) = (measure::volume(&cut), measure::volume(&run));
         assert!((a - b).abs() < 1e-7, "volume {a} against {b}");

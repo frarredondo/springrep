@@ -1283,14 +1283,17 @@ fn a_rolling_ball_rounds_a_drafted_box_s_rims_stopping_at_corners_rounded_as_it_
             other => panic!("a rim's round on {}", other.kind()),
         }
     }
-    // On each rim, a face along each wall and three about each corner, cut at the chain's
-    // vertices either side of the corner's round. Below, the ball rolls on along the wall past
-    // each vertex before it stops, and only the middle one is the ball; above, where the walls
-    // lean out, it stops before it reaches the vertex, and all three are.
-    assert_eq!(seen, [[12, 4], [4, 12]]);
+    // On each rim, a face along each wall and one about each corner. The round is fitted in
+    // three segments about a corner, cut at the chain's vertices either side of the corner's
+    // round: below, the ball rolls on along the wall past each vertex before it stops, and only
+    // the middle one is the ball; above, where the walls lean out, it stops before it reaches
+    // the vertex, and all three are. A cut at a vertex is for the blend's parameter and no
+    // face's edge, so each segment is one face with its neighbour that touches the same two
+    // faces: the wall's cylinder below, the ball above.
+    assert_eq!(seen, [[4, 4], [4, 4]]);
     // Each face along is its cylinder outright: along a straight wall the ball's section is the
     // same all along, square to the centres' path as to the chain.
-    assert_eq!(cylinders, [12, 4]);
+    assert_eq!(cylinders, [4, 4]);
 }
 
 /// The lines of the closed polygon `pts` each moved `d` to its left, inward for an anticlockwise
@@ -1547,14 +1550,16 @@ fn tilted_floor_rim(degrees: f64) {
             other => panic!("a rim's round on {}", other.kind()),
         }
     }
-    // A face along each wall, and one more along the round before the ball stops at the two
-    // corners where it stops a little way into the round's link. Where it turns, one ball at
-    // those two, and two at the others, cut at the chain's vertex: there the ball turns on into
-    // the wall's link, and stops turning a little way along it.
-    assert_eq!(seen, [6, 6], "{degrees}°");
+    // A face along each wall and one ball at each corner. The round is fitted in more
+    // segments than that: one more along the round before the ball stops at the two corners
+    // where it stops a little way into the round's link, and two where the ball turns at the
+    // others, cut at the chain's vertex, where it turns on into the wall's link and stops
+    // turning a little way along it. A cut at a vertex is for the blend's parameter and no
+    // face's edge, so the segments either side of it that touch the same two faces are one face.
+    assert_eq!(seen, [4, 4], "{degrees}°");
     // Each face along is its cylinder outright: along a straight wall the ball's section is the
     // same all along, square to the centres' path as to the chain.
-    assert_eq!(cylinders, 6, "{degrees}°");
+    assert_eq!(cylinders, 4, "{degrees}°");
 }
 
 #[test]
