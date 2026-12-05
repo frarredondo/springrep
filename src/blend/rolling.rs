@@ -2443,7 +2443,6 @@ impl Roll<'_> {
         };
         // Whether `face` and `uv` are feet just sought at `c`, and whether a step has been taken.
         let mut fresh = hinted.is_none();
-        let mut stepped = false;
         let off_plane = |q: Point3, face: [FaceId; 2], uv: [Vec2; 2], carried: bool| {
             let n = |k: usize| {
                 if carried {
@@ -2501,18 +2500,8 @@ impl Roll<'_> {
                 return Ok(None);
             };
             fresh = false;
-            if carried && !stepped && step.norm() > 1e-3 * self.radius {
-                // A long first step from a neighbour's feet: taken again from feet sought.
-                carried = false;
-                fresh = true;
-                let start = [search(0, c), search(1, c)];
-                face = [start[0].2, start[1].2];
-                uv = [start[0].3, start[1].3];
-                continue;
-            }
-            stepped = true;
             c -= step;
-            carried = step.norm() <= 1e-3 * self.radius;
+            carried = carried || step.norm() <= 1e-3 * self.radius;
             if step.norm() <= 1e-3 * tol::LINEAR {
                 // Settled where the feet sought over the faces are the ones carried on.
                 let (a, na, fa, _) = search(0, c);
