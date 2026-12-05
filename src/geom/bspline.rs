@@ -544,6 +544,51 @@ impl BSpline {
         BSpline::new(p, shape.knots, ctrl)
     }
 
+    /// [`BSpline::interpolate_at`], a cubic with the same knots, its derivative at either end the
+    /// one `ends` gives there, held in place of the point next to that end: the curve passes
+    /// through every point but those, which it comes as near as a cubic over the two spans at
+    /// the end comes to a curve through them. The knots are those of the not-a-knot interpolant,
+    /// which meets the Schoenberg–Whitney conditions with a derivative at the end in place of the
+    /// point next to it, both lying in the first span (C. de Boor, *A Practical Guide to
+    /// Splines*, rev. ed., Springer, 2001). Fewer than six points, or no derivative, give
+    /// [`BSpline::interpolate_at`].
+    pub(crate) fn interpolate_ends_held(
+        points: &[Vec3],
+        params: &[f64],
+        ends: [Option<Vec3>; 2],
+    ) -> Result<BSpline> {
+        let n = points.len();
+        if params.len() != n || n < 6 || ends == [None, None] {
+            return BSpline::interpolate_at(points, params);
+        }
+        let mut knots = vec![params[0]; 4];
+        knots.extend_from_slice(&params[2..n - 2]);
+        knots.extend([params[n - 1]; 4]);
+        let shape = BSpline {
+            degree: 3,
+            knots,
+            ctrl: vec![Vec3::ZERO; n],
+            periodic: false,
+            spans: SpanCache::default(),
+            polys: PolyCache::default(),
+            last_span: SpanHint::default(),
+        };
+        let mut rows: Vec<SparseRow> = params.iter().map(|&t| shape.basis_row(t)).collect();
+        let mut b: Vec<Vec3> = points.to_vec();
+        for (k, (at, end)) in [(1, 0), (n - 2, n - 1)].into_iter().enumerate() {
+            if let Some(d) = ends[k] {
+                let t = params[end];
+                let i = shape.span(t);
+                rows[at] = (i - 3, shape.basis_ders(i, t, 1)[1][..=3].to_vec());
+                b[at] = d;
+            }
+        }
+        let b: Vec<f64> = b.iter().flat_map(|p| p.to_array()).collect();
+        let x = solve_banded(rows, b, 3)?;
+        let ctrl = x.chunks(3).map(|c| Vec3::new(c[0], c[1], c[2])).collect();
+        BSpline::new(3, shape.knots, ctrl)
+    }
+
     /// [`BSpline::interpolate_at`], a cubic, its derivative held at either end where `ends` gives
     /// one, and joined only C¹ or C⁰ at each of `joins`: an inner point's index and the curve's
     /// derivative there before and after it. An end without a derivative is not-a-knot. A join
@@ -983,6 +1028,40 @@ fn extremes_on_piece(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_cubic_held_at_its_ends_has_the_interpolant_s_knots_and_the_slopes_given() {
+        // A helix through nine points, its true derivative given at either end.
+        let f = |t: f64| Vec3::new(t.cos(), t.sin(), 0.3 * t);
+        let d = |t: f64| Vec3::new(-t.sin(), t.cos(), 0.3);
+        let params: Vec<f64> = (0..=8).map(|i| 0.2 * i as f64).collect();
+        let points: Vec<Vec3> = params.iter().map(|&t| f(t)).collect();
+        let free = BSpline::interpolate_at(&points, &params).unwrap();
+        let ends = [Some(d(0.0)), Some(d(1.6))];
+        let held = BSpline::interpolate_ends_held(&points, &params, ends).unwrap();
+        assert_eq!(held.knots(), free.knots());
+        assert_eq!(held.control_points().len(), free.control_points().len());
+        for (t, want) in [(0.0, d(0.0)), (1.6, d(1.6))] {
+            assert!((held.eval_ders(t, 1)[1] - want).norm() <= 1e-12);
+        }
+        // Through every point but the one next to each end, which it passes as near as a cubic
+        // over two steps comes to the helix: within the fourth power of the step.
+        for (i, (&t, &p)) in params.iter().zip(&points).enumerate() {
+            let miss = held.eval(t).dist(p);
+            if i == 1 || i == 7 {
+                assert!(miss <= 0.2f64.powi(4), "point {i} missed by {miss:e}");
+            } else {
+                assert!(miss <= 1e-13, "point {i} missed by {miss:e}");
+            }
+        }
+        // Held at one end only, it passes through the point next to the other.
+        let one = BSpline::interpolate_ends_held(&points, &params, [ends[0], None]).unwrap();
+        assert!((one.eval_ders(0.0, 1)[1] - d(0.0)).norm() <= 1e-12);
+        assert!(one.eval(params[7]).dist(points[7]) <= 1e-13);
+        // Held at neither, it is the interpolant.
+        let none = BSpline::interpolate_ends_held(&points, &params, [None, None]).unwrap();
+        assert_eq!(none.control_points(), free.control_points());
+    }
 
     #[test]
     fn a_periodic_uniform_quadratic_rounds_its_polygon_from_side_middle_to_side_middle() {
