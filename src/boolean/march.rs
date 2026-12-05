@@ -342,7 +342,8 @@ fn walk(
     if pts.len() > 1
         && let Some(q) = onto_domain_edge(a, b, p, uv, (10.0 * h_min).max(10.0 * tol::LINEAR))
     {
-        if q.0.dist(p) <= tol::LINEAR {
+        without_approach(&mut pts, q.0);
+        if pts.len() > 1 && pts[pts.len() - 1].0.dist(q.0) <= tol::LINEAR {
             pts.pop();
         }
         pts.push(q);
@@ -368,6 +369,25 @@ fn walk(
         pts.push((q, params(a, b, q)));
     }
     (pts, false, end)
+}
+
+/// Drops the last points of a walk that ended on the edge of a spline's parameters at `q`, and lie
+/// too near it to say which way the curve runs there. Where a step cannot be taken the walk
+/// halves it and tries again, so toward the edge its steps shrink a thousandfold and more before
+/// it stops, each one a point, the last a tolerance from the end.
+/// A point is on both surfaces to a hundredth of the tolerance, so two of them a length `l`
+/// apart give the curve's direction between them to that over `l`: nearer than a hundredth of
+/// [`tol::RESOLVED`] that is worse than [`tol::TANGENT`], the fitted curve turns between them by
+/// their rounding, and whatever reads it there (a mesh's samples, a rolling ball's path along
+/// the edge) reads noise. The points farther off stay, with the shape they carry.
+///
+/// A walk that stops where its surfaces touch keeps every point: in the band about the touching,
+/// where the two lie within the tolerance of each other, a point of the fit is as near both
+/// wherever it lies, and only the walk's own points say where the curve runs through it.
+fn without_approach(pts: &mut Vec<(Point3, UvPair)>, q: Point3) {
+    while pts.len() > 2 && pts[pts.len() - 1].0.dist(q) < 1e-2 * tol::RESOLVED {
+        pts.pop();
+    }
 }
 
 /// The known point of both surfaces a walk stalled at `p`, heading along `t`, was on its way to:
@@ -1050,6 +1070,64 @@ mod tests {
             .filter(|p| p.dist(touch) <= tol::LINEAR)
             .count();
         assert_eq!(ends, 4);
+    }
+
+    #[test]
+    fn a_branch_that_ends_on_a_spline_s_edge_keeps_no_point_too_near_it_to_resolve() {
+        // A bicubic patch over the square 3 across, bulged a little, cut by the plane y = 1.3:
+        // the curve runs from the patch's edge at x = 0 to its edge at x = 3. Toward each edge
+        // the walk's steps shrink until it can take none, by which time its points lie a
+        // tolerance apart, and the fitted curve would turn between them by their rounding. The
+        // branch still ends on both edges, and no two of its knots are nearer than a hundredth
+        // of the length a direction is resolved over.
+        let ctrl: Vec<Vec3> = (0..4)
+            .flat_map(|i| {
+                (0..4).map(move |j| {
+                    let lift = if (1..3).contains(&i) && (1..3).contains(&j) {
+                        0.6
+                    } else {
+                        0.0
+                    };
+                    Vec3::new(i as f64, j as f64, lift)
+                })
+            })
+            .collect();
+        let clamped = vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
+        let patch =
+            crate::geom::NurbsSurface::new((3, 3), (clamped.clone(), clamped), (4, 4), ctrl, None)
+                .unwrap();
+        let seed = patch.eval(0.5, 1.3 / 3.0);
+        let a = Surface::Nurbs(Box::new(patch));
+        let b = Surface::Plane(Plane {
+            frame: Frame::new(Vec3::new(0.0, 1.3, 0.0), Vec3::Y, Vec3::X).unwrap(),
+        });
+        let region = Aabb {
+            min: Vec3::new(-1.0, -1.0, -1.0),
+            max: Vec3::new(4.0, 4.0, 2.0),
+        };
+        let (curves, _) = trace(&Ctx::NONE, &a, &b, &region, &[seed]).unwrap();
+        assert_eq!(curves.len(), 1);
+        let c = &curves[0];
+        let ends = [c.curve.eval(c.range.0), c.curve.eval(c.range.1)];
+        let (lo, hi) = if ends[0].x < ends[1].x {
+            (ends[0], ends[1])
+        } else {
+            (ends[1], ends[0])
+        };
+        assert!(
+            lo.x.abs() <= tol::LINEAR && (hi.x - 3.0).abs() <= tol::LINEAR,
+            "{ends:?}"
+        );
+        let Curve::Intersection(fit) = &c.curve else {
+            panic!("a traced branch is a fitted curve");
+        };
+        let mut knots = fit.approx.knots().to_vec();
+        knots.dedup();
+        let least = knots
+            .windows(2)
+            .map(|w| w[1] - w[0])
+            .fold(f64::INFINITY, f64::min);
+        assert!(least >= 1e-2 * tol::RESOLVED, "{least}: {knots:?}");
     }
 
     #[test]
