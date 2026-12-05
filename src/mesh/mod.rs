@@ -182,10 +182,14 @@ fn coarsen(curve: &Curve, dense: &[f64], opt: &MeshOptions) -> Vec<f64> {
         .collect();
     let tangents: Vec<Vec3> = dense.iter().map(|&t| curve.d1(t).1).collect();
     let fits = |i: usize, j: usize| {
-        if tangents[i].angle(tangents[j]) > opt.angular {
+        let (a, b) = (pts[i], pts[j]);
+        // A chord no longer than the deflection cannot stray by more, so the turn alone never
+        // splits one, as it never splits one in [`subdivide`]: where a traced curve comes to a
+        // point its two surfaces are tangent at, its knots crowd and its direction is rounding,
+        // and samples kept for the turn there lie within the tolerance of each other.
+        if a.dist(b) > opt.linear && tangents[i].angle(tangents[j]) > opt.angular {
             return false;
         }
-        let (a, b) = (pts[i], pts[j]);
         (i..j).all(|k| {
             (k == i || segment_dist(pts[k], a, b) <= opt.linear)
                 && segment_dist(mids[k], a, b) <= opt.linear

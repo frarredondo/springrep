@@ -194,6 +194,49 @@ fn an_edge_ending_beside_a_knot_keeps_its_samples_apart() {
     }
 }
 
+/// A curve whose last knots crowd beside its end, where it turns a quarter turn within a tenth
+/// of a micrometre: a traced curve comes so to a point its two surfaces are tangent at, its
+/// direction there no more than rounding. The turn splits no chord shorter than the deflection.
+#[test]
+fn a_curve_that_turns_within_the_tolerance_of_its_end_keeps_its_samples_apart() {
+    use super::edge_params;
+    use crate::geom::{BSpline, Curve};
+    let ctrl = [
+        [0.0, 0.0],
+        [3.0, 0.0],
+        [6.0, 0.0],
+        [10.0, 0.0],
+        [10.0 + 1e-7, 5e-8],
+        [10.0 + 1e-7, 1.5e-7],
+    ]
+    .map(|[x, y]| Vec3::new(x, y, 0.0))
+    .to_vec();
+    let knots = vec![
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        1.0 - 2e-7,
+        1.0 - 1e-7,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+    ];
+    let c = Curve::BSpline(BSpline::new(3, knots, ctrl).unwrap());
+    let opt = MeshOptions {
+        linear: 0.01,
+        angular: 0.1,
+    };
+    let ts = edge_params(&c, 0.0, 1.0, &opt);
+    for w in ts.windows(2) {
+        assert!(
+            c.eval(w[0]).dist(c.eval(w[1])) > crate::tol::LINEAR,
+            "{ts:?}"
+        );
+    }
+}
+
 /// A ball 8 µm across meshed to 0.01 mm: its whole surface lies within the deflection of a few
 /// triangles, but it still gets them, every face meshed and closed.
 #[test]

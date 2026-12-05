@@ -2096,20 +2096,25 @@ impl<'a> Work<'a> {
             });
             // So is a trace along an edge the faces are tangent along that runs on past its ends
             // along its curve, where the surfaces stay tangent beyond them: the region it traces in
-            // reaches beyond the faces, and a point off either face is no meeting of the two.
+            // reaches beyond the faces, and a point off either face is no meeting of the two. The
+            // surfaces stay tangent as far as they run, which may be many times the edge's length
+            // (a round's contact line with a wall, of which the edge is the stretch a cap covers),
+            // and there the trace's own points say so, wherever the edge's curve carried on would
+            // have come to.
             let off = |p: Point3| {
                 self.faces[fa].dom.locate(p) == Where::Outside
                     || self.faces[fb].dom.locate(p) == Where::Outside
             };
             curves.retain(|c| {
-                let at = |k: usize| {
-                    c.curve
-                        .eval(c.range.0 + (c.range.1 - c.range.0) * k as f64 / 8.0)
-                };
+                let x = |k: usize| c.range.0 + (c.range.1 - c.range.0) * k as f64 / 8.0;
+                let at = |k: usize| c.curve.eval(x(k));
+                // Where the surfaces are tangent at the trace's own point, along its own direction.
+                let touching = |k: usize| contact::band(sa, sb, at(k), c.curve.d1(x(k)).1) > 0.0;
                 !on_edges.iter().any(|&bi| {
                     let tangent = tangent_band(&self.bases[bi]).is_some();
                     (0..=8).all(|k| {
-                        along(bi, at(k)) || tangent && off(at(k)) && along_past(bi, at(k), 1.0)
+                        along(bi, at(k))
+                            || tangent && off(at(k)) && (along_past(bi, at(k), 1.0) || touching(k))
                     })
                 })
             });

@@ -23,7 +23,7 @@ use springrep::{
     mesh::{self, MeshOptions},
     profile::{NamedSegment, Profile},
     sweep::{extrude, revolve},
-    topo::{Brep, EdgeId},
+    topo::{Brep, EdgeId, FaceId},
 };
 
 /// An inch.
@@ -125,18 +125,79 @@ fn watertight(b: &Brep) -> bool {
     mesh::report(b, &mesh, solid).watertight()
 }
 
+/// What a ball of radius `R` touches beside the hub, where it touches a round at `q` along the
+/// round's normal `n` there: the crown, a wall of the bar, or the flat, whose round is the torus
+/// about the hub's axis. None where no such ball lies either side of the round.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Rides {
+    Crown,
+    Wall,
+    Flat,
+}
+
+fn rides(q: Vec3, n: Vec3) -> Option<Rides> {
+    let rho = q.x.hypot(q.y);
+    if ((rho - (HUB + R)).hypot(q.z - (FLAT + R)) - R).abs() < 1e-6 {
+        return Some(Rides::Flat);
+    }
+    for c in [q + n * R, q - n * R] {
+        if (c.x.hypot(c.y) - HUB - R).abs() >= 1e-6 {
+            continue;
+        }
+        if (c.y.hypot(c.z - ZC) - RC - R).abs() < 1e-6 {
+            return Some(Rides::Crown);
+        }
+        if (c.y.abs() - W - R).abs() < 1e-6 {
+            return Some(Rides::Wall);
+        }
+    }
+    None
+}
+
+/// The points of a grid over the parameters of spline face `f`'s surface that fall in the face,
+/// each with the surface's normal there. Only the face's own points count: its surface may run on
+/// past where the face is trimmed, and how it runs on there is no part of the solid.
+fn grid_on_face(b: &Brep, f: FaceId) -> Vec<(Vec3, Vec3)> {
+    let s = &b.face(f).surface;
+    let Surface::Nurbs(fitted) = s else {
+        return Vec::new();
+    };
+    let ((u0, u1), (v0, v1)) = fitted.domain();
+    let bb = measure::face_bbox(b, f);
+    let beside = |q: Vec3| {
+        let (q, lo, hi) = (q.to_array(), bb.min.to_array(), bb.max.to_array());
+        (0..3).all(|k| q[k] >= lo[k] - 1e-6 && q[k] <= hi[k] + 1e-6)
+    };
+    let mut out = Vec::new();
+    for i in 0..=64 {
+        for j in 0..=8 {
+            let (u, v) = (
+                u0 + (u1 - u0) * i as f64 / 64.0,
+                v0 + (v1 - v0) * j as f64 / 8.0,
+            );
+            let q = s.eval(u, v);
+            if beside(q) && measure::face_at(b, q).is_some_and(|(g, d)| g == f && d <= 1e-6) {
+                out.push((q, s.normal(u, v)));
+            }
+        }
+    }
+    out
+}
+
 /// The crown's round: every face of `feature` that is a spline surface, and every point of it on
 /// a ball of radius `R` that touches the hub and the crown, `R` along its normal from it and `R`
 /// off both their surfaces, or on the flat's round, the torus where a ball touches the hub and
 /// the flat: a piece of that round next to the crown's may be fitted where the torus does not
-/// hold the sections closely enough, which a platform's maths library can decide. Only the face's
-/// own points count: its surface may run on past where the face is trimmed, and how it runs on
-/// there is no part of the solid; at least one point of a grid over the surface's parameters
-/// must fall in the face. The rest of `feature`'s faces are the flat's round asked for with it,
-/// a torus about the hub's axis, or a wall's, a cylinder beside it. Returns how many spline faces
-/// there are.
-fn assert_ball_touches(b: &Brep, feature: &str) -> usize {
+/// hold the sections closely enough, which a platform's maths library can decide. A wall's round
+/// asked for with the crown's may be fitted too, where the two are rolled as pieces of their own
+/// that cross past the corner between them: every point of such a face is on a ball that touches
+/// the hub and the wall. At least one point of a grid over each surface's parameters must fall in
+/// its face. The rest of `feature`'s faces are the flat's round asked for with it, a torus about
+/// the hub's axis, or a wall's, a cylinder beside it. Returns how many spline faces there are
+/// that are no wall's round, and those that are one.
+fn assert_ball_touches(b: &Brep, feature: &str) -> (usize, Vec<FaceId>) {
     let mut crowns = 0;
+    let mut walls = Vec::new();
     for f in b.face_ids() {
         if !b
             .face(f)
@@ -147,54 +208,26 @@ fn assert_ball_touches(b: &Brep, feature: &str) -> usize {
             continue;
         }
         let s = &b.face(f).surface;
-        let Surface::Nurbs(fitted) = s else {
+        if !matches!(s, Surface::Nurbs(_)) {
             assert!(
                 matches!(s, Surface::Torus(_) | Surface::Cylinder(_)),
                 "{s:?}"
             );
             continue;
-        };
-        crowns += 1;
-        let ((u0, u1), (v0, v1)) = fitted.domain();
-        let mut on = 0;
-        let bb = measure::face_bbox(b, f);
-        let beside = |q: Vec3| {
-            let (q, lo, hi) = (q.to_array(), bb.min.to_array(), bb.max.to_array());
-            (0..3).all(|k| q[k] >= lo[k] - 1e-6 && q[k] <= hi[k] + 1e-6)
-        };
-        for i in 0..=64 {
-            for j in 0..=8 {
-                let (u, v) = (
-                    u0 + (u1 - u0) * i as f64 / 64.0,
-                    v0 + (v1 - v0) * j as f64 / 8.0,
-                );
-                let (q, n) = (s.eval(u, v), s.normal(u, v));
-                if !beside(q) || measure::face_at(b, q).is_none_or(|(g, d)| g != f || d > 1e-6) {
-                    continue;
-                }
-                on += 1;
-                let rho = q.x.hypot(q.y);
-                if ((rho - (HUB + R)).hypot(q.z - (FLAT + R)) - R).abs() < 1e-6 {
-                    continue;
-                }
-                // The centre: the side of the surface away from both the hub's axis and the
-                // crown's.
-                let off = |c: Vec3| (c.x.hypot(c.y) - HUB, c.y.hypot(c.z - ZC) - RC);
-                let c = [q + n * R, q - n * R]
-                    .into_iter()
-                    .max_by(|a, b| {
-                        let (x, y) = (off(*a), off(*b));
-                        (x.0 + x.1).total_cmp(&(y.0 + y.1))
-                    })
-                    .unwrap();
-                let (off_hub, off_crown) = off(c);
-                assert!((off_hub - R).abs() < 1e-6, "{q:?} {off_hub}");
-                assert!((off_crown - R).abs() < 1e-6, "{q:?} {off_crown}");
-            }
         }
-        assert!(on >= 1, "none of the grid's points on face {f:?}");
+        let on = grid_on_face(b, f);
+        assert!(!on.is_empty(), "none of the grid's points on face {f:?}");
+        let touched: Vec<Option<Rides>> = on.iter().map(|&(q, n)| rides(q, n)).collect();
+        if touched.iter().all(|&r| r == Some(Rides::Wall)) {
+            walls.push(f);
+            continue;
+        }
+        crowns += 1;
+        for (&(q, _), r) in on.iter().zip(&touched) {
+            assert!(matches!(r, Some(Rides::Crown | Rides::Flat)), "{q:?} {r:?}");
+        }
     }
-    crowns
+    (crowns, walls)
 }
 
 /// The `n` nodes and weights of Gauss–Legendre quadrature on [−1, 1], each node by Newton steps
@@ -398,7 +431,7 @@ fn the_crown_s_round_crosses_the_flat_s_round_made_first() {
     let flat = rounded(&[&[HUB_FLAT]]);
     let both = rounded(&[&[HUB_FLAT], &[HUB_CROWN]]);
     assert!(watertight(&both));
-    assert!(assert_ball_touches(&both, "s1") >= 4);
+    assert!(assert_ball_touches(&both, "s1").0 >= 4);
     let added = measure::volume(&both) - measure::volume(&flat);
     assert_close("the crown's round", added, crown_over_flat());
 }
@@ -416,7 +449,14 @@ fn the_crown_s_round_runs_over_the_walls_rounds_made_first_or_with_it() {
         let b = rounded(steps);
         assert!(watertight(&b));
         let crown = format!("s{}", steps.len() - 1);
-        assert!(assert_ball_touches(&b, &crown) >= 4);
+        let (crowns, fitted_walls) = assert_ball_touches(&b, &crown);
+        assert!(crowns >= 4);
+        // Asked for in one fillet, the two rounds are rolled as pieces that cross past the
+        // corner between them, and the crown's round is one face at each of the four corners:
+        // made after the walls', it is cut in two where it runs onto a wall's round.
+        if steps.len() == 1 {
+            assert_eq!(crowns, 4);
+        }
         // Where the crown's round, a wall's round and the hub meet, all three share one tangent
         // plane, and the crease between the two rounds starts with no angle between them. A
         // trace of it comes to that point only to about a micron, and the vertex there is
@@ -425,13 +465,15 @@ fn the_crown_s_round_runs_over_the_walls_rounds_made_first_or_with_it() {
         let (vertices, edges) = b.tolerant();
         assert!(edges.is_empty(), "{edges:?}");
         assert!(vertices.iter().all(|&(_, t)| t < 2e-6), "{vertices:?}");
-        // No sliver is left on a wall's round, a cylinder far narrower than the hub, where the
-        // two rounds meet. At the crown round's other end, where it is cut off on the flat's
+        // No sliver is left on a wall's round, a cylinder far narrower than the hub or a spline
+        // surface fitted to it, where the two rounds meet. At the crown round's other end, where it is cut off on the flat's
         // plane, the round, the hub and the flat meet at one corner, which some targets close
         // on two exact vertices some microns apart: that corner is not this test's.
         let mut on_wall_round: Vec<EdgeId> = Vec::new();
         for f in b.face_ids() {
-            if matches!(&b.face(f).surface, Surface::Cylinder(c) if c.radius < 0.5 * HUB) {
+            let cylinder =
+                matches!(&b.face(f).surface, Surface::Cylinder(c) if c.radius < 0.5 * HUB);
+            if cylinder || fitted_walls.contains(&f) {
                 for &lp in &b.face(f).loops {
                     on_wall_round.extend(b.lp(lp).coedges.iter().map(|&c| b.coedge(c).edge));
                 }
@@ -455,7 +497,7 @@ fn the_crown_s_round_and_the_flat_s_in_one_fillet_cross_as_made_one_after_the_ot
     let b = body();
     let both = rounded(&[&[HUB_CROWN, HUB_FLAT]]);
     assert!(watertight(&both));
-    assert!(assert_ball_touches(&both, "s0") >= 4);
+    assert!(assert_ball_touches(&both, "s0").0 >= 4);
     assert_close(
         "the two rounds",
         measure::volume(&both) - measure::volume(&b),
