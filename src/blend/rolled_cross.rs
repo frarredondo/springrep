@@ -508,11 +508,17 @@ mod tests {
         block(&at, Vec3::new(size[0], size[1], size[2]), name).unwrap()
     }
 
-    /// Every face of `feature` is a rolled one, a spline surface.
+    /// Every face of `feature` is a round's: a spline surface, or the cylinder or torus a rolled
+    /// piece is outright where its section is the same all along.
     fn rolled(b: &Brep, feature: &str) -> bool {
         b.face_ids()
             .filter(|&f| b.face(f).names.iter().any(|n| n.feature == feature))
-            .all(|f| matches!(b.face(f).surface, Surface::Nurbs(_)))
+            .all(|f| {
+                matches!(
+                    b.face(f).surface,
+                    Surface::Nurbs(_) | Surface::Cylinder(_) | Surface::Torus(_)
+                )
+            })
     }
 
     #[test]

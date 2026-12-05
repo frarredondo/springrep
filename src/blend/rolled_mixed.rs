@@ -1243,16 +1243,8 @@ mod tests {
             if !b.face(f).names.iter().any(|n| n.feature == "w") {
                 continue;
             }
-            let Surface::Nurbs(s) = &b.face(f).surface else {
-                panic!("a rolled round is a spline surface");
-            };
-            let ((u0, u1), (v0, v1)) = s.domain();
-            for i in 0..=32 {
-                for j in 0..=8 {
-                    let p = s.eval(
-                        u0 + (u1 - u0) * i as f64 / 32.0,
-                        v0 + (v1 - v0) * j as f64 / 8.0,
-                    );
+            for p in super::super::rolling::tool::points_on(b, f) {
+                {
                     let off = centres
                         .iter()
                         .map(|&(o, d)| ((p - o).cross(d).norm() - R).abs())

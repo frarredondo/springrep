@@ -1296,7 +1296,17 @@ fn coedge_integral<const K: usize>(
     // ends miss the vertices' feet, where the coedges beside it end, by as much: the straight
     // steps between them close the loop the face's integral runs round, through the same points
     // for every face and every solid that shares the vertex.
-    if matches!(coedge.pcurve, PCurve::Projected { .. }) && iso_line(surface, table).is_none() {
+    // An edge along a parameter line of its surface, or one whose parameter curve is given, ends
+    // as near its vertices and no nearer, and takes the same steps: a circle round a cylinder,
+    // beside a fitted curve that stops half the tolerance below it, would else leave the loop
+    // open by that, and Green's theorem over an open loop is off by the gap times its distance
+    // from where the inner integral starts, a ten-thousandth of a square millimetre on a
+    // cylinder a metre round. Such an edge's ends are read where its integral runs, with no
+    // projection, and its step is taken only where it is as short as a tolerance is: at a pole
+    // or a cusp of the parameter lines a vertex's foot is no one point.
+    let plain =
+        matches!(coedge.pcurve, PCurve::Projected { .. }) && iso_line(surface, table).is_none();
+    if let Some(curve) = &edge.curve {
         let step = |p: Vec2, q: Vec2| -> [f64; K] {
             let d = q - p;
             let mut out = [0.0; K];
@@ -1313,14 +1323,30 @@ fn coedge_integral<const K: usize>(
             }
             out
         };
-        let curve = edge.curve.as_ref().expect("projected pcurves have curves");
         // A curve that ends on its vertex has the vertex's foot there already.
         let gap = |t: f64, v: VertexId| -> Option<(Vec2, Vec2)> {
             let (p, q) = (curve.eval(t), b.vertex(v).point);
-            (p != q).then(|| {
+            if p == q {
+                return None;
+            }
+            if plain {
                 let at = uv_and_rate(t).0;
-                (at, surface.project_near(q, at))
-            })
+                return Some((at, surface.project_near(q, at)));
+            }
+            let at = match (iso_line(surface, table), &coedge.pcurve) {
+                (None, _) | (_, PCurve::Affine { .. } | PCurve::Spline { .. }) => uv_and_rate(t).0,
+                (Some(_), PCurve::Projected { .. }) => {
+                    if (t == t0) != coedge.reversed {
+                        table[0]
+                    } else {
+                        table[TABLE]
+                    }
+                }
+            };
+            let foot = surface.project_near(q, at);
+            let near = 1e-6 * (1.0 + at.x.abs().max(at.y.abs()));
+            let d = foot - at;
+            (d.x.abs() <= near && d.y.abs() <= near).then_some((at, foot))
         };
         let into = gap(t0, edge.start).map(|(at, foot)| step(foot, at));
         let out_of = gap(t1, edge.end).map(|(at, foot)| step(at, foot));
@@ -3105,6 +3131,54 @@ mod tests {
     // than its wavelength, 23 halvings down, so to a tolerance of 1e-14 its rules differ by about
     // as much at every depth. The integral is 1/3 + 1e-16·(1 − cos 1e7), and it is found to within
     // the ripple's own size after a few halvings, not the millions to depth 20.
+    /// A square 100 across whose side up from (100, 0) stops half the tolerance short of the
+    /// vertex it ends at, as an edge may: the next side starts at the vertex, so the boundary's
+    /// image is open by that much, a tenth of a metre from where the integral along `u` starts.
+    /// Walked edge by edge alone, the area would come out 100 times the gap short, 5e-6; closed
+    /// straight across the gap it is the square's.
+    #[test]
+    fn a_face_whose_edge_stops_short_of_its_vertex_within_the_tolerance_has_its_whole_area() {
+        use crate::{
+            geom::{Curve, Line, Plane},
+            topo::{CoedgeSpec, PCurve},
+        };
+        let gap = 0.5 * crate::tol::LINEAR;
+        let corners = [[0.0, 0.0], [100.0, 0.0], [100.0, 100.0], [0.0, 100.0]]
+            .map(|[x, y]| Point3::new(x, y, 0.0));
+        let mut b = Brep::new();
+        let vs = corners.map(|p| b.add_vertex(p));
+        let plane = Plane {
+            frame: Frame::WORLD,
+        };
+        let f = b.add_face(
+            Surface::Plane(plane),
+            false,
+            Vec::<crate::topo::FaceName>::new(),
+        );
+        let mut specs = Vec::new();
+        for i in 0..4 {
+            let (p, q) = (corners[i], corners[(i + 1) % 4]);
+            let (line, len) = Line::through(p, q).unwrap();
+            let short = if i == 1 { gap } else { 0.0 };
+            let e = b.add_edge(
+                Curve::Line(line),
+                (0.0, len - short),
+                vs[i],
+                vs[(i + 1) % 4],
+            );
+            specs.push(CoedgeSpec {
+                edge: e,
+                reversed: false,
+                pcurve: PCurve::Projected {
+                    seed: Vec2::new(p.x, p.y),
+                },
+            });
+        }
+        b.add_loop(f, specs);
+        let area = face_area(&b, f);
+        assert!((area - 1e4).abs() < 1e-9, "{area}");
+    }
+
     #[test]
     fn an_integrand_noisier_than_its_tolerance_is_integrated_to_its_noise_in_few_steps() {
         let calls = std::cell::Cell::new(0usize);

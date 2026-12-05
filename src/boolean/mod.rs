@@ -1799,8 +1799,12 @@ impl<'a> Work<'a> {
                                 self.branch_point(Some((fa, fb)), i, dc)
                             })
                         };
-                        if near(off)
-                            && near(csi::signed_distance(surface, q))
+                        // A vertex that carries a tolerance of its own, as one a boolean placed
+                        // where two solids graze does, is on the edge and on the face within
+                        // that: the edge that ends at it comes only so near it.
+                        let held = tol::between(tol::LINEAR, self.vtol[i]);
+                        if off <= held
+                            && csi::signed_distance(surface, q).abs() <= held
                             && along
                             && (unplaced || on_cut(q) || branch())
                         {

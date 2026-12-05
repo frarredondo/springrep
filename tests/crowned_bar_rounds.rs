@@ -457,6 +457,9 @@ fn the_crown_s_round_runs_over_the_walls_rounds_made_first_or_with_it() {
         if steps.len() == 1 {
             assert_eq!(crowns, 4);
         }
+        // A wall's round is its cylinder either way: rolled as a piece of its own, its section
+        // is the same all along its edge, and it is built outright, not fitted.
+        assert!(fitted_walls.is_empty(), "{fitted_walls:?}");
         // Where the crown's round, a wall's round and the hub meet, all three share one tangent
         // plane, and the crease between the two rounds starts with no angle between them. A
         // trace of it comes to that point only to about a micron, and the vertex there is
