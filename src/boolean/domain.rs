@@ -721,6 +721,21 @@ fn chord_mids<R: Run>(s: &Surface, tr: &R, samples: &[Vec2]) -> Vec<Vec2> {
 /// the arc lies well clear of `q`. `samples` is the trim's [`Trim::steps`]-step polyline, and
 /// `mids` its [`chord_mids`].
 fn trim_angle<R: Run>(s: &Surface, tr: &R, samples: &[Vec2], mids: &[Vec2], q: Vec2) -> f64 {
+    let mut clear = f64::INFINITY;
+    trim_angle_clear(s, tr, samples, mids, q, &mut clear)
+}
+
+/// [`trim_angle`], and `clear` brought down to how far `q` stands clear of the trim: of each chord
+/// taken for its arc, the chord's distance less four times what the arc stands off it at its
+/// middle, the margin a chord is taken at. Within half that of `q` no arc passes.
+fn trim_angle_clear<R: Run>(
+    s: &Surface,
+    tr: &R,
+    samples: &[Vec2],
+    mids: &[Vec2],
+    q: Vec2,
+    clear: &mut f64,
+) -> f64 {
     /// The chord from `a` to `b`, whose arc passes through `m` at its middle.
     #[allow(clippy::too_many_arguments)]
     fn rec<R: Run>(
@@ -731,17 +746,19 @@ fn trim_angle<R: Run>(s: &Surface, tr: &R, samples: &[Vec2], mids: &[Vec2], q: V
         (tb, b): (f64, Vec2),
         m: Vec2,
         depth: u32,
+        clear: &mut f64,
     ) -> f64 {
         let tm = 0.5 * (ta + tb);
         let mid = (a + b) * 0.5;
         let dev = m.dist(mid);
         let d = segment_distance(q, a, b);
         if depth >= 48 || dev * 4.0 < d || dev <= 1e-15 * (1.0 + mid.norm()) {
+            *clear = clear.min(d - 4.0 * dev);
             return angle(a - q, b - q);
         }
-        let half = |(t0, p0): (f64, Vec2), (t1, p1): (f64, Vec2)| {
+        let mut half = |(t0, p0): (f64, Vec2), (t1, p1): (f64, Vec2)| {
             let through = tr.uv(s, 0.5 * (t0 + t1), (p0 + p1) * 0.5);
-            rec(s, tr, q, (t0, p0), (t1, p1), through, depth + 1)
+            rec(s, tr, q, (t0, p0), (t1, p1), through, depth + 1, clear)
         };
         half((ta, a), (tm, m)) + half((tm, m), (tb, b))
     }
@@ -752,7 +769,7 @@ fn trim_angle<R: Run>(s: &Surface, tr: &R, samples: &[Vec2], mids: &[Vec2], q: V
     for i in 0..n {
         let ta = tr.param(i as f64 / n as f64);
         let tb = tr.param((i + 1) as f64 / n as f64);
-        sum += rec(s, tr, q, (ta, pts[i]), (tb, pts[i + 1]), mids[i], 0);
+        sum += rec(s, tr, q, (ta, pts[i]), (tb, pts[i + 1]), mids[i], 0, clear);
     }
     sum
 }
@@ -1069,13 +1086,43 @@ impl<T: Run, C: Cells> DomainOf<T, C> {
 
     /// The winding number of the loops about `uv`.
     pub(crate) fn winding(&self, uv: Vec2) -> i64 {
+        self.winding_clear(uv).0
+    }
+
+    /// [`Domain::winding`], and a radius about `uv`, in the parameters, within which no trim
+    /// passes: every point of that disc has the same winding. Nothing where `uv` lies on a trim.
+    pub(crate) fn winding_clear(&self, uv: Vec2) -> (i64, f64) {
+        let mut clear = f64::INFINITY;
         let total: f64 = self
             .trims()
             .zip(self.samples.iter().flatten())
             .zip(self.mids().iter().flatten())
-            .map(|((tr, pl), mids)| trim_angle(&self.surface, tr, pl, mids, uv))
+            .map(|((tr, pl), mids)| trim_angle_clear(&self.surface, tr, pl, mids, uv, &mut clear))
             .sum();
-        (total / TAU).round() as i64
+        ((total / TAU).round() as i64, (0.5 * clear).max(0.0))
+    }
+
+    /// [`Domain::locate`]'s answer for `p`, a point of the surface, as whether it lies in the
+    /// face or on its boundary; with the parameters `p` projects to and a radius about them
+    /// within which every point of the surface has the same answer and lies off the boundary:
+    /// nothing where `p` is on the boundary or off the surface, or has more than one image.
+    pub(crate) fn within_clear(&self, p: Point3) -> (bool, Vec2, f64) {
+        let uv = self.surface.project(p);
+        let images = self.images(uv);
+        let plain = !matches!(self.surface, Surface::Revolution(_)) && images.len() == 1;
+        if !plain || self.surface.eval(uv.x, uv.y).dist(p) > tol::LINEAR || self.on_boundary(p) {
+            return (self.locate(p) != Where::Outside, uv, 0.0);
+        }
+        let (winding, clear) = self.winding_clear(images[0]);
+        // Less the band about the boundary a point counts as on it within, in the parameters.
+        let (_, su, sv) = self.surface.d1(uv.x, uv.y);
+        let speed = su.norm().min(sv.norm());
+        let radius = if speed > 0.0 && images[0] == uv {
+            (clear - 2.0 * self.widest() / speed).max(0.0)
+        } else {
+            0.0
+        };
+        (winding != 0, uv, radius)
     }
 
     /// Whether `p` lies in the face: off its surface or outside its loops, on a boundary curve
@@ -2376,5 +2423,67 @@ mod tests {
             );
             assert_eq!(dom.locate(near(0.02)), Where::Outside, "outside at {a}");
         }
+    }
+    #[test]
+    fn a_disc_found_clear_of_a_lobed_outline_holds_one_answer_and_reaches_no_trim() {
+        // The cycloid disc's outline again, r = 30 + 3·cos 9θ. A point off it along its normal
+        // by `off` is that near it at most, so the disc found clear about the point is no wider;
+        // every point round the disc's rim has the point's own answer; and well off the outline
+        // the disc is wide enough to be of use.
+        let r = |a: f64| 30.0 + 3.0 * (9.0 * a).cos();
+        let pts: Vec<Vec3> = (0..360)
+            .map(|i| {
+                let a = TAU * i as f64 / 360.0;
+                Vec3::new(r(a) * a.cos(), r(a) * a.sin(), 0.0)
+            })
+            .collect();
+        let spline = crate::geom::BSpline::interpolate_periodic(&pts).unwrap();
+        let (t0, t1) = spline.domain();
+        let curve = Curve::BSpline(spline);
+        let start = curve.eval(t0);
+        let uv0 = Vec2::new(start.x, start.y);
+        let trim = Trim {
+            piece: 0,
+            forward: true,
+            curve: Some(Rc::new(curve)),
+            pole: Vec3::ZERO,
+            t0,
+            t1,
+            map: UvMap::Projected,
+            uv0,
+            uv1: uv0,
+            v0: 0,
+            v1: 0,
+        };
+        let plane = Surface::Plane(crate::geom::Plane {
+            frame: Frame::WORLD,
+        });
+        let dom = Domain::new(plane, false, vec![vec![trim]]);
+        let mut wide = 0;
+        for i in 0..90 {
+            let a = TAU * (i as f64 + 0.37) / 90.0;
+            let (x, y) = (r(a) * a.cos(), r(a) * a.sin());
+            let dr = -27.0 * (9.0 * a).sin();
+            let t = Vec2::new(dr * a.cos() - r(a) * a.sin(), dr * a.sin() + r(a) * a.cos());
+            let n = Vec2::new(t.y, -t.x) * (1.0 / t.norm());
+            for off in [-3.0, -0.5, -0.05, 0.05, 0.5] {
+                let p = Vec3::new(x + n.x * off, y + n.y * off, 0.0);
+                let (within, uv, radius) = dom.within_clear(p);
+                assert_eq!(within, dom.locate(p) != Where::Outside, "at {a}, {off}");
+                assert_eq!(within, off < 0.0, "at {a}, {off}");
+                assert!(radius <= off.abs(), "a disc of {radius} at {a}, {off}");
+                wide += usize::from(radius >= 0.2 * off.abs());
+                for k in 0..8 {
+                    let b = TAU * k as f64 / 8.0;
+                    let q = uv + Vec2::new(b.cos(), b.sin()) * (0.999 * radius);
+                    let there = dom.locate(Vec3::new(q.x, q.y, 0.0)) != Where::Outside;
+                    assert_eq!(there, within, "on the rim at {a}, {off}, {b}");
+                }
+            }
+        }
+        assert!(
+            wide >= 400,
+            "{wide} of 450 discs a fifth of the way to the outline"
+        );
     }
 }

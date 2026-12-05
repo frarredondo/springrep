@@ -143,6 +143,12 @@ const KNOT_STEPS: usize = 32;
 /// out, the plane of a section square to the centres' path turns toward the plane square to the
 /// chain ([`Roll::path_way`]).
 const CLOSING: f64 = 0.5;
+
+/// How many feet a face keeps, each for the point it was asked at ([`Roll::foot_on_at`]).
+const FEET_KEPT: usize = 16;
+
+/// How many discs clear of a face's boundary are kept for it ([`Roll::on_face`]).
+const CLEAR_DISCS: usize = 8;
 /// How near a knot line, relative to its parameter, a contact counts as on it.
 const KNOT_EPS: f64 = 1e-10;
 /// How near both contacts of another bound a knot's cut gives way to it: a face that narrow would
@@ -1340,6 +1346,28 @@ impl Roll<'_> {
 
     /// [`Roll::foot_on`] with the foot's parameters on the surface.
     fn foot_on_at(&self, f: FaceId, q: Point3) -> (Point3, Vec3, Vec2) {
+        // A section's Newton asks for a foot again at the point it has just asked at, as it
+        // settles: the last few a face gave are kept in its memo ([`FaceMemo::feet`]), each for
+        // the point it was asked at, to the bit.
+        let key = [q.x.to_bits(), q.y.to_bits(), q.z.to_bits()];
+        let memo = self.body.memo(f);
+        if let Ok(feet) = memo.feet.lock()
+            && let Some((_, foot)) = feet.iter().rev().find(|(k, _)| *k == key)
+        {
+            return *foot;
+        }
+        let foot = self.foot_on_anew(f, q);
+        if let Ok(mut feet) = memo.feet.lock() {
+            if feet.len() >= FEET_KEPT {
+                feet.remove(0);
+            }
+            feet.push((key, foot));
+        }
+        foot
+    }
+
+    /// [`Roll::foot_on_at`], worked out.
+    fn foot_on_anew(&self, f: FaceId, q: Point3) -> (Point3, Vec3, Vec2) {
         let s = self.surface(f);
         let uv = s.project(q);
         if let Surface::Nurbs(n) = s {
@@ -1470,11 +1498,7 @@ impl Roll<'_> {
     fn foot_at(&self, i: usize, k: usize, q: Point3) -> (Point3, Vec3, FaceId, Vec2) {
         let own = self.links[i].faces[k];
         let (p, nrm, uv) = self.foot_on_at(own, q);
-        let in_face = |f: FaceId, p: Point3| {
-            self.domains
-                .get(&f)
-                .is_some_and(|d| d.locate(p) != Where::Outside)
-        };
+        let in_face = |f: FaceId, p: Point3, uv: Vec2| self.on_face_at(f, p, Some(uv));
         // A foot on the own face's surface can lie in another face only where the two surfaces meet,
         // along the curve between them: far from every such curve it is the contact.
         let far_from = |e: EdgeId| {
@@ -1517,7 +1541,7 @@ impl Roll<'_> {
             let d = q - p;
             (d - n * d.dot(n)).norm() <= 1e-6 * (d.norm() + self.radius)
         };
-        if (far || in_face(own, p)) && square(p, nrm) {
+        if (far || in_face(own, p, uv)) && square(p, nrm) {
             return (p, nrm, own, uv);
         }
         let mut faces = self.about(i, k);
@@ -1532,7 +1556,7 @@ impl Roll<'_> {
                 continue;
             }
             let (p, nrm, uv) = self.foot_on_at(f, q);
-            let inside = in_face(f, p) && square(p, nrm);
+            let inside = in_face(f, p, uv) && square(p, nrm);
             let d = p.dist(q);
             if inside && best.is_none_or(|b| d < b.0) {
                 best = Some((d, p, nrm, f, uv));
@@ -1875,11 +1899,42 @@ impl Roll<'_> {
         })
     }
 
-    /// Whether `p` lies on face `f`, by its trimmed domain.
+    /// Whether `p` lies on face `f`, by its trimmed domain: as [`Domain::locate`] finds it not
+    /// outside, read off a disc of the face's parameters found clear of its boundary before
+    /// where `p` projects into one. The discs are kept in the face's memo
+    /// ([`crate::topo::FaceMemo::within`]), the last [`CLEAR_DISCS`] of them: a ball's contacts
+    /// are asked of step by step, a hair apart.
     fn on_face(&self, f: FaceId, p: Point3) -> bool {
-        self.domains
-            .get(&f)
-            .is_some_and(|d| d.locate(p) != Where::Outside)
+        self.on_face_at(f, p, None)
+    }
+
+    /// [`Roll::on_face`] for a point given with parameters `at` it has on the face's surface, as
+    /// a foot found there has: where the surface gives the point back at them, they are read
+    /// against the discs in place of the point's projection.
+    fn on_face_at(&self, f: FaceId, p: Point3, at: Option<Vec2>) -> bool {
+        let Some(d) = self.domains.get(&f) else {
+            return false;
+        };
+        let memo = self.body.memo(f);
+        let uv = at
+            .filter(|uv| d.surface.eval(uv.x, uv.y).dist(p) <= tol::LINEAR)
+            .unwrap_or_else(|| d.surface.project(p));
+        if d.surface.eval(uv.x, uv.y).dist(p) <= tol::LINEAR
+            && let Ok(discs) = memo.within.lock()
+            && let Some(&(_, _, within)) = discs.iter().find(|(c, r, _)| c.dist(uv) < *r)
+        {
+            return within;
+        }
+        let (within, uv, radius) = d.within_clear(p);
+        if radius > 0.0
+            && let Ok(mut discs) = memo.within.lock()
+        {
+            if discs.len() >= CLEAR_DISCS {
+                discs.remove(0);
+            }
+            discs.push((uv, radius, within));
+        }
+        within
     }
 
     /// The section at `at` found from side `k`'s contact rather than from the centre, where
@@ -2391,11 +2446,7 @@ impl Roll<'_> {
         let own = self.links[i].faces[k];
         let p = on(own)?;
         let near = self.near(i, k);
-        let in_face = |f: FaceId, p: Point3| {
-            self.domains
-                .get(&f)
-                .is_some_and(|dm| dm.locate(p) != Where::Outside)
-        };
+        let in_face = |f: FaceId, p: Point3| self.on_face(f, p);
         if near.is_empty() || in_face(own, p) {
             return Ok((p, own));
         }

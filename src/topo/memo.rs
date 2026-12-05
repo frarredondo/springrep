@@ -9,6 +9,10 @@ use crate::{
     mesh::SeedMesh,
 };
 
+/// A foot kept in a face's memo: the bits of the point it is the foot of, and the foot, the outward
+/// normal there and its parameters.
+pub(crate) type KeptFoot = ([u64; 3], (Point3, Vec3, Vec2));
+
 /// What the checker and booleans derive from one face's geometry, kept while that geometry is
 /// unchanged. A boolean that passes a face through uncut gives the result's face the same memo, so
 /// a part built by many features measures and samples each face once rather than once a feature.
@@ -50,6 +54,14 @@ pub(crate) struct FaceMemo {
     /// What a boolean traced this face's surface to meet another face's in, by that face's memo
     /// (see [`crate::boolean::ssi::Meetings`]): for the builder alone, never read by the checker.
     pub meetings: Mutex<crate::boolean::ssi::Meetings>,
+    /// The last discs of the face's parameters found clear of its boundary, each its centre, its
+    /// radius and whether it lies in the face ([`crate::boolean::domain::DomainOf::within_clear`]):
+    /// every point of the surface that projects into one has that answer, with no winding summed.
+    pub within: Mutex<Vec<(Vec2, f64, bool)>>,
+    /// The last feet found on the face's surface for a rolling ball, each with the bits of the
+    /// point it is the foot of: the foot, the outward normal there and its parameters
+    /// (`blend::rolling::Roll::foot_on_at`). Given only for that point, to the bit.
+    pub feet: Mutex<Vec<KeptFoot>>,
 }
 
 impl Default for FaceMemo {
@@ -74,6 +86,8 @@ impl Default for FaceMemo {
             clear: Mutex::new(HashSet::default()),
             beside: Mutex::new(HashSet::default()),
             meetings: Mutex::default(),
+            within: Mutex::default(),
+            feet: Mutex::default(),
         }
     }
 }
