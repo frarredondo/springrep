@@ -5762,6 +5762,7 @@ fn rolled(
     // faces' normals' cross product, which closes to nothing there. A stretch that would run on
     // to such an end is cut short halfway from its last vertex to the end, and the blend runs on
     // from there in the raw parameter, in which nothing kinks.
+    let mut halfway: Vec<f64> = Vec::new();
     for (w, end) in roll.vanish.iter().enumerate() {
         let Some(end) = end else {
             continue;
@@ -5780,6 +5781,7 @@ fn rolled(
             .min_by(|a, b| (a - end.s).abs().total_cmp(&(b - end.s).abs()));
         if let Some(t) = nearest {
             anchors.push(0.5 * (t + end.s));
+            halfway.push(0.5 * (t + end.s));
         }
     }
     anchors.sort_by(f64::total_cmp);
@@ -6111,6 +6113,18 @@ fn rolled(
         match joined_pieces(&roll, &pieces) {
             Some(whole) => segments.push(whole),
             None => segments.extend(pieces),
+        }
+    }
+    // The cut halfway to an end the blend dies out at is made for the blend's parameter, which
+    // changes there, and for nothing in the faces: the segments either side of it touch the same
+    // two faces and meet on one section. They are one face, a spline whose knots stand where
+    // they meet, as the pieces between a span's knots are.
+    for &t in &halfway {
+        let at = (0..segments.len().saturating_sub(1)).find(|&j| close(segments[j].b, t));
+        if let Some(j) = at
+            && let Some(whole) = joined_pieces(&roll, &segments[j..=j + 1])
+        {
+            segments.splice(j..=j + 1, [whole]);
         }
     }
     // The bounds, the segments' own.
