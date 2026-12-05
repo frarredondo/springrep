@@ -4,7 +4,8 @@
 //!
 //! Between two faces each of which is the same in every plane square to one direction (two planes,
 //! the direction their crossing's; or a plane and a cylinder or an extrusion along a direction the
-//! plane holds; or two such cylinders or extrusions), every plane square to it meets the faces in
+//! plane holds; or two such cylinders or extrusions, a spline surface ruled along one direction
+//! being an extrusion along it), every plane square to it meets the faces in
 //! the same two curves, moved: the ball's centre runs on a line along it, its contacts on lines
 //! too, and the round is the cylinder of the ball's radius about the centres' line ([`Tube`]).
 //! Between two faces each turned about one axis (a plane square to it, or a cylinder, cone,
@@ -598,6 +599,8 @@ fn tube(roll: &Roll, sec: &Section, dir: Vec3) -> Option<Piece> {
     let axis = |f: FaceId| match roll.surface(f) {
         Surface::Cylinder(c) => Some(c.frame.z),
         Surface::Extrusion(e) => e.dir.unit(),
+        // A spline surface ruled along one direction is an extrusion along it in all but name.
+        Surface::Nurbs(n) => n.ruled_along(),
         _ => None,
     };
     let normal = |f: FaceId| match roll.surface(f) {

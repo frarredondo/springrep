@@ -1387,6 +1387,46 @@ impl NurbsSurface {
         self.weights.as_deref()
     }
 
+    /// The one direction all the surface's rulings run along, where it has two rows of control
+    /// points, of degree one between them, each point of one row moved from its fellow in the
+    /// other along that direction, by any distance, and of the same weight. Such a surface is
+    /// `c(t) + s·λ(t)·d`: a curve carried along `d`, the same in every plane square to `d` as an
+    /// extrusion along it is, though its two parameters need not be the curve's and the
+    /// distance. `None` for any other surface.
+    pub(crate) fn ruled_along(&self) -> Option<Vec3> {
+        let (nu, nv) = self.counts();
+        let (pu, pv) = self.degrees();
+        // The control point at row `i` of `u` and `j` of `v`, and its weight.
+        let at = |i: usize, j: usize| {
+            let k = i * nv + j;
+            (self.ctrl[k], self.weights.as_ref().map_or(1.0, |w| w[k]))
+        };
+        let along = |pairs: Vec<((Point3, f64), (Point3, f64))>| -> Option<Vec3> {
+            let mut dir: Option<Vec3> = None;
+            let mut reach = 0.0f64;
+            for ((p, wp), (q, wq)) in pairs {
+                if (wp - wq).abs() > 1e-12 * wp.abs().max(wq.abs()) {
+                    return None;
+                }
+                let d = q - p;
+                reach = reach.max(d.norm());
+                match dir {
+                    Some(z) if d.cross(z).norm() > 1e-12 * (1.0 + d.norm()) => return None,
+                    Some(_) => {}
+                    None => dir = d.unit(),
+                }
+            }
+            dir.filter(|_| reach > 0.0)
+        };
+        if pu == 1 && nu == 2 {
+            return along((0..nv).map(|j| (at(0, j), at(1, j))).collect());
+        }
+        if pv == 1 && nv == 2 {
+            return along((0..nu).map(|i| (at(i, 0), at(i, 1))).collect());
+        }
+        None
+    }
+
     pub fn domain(&self) -> ((f64, f64), (f64, f64)) {
         (self.bu.domain(), self.bv.domain())
     }
@@ -5126,6 +5166,47 @@ pub(crate) mod tests {
         let uv = s.project(p);
         let got = s.eval(uv.x, uv.y).dist(p);
         assert!((got - want).abs() <= tol::LINEAR, "{got} {want}");
+    }
+
+    #[test]
+    fn a_surface_ruled_between_two_rows_parted_along_one_direction_runs_along_it() {
+        // A cubic row in the plane y = 0 and its mirror image in y, each point by its own
+        // distance: every ruling runs along y, and the surface's point at any parameters lies
+        // on the line along y through the row's point there. A row lifted off that line at one
+        // point breaks it, as does a surface curved both ways.
+        let row = [
+            [0.0, 1.0, 0.0],
+            [1.0, 1.5, 2.0],
+            [3.0, 2.5, 3.0],
+            [4.0, 2.0, 5.0],
+        ];
+        let net = |lift: f64| -> NurbsSurface {
+            let side = |sign: f64, lift: f64| {
+                row.iter().enumerate().map(move |(j, r)| {
+                    Vec3::new(r[0], sign * r[1], r[2] + if j == 2 { lift } else { 0.0 })
+                })
+            };
+            NurbsSurface::new(
+                (1, 3),
+                (
+                    vec![0.0, 0.0, 1.0, 1.0],
+                    vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+                ),
+                (2, 4),
+                side(1.0, 0.0).chain(side(-1.0, lift)).collect(),
+                None,
+            )
+            .unwrap()
+        };
+        let s = net(0.0);
+        let d = s.ruled_along().expect("ruled along y");
+        assert!(d.cross(Vec3::Y).norm() < 1e-15, "{d:?}");
+        for (u, v) in [(0.3, 0.2), (0.9, 0.7), (0.5, 0.5)] {
+            let off = s.eval(u, v) - s.eval(0.0, v);
+            assert!(off.cross(Vec3::Y).norm() < 1e-12, "{off:?}");
+        }
+        assert!(net(0.1).ruled_along().is_none());
+        assert!(bump(2.0, 1e4).ruled_along().is_none());
     }
 
     #[test]

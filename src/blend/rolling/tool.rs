@@ -16,15 +16,19 @@
 //! there, which lie in planes.
 //!
 //! A segment whose section is the same all along, moved along a line or turned about an axis, is
-//! built outright where the piece has a side on a plane ([`exact`]): its blend face the cylinder
+//! built outright ([`exact`]): its blend face the cylinder
 //! or torus ([`super::piece`]), its contacts lines or circles, and the faces behind them what a
 //! straight line sweeps so, planes along a line, and about an axis a plane, a cylinder or a cone
 //! ([`about_axis`]). Nothing of it is fitted, so it touches its faces exactly, as the round a
-//! section sweeps there does. A piece closed off both its faces ([`lifted`]) is fitted throughout.
+//! section sweeps there does. So it is in a piece closed off both its faces too ([`lifted`]).
 
 use std::collections::BTreeSet;
 
-use super::{Ring, Roll, Section, Segment, piece::Piece, unsupported};
+use super::{
+    Ring, Roll, Section, Segment,
+    piece::{Exact, Piece},
+    unsupported,
+};
 use crate::{
     Result, check,
     ctx::Ctx,
@@ -282,33 +286,21 @@ pub(super) fn solid(
             // A closed-form piece: its contacts its own lines, in their own parameter, its place
             // along the piece; the curves behind them the lines between the ends' points.
             let ex = sg.exact().expect("a piece has no fitted curves");
-            let (ta, tb) = (ex.end(sg.a), ex.end(sg.b));
-            if tb <= ta {
-                return unsupported("made as a solid of a piece that runs against its chain");
-            }
-            let own = |out: &mut Brep, k: usize, from: VertexId, to: VertexId| {
-                let (c, shift) = ex.piece.contact(k, roll.radius);
-                vec![out.add_edge(c, (ta - shift, tb - shift), from, to)]
+            let span = places(ex, sg)?;
+            let own = |out: &mut Brep, k: usize, v: usize| {
+                vec![own_contact(
+                    out,
+                    &ex.piece,
+                    roll.radius,
+                    span,
+                    k,
+                    (lo[v], hi[v]),
+                )]
             };
-            let ck = own(&mut out, kk, lo[0], hi[0]);
-            let cl = own(&mut out, kl, lo[1], hi[1]);
-            let between = |out: &mut Brep, k: usize| -> Result<EdgeId> {
-                let (pa, pb) = (out.vertex(lo[k]).point, out.vertex(hi[k]).point);
-                let Piece::Ring(r) = &ex.piece else {
-                    return line(out, (lo[k], pa), (hi[k], pb));
-                };
-                // Round a ring every section lies in its half plane through the axis, the
-                // points behind its contacts with it: each runs on a circle about the axis.
-                let d = pa - r.frame.origin;
-                let h = d.dot(r.frame.z);
-                let c = r.about(Vec2::new((d - r.frame.z * h).norm(), h));
-                if c.eval(ta).dist(pa) > tol::LINEAR || c.eval(tb).dist(pb) > tol::LINEAR {
-                    return unsupported("made as a solid whose ring's sections leave its axis");
-                }
-                Ok(out.add_edge(c, (ta, tb), lo[k], hi[k]))
-            };
-            let e1 = between(&mut out, 2)?;
-            let e2 = between(&mut out, 3)?;
+            let ck = own(&mut out, kk, 0);
+            let cl = own(&mut out, kl, 1);
+            let e1 = carried(&mut out, &ex.piece, span, (lo[2], hi[2]))?;
+            let e2 = carried(&mut out, &ex.piece, span, (lo[3], hi[3]))?;
             contacts.push([ck, cl]);
             pieces.push([e1, e2]);
             continue;
@@ -359,94 +351,34 @@ pub(super) fn solid(
         let (Some(q1), Some(q2), None) = (&q1s[j], &q2s[j], sg.exact()) else {
             let ex = sg.exact().expect("a piece has no fitted curves");
             let piece = &ex.piece;
-            let (ta, tb) = (ex.end(a), ex.end(b));
-            // The blend face on the piece's own surface, whose natural normal points away from
-            // the ball's centres: each contact along its parameter line, each end's arc, the
-            // section's own, found on it by projection from where it starts.
-            let surface = piece.surface(roll.radius);
-            let point = |out: &Brep, v: VertexId| out.vertex(v).point;
-            let seeded = |out: &Brep, e: EdgeId, rev: bool, t: f64| {
-                let x = out.edge(e);
-                let at = if rev { x.range.1 } else { x.range.0 };
-                let p = x.curve.as_ref().expect("an arc has a curve").eval(at);
-                Some(PCurve::Projected {
-                    seed: piece.uv(p, t),
-                })
-            };
-            let own = |k: usize| Some(piece.row(k, &|| Vec2::ZERO));
-            let mut blend = forward(c0, own(0));
-            blend.push((hi.arc, false, seeded(&out, hi.arc, false, tb)));
-            blend.extend(back(c1, own(1)));
-            blend.push((lo.arc, true, seeded(&out, lo.arc, true, ta)));
-            // The loop as given runs from contact 0 at the start round by the end: anticlockwise
-            // in the surface's parameters or not as the piece lays them out. The face is turned
-            // to face the ball, so its loop runs clockwise in them.
+            let span = places(ex, sg)?;
             let (i0, i1) = if kk == 0 { (0, 1) } else { (1, 0) };
-            let corners = [
-                piece.uv(point(&out, lo.v[i0]), ta),
-                piece.uv(point(&out, hi.v[i0]), tb),
-                piece.uv(point(&out, hi.v[i1]), tb),
-                piece.uv(point(&out, lo.v[i1]), ta),
-            ];
-            let area: f64 = (0..4)
-                .map(|i| {
-                    let (p, q) = (corners[i], corners[(i + 1) % 4]);
-                    p.x * q.y - q.x * p.y
-                })
-                .sum();
-            let blend = if area > 0.0 { turned(blend) } else { blend };
-            let f = out.add_face(surface.clone(), true, roll.names_over(sg, names));
-            let specs = specs(&out, f, blend);
-            out.add_loop(f, specs);
-            faces.push(f);
-            let half = piece.middle(0.5 * (ta + tb), roll.radius);
-            let x = surface.eval(half.x, half.y);
+            faces.push(piece_face(
+                &mut out,
+                piece,
+                roll.radius,
+                span,
+                [c0[0], c1[0]],
+                [lo.arc, hi.arc],
+                [lo.v[i0], hi.v[i0], hi.v[i1], lo.v[i1]],
+                roll.names_over(sg, names),
+            ));
+            let half = piece.middle(0.5 * (span.0 + span.1), roll.radius);
+            let x = piece.surface(roll.radius).eval(half.x, half.y);
             let middle = (inside.keep + inside.lifted + inside.q1 + inside.q2 + x) / 5.0;
-            // Behind the lifted contact, and across to the kept side: planes, each between two
-            // parallel lines.
+            // Behind the lifted contact, and across to the kept side.
             for (bottom, top, side_lo, side_hi, ks) in [
-                (cl.clone(), e1, lo.lifted, hi.lifted, [1, 2]),
-                (vec![e1], e2, lo.across, hi.across, [2, 3]),
+                (cl[0], e1, lo.lifted, hi.lifted, [1, 2]),
+                (e1, e2, lo.across, hi.across, [2, 3]),
             ] {
-                let pts = [
-                    point(&out, lo.v[ks[0]]),
-                    point(&out, hi.v[ks[0]]),
-                    point(&out, hi.v[ks[1]]),
-                    point(&out, lo.v[ks[1]]),
-                ];
-                let mut loop_ = forward(&bottom, None);
-                loop_.extend([
+                let uses = vec![
+                    (bottom, false, None),
                     (side_hi, false, None),
                     (top, true, None),
                     (side_lo, true, None),
-                ]);
-                if let Piece::Ring(r) = piece {
-                    faces.push(about_axis(
-                        &mut out,
-                        r,
-                        (ta, tb),
-                        [pts[0], pts[3]],
-                        middle,
-                        loop_,
-                        [FaceName::new(MARK, "behind")],
-                    )?);
-                    continue;
-                }
-                let normal = (pts[1] - pts[0]).cross(pts[3] - pts[0]);
-                let Some(normal) = normal.unit() else {
-                    return unsupported("made as a solid whose section closes up");
-                };
-                let plane = Plane {
-                    frame: Frame::new(pts[0], normal, pts[1] - pts[0])?,
-                };
-                let centre = (pts[0] + pts[1] + pts[2] + pts[3]) / 4.0;
-                faces.push(plane_face(
-                    &mut out,
-                    plane,
-                    centre - middle,
-                    loop_,
-                    [FaceName::new(MARK, "behind")],
-                )?);
+                ];
+                let corners = [lo.v[ks[0]], hi.v[ks[0]], hi.v[ks[1]], lo.v[ks[1]]];
+                faces.push(behind_piece(&mut out, piece, span, corners, middle, uses)?);
             }
             continue;
         };
@@ -598,8 +530,7 @@ fn lifted(
         centre: Point3,
         guess: super::Guess,
     }
-    let behind = |t: f64, guess: Option<super::Guess>| -> Result<Behind> {
-        let sec = roll.section(t, guess)?;
+    let behind_of = |sec: &Section, t: f64| -> Result<Behind> {
         // The chain's point, taken into the plane of the section's arc, which a section square
         // to the centres' path need not hold it in.
         let (p, _, _) = roll.frame(roll.place(t))?;
@@ -612,8 +543,8 @@ fn lifted(
         let p = p - normal * (p - sec.centre).dot(normal);
         let away = |from: Point3| (from - sec.centre).unit();
         let (Some(a0), Some(a1), Some(ap)) = (
-            roll.behind_way(0, &sec, lift),
-            roll.behind_way(1, &sec, lift),
+            roll.behind_way(0, sec, lift),
+            roll.behind_way(1, sec, lift),
             away(p),
         ) else {
             return unsupported("made as a solid whose section closes up");
@@ -629,10 +560,18 @@ fn lifted(
             guess: sec.guess(),
         })
     };
-    // Each segment's three curves behind its contacts, interpolated at its own parameters.
-    let mut qs: Vec<[BSpline; 3]> = Vec::with_capacity(segments.len());
+    let behind = |t: f64, guess: Option<super::Guess>| -> Result<Behind> {
+        behind_of(&roll.section(t, guess)?, t)
+    };
+    // Each segment's three curves behind its contacts, interpolated at its own parameters. A
+    // segment that is a closed-form piece has its own there, drawn between its ends.
+    let mut qs: Vec<Option<[BSpline; 3]>> = Vec::with_capacity(segments.len());
     for sg in segments {
         ctx.poll()?;
+        if sg.exact().is_some() {
+            qs.push(None);
+            continue;
+        }
         let steps = sg.even_steps();
         if steps.iter().any(|p| p.len() < 4) {
             return unsupported("made as a solid of too few sections");
@@ -675,7 +614,7 @@ fn lifted(
         if !q.iter().all(same) || !same(&sg.contact()[1]) {
             return unsupported("made as a solid of a segment not fitted on even steps");
         }
-        qs.push(q);
+        qs.push(Some(q));
     }
 
     let mut out = Brep::new();
@@ -717,6 +656,10 @@ fn lifted(
     let poles: Vec<[bool; 2]> = segments
         .iter()
         .map(|sg| {
+            // Along a closed-form piece both contacts move.
+            if sg.exact().is_some() {
+                return [false; 2];
+            }
             [0, 1].map(|k| {
                 let c = &sg.contact()[k];
                 let start = c.eval(sg.a);
@@ -733,8 +676,17 @@ fn lifted(
     }
     let mut at: Vec<Bound> = Vec::with_capacity(bounds.len());
     for (bi, &s) in bounds.iter().enumerate() {
-        let sec = roll.section(s, None)?;
-        let b = behind(s, Some(sec.guess()))?;
+        // Where a segment either side is a closed-form piece, the section is the piece's own.
+        let owner = [bi.checked_sub(1), (bi < segments.len()).then_some(bi)]
+            .into_iter()
+            .flatten()
+            .find_map(|j| segments[j].exact())
+            .map(|ex| ex.piece.section(ex.end(s), roll.radius));
+        let sec = match owner {
+            Some(sec) => sec,
+            None => roll.section(s, None)?,
+        };
+        let b = behind_of(&sec, s)?;
         let (c, q) = (b.contact, b.q);
         let v = [c[0], c[1], q[0], q[1], q[2]].map(|p| vertex_at(&mut out, p));
         let arc = out.add_edge(Curve::Nurbs(Box::new(sec.curve()?)), (0.0, 1.0), v[0], v[1]);
@@ -805,6 +757,58 @@ fn lifted(
         let (a, b) = (sg.a, sg.b);
         let mid = 0.5 * (a + b);
         let (lo, hi) = (&at[j], &at[j + 1]);
+        if let Some(ex) = sg.exact() {
+            // A closed-form piece: its face, its contacts and the curves and faces behind them
+            // its own ([`piece_face`], [`behind_piece`]).
+            let piece = &ex.piece;
+            let span = places(ex, sg)?;
+            let c = [0, 1]
+                .map(|k| own_contact(&mut out, piece, roll.radius, span, k, (lo.v[k], hi.v[k])));
+            let mut e = Vec::with_capacity(3);
+            for i in 2..5 {
+                e.push(carried(&mut out, piece, span, (lo.v[i], hi.v[i]))?);
+            }
+            let inside = behind(mid, None)?;
+            faces.push(piece_face(
+                &mut out,
+                piece,
+                roll.radius,
+                span,
+                c,
+                [lo.arc, hi.arc],
+                [lo.v[0], hi.v[0], hi.v[1], lo.v[1]],
+                roll.names_over(sg, names),
+            ));
+            let half = piece.middle(0.5 * (span.0 + span.1), roll.radius);
+            let x = piece.surface(roll.radius).eval(half.x, half.y);
+            let middle = (inside.contact[0]
+                + inside.contact[1]
+                + inside.q[0]
+                + inside.q[1]
+                + inside.q[2]
+                + x)
+                / 6.0;
+            // Round behind the section, as its lines run: each face's two curves and the
+            // vertices they start at.
+            let round = [
+                (c[0], e[0], 0, 2),
+                (e[0], e[1], 2, 3),
+                (e[1], e[2], 3, 4),
+                (c[1], e[2], 1, 4),
+            ];
+            for (w, (bottom, top, kb, kt)) in round.into_iter().enumerate() {
+                let uses = vec![
+                    (bottom, false, None),
+                    (hi.lines[w], false, None),
+                    (top, true, None),
+                    (lo.lines[w], true, None),
+                ];
+                let corners = [lo.v[kb], hi.v[kb], hi.v[kt], lo.v[kt]];
+                faces.push(behind_piece(&mut out, piece, span, corners, middle, uses)?);
+            }
+            continue;
+        }
+        let q = qs[j].as_ref().expect("a fitted segment has its curves");
         let along = |out: &mut Brep, c: &BSpline, k: usize| {
             out.add_edge(Curve::BSpline(c.clone()), (a, b), lo.v[k], hi.v[k])
         };
@@ -821,7 +825,7 @@ fn lifted(
             e.push(if held {
                 out.add_degenerate_edge(lo.v[2 + i], (a, b))
             } else {
-                along(&mut out, &qs[j][i], 2 + i)
+                along(&mut out, &q[i], 2 + i)
             });
         }
         let inside = behind(mid, None)?;
@@ -883,9 +887,9 @@ fn lifted(
                 / 6.0;
         let curves = [
             (&sg.contact()[0], c[0]),
-            (&qs[j][0], Some(e[0])),
-            (&qs[j][1], Some(e[1])),
-            (&qs[j][2], Some(e[2])),
+            (&q[0], Some(e[0])),
+            (&q[1], Some(e[1])),
+            (&q[2], Some(e[2])),
             (&sg.contact()[1], c[1]),
         ];
         for w in 0..4 {
@@ -1057,6 +1061,136 @@ fn plane_face(
     let specs = specs(out, f, uses);
     out.add_loop(f, specs);
     Ok(f)
+}
+
+/// The places on its piece of the two ends of `sg`, a segment that is the closed-form piece `ex`,
+/// the start's before the end's.
+fn places(ex: &Exact, sg: &Segment) -> Result<(f64, f64)> {
+    let (ta, tb) = (ex.end(sg.a), ex.end(sg.b));
+    if tb <= ta {
+        return unsupported("made as a solid of a piece that runs against its chain");
+    }
+    Ok((ta, tb))
+}
+
+/// Contact `k` of a closed-form piece between the vertices `ends`, over the places `span`: its
+/// own line or circle, in its own parameter.
+fn own_contact(
+    out: &mut Brep,
+    piece: &Piece,
+    radius: f64,
+    span: (f64, f64),
+    k: usize,
+    ends: (VertexId, VertexId),
+) -> EdgeId {
+    let (c, shift) = piece.contact(k, radius);
+    out.add_edge(c, (span.0 - shift, span.1 - shift), ends.0, ends.1)
+}
+
+/// The curve a point behind a closed-form piece's section runs on between the vertices `ends`,
+/// where it stands at the places `span`: along a line the line between them, and round a ring,
+/// where every section lies in its half plane through the axis and the points behind its contacts
+/// with it, a circle about the axis.
+fn carried(
+    out: &mut Brep,
+    piece: &Piece,
+    span: (f64, f64),
+    ends: (VertexId, VertexId),
+) -> Result<EdgeId> {
+    let (pa, pb) = (out.vertex(ends.0).point, out.vertex(ends.1).point);
+    let Piece::Ring(r) = piece else {
+        let Some((l, len)) = Line::through(pa, pb) else {
+            return unsupported("made as a solid whose section closes up");
+        };
+        return Ok(out.add_edge(Curve::Line(l), (0.0, len), ends.0, ends.1));
+    };
+    let d = pa - r.frame.origin;
+    let h = d.dot(r.frame.z);
+    let c = r.about(Vec2::new((d - r.frame.z * h).norm(), h));
+    if c.eval(span.0).dist(pa) > tol::LINEAR || c.eval(span.1).dist(pb) > tol::LINEAR {
+        return unsupported("made as a solid whose ring's sections leave its axis");
+    }
+    Ok(out.add_edge(c, span, ends.0, ends.1))
+}
+
+/// The blend face of a closed-form piece over the places `span`, on the piece's own surface,
+/// facing the ball: the surface's natural normal points away from the ball's centres, so the
+/// face is turned. Its loop is contact 0 forward, the arc at the far end, contact 1 back and the
+/// arc at the near end back; `corners` are the vertices that loop passes, from contact 0's start.
+/// Each contact runs along its parameter line, and each arc, the section's own, is found on the
+/// surface by projection from where it starts.
+#[allow(clippy::too_many_arguments)]
+fn piece_face(
+    out: &mut Brep,
+    piece: &Piece,
+    radius: f64,
+    span: (f64, f64),
+    contacts: [EdgeId; 2],
+    arcs: [EdgeId; 2],
+    corners: [VertexId; 4],
+    names: impl IntoIterator<Item = FaceName>,
+) -> crate::topo::FaceId {
+    let seeded = |out: &Brep, e: EdgeId, rev: bool, t: f64| {
+        let x = out.edge(e);
+        let at = if rev { x.range.1 } else { x.range.0 };
+        let p = x.curve.as_ref().expect("an arc has a curve").eval(at);
+        Some(PCurve::Projected {
+            seed: piece.uv(p, t),
+        })
+    };
+    let own = |k: usize| Some(piece.row(k, &|| Vec2::ZERO));
+    let uses = vec![
+        (contacts[0], false, own(0)),
+        (arcs[1], false, seeded(out, arcs[1], false, span.1)),
+        (contacts[1], true, own(1)),
+        (arcs[0], true, seeded(out, arcs[0], true, span.0)),
+    ];
+    // The loop as given runs anticlockwise in the surface's parameters or not as the piece lays
+    // them out; a turned face's runs clockwise in them.
+    let places = [span.0, span.1, span.1, span.0];
+    let at: Vec<Vec2> = (0..4)
+        .map(|i| piece.uv(out.vertex(corners[i]).point, places[i]))
+        .collect();
+    let area: f64 = (0..4)
+        .map(|i| {
+            let (p, q) = (at[i], at[(i + 1) % 4]);
+            p.x * q.y - q.x * p.y
+        })
+        .sum();
+    let uses = if area > 0.0 { turned(uses) } else { uses };
+    let face = out.add_face(piece.surface(radius), true, names);
+    let specs = specs(out, face, uses);
+    out.add_loop(face, specs);
+    face
+}
+
+/// A face behind a closed-form piece's section, between two of the curves its points run on:
+/// along a line the plane between two parallel lines, and round a ring what the line between the
+/// two points sweeps about the axis ([`about_axis`]). `corners` are the first curve's two ends
+/// and the second's, far end first, as the loop `uses` passes them: the first curve forward, the
+/// line at the far end, the second back and the line at the near end back. It faces away from
+/// `middle`, a point inside the piece halfway along.
+fn behind_piece(
+    out: &mut Brep,
+    piece: &Piece,
+    span: (f64, f64),
+    corners: [VertexId; 4],
+    middle: Point3,
+    uses: Vec<Use>,
+) -> Result<crate::topo::FaceId> {
+    let pts = corners.map(|v| out.vertex(v).point);
+    let names = [FaceName::new(MARK, "behind")];
+    if let Piece::Ring(r) = piece {
+        return about_axis(out, r, span, [pts[0], pts[3]], middle, uses, names);
+    }
+    let Some(normal) = (pts[1] - pts[0]).cross(pts[3] - pts[0]).unit() else {
+        return unsupported("made as a solid whose section closes up");
+    };
+    let plane = Plane {
+        frame: Frame::new(pts[0], normal, pts[1] - pts[0])?,
+    };
+    let centre = (pts[0] + pts[1] + pts[2] + pts[3]) / 4.0;
+    plane_face(out, plane, centre - middle, uses, names)
 }
 
 /// The face behind a ring's contact: the straight line between `ends`, two points of the section at
@@ -1382,6 +1516,55 @@ mod tests {
             (volume - expected).abs() < 1e-10 * expected,
             "{volume} {expected}"
         );
+    }
+
+    #[test]
+    fn a_piece_along_a_straight_edge_between_two_cylinders_is_its_cylinder() {
+        // A lens, two arcs of radius 10 about centres 12 apart, 20 high: the edge at a tip runs
+        // between two cylinders, so neither side is a plane and the piece is closed off both its
+        // faces. Both are the same in every plane square to the edge, so the ball's section is
+        // too: the piece is the cylinder of the ball's radius, the four faces behind its section
+        // planes between parallel lines, and its two ends planes.
+        let (rho, half, height, ball): (f64, f64, f64, f64) = (10.0, 6.0, 20.0, 0.5);
+        let open = ((rho * rho - half * half).sqrt() / half).atan();
+        let outline = Profile::outline(vec![
+            NamedSegment::arc(Vec2::new(-half, 0.0), rho, -open, 2.0 * open, "a"),
+            NamedSegment::arc(
+                Vec2::new(half, 0.0),
+                rho,
+                std::f64::consts::PI - open,
+                2.0 * open,
+                "b",
+            ),
+        ]);
+        let at = Frame::new(Vec3::ZERO, Vec3::Z, Vec3::X).unwrap();
+        let body = extrude(&outline, &at, height, "lens").unwrap();
+        let pair = EdgeName {
+            a: "lens.a",
+            b: "lens.b",
+            exact: false,
+        };
+        let chain = pick(&body, &[pair], &[], true).unwrap();
+        assert!(!chain.is_empty());
+        let spec = Spec {
+            run: 1.0,
+            keep: None,
+            lift: 0.1 * ball,
+            join: true,
+            own_past: false,
+        };
+        let names = vec![BTreeSet::new()];
+        let piece =
+            rolling::solid(&Ctx::NONE, &body, &chain[..1], ball, &names, &[], &spec).unwrap();
+        assert_eq!(kinds(&piece), [6, 1, 0, 0, 0]);
+        // Its length is the edge's and the run past both ends.
+        let (lo, hi) = piece
+            .vertex_ids()
+            .map(|v| piece.vertex(v).point.z)
+            .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), z| {
+                (lo.min(z), hi.max(z))
+            });
+        assert!((hi - lo - (height + 2.0)).abs() < 1e-9, "{lo} {hi}");
     }
 
     #[test]
