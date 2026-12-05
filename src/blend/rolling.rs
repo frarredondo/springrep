@@ -121,6 +121,10 @@ use crate::{
 
 /// How far a sampled blend may stray from the true one, as a fraction of the linear tolerance.
 const FIT: f64 = 0.1;
+/// How far apart, as a fraction of the fit's tolerance, the rows of two fitted pieces may lie
+/// where the pieces meet for the two to be joined as one face ([`joined_pieces`]): each is then
+/// moved by a quarter of that tolerance at most.
+const JOIN: f64 = 0.5;
 /// The sine of the angle, at most, at which an open chain's end face meets a side's face, across
 /// an edge no tangent one, for the end to be trimmed as one where the end face runs on from the
 /// side's ([`Roll::trim_tangent`]). At no more, the side's contact crosses the end face's surface
@@ -3544,9 +3548,10 @@ fn fit_or_slow(roll: &Roll, a: f64, b: f64, hasty: bool) -> Result<Option<Segmen
 /// sections lose their smoothness at a knot ([`Roll::face_knots`], [`Roll::edge_knots`]), as one
 /// segment: its surface and contact curves each the pieces' own, run on one after another, their
 /// knot vectors joined with the degree's multiplicity where they meet, so the face is exactly the
-/// pieces' and smooth only as far as they are there. None where the pieces do not touch the same
-/// faces, or their rows where they meet, which each fits through the section there, differ by more
-/// than a hundredth of the fit's tolerance.
+/// pieces' and smooth only as far as they are there. Each piece fits through the section where two
+/// meet, found afresh for each, so their rows there agree only as nearly as the section's search
+/// settles: the joined face's row is midway between the two. None where the pieces do not touch
+/// the same faces, or those rows differ by more than half the fit's tolerance.
 fn joined_pieces(roll: &Roll, pieces: &[Segment]) -> Option<Segment> {
     let first = pieces.first()?;
     if pieces.len() < 2 {
@@ -3565,7 +3570,7 @@ fn joined_pieces(roll: &Roll, pieces: &[Segment]) -> Option<Segment> {
         contacts[0].push(&contact[0]);
         contacts[1].push(&contact[1]);
     }
-    let near = 0.01 * FIT * tol::LINEAR;
+    let near = JOIN * FIT * tol::LINEAR;
     let surface = joined_surface(&surfaces, near)?;
     let contact = [
         joined_curve(&contacts[0], near)?,
@@ -3629,7 +3634,8 @@ fn joined_knots(knots: &[&[f64]], p: usize) -> Option<Vec<f64>> {
     Some(out)
 }
 
-/// Cubic curves, each ending where the next starts to within `near`, as one ([`joined_knots`]).
+/// Cubic curves, each ending where the next starts to within `near`, as one ([`joined_knots`]),
+/// through the point midway between the two ends where they meet.
 fn joined_curve(curves: &[&BSpline], near: f64) -> Option<BSpline> {
     let p = curves[0].degree();
     if curves.iter().any(|c| c.degree() != p || c.is_periodic()) {
@@ -3640,16 +3646,18 @@ fn joined_curve(curves: &[&BSpline], near: f64) -> Option<BSpline> {
     let mut ctrl: Vec<Vec3> = curves[0].control_points().to_vec();
     for c in &curves[1..] {
         let pts = c.control_points();
-        if ctrl.last()?.dist(pts[0]) > near {
+        let last = ctrl.last_mut()?;
+        if last.dist(pts[0]) > near {
             return None;
         }
+        *last = (*last + pts[0]) * 0.5;
         ctrl.extend_from_slice(&pts[1..]);
     }
     BSpline::new(p, knots, ctrl).ok()
 }
 
 /// Surfaces fitted along `u`, each starting where the one before ends to within `near` and alike
-/// across, as one ([`joined_knots`]).
+/// across, as one ([`joined_knots`]), its row where two meet midway between theirs.
 fn joined_surface(surfaces: &[&NurbsSurface], near: f64) -> Option<NurbsSurface> {
     let s0 = surfaces[0];
     let (pu, pv) = s0.degrees();
@@ -3673,16 +3681,26 @@ fn joined_surface(surfaces: &[&NurbsSurface], near: f64) -> Option<NurbsSurface>
         let w = s.weights();
         let skip = if j == 0 { 0 } else { across };
         if j > 0 {
-            // The row where they meet: the one before's last, which this one's first must match.
+            // The row where they meet: the one before's last, which this one's first must match,
+            // and the joined surface's is midway between the two.
             let n = ctrl.len();
+            let width = pts[0].dist(pts[across - 1]).max(near);
             for k in 0..across {
                 if ctrl[n - across + k].dist(pts[k]) > near {
                     return None;
                 }
+                // A weight moves its row's points by no more than its change times the row's
+                // width: the two rows' weights agree as nearly as their points do.
                 if let Some(w) = w
-                    && (weights[n - across + k] - w[k]).abs() > 1e-9
+                    && (weights[n - across + k] - w[k]).abs() * width > near
                 {
                     return None;
+                }
+            }
+            for k in 0..across {
+                ctrl[n - across + k] = (ctrl[n - across + k] + pts[k]) * 0.5;
+                if let Some(w) = w {
+                    weights[n - across + k] = 0.5 * (weights[n - across + k] + w[k]);
                 }
             }
         }
@@ -6748,6 +6766,82 @@ mod tests {
         let out = crate::blend::fillet(body, &[("s.top", "s.front")], r, "r");
         PAST.set(None);
         out
+    }
+
+    /// A bicubic patch over the unit square in x and y from `x0`, its row at `x0` raised `lift`.
+    fn patch(x0: f64, lift: f64) -> NurbsSurface {
+        let bezier = vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
+        let ctrl = (0..4)
+            .flat_map(|i| {
+                (0..4).map(move |j| {
+                    let z = if i == 0 { lift } else { 0.0 };
+                    Vec3::new(x0 + i as f64 / 3.0, j as f64 / 3.0, z)
+                })
+            })
+            .collect();
+        let knots: Vec<f64> = bezier.iter().map(|k| x0 + k).collect();
+        NurbsSurface::new((3, 3), (knots, bezier), (4, 4), ctrl, None).unwrap()
+    }
+
+    /// [`patch`] flat, its first row's weights `first`, its last row's `last` and the two
+    /// between 0.8.
+    fn weighted(x0: f64, first: f64, last: f64) -> NurbsSurface {
+        let flat = patch(x0, 0.0);
+        let (knots, across) = flat.knots();
+        let weights = (0..16)
+            .map(|i| match i / 4 {
+                0 => first,
+                3 => last,
+                _ => 0.8,
+            })
+            .collect();
+        NurbsSurface::new(
+            (3, 3),
+            (knots.to_vec(), across.to_vec()),
+            (4, 4),
+            flat.control_points().to_vec(),
+            Some(weights),
+        )
+        .unwrap()
+    }
+
+    /// The patch's edge along x at y = 0, as a curve.
+    fn edge_of(s: &NurbsSurface) -> BSpline {
+        let c = s.iso_curve(false, 0.0);
+        BSpline::new(3, c.knots().to_vec(), c.control_points().to_vec()).unwrap()
+    }
+
+    #[test]
+    fn pieces_whose_rows_meet_within_the_bound_join_through_the_row_midway() {
+        let near = JOIN * FIT * tol::LINEAR;
+        let first = patch(0.0, 0.0);
+        // The second piece's first row a fifth of the bound off the first's last.
+        let gap = 0.2 * near;
+        let second = patch(1.0, gap);
+        let whole = joined_surface(&[&first, &second], near).expect("joined");
+        assert_eq!(whole.counts(), (7, 4));
+        assert_eq!(whole.domain().0, (0.0, 2.0));
+        for j in 0..4 {
+            let p = whole.control_points()[3 * 4 + j];
+            assert!((p.z - 0.5 * gap).abs() <= 1e-22, "row {j} at {:e}", p.z);
+        }
+        // Either piece's own surface is left by half the gap at most, at the row.
+        assert!((whole.eval(1.0, 0.5).z - 0.5 * gap).abs() <= 1e-18);
+        assert!(whole.eval(0.5, 0.5).z.abs() <= 0.5 * gap);
+        // Twice the bound apart, the pieces stay two faces.
+        let far = patch(1.0, 2.0 * near);
+        assert!(joined_surface(&[&first, &far], near).is_none());
+        // Rational pieces' weights at the row agree as nearly as their points: a weight moves
+        // its row by its change times the row's width, here 1. The joined row's are midway.
+        let one = weighted(0.0, 0.9, 1.0);
+        let whole = joined_surface(&[&one, &weighted(1.0, 1.0 + gap, 0.9)], near).expect("joined");
+        let w = whole.weights().expect("rational")[3 * 4];
+        assert!((w - (1.0 + 0.5 * gap)).abs() <= 1e-16, "{w}");
+        assert!(joined_surface(&[&one, &weighted(1.0, 1.0 + 2.0 * near, 0.9)], near).is_none());
+        // Their edge curves join the same way.
+        let joined = joined_curve(&[&edge_of(&first), &edge_of(&second)], near).expect("joined");
+        assert!((joined.control_points()[3].z - 0.5 * gap).abs() <= 1e-22);
+        assert!(joined_curve(&[&edge_of(&first), &edge_of(&far)], near).is_none());
     }
 
     fn counts(b: &Brep) -> (usize, usize, usize, usize) {
