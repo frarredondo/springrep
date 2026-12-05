@@ -9,13 +9,13 @@ use std::f64::consts::{PI, TAU};
 use springrep::{
     Error,
     blend::fillet_edges,
-    boolean::{difference, intersection, union},
+    boolean::{difference, difference_all, intersection, union},
     check,
     geom::Curve,
     math::{Frame, Transform, Vec2, Vec3},
     measure,
     mesh::{self, MeshOptions},
-    primitive::slab,
+    primitive::{self, slab},
     profile::{NamedSegment, PointsInterp, Profile, ProfileLoop, Segment},
     sweep::{extrude, revolve},
     topo::Brep,
@@ -1116,4 +1116,63 @@ fn a_bore_through_a_side_and_its_round_corner_runs_on_without_a_kink_where_they_
         }
     }
     assert_eq!(seams, 2);
+}
+
+/// The quarter `k` (counted anticlockwise from +x) of a disc of radius 3.5, cut along the lines
+/// through (x, 0), `off` below the disc's centre, from z = `floor` to 3.
+fn disc_quarter(x: f64, off: f64, k: usize, floor: f64) -> Brep {
+    let r = 3.5;
+    let lean = (off / r).asin();
+    let turns = [-lean, 0.5 * PI, PI + lean, 1.5 * PI, TAU - lean];
+    let (from, to) = (turns[k], turns[k + 1]);
+    let (corner, centre) = (Vec2::new(x, 0.0), Vec2::new(x, off));
+    let on = |t: f64| Vec2::new(centre.x + r * t.cos(), centre.y + r * t.sin());
+    let arc = |from: f64, to: f64, name: &str| {
+        let arc = Segment::Arc {
+            center: centre,
+            radius: r,
+            start: from,
+            sweep: to - from,
+        };
+        NamedSegment::new(arc, name)
+    };
+    let line = |a: Vec2, b: Vec2, name: &str| NamedSegment::new(Segment::Line { a, b }, name);
+    let mut segments = vec![line(corner, on(from), "in")];
+    if k == 0 {
+        segments.extend([arc(from, 0.0, "sliver"), arc(0.0, to, "arc")]);
+    } else {
+        segments.push(arc(from, to, "arc"));
+    }
+    segments.push(line(on(to), corner, "out"));
+    let outline = Profile {
+        loops: vec![ProfileLoop { segments }],
+    };
+    let frame = Frame::WORLD.translated(Vec3::Z * floor);
+    extrude(&outline, &frame, 3.0 - floor, "tool").unwrap()
+}
+
+#[test]
+fn quarters_of_a_disc_just_off_the_plates_underside_cut_whole_holes() {
+    // A plate 3 thick less two discs in quarters, the second short of one, that stop 1.1e-7 above
+    // its underside. The cut moves the quarters' floors down onto it, and leaves their walls: the
+    // arcs at the two ends of one wall are then between faces moved by one distance at one end and
+    // not at the other, and must still close the same wall.
+    let (x, r) = (-211.5, 3.5_f64);
+    let at = Frame::WORLD.translated(Vec3::new(-230.0, -11.0, 0.0));
+    let plate = primitive::block(&at, Vec3::new(60.0, 25.0, 3.0), "plate").unwrap();
+    for off in [0.004_f64, 0.0045] {
+        let quarters = [(0, 3), (0, 0), (0, 1), (0, 2), (1, 1), (1, 0), (1, 2)];
+        let tools = quarters.map(|(d, k)| disc_quarter(x + 19.0 * d as f64, off, k, 1.1e-7));
+        let out = difference_all(&plate, &tools.each_ref()).unwrap();
+        assert!(check::check(&out).is_empty());
+        // The missing quarter is the disc's quarter less the strip between its centre and the cut.
+        let strip = 0.5 * (off * (r * r - off * off).sqrt() + r * r * (off / r).asin());
+        let missing = 0.25 * PI * r * r - strip;
+        let want = 3.0 * (60.0 * 25.0 - 2.0 * PI * r * r + missing);
+        assert!(
+            (measure::volume(&out) - want).abs() < 1e-4,
+            "{} vs {want}",
+            measure::volume(&out)
+        );
+    }
 }

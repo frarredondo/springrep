@@ -1764,6 +1764,18 @@ fn move_faces_carried(
         let Some(mid) = settle(from, &on).or_else(|| meet_near(b, from, &on, &fixed)) else {
             return unsupported("moving an edge whose faces' new surfaces do not meet near it");
         };
+        // Whether the faces were tangent along the old edge, at its ends and middle.
+        let tangent = || {
+            [x.range.0, mid_t, x.range.1].iter().all(|&t| {
+                let p = old.eval(t);
+                let [n, m] = [faces[0], faces[1]].map(|f| {
+                    let s = &b.face(f).surface;
+                    let uv = s.project(p);
+                    s.normal(uv.x, uv.y)
+                });
+                n.cross(m).norm() <= tol::TANGENT
+            })
+        };
         // How far each face moved along its outward normal, at the old edge's ends and middle: one
         // distance where the faces moved together.
         let alike = || {
@@ -1777,14 +1789,15 @@ fn move_faces_carried(
                     })
                 })
                 .collect();
-            gaps.iter().all(|g| (g - gaps[0]).abs() <= tol::LINEAR)
+            gaps.iter()
+                .all(|g| (g - gaps[0]).abs() <= 1e-2 * tol::LINEAR)
         };
-        // An arc whose faces moved by one distance is an arc still, through its moved ends and
-        // middle. Where the faces are tangent along it (a round and the wall it runs into) their
-        // moved surfaces only touch there, and an intersection finds the curve too loosely to run
-        // between its vertices.
+        // An arc along which two faces are tangent (a round and the wall it runs into), moved by one
+        // distance, is an arc still, through its moved ends and middle. Their moved surfaces only
+        // touch there, and an intersection finds the curve too loosely to run between its vertices.
         if matches!(old, Curve::Circle(_))
             && x.start != x.end
+            && tangent()
             && alike()
             && let Some(circle) = circle_through(a, mid, z)
         {
