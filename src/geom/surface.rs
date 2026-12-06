@@ -794,6 +794,19 @@ impl Surface {
         (self.toward(uv, hint, su), su, sv)
     }
 
+    /// [`Surface::project_near_d1`] on a spline, with the second partial derivatives too, from
+    /// the one evaluation: `(S, Su, Sv, Suu, Suv, Svv)` at the parameters given.
+    pub(crate) fn project_near_d2(
+        &self,
+        n: &NurbsSurface,
+        p: Point3,
+        hint: Vec2,
+    ) -> (Vec2, [Vec3; 6]) {
+        let uv = self.project_near_raw(p, hint);
+        let d = n.d2(uv.x, uv.y);
+        (self.toward(uv, hint, d[1]), d)
+    }
+
     /// The parameters [`Surface::project_near`] places `p` at, before they are moved toward `hint`.
     fn project_near_raw(&self, p: Point3, hint: Vec2) -> Vec2 {
         match self {

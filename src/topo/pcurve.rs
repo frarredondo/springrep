@@ -331,11 +331,20 @@ pub(crate) fn follow(
     hint: Vec2,
     side: &dyn Fn(Vec2) -> f64,
 ) -> Vec2 {
-    let uv = project_past(s, curve.eval(t1), hint);
+    let p1 = curve.eval(t1);
+    let uv = project_past(s, p1, hint);
     let jumps = |per: Option<f64>, d: f64| per.is_some_and(|p| d.abs() > 0.25 * p);
     let turned = jumps(s.u_period(), uv.x - hint.x) || jumps(s.v_period(), uv.y - hint.y);
+    // A plane's, a cylinder's or a sphere's foot is the nearest point whatever the hint, so no
+    // halving finds another.
     let lost = || {
-        let off = (s.eval(uv.x, uv.y) - curve.eval(t1)).norm();
+        if matches!(
+            s,
+            Surface::Plane(_) | Surface::Cylinder(_) | Surface::Sphere(_)
+        ) {
+            return false;
+        }
+        let off = (s.eval(uv.x, uv.y) - p1).norm();
         off > tol::LINEAR && off > 2.0 * (s.eval(hint.x, hint.y) - curve.eval(t0)).norm()
     };
     let mid = 0.5 * (t0 + t1);

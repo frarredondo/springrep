@@ -1176,3 +1176,45 @@ fn quarters_of_a_disc_just_off_the_plates_underside_cut_whole_holes() {
         );
     }
 }
+
+/// Two crossing cylinders meet in two closed curves, which touch where the cylinders do. Each is
+/// cut into pieces where the faces' seams cross it, and the pieces of one curve share its fit,
+/// whose tangent is one at such a cut: no such cut is held to the surfaces' tangent, so no knot is
+/// inserted to the degree there, and each edge keeps the fit as it was made.
+#[test]
+fn pieces_of_one_cut_curve_keep_their_fit() {
+    let frame = |o: Vec3, z: Vec3, x: Vec3| Frame::new(o, z, x).unwrap();
+    let a = primitive::cylinder(
+        &frame(Vec3::new(0.0, 0.0, -5.0), Vec3::Z, Vec3::X),
+        2.0,
+        10.0,
+        "a",
+    );
+    let b = primitive::cylinder(
+        &frame(Vec3::new(-5.0, 0.5, 0.0), Vec3::X, Vec3::Y),
+        1.5,
+        10.0,
+        "b",
+    );
+    let out = intersection(&a.unwrap(), &b.unwrap()).unwrap();
+    assert!(check::check(&out).is_empty());
+    let cut: Vec<_> = out
+        .edge_ids()
+        .filter(|&e| matches!(out.edge(e).curve, Some(Curve::Intersection(_))))
+        .collect();
+    assert!(cut.len() >= 4, "{}", cut.len());
+    for &e in &cut {
+        let Some(Curve::Intersection(c)) = &out.edge(e).curve else {
+            unreachable!()
+        };
+        let (p, knots) = (c.approx.degree(), c.approx.knots());
+        let (lo, hi) = (knots[p], knots[knots.len() - 1 - p]);
+        for &k in knots.iter().filter(|&&k| k > lo && k < hi) {
+            let m = knots.iter().filter(|&&x| x == k).count();
+            assert!(
+                m < p,
+                "a knot of multiplicity {m} at {k} on a degree {p} fit"
+            );
+        }
+    }
+}

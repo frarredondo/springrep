@@ -34,6 +34,9 @@ pub(crate) struct FaceMemo {
     /// Each projected coedge's parameters along its edge, loop by loop, that seed the integrals'
     /// projections (see `measure::pcurve_tables`).
     pub pcurves: OnceLock<Vec<Vec<Vec<Vec2>>>>,
+    /// Each coedge's parameters where its foot starts or stops being held to a side of its
+    /// spline, loop by loop, where it was looked for (see `measure::side_holds`).
+    pub holds: OnceLock<Vec<Vec<Option<Vec<f64>>>>>,
     /// What [`crate::topo::Brep::coedge_uvs`] gave for the face's projected coedges.
     pub uvs: Mutex<KeptUvs>,
     /// The face's own loops lie on its surface, close in its parameters and run its way.
@@ -78,6 +81,7 @@ impl Default for FaceMemo {
             integrals: Mutex::new(None),
             moments: Mutex::new(None),
             pcurves: OnceLock::new(),
+            holds: OnceLock::new(),
             uvs: Mutex::new(KeptUvs::default()),
             clean: OnceLock::new(),
             images: OnceLock::new(),

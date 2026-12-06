@@ -2715,15 +2715,36 @@ impl<'a> Work<'a> {
         // cut's is its surfaces' own, their normals' cross product, where they cross: its fit's
         // derivative follows that only as well as its points lie on the curve, and where they
         // scatter it turns further than the tangency tolerance, which would hide the run-on.
-        let mut ends: HashMap<usize, Vec<(usize, f64, Vec3)>> = HashMap::default();
+        // The surfaces' tangent is kept only within 1e-3 of the fit's, so two ends whose fits'
+        // tangents away miss running on by more than twice that, and the tolerance, cannot run on
+        // by their surfaces' either: only the ends that could are projected.
+        // Per vertex: each end's piece, parameter, fit's unit tangent, point and sense away.
+        type End = (usize, f64, Vec3, Point3, f64);
+        let mut fitted: HashMap<usize, Vec<End>> = HashMap::default();
         for &pi in &used {
             let Some(g) = geoms.get(pi) else { continue };
-            let Some(c) = g.curve.clone() else { continue };
+            let Some(c) = g.curve.as_deref() else {
+                continue;
+            };
             for (v, t, sign) in [(g.v0, g.range.0, 1.0), (g.v1, g.range.1, -1.0)] {
                 let (p, d) = c.d1(t);
-                let d = d.unit_or_zero();
-                let exact = match &*c {
-                    Curve::Intersection(ic) => {
+                fitted
+                    .entry(v)
+                    .or_default()
+                    .push((pi, t, d.unit_or_zero(), p, sign));
+            }
+        }
+        let mut ends: HashMap<usize, Vec<(usize, f64, Vec3)>> = HashMap::default();
+        for (&v, at) in &fitted {
+            let mine = at.iter().enumerate().map(|(k, &(pi, t, d, p, sign))| {
+                let base = self.pieces[pi].base;
+                let may_run_on = at.iter().enumerate().any(|(m, &(pj, _, e, _, other))| {
+                    m != k
+                        && self.pieces[pj].base != base
+                        && (d * sign + e * other).norm() <= 3e-3 + tol::TANGENT
+                });
+                let exact = match geoms[pi].curve.as_deref() {
+                    Some(Curve::Intersection(ic)) if may_run_on => {
                         let [a, b] = &ic.surfaces;
                         let (ua, ub) = (a.project(p), b.project(p));
                         let h = a.normal(ua.x, ua.y).cross(b.normal(ub.x, ub.y));
@@ -2735,9 +2756,9 @@ impl<'a> Work<'a> {
                     _ => None,
                 }
                 .filter(|h| h.cross(d).norm() <= 1e-3);
-                let away = exact.unwrap_or(d) * sign;
-                ends.entry(v).or_default().push((pi, t, away));
-            }
+                (pi, t, exact.unwrap_or(d) * sign)
+            });
+            ends.insert(v, mine.collect());
         }
         // Per cut base, the parameters of its pieces' ends that run on tangent into another.
         let mut hold: HashMap<usize, Vec<f64>> = HashMap::default();
@@ -2748,7 +2769,7 @@ impl<'a> Work<'a> {
                     continue;
                 }
                 let runs_on = at.iter().enumerate().any(|(m, &(pj, _, other))| {
-                    m != k && pj != pi && (away + other).norm() <= tol::TANGENT
+                    m != k && self.pieces[pj].base != bi && (away + other).norm() <= tol::TANGENT
                 });
                 if runs_on {
                     hold.entry(bi).or_default().push(t);

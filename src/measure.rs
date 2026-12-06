@@ -158,13 +158,14 @@ fn face_sum<const K: usize>(
     halted: &dyn Fn() -> bool,
 ) -> [f64; K] {
     let mut total = [0.0; K];
-    let tables = pcurve_tables(b, f);
-    for (&lp, tables) in b.face(f).loops.iter().zip(tables) {
-        for (&co, table) in b.lp(lp).coedges.iter().zip(tables) {
+    let (tables, holds) = (pcurve_tables(b, f), face_side_holds(b, f));
+    for ((&lp, tables), holds) in b.face(f).loops.iter().zip(tables).zip(holds) {
+        for ((&co, table), held) in b.lp(lp).coedges.iter().zip(tables).zip(holds) {
             if halted() {
                 return total;
             }
-            let v = coedge_integral(b, co, table, inner, inner_v, polar, tol, rel, halted);
+            let held = held.as_deref();
+            let v = coedge_integral(b, co, table, inner, inner_v, polar, tol, rel, held, halted);
             for i in 0..K {
                 total[i] += v[i];
             }
@@ -198,9 +199,6 @@ fn face_integrals_in(
     Ok(v)
 }
 
-/// How many values of an integrand are worked out between polls of the run's context.
-const POLL_EVERY: u32 = 64;
-
 fn face_integrals_anew(
     ctx: &Ctx,
     b: &Brep,
@@ -209,16 +207,14 @@ fn face_integrals_anew(
     scale: f64,
     rel: f64,
 ) -> Result<(f64, f64)> {
-    // Every rule below asks the integrand for its values, so it is the integrand that polls. Once
-    // the run is canceled every value is zero: each rule then agrees with its halves at once, and
-    // the integral unwinds in a moment, to be thrown away.
-    // Its parameter curves' tables are worked out before any value is asked for.
+    // The rules along each coedge poll before each piece and each halving, a few dozen values
+    // apart. Once the run is canceled no piece is integrated further, and the integral unwinds in
+    // a moment, to be thrown away. Its parameter curves' tables are worked out before any value is
+    // asked for.
     ctx.poll()?;
-    let (calls, stopped) = (std::cell::Cell::new(0u32), std::cell::Cell::new(false));
-    let stop = || {
-        let n = calls.get();
-        calls.set(n.wrapping_add(1));
-        if !stopped.get() && n % POLL_EVERY == 0 && ctx.poll().is_err() {
+    let stopped = std::cell::Cell::new(false);
+    let halted = || {
+        if !stopped.get() && ctx.poll().is_err() {
             stopped.set(true);
         }
         stopped.get()
@@ -240,9 +236,6 @@ fn face_integrals_anew(
     };
     let density = |p: Point3, n: Vec3| [n.norm(), (p - c).dot(n) / 3.0];
     let inner = |at: f64, to: f64| -> [f64; 2] {
-        if stop() {
-            return [0.0; 2];
-        }
         let h = to - lo;
         match (s, inner_v) {
             // Along a plane's u and an extrusion's generators the normal is constant and the
@@ -296,7 +289,6 @@ fn face_integrals_anew(
     // A cone, sphere or torus in closed form; a surface turned from any other curve by the rules
     // along `v`, and then `u`, that its moments take.
     let across = |pole: f64, u: f64, v: f64| match meridian_from(s, pole, v) {
-        _ if stop() => [0.0; 2],
         Some((f, j)) => {
             let (su, cu) = u.sin_cos();
             axial(f, c, [1.0, cu, su, cu * cu, su * cu, su * su], j)
@@ -304,7 +296,6 @@ fn face_integrals_anew(
         None => inner_rule(s, None, true, 24, (pole, u, v), &density),
     };
     let corner = |pole: f64, u: f64, v: f64| match meridian_from(s, pole, v) {
-        _ if stop() => [0.0; 2],
         Some((f, j)) => axial(f, c, round_terms(lo, u), j),
         None => turn_rule(lo, u, 24, &|x| across(pole, x, v)),
     };
@@ -315,9 +306,7 @@ fn face_integrals_anew(
     };
     let rel = rel.max(noise_floor(c, scale));
     let tol = [rel * scale * scale, rel * scale * scale * scale];
-    let [a, v] = face_sum(b, f, inner_v, &inner, Some(&polar), tol, rel, &|| {
-        stopped.get()
-    });
+    let [a, v] = face_sum(b, f, inner_v, &inner, Some(&polar), tol, rel, &halted);
     if stopped.get() {
         return Err(Error::Canceled);
     }
@@ -858,6 +847,115 @@ fn pcurve_table(b: &Brep, co: CoedgeId) -> Vec<Vec2> {
     b.coedge_uvs(co, &coedge_params(b, co, TABLE))
 }
 
+/// Between the two entries of `table`, a coedge's from `a` to `z`, either side of `t`: Newton
+/// starts nearer its foot than from either. A straight blend stays between them, so a periodic
+/// parameter keeps their period; a cubic through their rates can overshoot by one beside a pole.
+fn table_hint(table: &[Vec2], (a, z): (f64, f64), t: f64) -> Vec2 {
+    let x = ((t - a) / (z - a) * TABLE as f64).clamp(0.0, TABLE as f64);
+    let k = (x.floor() as usize).min(TABLE - 1);
+    let s = x - k as f64;
+    table[k] * (1.0 - s) + table[k + 1] * s
+}
+
+/// Whether a projected coedge of a spline, with `table` its [`pcurve_tables`] entry, ends on a
+/// pole. Its foot there is no function of its point, every parameter along the pole being the
+/// same point, so neither the foot's rate nor the sides it is held to say anything there: the
+/// rate from the first fundamental form, which its integrals have always taken, is kept along all
+/// of it.
+fn ends_on_pole(pcurve: &PCurve, surface: &Surface, table: &[Vec2]) -> bool {
+    match (pcurve, surface) {
+        (PCurve::Projected { .. }, Surface::Nurbs(_)) => [table.first(), table.last()]
+            .into_iter()
+            .flatten()
+            .any(|&uv| surface.line_is_point(uv, true) || surface.line_is_point(uv, false)),
+        _ => false,
+    }
+}
+
+/// Each coedge's [`side_holds`], loop by loop, kept in the face's memo beside its
+/// [`pcurve_tables`]: every integral of the face cuts at the same ones.
+fn face_side_holds(b: &Brep, f: FaceId) -> &[Vec<Option<Vec<f64>>>] {
+    b.memo(f).holds.get_or_init(|| {
+        let tables = pcurve_tables(b, f);
+        b.face(f)
+            .loops
+            .iter()
+            .zip(tables)
+            .map(|(&lp, tables)| {
+                b.lp(lp)
+                    .coedges
+                    .iter()
+                    .zip(tables)
+                    .map(|(&co, table)| side_holds(b, co, table))
+                    .collect()
+            })
+            .collect()
+    })
+}
+
+/// Where coedge `co`'s foot starts or stops being held to a side of its spline, `table` its
+/// [`pcurve_tables`] entry. Where a curve just off a spline's side puts its nearest points on the
+/// side for a stretch, the foot's rate jumps where the stretch starts and ends: the parameter
+/// across the side stops, and the one along it moves by its own row of the Hessian. Across such a
+/// jump the adaptive rules' halves disagree by its size at every depth, and near it the foot's
+/// hold turns on rounding, so a halving takes some points from either side of it: the rules
+/// settled on the hull face's deck as much as 1e-10 of its area off at each jump. The jumps are
+/// cut at, each found between two of [`SIDE_STEPS`] even steps where the hold changes, by
+/// bisection; the pieces between them are smooth.
+///
+/// `None` where they are not looked for: a coedge that is not projected onto a spline, ends on a
+/// pole, runs along a side, or has no entry of its table on one.
+fn side_holds(b: &Brep, co: CoedgeId, table: &[Vec2]) -> Option<Vec<f64>> {
+    let coedge = b.coedge(co);
+    let edge = b.edge(coedge.edge);
+    let surface = &b.face(b.coedge_face(co)).surface;
+    let (t0, t1) = edge.range;
+    let (a, z) = if coedge.reversed { (t1, t0) } else { (t0, t1) };
+    let hint = |t: f64| table_hint(table, (a, z), t);
+    if let (PCurve::Projected { .. }, Surface::Nurbs(n)) = (&coedge.pcurve, surface) {
+        let ((u0, u1), (v0, v1)) = n.domain();
+        let side = |p: &Vec2| {
+            (n.u_period().is_none() && (p.x <= u0 || p.x >= u1))
+                || (n.v_period().is_none() && (p.y <= v0 || p.y >= v1))
+        };
+        if !ends_on_pole(&coedge.pcurve, surface, table)
+            && table.iter().any(side)
+            && iso_line(surface, table).is_none()
+        {
+            let curve = edge.curve.as_ref().expect("projected pcurves have curves");
+            let hold = |t: f64| {
+                let p = curve.eval(t);
+                let uv = surface.project_near(p, hint(t));
+                let (q, su, sv) = n.d1(uv.x, uv.y);
+                held_sides(n, uv, su.dot(q - p), sv.dot(q - p))
+            };
+            let at = |k: usize| t0 + (t1 - t0) * k as f64 / SIDE_STEPS as f64;
+            let mut cuts = Vec::new();
+            let mut last = hold(t0);
+            for k in 1..=SIDE_STEPS {
+                let now = hold(at(k));
+                if now != last {
+                    let (mut lo, mut hi) = (at(k - 1), at(k));
+                    for _ in 0..60 {
+                        let m = 0.5 * (lo + hi);
+                        if hold(m) == last {
+                            lo = m;
+                        } else {
+                            hi = m;
+                        }
+                    }
+                    if lo > t0 && lo < t1 {
+                        cuts.push(lo);
+                    }
+                }
+                last = now;
+            }
+            return Some(cuts);
+        }
+    }
+    None
+}
+
 /// How fast the parameters move along a curve with derivative `dp` on a surface with partial
 /// derivatives `su` and `sv`.
 fn uv_rate(su: Vec3, sv: Vec3, dp: Vec3) -> Vec2 {
@@ -876,7 +974,8 @@ fn uv_rate(su: Vec3, sv: Vec3, dp: Vec3) -> Vec2 {
 /// How fast the foot `uv` on a spline of a point `p` of a curve moves as the point moves at `dp`:
 /// the derivative of the foot by the implicit function theorem on its condition `S_u·(S − p) =
 /// S_v·(S − p) = 0`, `H·(u′, v′) = (S_u·dp, S_v·dp)` with `H` the Hessian of half the squared
-/// distance, the first fundamental form plus `(S − p)` against the second derivatives. On a side
+/// distance, the first fundamental form plus `(S − p)` against the second derivatives, `d2` the
+/// surface's `(S, Su, Sv, Suu, Suv, Svv)` at `uv`. On a side
 /// of the domain that the foot is held to, as a curve that runs just off it puts its nearest
 /// points there, the parameter across the side stays put and the one along it moves by its own
 /// row of `H`. `None` where `H`, or that row, is singular.
@@ -888,8 +987,8 @@ fn uv_rate(su: Vec3, sv: Vec3, dp: Vec3) -> Vec2 {
 /// singular across them and that turn is no longer small beside it: the rate from it drifts off
 /// the foot's own, there by half, and an integral along it runs round some other region than
 /// the one its points bound.
-fn foot_rate(n: &NurbsSurface, p: Point3, uv: Vec2, dp: Vec3) -> Option<Vec2> {
-    let [q, su, sv, suu, suv, svv] = n.d2(uv.x, uv.y);
+fn foot_rate(n: &NurbsSurface, p: Point3, uv: Vec2, dp: Vec3, d2: [Vec3; 6]) -> Option<Vec2> {
+    let [q, su, sv, suu, suv, svv] = d2;
     let r = q - p;
     let (a, b, d) = (
         su.dot(su) + suu.dot(r),
@@ -988,7 +1087,8 @@ fn chords<const K: usize>(
 }
 
 /// `∮ G dv` (or `−∮ H du`) along one coedge, in its direction, each value to its own tolerance.
-/// `table` is its entry of [`pcurve_tables`]; `polar` takes it past its surface's poles.
+/// `table` is its entry of [`pcurve_tables`], and `holds` of [`side_holds`]; `polar` takes it past
+/// its surface's poles.
 #[allow(clippy::too_many_arguments)]
 fn coedge_integral<const K: usize>(
     b: &Brep,
@@ -999,6 +1099,7 @@ fn coedge_integral<const K: usize>(
     polar: Option<&Polar<'_, K>>,
     tol: [f64; K],
     rel: f64,
+    holds: Option<&[f64]>,
     halted: &dyn Fn() -> bool,
 ) -> [f64; K] {
     let coedge = b.coedge(co);
@@ -1006,26 +1107,9 @@ fn coedge_integral<const K: usize>(
     let surface = &b.face(b.coedge_face(co)).surface;
     let (t0, t1) = edge.range;
     let (a, z) = if coedge.reversed { (t1, t0) } else { (t0, t1) };
-    // Between the two entries either side of `t`, Newton starts nearer its foot than from either.
-    // A straight blend stays between them, so a periodic parameter keeps their period; a cubic
-    // through their rates can overshoot by one beside a pole.
-    let hint = |t: f64| -> Vec2 {
-        let x = ((t - a) / (z - a) * TABLE as f64).clamp(0.0, TABLE as f64);
-        let k = (x.floor() as usize).min(TABLE - 1);
-        let s = x - k as f64;
-        table[k] * (1.0 - s) + table[k + 1] * s
-    };
-    // A coedge that ends on a pole of a spline has a foot there that is no function of its point,
-    // every parameter along the pole being the same point, so neither the foot's rate below nor
-    // the sides it is held to say anything there: the rate from the first fundamental form, which
-    // its integrals have always taken, is kept along all of it.
-    let to_pole = match (&coedge.pcurve, surface) {
-        (PCurve::Projected { .. }, Surface::Nurbs(_)) => [table.first(), table.last()]
-            .into_iter()
-            .flatten()
-            .any(|&uv| surface.line_is_point(uv, true) || surface.line_is_point(uv, false)),
-        _ => false,
-    };
+    let iso = iso_line(surface, table);
+    let hint = |t: f64| table_hint(table, (a, z), t);
+    let to_pole = ends_on_pole(&coedge.pcurve, surface, table);
     let uv_and_rate = |t: f64| -> (Vec2, Vec2) {
         match &coedge.pcurve {
             PCurve::Affine { origin, dir } => (*origin + *dir * t, *dir),
@@ -1033,20 +1117,21 @@ fn coedge_integral<const K: usize>(
             PCurve::Projected { .. } => {
                 let curve = edge.curve.as_ref().expect("projected pcurves have curves");
                 let (p, dp) = curve.d1(t);
-                let (uv, su, sv) = surface.project_near_d1(p, hint(t));
-                let rate = match surface {
-                    Surface::Nurbs(n) if !to_pole => foot_rate(n, p, uv, dp),
-                    _ => None,
-                };
-                (uv, rate.unwrap_or_else(|| uv_rate(su, sv, dp)))
+                match surface {
+                    Surface::Nurbs(n) if !to_pole => {
+                        let (uv, d2) = surface.project_near_d2(n, p, hint(t));
+                        let rate = foot_rate(n, p, uv, dp, d2);
+                        (uv, rate.unwrap_or_else(|| uv_rate(d2[1], d2[2], dp)))
+                    }
+                    _ => {
+                        let (uv, su, sv) = surface.project_near_d1(p, hint(t));
+                        (uv, uv_rate(su, sv, dp))
+                    }
+                }
             }
         }
     };
-    // Once halted, every value is zero, and none projects the edge's point first.
     let f = |t: f64| -> [f64; K] {
-        if halted() {
-            return [0.0; K];
-        }
         let (uv, rate) = uv_and_rate(t);
         if inner_v {
             inner(uv.x, uv.y).map(|g| -g * rate.x)
@@ -1089,53 +1174,12 @@ fn coedge_integral<const K: usize>(
         }
         cuts.sort_by(f64::total_cmp);
     }
-    // Where a curve just off a spline's side puts its nearest points on the side for a stretch,
-    // the foot's rate jumps where the stretch starts and ends: the parameter across the side
-    // stops, and the one along it moves by its own row of the Hessian. Across such a jump the
-    // adaptive rules' halves disagree by its size at every depth, and near it the foot's hold
-    // turns on rounding, so a halving takes some points from either side of it: the rules settled
-    // on the hull face's deck as much as 1e-10 of its area off at each jump. The jumps are cut at, each found between two of
-    // [`SIDE_STEPS`] even steps where the hold changes, by bisection; the pieces between them are
-    // smooth.
-    if let (PCurve::Projected { .. }, Surface::Nurbs(n)) = (&coedge.pcurve, surface) {
-        let ((u0, u1), (v0, v1)) = n.domain();
-        let side = |p: &Vec2| {
-            (n.u_period().is_none() && (p.x <= u0 || p.x >= u1))
-                || (n.v_period().is_none() && (p.y <= v0 || p.y >= v1))
-        };
-        if !to_pole && iso_line(surface, table).is_none() && table.iter().any(side) {
-            let curve = edge.curve.as_ref().expect("projected pcurves have curves");
-            let hold = |t: f64| {
-                let p = curve.eval(t);
-                let uv = surface.project_near(p, hint(t));
-                let (q, su, sv) = n.d1(uv.x, uv.y);
-                held_sides(n, uv, su.dot(q - p), sv.dot(q - p))
-            };
-            let at = |k: usize| t0 + (t1 - t0) * k as f64 / SIDE_STEPS as f64;
-            let mut last = hold(t0);
-            for k in 1..=SIDE_STEPS {
-                let now = hold(at(k));
-                if now != last {
-                    let (mut lo, mut hi) = (at(k - 1), at(k));
-                    for _ in 0..60 {
-                        let m = 0.5 * (lo + hi);
-                        if hold(m) == last {
-                            lo = m;
-                        } else {
-                            hi = m;
-                        }
-                    }
-                    if lo > t0 && lo < t1 {
-                        cuts.push(lo);
-                    }
-                }
-                last = now;
-            }
-            cuts.sort_by(f64::total_cmp);
-        }
+    if let Some(held) = holds {
+        cuts.extend_from_slice(held);
+        cuts.sort_by(f64::total_cmp);
     }
     cuts.push(t1);
-    let mut sum = match iso_line(surface, table) {
+    let mut sum = match iso {
         Some((v_fixed, at)) => {
             // Along a parameter line of the surface the integral runs along that parameter
             // between the edge's two ends, and no point of the edge is projected. Beside a cusp of
@@ -1173,7 +1217,7 @@ fn coedge_integral<const K: usize>(
                 cuts.extend(knots);
             }
             cuts.push(s1);
-            integrate_pieces(&g, &cuts, tol, rel)
+            integrate_pieces(&g, &cuts, tol, rel, halted)
         }
         // A straight or spline pcurve turns `u` no faster past a pole than along its own pieces;
         // a projected one turns it by about the step over its distance from the pole at each
@@ -1191,7 +1235,7 @@ fn coedge_integral<const K: usize>(
                     || at_pole(table.first())
                     || at_pole(table.last()))
         }) {
-            Some(polar) => past_poles(polar, &uv_and_rate, table, (a, z), cuts, tol, rel),
+            Some(polar) => past_poles(polar, &uv_and_rate, table, (a, z), cuts, tol, rel, halted),
             None => {
                 let projected = matches!(coedge.pcurve, PCurve::Projected { .. });
                 let below = |t: f64, share: f64| {
@@ -1283,7 +1327,7 @@ fn coedge_integral<const K: usize>(
                     let mut pieces = vec![lo];
                     pieces.extend(cuts.into_iter().filter(|&c| c > lo && c < hi));
                     pieces.push(hi);
-                    let rest = integrate_pieces(&f, &pieces, tol, rel);
+                    let rest = integrate_pieces(&f, &pieces, tol, rel, halted);
                     for i in 0..K {
                         sum[i] += rest[i];
                     }
@@ -1304,8 +1348,7 @@ fn coedge_integral<const K: usize>(
     // cylinder a metre round. Such an edge's ends are read where its integral runs, with no
     // projection, and its step is taken only where it is as short as a tolerance is: at a pole
     // or a cusp of the parameter lines a vertex's foot is no one point.
-    let plain =
-        matches!(coedge.pcurve, PCurve::Projected { .. }) && iso_line(surface, table).is_none();
+    let plain = matches!(coedge.pcurve, PCurve::Projected { .. }) && iso.is_none();
     if let Some(curve) = &edge.curve {
         let step = |p: Vec2, q: Vec2| -> [f64; K] {
             let d = q - p;
@@ -1333,7 +1376,7 @@ fn coedge_integral<const K: usize>(
                 let at = uv_and_rate(t).0;
                 return Some((at, surface.project_near(q, at)));
             }
-            let at = match (iso_line(surface, table), &coedge.pcurve) {
+            let at = match (iso, &coedge.pcurve) {
                 (None, _) | (_, PCurve::Affine { .. } | PCurve::Spline { .. }) => uv_and_rate(t).0,
                 (Some(_), PCurve::Projected { .. }) => {
                     if (t == t0) != coedge.reversed {
@@ -1366,7 +1409,8 @@ fn coedge_integral<const K: usize>(
 /// `∫ G dv` along a coedge from the first of `cuts` to the last, in its edge's direction, by
 /// [`Polar`]: each run of pieces takes the pole on its side, and `Φ` is taken where a run ends.
 /// `uv_and_rate` gives the parameters and their rate at an edge parameter, and `table` the
-/// coedge's entries from `a` to `z`.
+/// coedge's entries from `a` to `z`. `halted` is as [`integrate_pieces`] takes it.
+#[allow(clippy::too_many_arguments)]
 fn past_poles<const K: usize>(
     polar: &Polar<'_, K>,
     uv_and_rate: &dyn Fn(f64) -> (Vec2, Vec2),
@@ -1375,6 +1419,7 @@ fn past_poles<const K: usize>(
     mut cuts: Vec<f64>,
     tol: [f64; K],
     rel: f64,
+    halted: &dyn Fn() -> bool,
 ) -> [f64; K] {
     let (t0, t1) = (cuts[0], cuts[cuts.len() - 1]);
     let mid = polar.poles.iter().sum::<f64>() / polar.poles.len() as f64;
@@ -1411,7 +1456,7 @@ fn past_poles<const K: usize>(
             let (uv, rate) = uv_and_rate(t);
             (polar.across)(pole, uv.x, uv.y).map(|x| -x * rate.x)
         };
-        let run = integrate_pieces(&h, &cuts[start..=end], tol, rel);
+        let run = integrate_pieces(&h, &cuts[start..=end], tol, rel, halted);
         let (p, q) = (uv_and_rate(cuts[start]).0, uv_and_rate(cuts[end]).0);
         let (from, to) = (
             (polar.corner)(pole, p.x, p.y),
@@ -1469,15 +1514,21 @@ fn iso_line(surface: &Surface, table: &[Vec2]) -> Option<(bool, f64)> {
 }
 
 /// `∫ f` over the pieces between successive `cuts`, each value to its own tolerance in `tol`.
+/// `halted` is asked before each piece and each halving: once it says so, nothing more is
+/// integrated, and the sum means nothing.
 fn integrate_pieces<const K: usize>(
     f: &dyn Fn(f64) -> [f64; K],
     cuts: &[f64],
     tol: [f64; K],
     rel: f64,
+    halted: &dyn Fn() -> bool,
 ) -> [f64; K] {
     let order = if rel > EXACT { 8 } else { 16 };
     let mut sum = [0.0; K];
     for w in cuts.windows(2) {
+        if halted() {
+            break;
+        }
         // Most pieces are short and smooth, and a pair of nested low rules settles them with a
         // third of the points the halving below takes to accept one. To a rough tolerance the
         // shorter pair settles most of them with half as many again.
@@ -1488,7 +1539,7 @@ fn integrate_pieces<const K: usize>(
             Some(r) => r,
             None => {
                 let (whole, _) = gauss_k(f, w[0], w[1], order);
-                adapt_k(f, (w[0], w[1]), whole, tol, order, 0, f64::INFINITY)
+                adapt_k(f, (w[0], w[1]), whole, tol, order, 0, f64::INFINITY, halted)
             }
         };
         for i in 0..K {
@@ -1568,7 +1619,9 @@ fn gauss_k<const K: usize>(
 /// orders with each halving, they miss by about as many times at every depth: once a halving no
 /// longer cuts the miss to below `STALL` of the last, and the miss is within `NOISE` of the size
 /// of `f` there, the halves are as near as `f` allows and are taken (the round-off test of
-/// Piessens et al. 1983). Across a kink the miss halves each time.
+/// Piessens et al. 1983). Across a kink the miss halves each time. Once `halted` says so, `whole`
+/// is taken.
+#[allow(clippy::too_many_arguments)]
 fn adapt_k<const K: usize>(
     f: &dyn Fn(f64) -> [f64; K],
     (a, b): (f64, f64),
@@ -1577,7 +1630,11 @@ fn adapt_k<const K: usize>(
     order: usize,
     depth: u32,
     last: f64,
+    halted: &dyn Fn() -> bool,
 ) -> [f64; K] {
+    if halted() {
+        return whole;
+    }
     let m = 0.5 * (a + b);
     let ((l, ls), (r, rs)) = (gauss_k(f, a, m, order), gauss_k(f, m, b, order));
     let mut both = [0.0; K];
@@ -1596,8 +1653,8 @@ fn adapt_k<const K: usize>(
         return both;
     }
     let half = tol.map(|t| t * 0.5);
-    let x = adapt_k(f, (a, m), l, half, order, depth + 1, miss);
-    let y = adapt_k(f, (m, b), r, half, order, depth + 1, miss);
+    let x = adapt_k(f, (a, m), l, half, order, depth + 1, miss, halted);
+    let y = adapt_k(f, (m, b), r, half, order, depth + 1, miss, halted);
     let mut out = [0.0; K];
     for i in 0..K {
         out[i] = x[i] + y[i];
@@ -1651,7 +1708,20 @@ pub(crate) fn loop_area(b: &Brep, lp: LoopId) -> f64 {
         .map(|&co| {
             let table = pcurve_table(b, co);
             let inner = |_, to| [to - corner.x];
-            coedge_integral(b, co, &table, &inner, false, None, tol, EXACT, &|| false)[0]
+            let held = side_holds(b, co, &table);
+            let held = held.as_deref();
+            coedge_integral(
+                b,
+                co,
+                &table,
+                &inner,
+                false,
+                None,
+                tol,
+                EXACT,
+                held,
+                &|| false,
+            )[0]
         })
         .sum()
 }
@@ -3186,7 +3256,7 @@ mod tests {
             calls.set(calls.get() + 1);
             [x * x, x * x + 1e-9 * (1e7 * x).sin()]
         };
-        let got = integrate_pieces(&f, &[0.0, 1.0], [1e-14, 1e-14], EXACT);
+        let got = integrate_pieces(&f, &[0.0, 1.0], [1e-14, 1e-14], EXACT, &|| false);
         let want = 1.0 / 3.0 + 1e-16 * (1.0 - 1e7f64.cos());
         assert!((got[0] - 1.0 / 3.0).abs() <= 1e-15, "{}", got[0]);
         assert!((got[1] - want).abs() <= 1e-9, "{}", got[1]);
