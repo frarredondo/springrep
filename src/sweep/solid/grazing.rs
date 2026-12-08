@@ -348,6 +348,19 @@ pub(super) fn fit_exact(
     ends: (Point3, Point3),
     size: f64,
 ) -> Result<(Curve, (f64, f64))> {
+    fit_exact_within(at, range, ends, size, usize::MAX)
+}
+
+/// [`fit_exact`] through at most `most` points: where the points scatter about the curve by more
+/// than the fit's tolerance, each round splits every span and the count doubles, so a caller that
+/// has another way to fit such a curve stops early.
+pub(super) fn fit_exact_within(
+    at: &dyn Fn(f64) -> Point3,
+    range: (f64, f64),
+    ends: (Point3, Point3),
+    size: f64,
+    most: usize,
+) -> Result<(Curve, (f64, f64))> {
     // Each round's middles are the next round's points: each point is found once.
     let seen: std::cell::RefCell<crate::hash::HashMap<u64, Point3>> = Default::default();
     let at = |s: f64| -> Point3 {
@@ -414,6 +427,9 @@ pub(super) fn fit_exact(
         }
         if !added {
             return Ok((Curve::BSpline(spline), (params[0], params[last])));
+        }
+        if next.len() > most {
+            break;
         }
         ss = next;
     }

@@ -388,7 +388,7 @@ pub(super) fn product(
         });
     }
     if let Some((reach, why)) = trim {
-        return super::trim::assemble(faces, pool, pieces, reach, motion, why, &fold_at);
+        return super::trim::assemble(faces, pool, pieces, reach, Some(motion), why, &fold_at);
     }
     // The checker pairs only faces that share no edge, and never a face with itself.
     let mut bounds = Aabb::EMPTY;

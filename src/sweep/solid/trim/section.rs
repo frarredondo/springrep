@@ -313,6 +313,70 @@ impl Section {
     }
 }
 
+/// A body whose depth at a point has a closed form: a body of revolution, read in its meridian
+/// section, or a convex polyhedron, the meet of its faces' half-spaces.
+#[derive(Clone, Debug)]
+pub(crate) enum Shape {
+    Revolved(Section),
+    /// Each face's plane as its outward unit normal `n` and offset `d`: the body is where
+    /// `n·p ≤ d` for every face.
+    Convex(Vec<(Vec3, f64)>),
+}
+
+impl Shape {
+    /// The shape of `body`, where it is one of the two kinds; else `None`.
+    pub(crate) fn of(body: &Brep) -> Option<Shape> {
+        if let Some(s) = Section::of(body) {
+            return Some(Shape::Revolved(s));
+        }
+        convex(body).map(Shape::Convex)
+    }
+
+    /// How deep `p` lies in the body, positive inside. Inside it is the distance from the surface;
+    /// outside, minus the most `p` lies beyond one face's plane, which is no farther from zero than
+    /// the distance. Either way it changes no faster than `p` moves, and is zero just on the
+    /// surface.
+    pub(crate) fn depth(&self, p: Point3) -> f64 {
+        match self {
+            Shape::Revolved(s) => s.depth(p),
+            Shape::Convex(planes) => planes
+                .iter()
+                .map(|(n, d)| d - n.dot(p))
+                .fold(f64::INFINITY, f64::min),
+        }
+    }
+}
+
+/// The planes of `body`'s faces where every face is a plane and every vertex lies on the inner
+/// side of every plane: the body is then the meet of the faces' half-spaces.
+fn convex(body: &Brep) -> Option<Vec<(Vec3, f64)>> {
+    let size = crate::measure::bbox(body).diagonal().max(1e-300);
+    let mut planes: Vec<(Vec3, f64)> = Vec::new();
+    for f in body.face_ids() {
+        let face = body.face(f);
+        let Surface::Plane(pl) = &face.surface else {
+            return None;
+        };
+        let n = if face.reversed {
+            -pl.frame.z
+        } else {
+            pl.frame.z
+        };
+        let d = n.dot(pl.frame.origin);
+        if !planes
+            .iter()
+            .any(|(m, e)| m.dot(n) >= 1.0 - 1e-12 && (e - d).abs() <= 1e-12 * size)
+        {
+            planes.push((n, d));
+        }
+    }
+    let inside = body.vertex_ids().all(|v| {
+        let p = body.vertex(v).point;
+        planes.iter().all(|(n, d)| n.dot(p) <= d + 1e-9 * size)
+    });
+    (planes.len() >= 4 && inside).then_some(planes)
+}
+
 /// The runs of `[lo, hi]` where `inside` holds, each end pinned by bisection.
 fn runs(inside: &dyn Fn(f64) -> bool, lo: f64, hi: f64) -> Vec<(f64, f64)> {
     let at = |k: usize| lo + (hi - lo) * k as f64 / SAMPLES as f64;

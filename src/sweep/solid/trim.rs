@@ -42,7 +42,7 @@ fn plain_search() -> bool {
     false
 }
 
-use super::grazing::fit_exact;
+use super::grazing::{fit_exact, fit_exact_within};
 use super::moving::graph::{self, Link};
 use super::sheet::Steady;
 use crate::{
@@ -53,7 +53,7 @@ use crate::{
         sew::{self, OutFace, PieceGeom},
     },
     geom::{Curve, Surface},
-    math::{Point3, Vec2},
+    math::{Point3, Vec2, Vec3},
     tol,
     topo::{Brep, pcurve::fit_spline},
 };
@@ -111,7 +111,7 @@ pub(super) fn assemble(
     mut pool: Vec<Point3>,
     mut pieces: Vec<PieceGeom>,
     reach: &Reach,
-    motion: &Steady,
+    motion: Option<&Steady>,
     why: Trimming,
     folds: &HashMap<usize, Vec<f64>>,
 ) -> Result<Brep> {
@@ -120,10 +120,11 @@ pub(super) fn assemble(
         .iter()
         .flat_map(|f| f.loops.iter().flatten().map(|t| t.piece))
         .collect();
+    let others: Vec<Other> = faces.iter().map(Other::of).collect();
     let mut subs: HashMap<usize, Vec<Sub>> = HashMap::default();
     for &k in &used {
         let at = folds.get(&k).map_or(&[][..], |v| &v[..]);
-        subs.insert(k, split(&mut pool, &mut pieces, k, reach, why, at));
+        subs.insert(k, split(&mut pool, &mut pieces, k, reach, why, at, &others));
     }
     let mut works: Vec<Work> = Vec::with_capacity(faces.len());
     for face in faces {
@@ -237,7 +238,7 @@ fn shared(
     pool: &[Point3],
     pieces: &mut Vec<PieceGeom>,
     reach: &Reach,
-    motion: &Steady,
+    motion: Option<&Steady>,
     why: Trimming,
     folds: &HashMap<usize, Vec<f64>>,
 ) -> Result<Made> {
@@ -312,7 +313,7 @@ fn shared(
         // path, as a fitted run's are.
         let sheets = works[wa].face.side.is_none() && works[wb].face.side.is_none();
         let arc = if sheets {
-            orbit_arc(motion, a.ends, pool, &at, reach.size)
+            motion.and_then(|m| orbit_arc(m, a.ends, pool, &at, reach.size))
         } else {
             None
         };
@@ -323,6 +324,57 @@ fn shared(
                 let on = |s: f64| path.eval(s * t) + gap * s;
                 let ends = (pool[u], pool[v]);
                 (fit_exact(&on, (0.0, 1.0), ends, reach.size)?, (u, v))
+            }
+            None if motion.is_none() => {
+                // Read exactly where the two faces cross: the reach finds which side of the curve
+                // a point is on, but its level lies a hair inside the solid, off the curve by the
+                // hair over the angle the faces cross at. Each face's own points of the run are
+                // the hints its surface is read from, so two faces on one surface, which cross
+                // where it crosses itself, are read on their own sides of it.
+                let (ow, or) = if fw == wa { (wb, rb) } else { (wa, ra) };
+                let (other, b) = (&works[ow], &works[ow].runs[or]);
+                let mine = &works[fw];
+                let off = 10.0 * at_vertex(reach);
+                let exact = |s: f64| {
+                    let p = at(s);
+                    if s <= 0.0 || s >= 1.0 {
+                        return p;
+                    }
+                    let h = 1e-3;
+                    let dir = (at((s + h).min(1.0)) - at((s - h).max(0.0))).unit_or_zero();
+                    let ua = nearest_uv(mine, a, p);
+                    let ub = nearest_uv(other, b, p);
+                    match double_root(&mine.face.surface, ua, &other.face.surface, ub, p, dir, off)
+                    {
+                        Some(q) => q,
+                        None => p,
+                    }
+                };
+                // The farther of the two faces from a point, each read on its own side.
+                let on_both = |c: Point3| {
+                    let on = |w: &Work, r: &Run| {
+                        let uv = nearest_uv(w, r, c);
+                        w.face.surface.eval(uv.x, uv.y).dist(c)
+                    };
+                    on(mine, a).max(on(other, b))
+                };
+                // Where the faces cross at so small an angle that the crossing's place across
+                // the curve is settled only to the gap's error over that angle, its points, each
+                // on both faces, lie scattered across that band, and no spline through them settles
+                // to a tenth of the tolerance: the curve is then one through fewer of them. Either
+                // is kept only where it lies within half the tolerance of both faces all along.
+                let fitted = fit_exact_within(&exact, (0.0, 1.0), ends, reach.size, 1024)
+                    .ok()
+                    .filter(|f| on_both_along(f, &on_both))
+                    .or_else(|| banded(&exact, ends, &on_both))
+                    .ok_or_else(|| {
+                        Error::Numerical(
+                            "a curve where two swept faces cross was not fitted within the \
+                             tolerance of both"
+                                .into(),
+                        )
+                    })?;
+                (fitted, a.ends)
             }
             None => (fit_exact(&at, (0.0, 1.0), ends, reach.size)?, a.ends),
         };
@@ -412,6 +464,7 @@ fn split(
     reach: &Reach,
     why: Trimming,
     folds: &[f64],
+    others: &[Other],
 ) -> Vec<Sub> {
     let pg = pieces[k].clone();
     let whole = |held| {
@@ -431,6 +484,8 @@ fn split(
     let ts: Vec<f64> = (0..=n).map(|i| a + (b - a) * i as f64 / n as f64).collect();
     let hs: Vec<bool> = ts.iter().map(|&t| reach.holds(curve.eval(t))).collect();
     let mut cuts: Vec<f64> = Vec::new();
+    // Whether each cut is where the piece crosses another face, solved exactly.
+    let mut solved: Vec<bool> = Vec::new();
     for i in 0..n {
         if hs[i] != hs[i + 1] {
             let (mut lo, mut hi) = (ts[i], ts[i + 1]);
@@ -446,6 +501,12 @@ fn split(
             // the reach, whose depth rises only with a power of the distance there, finds it a
             // little off.
             let t = 0.5 * (lo + hi);
+            let exact = match why {
+                Trimming::Crossings => exact_cut(&curve, (a, b), t, k, others, reach),
+                Trimming::Folds => None,
+            };
+            solved.push(exact.is_some());
+            let t = exact.unwrap_or(t);
             let near = folds
                 .iter()
                 .copied()
@@ -459,18 +520,27 @@ fn split(
     // distance from the vertex, and the hair's level is found a little along the piece: the cut
     // is the vertex, and the stretch between them, which the body reaches into by less than the
     // hair, is the rest's.
+    // A cut solved exactly is the vertex only where it lies on it.
     let crossings = why == Trimming::Crossings;
+    let at_end = |t: f64, end: f64, exact: bool| {
+        if exact {
+            curve.eval(t).dist(curve.eval(end)) <= tol::LINEAR
+        } else {
+            begins_at(reach, &|f| curve.eval(end + (t - end) * f))
+        }
+    };
     let mut held = hs[0];
     if let Some(&t) = cuts.first()
         && crossings
-        && begins_at(reach, &|f| curve.eval(a + (t - a) * f))
+        && at_end(t, a, solved[0])
     {
         cuts.remove(0);
+        solved.remove(0);
         held = !held;
     }
     if let Some(&t) = cuts.last()
         && crossings
-        && begins_at(reach, &|f| curve.eval(b + (t - b) * f))
+        && at_end(t, b, solved[solved.len() - 1])
     {
         cuts.pop();
     }
@@ -504,6 +574,133 @@ fn split(
         held = !held;
     }
     out
+}
+
+/// A face's surface, the pieces its boundary runs along, and places on it, each with its point:
+/// the hints its surface is read from near a point, so that where two faces lie on one surface
+/// that crosses itself, each is read on its own side.
+struct Other {
+    surface: Surface,
+    dom: Domain,
+    pieces: BTreeSet<usize>,
+    places: Vec<(Vec2, Point3)>,
+}
+
+impl Other {
+    fn of(face: &OutFace) -> Other {
+        let dom = Domain::new(face.surface.clone(), face.reversed, face.loops.clone());
+        // Places a grid's cell apart over the face, so the one nearest a point of the face lies
+        // within a cell of it in the parameters, on the face's own side of any fold.
+        let mut uvs = dom.interior_points();
+        uvs.extend(dom.samples().iter().flatten().flatten().copied());
+        let n = 48;
+        for i in 0..=n {
+            for j in 0..=n {
+                let uv = Vec2::new(
+                    dom.lo.x + (dom.hi.x - dom.lo.x) * i as f64 / n as f64,
+                    dom.lo.y + (dom.hi.y - dom.lo.y) * j as f64 / n as f64,
+                );
+                if dom.winding(uv) != 0 {
+                    uvs.push(uv);
+                }
+            }
+        }
+        Other {
+            surface: face.surface.clone(),
+            dom,
+            pieces: face.loops.iter().flatten().map(|t| t.piece).collect(),
+            places: uvs
+                .into_iter()
+                .map(|uv| (uv, face.surface.eval(uv.x, uv.y)))
+                .collect(),
+        }
+    }
+
+    /// The parameters of the face's point nearest `p`, read from its nearest place.
+    fn near(&self, p: Point3) -> Vec2 {
+        let hint = self
+            .places
+            .iter()
+            .min_by(|x, y| x.1.dist(p).total_cmp(&y.1.dist(p)))
+            .map_or(Vec2::ZERO, |x| x.0);
+        self.surface.project_near(p, hint)
+    }
+}
+
+/// The place along piece `k` nearest `t` where it crosses the surface of a face it does not bound,
+/// near where the reach was found to begin along it at `t`: there the piece passes into the swept
+/// solid's inside, through that face. The reach tells which side of the face a point is on, but
+/// its level lies off the face by the hair over the angle the piece crosses at, and where the
+/// faces part at a vertex by the square root of the hair (see [`at_vertex`]).
+fn exact_cut(
+    curve: &Curve,
+    range: (f64, f64),
+    t: f64,
+    k: usize,
+    others: &[Other],
+    reach: &Reach,
+) -> Option<f64> {
+    let p = curve.eval(t);
+    let off = at_vertex(reach);
+    let w = 4.0 * off / curve.d1(t).1.norm().max(1e-300);
+    let (lo, hi) = (range.0.min(range.1), range.0.max(range.1));
+    let mut best: Option<f64> = None;
+    for o in others {
+        if o.pieces.contains(&k) {
+            continue;
+        }
+        let hint = o.near(p);
+        if o.surface.eval(hint.x, hint.y).dist(p) > 4.0 * off {
+            continue;
+        }
+        // The gap from the face to the piece, read along the face's normal from its own side:
+        // none where the nearest point slides off the face, as onto the other side of a fold of
+        // its surface, which lies beside it in the parameters.
+        let gap = |x: f64| {
+            let q = curve.eval(x);
+            let uv = o.surface.project_near(q, hint);
+            (o.dom.winding(uv) != 0)
+                .then(|| (q - o.surface.eval(uv.x, uv.y)).dot(o.surface.normal(uv.x, uv.y)))
+        };
+        // Out from `t` either way, the step doubling, to the first change of sign.
+        let Some(g0) = gap(t) else {
+            continue;
+        };
+        let mut step = w * 2f64.powi(-24);
+        let mut bracket = None;
+        while step <= w && bracket.is_none() {
+            for x in [t + step, t - step] {
+                if (lo..=hi).contains(&x) && gap(x).is_some_and(|g| g.signum() != g0.signum()) {
+                    bracket = Some((t, x));
+                    break;
+                }
+            }
+            step *= 2.0;
+        }
+        let Some((mut x0, mut x1)) = bracket else {
+            continue;
+        };
+        let mut lost = false;
+        for _ in 0..60 {
+            let m = 0.5 * (x0 + x1);
+            match gap(m) {
+                Some(g) if g.signum() == g0.signum() => x0 = m,
+                Some(_) => x1 = m,
+                None => {
+                    lost = true;
+                    break;
+                }
+            }
+        }
+        if lost {
+            continue;
+        }
+        let th = 0.5 * (x0 + x1);
+        if best.is_none_or(|b| (th - t).abs() < (b - t).abs()) {
+            best = Some(th);
+        }
+    }
+    best
 }
 
 /// The trim `tr` of `s` cut where its piece was: each stretch and whether it is reached.
@@ -800,26 +997,38 @@ fn cut_runs(
 ) {
     // How near the curve is settled to a vertex that lies on it.
     let on = match why {
-        Trimming::Folds => 1e-6,
-        Trimming::Crossings => AT_VERTEX,
-    } * size.max(1.0);
+        Trimming::Folds => 1e-6 * size.max(1.0),
+        Trimming::Crossings => at_vertex(reach),
+    };
     let s = work.face.surface.clone();
+    // The vertices runs were cut at, and how often. Two close beside one could otherwise each cut
+    // off what the other left, so none within the settling distance of a cut end cuts its run
+    // again; and a vertex cuts the face's runs at most twice, where one runs past it twice.
+    let mut cut: HashMap<usize, usize> = HashMap::default();
     let mut k = 0;
     while k < work.runs.len() {
         let run = work.runs[k].clone();
         let pts: Vec<Point3> = run.uvs.iter().map(|q| s.eval(q.x, q.y)).collect();
         let mut hit: Option<(usize, usize, Vec2)> = None;
         'marks: for &v in marks {
-            if v == run.ends.0 || v == run.ends.1 {
+            if v == run.ends.0 || v == run.ends.1 || cut.get(&v).is_some_and(|&n| n >= 2) {
                 continue;
             }
             let p = pool[v];
+            // A vertex at an end of the run is that end.
+            let same = 1e-7 * size.max(1.0);
+            let beside = |e: usize| {
+                p.dist(pool[e]) <= same || (cut.contains_key(&e) && p.dist(pool[e]) <= on)
+            };
+            if beside(run.ends.0) || beside(run.ends.1) {
+                continue;
+            }
             for i in 0..pts.len() - 1 {
                 let (a, b) = (pts[i], pts[i + 1]);
                 let d = b - a;
                 let len = d.norm();
                 let t = ((p - a).dot(d) / (len * len).max(1e-300)).clamp(0.0, 1.0);
-                if p.dist(a + d * t) > 0.25 * len + 1e-7 * size {
+                if p.dist(a + d * t) > 0.25 * len + on {
                     continue;
                 }
                 let hint = run.uvs[i].lerp(run.uvs[i + 1], t);
@@ -832,12 +1041,20 @@ fn cut_runs(
                 // angle, as those the far end of a drum screwed about a line far off sweeps, the
                 // depth rises slowly across the curve and is read a few hairs short where the body
                 // only touches, so the hair's level is settled that much further off.
+                // Beside a vertex where the faces part the hair's level may not be found at all;
+                // a vertex on this face that the run passes is then taken as on it.
                 let across = across(work.cell, run.uvs[i + 1] - run.uvs[i]);
-                if let Some(q) = contour::settle(&s, reach, uv, across, 0.25)
-                    && s.eval(q.x, q.y).dist(p) <= on
-                {
-                    hit = Some((i, v, uv));
-                    break 'marks;
+                match contour::settle(&s, reach, uv, across, 0.25) {
+                    Some(q) if s.eval(q.x, q.y).dist(p) > on => {}
+                    Some(_) => {
+                        hit = Some((i, v, uv));
+                        break 'marks;
+                    }
+                    None if why == Trimming::Crossings && p.dist(a + d * t) <= on => {
+                        hit = Some((i, v, uv));
+                        break 'marks;
+                    }
+                    None => {}
                 }
             }
         }
@@ -845,6 +1062,7 @@ fn cut_runs(
             k += 1;
             continue;
         };
+        *cut.entry(v).or_default() += 1;
         let mut first: Vec<Vec2> = run.uvs[..=i].to_vec();
         first.push(uv);
         let mut second = vec![uv];
@@ -860,23 +1078,26 @@ fn cut_runs(
     }
 }
 
-/// How far off a vertex, as a share of the body's size, the reach may be found to begin where it
-/// begins at the vertex, only where the faces are trimmed because two sheets of the sweep cross
-/// ([`Trimming::Crossings`]); a folded sweep keeps a millionth. Where the two sheets part at a
-/// vertex, the depth the body reaches to rises only with the square of the distance from it,
-/// about as `d²/size`, so the hair (`1e-10` of the size) is reached some `1e-5` of the size off;
+/// How far off a vertex the reach may be found to begin where it begins at the vertex, only where
+/// the faces are trimmed because two sheets of the sweep cross ([`Trimming::Crossings`]); a folded
+/// sweep keeps a millionth of the size. Where the two sheets part at a vertex, the depth the body
+/// reaches to rises only with the square of the distance from it, about as `d²/size`, so the
+/// hair is reached some `√(hair·size)` off (`1e-5` of the size for a hair of `1e-10` of it);
 /// where they cross at a shallow angle it rises slowly across their curve. This allows ten times
 /// that.
-const AT_VERTEX: f64 = 1e-4;
+fn at_vertex(reach: &Reach) -> f64 {
+    let size = reach.size.max(1.0);
+    10.0 * (reach.hair * size).sqrt()
+}
 
 /// Whether the reach begins at `at(0)`, a vertex, though the hair's level was found at `at(1)`
-/// beside it, `at` running between them: they lie within [`AT_VERTEX`] of the size, and the body
+/// beside it, `at` running between them: they lie within [`at_vertex`], and the body
 /// already reaches a quarter of the way along, by less than the hair but by a hundredth of it. On
 /// the swept solid's boundary the body only touches, and the depth reads no more than rounding
 /// there (or a little short, where the search for the deepest place misses the touch), so where
 /// the reach begins a step off the vertex, the point a quarter of the way along shows none.
 fn begins_at(reach: &Reach, at: &dyn Fn(f64) -> Point3) -> bool {
-    at(0.0).dist(at(1.0)) <= AT_VERTEX * reach.size && reach.deepest(at(0.25)) > 1e-2 * reach.hair
+    at(0.0).dist(at(1.0)) <= at_vertex(reach) && reach.deepest(at(0.25)) > 1e-2 * reach.hair
 }
 
 /// The points of `run` with exact points added between any two more than half a cell apart, so
@@ -933,6 +1154,120 @@ fn near(work: &Work, run: &Run, p: Point3) -> f64 {
 fn along(work: &Work, run: &Run, f: f64, g: &dyn Fn(Point3) -> f64) -> Point3 {
     let q = along_uv(work, run, f, g);
     work.face.surface.eval(q.x, q.y)
+}
+
+/// A spline from `ends.0` to `ends.1` through points `at(s)` for `s` from 0 to 1, as few as keep it
+/// within half the tolerance of both faces at every point checked, `on_both` the farther of the
+/// two from a point; `None` where no number of them up to a limit does.
+fn banded(
+    at: &dyn Fn(f64) -> Point3,
+    ends: (Point3, Point3),
+    on_both: &dyn Fn(Point3) -> f64,
+) -> Option<(Curve, (f64, f64))> {
+    for n in [4usize, 8, 16, 32] {
+        let pts: Vec<Point3> = (0..=n)
+            .map(|k| match k {
+                0 => ends.0,
+                k if k == n => ends.1,
+                k => at(k as f64 / n as f64),
+            })
+            .collect();
+        let mut ts = vec![0.0];
+        for w in pts.windows(2) {
+            ts.push(ts[ts.len() - 1] + w[0].dist(w[1]));
+        }
+        let total = ts[n];
+        if total <= 0.0 {
+            return None;
+        }
+        let Ok(spline) = crate::geom::BSpline::interpolate_at(&pts, &ts) else {
+            continue;
+        };
+        let fitted = (Curve::BSpline(spline), (0.0, total));
+        if on_both_along(&fitted, on_both) {
+            return Some(fitted);
+        }
+    }
+    None
+}
+
+/// Whether the curve lies within half the tolerance of both faces at points along it a
+/// two-hundred-and-fifty-sixth of its range apart, `on_both` the farther of the two from a point.
+fn on_both_along(fitted: &(Curve, (f64, f64)), on_both: &dyn Fn(Point3) -> f64) -> bool {
+    let (curve, (t0, t1)) = fitted;
+    let checks = 256;
+    (0..=checks).all(|k| {
+        on_both(curve.eval(t0 + (t1 - t0) * k as f64 / checks as f64)) <= 0.5 * tol::LINEAR
+    })
+}
+
+/// The parameters on `work`'s face of the point nearest `p`, read from the nearest point of `run`.
+fn nearest_uv(work: &Work, run: &Run, p: Point3) -> Vec2 {
+    let s = &work.face.surface;
+    let hint = run
+        .uvs
+        .iter()
+        .copied()
+        .min_by(|x, y| {
+            s.eval(x.x, x.y)
+                .dist(p)
+                .total_cmp(&s.eval(y.x, y.y).dist(p))
+        })
+        .unwrap_or(Vec2::ZERO);
+    s.project_near(p, hint)
+}
+
+/// The point where two surfaces cross nearest `p`, on the line in `a`'s tangent plane square to
+/// `dir`, the curve's direction, within `reach` of `p` either way: where the gap from `a` to `b`,
+/// read along `b`'s normal, changes sign, found by halving the bracket. However small the angle the
+/// surfaces cross at, the gap changes sign at the crossing, where a Newton step's error is the
+/// gap's over that angle. Each surface is read from its own hint, `ua` and `ub`, so two parts of
+/// one surface that cross where it crosses itself are kept apart.
+fn double_root(
+    a: &Surface,
+    ua: Vec2,
+    b: &Surface,
+    ub: Vec2,
+    p: Point3,
+    dir: Vec3,
+    reach: f64,
+) -> Option<Point3> {
+    let w = a.normal(ua.x, ua.y).cross(dir).unit()?;
+    let gap = |t: f64| {
+        let u = a.project_near(p + w * t, ua);
+        let q = a.eval(u.x, u.y);
+        let v = b.project_near(q, ub);
+        ((q - b.eval(v.x, v.y)).dot(b.normal(v.x, v.y)), q)
+    };
+    let (g0, q0) = gap(0.0);
+    if g0 == 0.0 {
+        return Some(q0);
+    }
+    // Out from `p` either way, the step doubling, to the first change of sign.
+    let mut step = reach * 2f64.powi(-24);
+    let mut bracket = None;
+    while step <= reach {
+        for t in [step, -step] {
+            if gap(t).0.signum() != g0.signum() {
+                bracket = Some((0.0, t));
+                break;
+            }
+        }
+        if bracket.is_some() {
+            break;
+        }
+        step *= 2.0;
+    }
+    let (mut lo, mut hi) = bracket?;
+    for _ in 0..60 {
+        let m = 0.5 * (lo + hi);
+        if gap(m).0.signum() == g0.signum() {
+            lo = m;
+        } else {
+            hi = m;
+        }
+    }
+    Some(gap(0.5 * (lo + hi)).1)
 }
 
 /// [`along`]'s point in the face's parameters.

@@ -733,6 +733,136 @@ fn a_tumbling_torus_keeps_its_pcurves_on_its_sheets() {
     assert!(issues.is_empty(), "{issues:?}");
 }
 
+/// The tumble of the torus above: turned a quarter as fast about the upright line through (2, 0, 0)
+/// as it is turned back about the line through (0, ½, ½) along x, for `t` from −75° to 75°.
+fn tumble() -> Motion {
+    let (from, to) = (-75f64.to_radians(), 75f64.to_radians());
+    Motion::Then(
+        Box::new(Motion::Turn {
+            origin: Vec3::new(2.0, 0.0, 0.0),
+            axis: Vec3::Z,
+            from: 0.25 * from,
+            to: 0.25 * to,
+        }),
+        Box::new(Motion::Turn {
+            origin: Vec3::new(0.0, 0.5, 0.5),
+            axis: Vec3::X,
+            from: -from,
+            to: -to,
+        }),
+    )
+}
+
+// A cube tumbled as the torus above is: its sheets run back over where they have been, two sides
+// of one fold of a sheet crossing at an angle of a few ten-thousandths of a radian. A point is in the
+// swept solid where, at some instant, it lies behind each of the six planes of the cube placed
+// then; the test reads that over the motion by itself, densely and then by golden section about
+// the deepest few samples. Every face of the solid lies on its boundary, facing out: a point a
+// hundred-thousandth off a face's middle outward is never held, and one as far inward is held. Its
+// volume is the share of random points in its box that are held, to within four standard errors.
+#[test]
+fn a_tumbling_cube_is_bounded_where_the_cube_never_holds_a_point() {
+    let (lo, side) = (Vec3::new(2.4, -0.6, 1.4), 1.2);
+    let cube = block(
+        &Frame::WORLD.translated(lo),
+        Vec3::new(side, side, side),
+        "cube",
+    )
+    .unwrap();
+    let motion = tumble();
+    let b = solid(&cube, &motion, "sw").unwrap();
+    let issues = check::check(&b);
+    assert!(issues.is_empty(), "{issues:?}");
+
+    // How deep the cube placed at `τ` holds `p`: the least of how far `p` lies behind its planes.
+    let n = 4096;
+    let backs: Vec<_> = (0..=n)
+        .map(|k| motion.rate(k as f64 / n as f64).0.inverse())
+        .collect();
+    let inside = |q: Point3| {
+        let d = q - lo;
+        [d.x, d.y, d.z, side - d.x, side - d.y, side - d.z]
+            .into_iter()
+            .fold(f64::INFINITY, f64::min)
+    };
+    let at = |p: Point3, tau: f64| inside(motion.rate(tau).0.inverse().point(p));
+    let deepest = |p: Point3| {
+        let mut samples: Vec<(f64, usize)> = backs
+            .iter()
+            .enumerate()
+            .map(|(k, back)| (inside(back.point(p)), k))
+            .collect();
+        samples.sort_by(|x, y| y.0.total_cmp(&x.0));
+        let mut best = samples[0].0;
+        for &(_, k) in samples.iter().take(3) {
+            let g = 0.5 * (5f64.sqrt() - 1.0);
+            let (mut a, mut c) = (
+                (k.max(1) - 1) as f64 / n as f64,
+                (k + 1).min(n) as f64 / n as f64,
+            );
+            for _ in 0..60 {
+                let (x1, x2) = (c - g * (c - a), a + g * (c - a));
+                if at(p, x1) > at(p, x2) {
+                    c = x2;
+                } else {
+                    a = x1;
+                }
+            }
+            best = best.max(at(p, 0.5 * (a + c)));
+        }
+        best
+    };
+
+    let off = 1e-5;
+    for f in b.face_ids() {
+        let face = b.face(f);
+        let out = if face.reversed { -1.0 } else { 1.0 };
+        for uv in crate::boolean::face_domain(&b, f).interior_points() {
+            let p = face.surface.eval(uv.x, uv.y);
+            let normal = face.surface.normal(uv.x, uv.y) * out;
+            assert!(
+                deepest(p + normal * off) < 0.0,
+                "outside face {f:?} at {p:?}"
+            );
+            assert!(
+                deepest(p - normal * off) > 0.0,
+                "inside face {f:?} at {p:?}"
+            );
+        }
+    }
+
+    let bbox = measure::bbox(&b);
+    let span = bbox.max - bbox.min;
+    let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+    let mut unit = || {
+        seed = seed
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        (seed >> 11) as f64 / (1u64 << 53) as f64
+    };
+    let tries = 20_000;
+    let mut held = 0;
+    for _ in 0..tries {
+        let p = bbox.min + Vec3::new(span.x * unit(), span.y * unit(), span.z * unit());
+        let mostly = backs
+            .iter()
+            .map(|back| inside(back.point(p)))
+            .fold(f64::NEG_INFINITY, f64::max);
+        if mostly > 0.0 {
+            held += 1;
+        }
+    }
+    let share = held as f64 / tries as f64;
+    let room = span.x * span.y * span.z;
+    let error = room * (share * (1.0 - share) / tries as f64).sqrt();
+    let volume = measure::volume(&b);
+    assert!(
+        (volume - room * share).abs() <= 4.0 * error,
+        "{volume} against {} ± {error}",
+        room * share
+    );
+}
+
 // A rod of radius r along x from −m to l crosses the z axis, which pierces its side where its
 // grazing curves pass. At height z its two arms either side of the axis are rods turned about a
 // line through an end, as above, with w = √(r² − z²), each sweeping 2wL + θ(L² + w²)/2 +

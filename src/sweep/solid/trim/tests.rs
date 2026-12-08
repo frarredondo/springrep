@@ -1,10 +1,10 @@
-use super::section::Section;
+use super::section::{Section, Shape};
 use super::{PLAIN_SEARCH, Reach};
 use crate::{
     check,
     math::{Frame, Point3, Vec3},
     measure,
-    primitive::torus,
+    primitive::{block, torus},
     sweep::{Motion, solid},
 };
 
@@ -27,6 +27,31 @@ fn a_torus_section_reads_the_depth_of_a_tube() {
         let want = small - ((rho - big).powi(2) + l.z * l.z).sqrt();
         let got = section.depth(p);
         assert!((got - want).abs() <= 1e-12, "{got} {want} at {p:?}");
+    }
+}
+
+// A box's depth has a closed form: the least of how far a point lies behind its six faces, which
+// inside is the distance to the nearest face and outside minus how far it lies beyond the face
+// plane it is farthest past.
+#[test]
+fn a_box_reads_its_depth_from_its_faces_planes() {
+    let (lo, size) = (Vec3::new(1.0, -2.0, 0.5), Vec3::new(2.0, 3.0, 5.0));
+    let b = block(&Frame::WORLD.translated(lo), size, "box").unwrap();
+    let shape = Shape::of(&b).unwrap();
+    assert!(matches!(shape, Shape::Convex(_)));
+    for k in 0..500 {
+        let a = k as f64 * 0.731;
+        let f = Vec3::new(
+            0.5 + 0.8 * (a * 1.3).sin(),
+            0.5 + 0.8 * (a * 0.7).cos(),
+            0.5 + 0.8 * (a * 2.1).sin(),
+        );
+        let d = Vec3::new(f.x * size.x, f.y * size.y, f.z * size.z);
+        let want = [d.x, d.y, d.z, size.x - d.x, size.y - d.y, size.z - d.z]
+            .into_iter()
+            .fold(f64::INFINITY, f64::min);
+        let got = shape.depth(lo + d);
+        assert!((got - want).abs() <= 1e-12, "{got} {want} at {d:?}");
     }
 }
 

@@ -23,6 +23,7 @@ use std::rc::Rc;
 
 use super::cut::{self, Cut};
 use super::motion::{Motion, Twist};
+use super::trim;
 use crate::{
     Error, Result, boolean,
     boolean::{
@@ -76,7 +77,9 @@ fn union(run: &Run, a: &Brep, b: &Brep) -> Result<Brep> {
 /// The sweep over `span` of the motion. Where its boundary runs into itself, it is the body at the
 /// span's start united with what each face sweeps where the motion carries it outward (a point the
 /// body reaches is in it at the start or is crossed by such a face on the way), and where one of
-/// those runs into itself too, the union of the sweeps over the span's two halves.
+/// those runs into itself too, the union of the sweeps over the span's two halves. Where those
+/// unions are refused, it is bounded by the faces the span's sweep is built from, each trimmed to
+/// what the moving body never reaches into.
 fn within(
     run: &Run,
     body: &Brep,
@@ -85,7 +88,6 @@ fn within(
     whole: Span,
     depth: usize,
 ) -> Result<Brep> {
-    let span = whole.at;
     let mut ctx = Ctx::new(body, motion, whole)?;
     ctx.laterals(feature)?;
     // A face that folds back on itself cannot bound the whole: what the faces moving outward
@@ -96,6 +98,29 @@ fn within(
             other => return other,
         }
     }
+    match united(run, &ctx, feature, depth) {
+        Err(e) if e != Error::Canceled => {
+            // The trim needs the body's depth in closed form.
+            let Some(mut reach) = trim::Reach::new(body, motion, whole.at) else {
+                return Err(e);
+            };
+            // The faces are fitted, within a tenth of the tolerance: a point on one the body only
+            // touches may read as reached by that much.
+            reach.hair = reach.hair.max(tol::LINEAR);
+            run.poll()?;
+            ctx.trimmed(&reach)
+                .map_err(crate::error::unless_canceled(e))
+        }
+        other => other,
+    }
+}
+
+/// The body at the start of `ctx`'s span united with what each face sweeps where the motion carries
+/// it outward, and where one of those runs into itself, the union of the sweeps over the span's two
+/// halves.
+fn united(run: &Run, ctx: &Ctx, feature: &str, depth: usize) -> Result<Brep> {
+    let (body, motion, whole) = (ctx.body, ctx.motion, ctx.bounds);
+    let span = whole.at;
     let mut parts = Vec::new();
     for f in 0..ctx.faces.len() {
         if !ctx.moves_out(f) {
@@ -541,6 +566,39 @@ impl<'a> Ctx<'a> {
     /// where the motion carries it outward: its swept faces, closed by the parts of it carried
     /// outward at the start, turned inside out, and at the end.
     fn assemble(&self, only: Option<usize>) -> Result<Brep> {
+        let out = self.faces_of(only, false)?;
+        let vtol = vec![tol::LINEAR; self.pool.len()];
+        if only.is_none() {
+            // Where the whole is refused the sweep is built face by face, whatever the refusal
+            // lists.
+            return sew::assemble_or_refuse(out, &self.pool, &vtol, &self.pieces);
+        }
+        sew::assemble(out, &self.pool, &vtol, &self.pieces)
+    }
+
+    /// The faces of [`Ctx::assemble`] with `None`, each trimmed to what the moving body never
+    /// reaches into (Ilieş and Shapiro 1999; Erdim and Ilieş 2008): where the motion carries the
+    /// body back over where it has been, they run inside the swept solid and cross each other,
+    /// and a point of one is on the solid's boundary just where the body at no instant holds it.
+    fn trimmed(&self, reach: &trim::Reach) -> Result<Brep> {
+        // The body's faces at the span's ends are marked as caps, 0 at its start and 1 at its
+        // end: the trim finds a crossing on one by the body's own depth there.
+        let faces = self.faces_of(None, true)?;
+        trim::assemble(
+            faces,
+            self.pool.clone(),
+            self.pieces.clone(),
+            reach,
+            None,
+            trim::Trimming::Crossings,
+            &HashMap::default(),
+        )
+    }
+
+    /// The faces [`Ctx::assemble`] sews: the swept faces first, then the body's at the span's
+    /// start, then at its end; with `marked`, each of the body's marked as a cap, 0 at the start
+    /// and 1 at the end.
+    fn faces_of(&self, only: Option<usize>, marked: bool) -> Result<Vec<OutFace>> {
         let mut out: Vec<OutFace> = self
             .sides
             .iter()
@@ -590,7 +648,7 @@ impl<'a> Ctx<'a> {
                     names: part.names.clone(),
                     loops,
                     memo: None,
-                    side: None,
+                    side: marked.then_some(usize::from(!start)),
                 };
                 if start && only.is_some() {
                     face.flip();
@@ -640,12 +698,6 @@ impl<'a> Ctx<'a> {
         for face in out.iter_mut() {
             fins::expand(self, face);
         }
-        let vtol = vec![tol::LINEAR; self.pool.len()];
-        if only.is_none() {
-            // Where the whole is refused the sweep is built face by face, whatever the refusal
-            // lists.
-            return sew::assemble_or_refuse(out, &self.pool, &vtol, &self.pieces);
-        }
-        sew::assemble(out, &self.pool, &vtol, &self.pieces)
+        Ok(out)
     }
 }

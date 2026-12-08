@@ -4,7 +4,7 @@
 //! as the deepest the body holds it there.
 
 use super::super::motion::{Motion, Twist};
-use super::section::Section;
+use super::section::Shape;
 use super::{brent, plain_search};
 use crate::{
     math::{Point3, Transform},
@@ -14,7 +14,7 @@ use crate::{
 
 /// The moving body, ready to say how deep it reaches each point.
 pub(crate) struct Reach<'a> {
-    section: Section,
+    section: Shape,
     motion: &'a Motion,
     span: (f64, f64),
     taus: Vec<f64>,
@@ -23,6 +23,9 @@ pub(crate) struct Reach<'a> {
     ends: [Transform; 2],
     /// How fast each point of the body's frame moves there, where the motion is steady.
     twist: Option<Twist>,
+    /// Where it is not: the most the body's turning rate, its shift's rate and its pose's
+    /// shift reach over the span (`Ω`, `V`, `T`).
+    rates: (f64, f64, f64),
     /// The body's size: the diagonal of its box.
     pub size: f64,
     /// How deep a point must lie to count as reached: a hair, so a point on the swept solid's
@@ -34,7 +37,7 @@ impl<'a> Reach<'a> {
     /// The reach of `body` as `motion` carries it over `span`, where the body's depth has a closed
     /// form; else `None`.
     pub(crate) fn new(body: &Brep, motion: &'a Motion, span: (f64, f64)) -> Option<Reach<'a>> {
-        let section = Section::of(body)?;
+        let section = Shape::of(body)?;
         let size = measure::bbox(body).diagonal();
         // Samples close enough that the depth along a path changes little between them: a step
         // moves no point of the body more than a fiftieth of its size.
@@ -73,6 +76,20 @@ impl<'a> Reach<'a> {
             .map(|k| span.0 + (span.1 - span.0) * k as f64 / n as f64)
             .collect();
         let backs = taus.iter().map(|&t| motion.rate(t).0.inverse()).collect();
+        // The rates at the samples and at the probes between, a hundredth over: the samples are
+        // close enough that the rates change by far less between them.
+        let rates = taus
+            .iter()
+            .copied()
+            .chain((0..=probe).map(|k| span.0 + (span.1 - span.0) * k as f64 / probe as f64))
+            .map(|t| {
+                let tw = motion.body_twist(t);
+                (tw.omega.norm(), tw.v.norm(), motion.rate(t).0.t.norm())
+            })
+            .fold((0.0f64, 0.0f64, 0.0f64), |a, b| {
+                (a.0.max(b.0), a.1.max(b.1), a.2.max(b.2))
+            });
+        let rates = (rates.0 * 1.01, rates.1 * 1.01, rates.2 * 1.01);
         Some(Reach {
             section,
             motion,
@@ -81,6 +98,7 @@ impl<'a> Reach<'a> {
             backs,
             ends: [span.0, span.1].map(|t| motion.rate(t).0.inverse()),
             twist: motion.steady(),
+            rates,
             size,
             hair: 1e-10 * size.max(1.0),
         })
@@ -166,15 +184,22 @@ impl<'a> Reach<'a> {
     }
 
     /// No less than the depth of `p` changes from one sample of its path to the next. The depth
-    /// is a distance from the body's surface, so it changes no faster than the point moves, and
-    /// under a steady motion the point's speed through the body's frame is the same all along its
-    /// path. Unbounded where the motion is not steady.
+    /// changes no faster than the point moves through the body's frame. Under a steady motion its
+    /// speed is the same all along its path. Under any other, the point at `τ` is `Rᵀ(p − t)` for
+    /// the pose `(R, t)` then, no farther from the frame's origin than `|p| + T`, and it moves at
+    /// `|ω × q + v|`, no more than `Ω(|p| + T) + V`.
     fn step(&self, p: Point3) -> f64 {
-        let Some(twist) = self.twist.filter(|_| !plain_search()) else {
+        if plain_search() {
             return f64::INFINITY;
-        };
+        }
         let n = (self.backs.len() - 1) as f64;
-        let speed = twist.at(self.backs[0].point(p)).norm();
+        let speed = match self.twist {
+            Some(twist) => twist.at(self.backs[0].point(p)).norm(),
+            None => {
+                let (omega, v, t) = self.rates;
+                omega * (p.norm() + t) + v
+            }
+        };
         speed * (self.span.1 - self.span.0).abs() / n * (1.0 + 1e-9) + 1e-12 * self.size
     }
 
