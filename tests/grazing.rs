@@ -318,3 +318,52 @@ fn a_plane_a_hair_off_parallel_to_a_holes_axis_cuts_it_in_two_lines() {
     let got = measure::volume(&cut);
     assert!((got - want).abs() < 1e-9 * want, "{got} against {want}");
 }
+
+/// A tooth of a bevel pinion, and the solid one of its flanks sweeps as the tooth turns in mesh
+/// (both written by springrep): near one corner of the tooth the swept solid's sheet leaves the
+/// flank almost tangent to it, so the curve where the two meet ends on the tooth's edge only to
+/// within a graze's reach, a few microns, and bounds a sliver of the sheet with the edge.
+fn tooth_and_flank_swept() -> (Brep, Brep) {
+    let read = |bytes: &[u8], name: &str| {
+        let import = step::read(bytes, name).unwrap();
+        assert!(import.rejected.is_empty(), "{:?}", import.rejected);
+        import.brep
+    };
+    (
+        read(include_bytes!("fixtures/bevel-pinion-tooth.step"), "tooth"),
+        read(
+            include_bytes!("fixtures/bevel-pinion-flank-swept.step"),
+            "swept",
+        ),
+    )
+}
+
+#[test]
+fn a_sheet_leaving_a_flank_at_a_graze_keeps_the_sliver_between_its_cut_and_the_edge() {
+    // The cut ends where it meets the edge at its vertex's place on the sheet: followed along its
+    // curve to its end it would stand off that place, the cut would end where nothing else does,
+    // and the sliver would be lost from both solids, leaving the edge used by one face.
+    let (tooth, swept) = tooth_and_flank_swept();
+    let (a, b) = (measure::volume(&tooth), measure::volume(&swept));
+    let joined = [
+        union(&tooth, &swept).unwrap(),
+        union(&swept, &tooth).unwrap(),
+    ];
+    let shared = [
+        intersection(&tooth, &swept).unwrap(),
+        intersection(&swept, &tooth).unwrap(),
+    ];
+    for s in joined.iter().chain(&shared) {
+        assert!(check::check(s).is_empty(), "{:?}", check::check(s));
+    }
+    let (u, i) = (measure::volume(&joined[0]), measure::volume(&shared[0]));
+    // Whichever is first, and the two together by inclusion and exclusion.
+    assert!((u - measure::volume(&joined[1])).abs() < 1e-9 * u);
+    assert!((i - measure::volume(&shared[1])).abs() < 1e-9 * u);
+    assert!(
+        (u + i - (a + b)).abs() < 1e-9 * u,
+        "{u} + {i} against {a} + {b}"
+    );
+    // The two overlap: the swept solid reaches back into the tooth near the flank.
+    assert!(i > 1e-2 * b, "{i}");
+}

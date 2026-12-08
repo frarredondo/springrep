@@ -2939,7 +2939,24 @@ impl<'a> Work<'a> {
             .inside_point(at, near)
             .unwrap_or_else(|| dom.shift_point_into(at, near));
         let end = |to: f64| tr.image_from(s, (tm, mid), to);
-        let (uv0, uv1) = (end(tr.t0), end(tr.t1));
+        // Each end at its vertex's place, where the face's boundary trims end too. Where the cut
+        // meets its vertex at a graze, its curve passes the vertex only to the vertex's widened
+        // tolerance, and the image followed along the curve to its end stands off the vertex's
+        // place by far more than the curve does in space: the two would be two nodes, the cut
+        // would end where nothing else does, and the sliver between it and the boundary would be
+        // lost from the face.
+        let at_vertex = |uv: Vec2, v: usize| {
+            let Some(&p) = self.pool.get(v) else {
+                return uv;
+            };
+            let q = s.project_near(p, uv);
+            if s.eval(q.x, q.y).dist(p) < s.eval(uv.x, uv.y).dist(p) {
+                q
+            } else {
+                uv
+            }
+        };
+        let (uv0, uv1) = (at_vertex(end(tr.t0), tr.v0), at_vertex(end(tr.t1), tr.v1));
         tr.uv0 = uv0;
         tr.uv1 = uv1;
         tr
