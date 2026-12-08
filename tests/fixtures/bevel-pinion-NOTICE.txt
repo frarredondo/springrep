@@ -1,6 +1,7 @@
-bevel-pinion-tooth.step and bevel-pinion-flank-swept.step were written by springrep's own STEP
-writer, from solids springrep built: a straight-sided tooth of a bevel pinion (a frustum of a
-pyramid with its apex on the gear's axis), and the solid one of its flanks sweeps as the tooth turns
-about the pinion's axis while that axis turns about the gear's, both through one point. They were
+bevel-pinion-tooth.step, bevel-pinion-flank-swept.step and bevel-pinion-face-swept.step were
+written by springrep's own STEP writer, from solids springrep built: a straight-sided tooth of a
+bevel pinion (a frustum of a pyramid with its apex on the gear's axis), and the solids one of its
+flanks and another of its faces sweep as the tooth turns about the pinion's axis while that axis
+turns about the gear's, both through one point. They were
 made with no CAD program and from no other file, and are under springrep's licence, MIT OR
 Apache-2.0, as the rest of the repository is.

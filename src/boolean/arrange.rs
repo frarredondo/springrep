@@ -117,6 +117,34 @@ impl Graph<'_> {
     fn metric(&self, a: Vec2, b: Vec2) -> f64 {
         (a.x - b.x).abs() * self.scale.x + (a.y - b.y).abs() * self.scale.y
     }
+
+    /// Whether parameters `a` and `b` are one place on the surface to `gap`: their points, and the
+    /// point halfway between them in the parameter plane, all within `gap` of each other. Where
+    /// the surface's two derivatives nearly fail to span a plane, as beside the line along which
+    /// a swept sheet folds, one point's parameters are found only loosely along the fold, and
+    /// [`Graph::metric`], which goes by the surface's speeds, puts two images of it far apart;
+    /// two images across a seam, or on two sheets of the surface, are a point apart halfway.
+    ///
+    /// Only beside a fold ([`folded`]): by a pole, the images of a point along the pole's circle
+    /// are nodes of their own, which the curves into the point come to at angles of their own.
+    fn one_place(&self, a: Vec2, b: Vec2, gap: f64) -> bool {
+        let at = |w: Vec2| self.surface.eval(w.x, w.y);
+        let (x, y, m) = (at(a), at(b), at(a.lerp(b, 0.5)));
+        let s = self.surface;
+        x.dist(y) <= gap && x.dist(m) <= gap && y.dist(m) <= gap && folded(s, a) && folded(s, b)
+    }
+}
+
+/// Whether `s` at `uv` is beside a fold rather than a pole, where its two derivatives come near to
+/// spanning no plane: whether they lie nearer parallel (the sine between them) than they are
+/// unequal in length (the shorter's length over the longer's). Beside the line along which a swept
+/// sheet folds back, they keep their lengths and turn parallel; by a pole one shrinks, square to
+/// the other, and at the pole it is rounding, which has no direction to be parallel in.
+pub(super) fn folded(s: &Surface, uv: Vec2) -> bool {
+    let (_, du, dv) = s.d1(uv.x, uv.y);
+    let (lu, lv) = (du.norm(), dv.norm());
+    lu.min(lv) > 64.0 * f64::EPSILON * lu.max(lv)
+        && du.cross(dv).norm() * lu.max(lv) < lu.min(lv) * lu * lv
 }
 
 /// A trim's length along its curve, from a few chords.
@@ -337,10 +365,13 @@ pub(crate) fn split_sampled(
     }
     let mut alive = vec![true; hs.len()];
 
-    // Nodes: a vertex at one place in the parameter plane.
+    // Nodes: a vertex at one place in the parameter plane, or at one place on the surface.
     let (nodes, ends) = node_ids(
         hs.iter().flat_map(|h| [(h.v0, h.uv0), (h.v1, h.uv1)]),
-        &|v, p, uv| g.metric(p, uv) <= NODE_GAP.max(2.0 * vertex_tol(v)),
+        &|v, p, uv| {
+            let gap = NODE_GAP.max(2.0 * vertex_tol(v));
+            g.metric(p, uv) <= gap || g.one_place(p, uv, gap)
+        },
     );
     let start: Vec<usize> = ends.iter().step_by(2).copied().collect();
     let end: Vec<usize> = ends.iter().skip(1).step_by(2).copied().collect();

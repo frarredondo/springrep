@@ -367,3 +367,44 @@ fn a_sheet_leaving_a_flank_at_a_graze_keeps_the_sliver_between_its_cut_and_the_e
     // The two overlap: the swept solid reaches back into the tooth near the flank.
     assert!(i > 1e-2 * b, "{i}");
 }
+
+/// The tooth united with what its flank sweeps, and the solid another of its faces sweeps (written
+/// by springrep), whose sheet crosses the line along which the flank's swept sheet folds back on
+/// itself: there the curve where the two sheets meet turns back too, a cusp, and the sheet that
+/// folds holds the cusp at parameters found only loosely along the fold.
+#[test]
+fn a_curve_turning_back_where_a_swept_sheet_folds_ends_both_its_cuts_at_one_vertex() {
+    // The trace stalls at the cusp from either side; each branch ends there, and the point is a
+    // vertex of both. On the folded sheet the two cuts' images of it lie apart along the fold but
+    // at one place on the sheet, one node of its arrangement. Without either, the cuts that end
+    // there dangle and are dropped, and the edges along them are used by one face.
+    let (tooth, flank) = tooth_and_flank_swept();
+    let first = union(&tooth, &flank).unwrap();
+    let import = step::read(
+        include_bytes!("fixtures/bevel-pinion-face-swept.step"),
+        "swept",
+    )
+    .unwrap();
+    assert!(import.rejected.is_empty(), "{:?}", import.rejected);
+    let swept = import.brep;
+    let (a, b) = (measure::volume(&first), measure::volume(&swept));
+    let joined = [
+        union(&first, &swept).unwrap(),
+        union(&swept, &first).unwrap(),
+    ];
+    let shared = [
+        intersection(&first, &swept).unwrap(),
+        intersection(&swept, &first).unwrap(),
+    ];
+    for s in joined.iter().chain(&shared) {
+        assert!(check::check(s).is_empty(), "{:?}", check::check(s));
+    }
+    let (u, i) = (measure::volume(&joined[0]), measure::volume(&shared[0]));
+    assert!((u - measure::volume(&joined[1])).abs() < 1e-9 * u);
+    assert!((i - measure::volume(&shared[1])).abs() < 1e-9 * u);
+    assert!(
+        (u + i - (a + b)).abs() < 1e-9 * u,
+        "{u} + {i} against {a} + {b}"
+    );
+    assert!(i > 1e-2 * b, "{i}");
+}

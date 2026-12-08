@@ -273,6 +273,7 @@ fn walk(
     let mut travelled = 0.0;
     let mut heading = None;
     let mut start = None;
+    let mut stalled = false;
     for _ in 0..20_000 {
         let Some(t) = tangent(a, b, uv) else {
             break;
@@ -309,6 +310,7 @@ fn walk(
             h *= 0.5;
         }
         let Some((r, ruv)) = accepted else {
+            stalled = true;
             break;
         };
         travelled += r.dist(p);
@@ -358,6 +360,14 @@ fn walk(
         (Some(q), Some(k)) if same_crossing(a, b, q, k, h_max) => Some(k),
         (end, _) => end,
     };
+    // A walk that stalls beside a fold of either sheet, where no edge of a surface's parameters and
+    // no touching stops it, has come to where the curve turns back on itself: a cusp, where the
+    // other surface crosses the line along which the sheet folds back (a swept sheet's edge of
+    // regression), and every step ahead refines back onto the point. The branch leaving the point
+    // the other way stalls there too: the point ends both, as a crossing does, and becomes their
+    // vertex.
+    let at_fold = super::arrange::folded(a, uv.0) || super::arrange::folded(b, uv.1);
+    let end = end.or((stalled && at_fold && onto.is_none() && pts.len() > 1).then_some(p));
     // The branch ends on the crossing itself, which becomes a vertex: a last point a hair from it
     // could miss the vertex by more than the tolerance once fitted.
     if let Some(q) = end {
