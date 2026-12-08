@@ -2,6 +2,7 @@
 //! edge by one face. Every entity lives in one [`Brep`] and is referred to by a typed id.
 
 mod codec;
+mod cut;
 mod facts;
 mod memo;
 mod names;

@@ -81,7 +81,10 @@ fn read_back(b: &Brep, text: &str) -> Brep {
     let c = back.brep;
     assert!(check::check(&c).is_empty(), "{:?}", check::check(&c));
     assert_eq!(c.solid_ids().count(), b.solid_ids().count());
-    assert_eq!(c.face_count(), b.face_count());
+    // A face over more than a turn of its surface is written as pieces ([`super::turns`]).
+    let pieces = super::turns::within_turns(b).map(|(pieces, _)| pieces);
+    let written = pieces.as_ref().unwrap_or(b);
+    assert_eq!(c.face_count(), written.face_count());
     for (got, want, what) in [
         (measure::volume(&c), measure::volume(b), "volume"),
         (measure::area(&c), measure::area(b), "area"),
@@ -90,7 +93,7 @@ fn read_back(b: &Brep, text: &str) -> Brep {
     }
     let (bb, cb) = (measure::bbox(b), measure::bbox(&c));
     assert!((bb.min - cb.min).max_abs().max((bb.max - cb.max).max_abs()) < 1e-9);
-    assert_eq!(c.name_counts(), b.name_counts());
+    assert_eq!(c.name_counts(), written.name_counts());
     c
 }
 
@@ -5558,6 +5561,66 @@ fn quadratic_splines_whose_kind_implies_their_knots_pass_through_their_closed_fo
     let quasi = g.surface(15).unwrap();
     assert!(quasi.eval(0.0, 0.0).dist(Vec3::new(0.0, 0.0, 0.0)) < 1e-14);
     assert!(quasi.eval(0.5, 0.5).dist(Vec3::new(1.0, 1.0, 1.0)) < 1e-14);
+}
+
+#[test]
+fn a_face_round_more_than_a_turn_of_its_surface_is_written_as_two_within_one_each() {
+    // A torus tumbled about two lines at once: turned a quarter as far as it rolls about the
+    // upright line through (2, 0, 0), and rolled back about the line through (0, ½, ½) along x,
+    // over ±75°. The side of the swept tube is one face round the tube, cut open along an aslant
+    // seam where an end cap meets it, and spans more than a turn of the tube's closed direction:
+    // no one turn of the surface, as STEP writes it, holds it. It is written as two pieces cut
+    // along a parameter line where each lies within a turn, and reads back as the same solid with
+    // and without pcurves.
+    use crate::sweep::{Motion, solid};
+    let roll = 75f64.to_radians();
+    let motion = Motion::Then(
+        Box::new(Motion::Turn {
+            origin: Vec3::new(2.0, 0.0, 0.0),
+            axis: Vec3::Z,
+            from: -0.25 * roll,
+            to: 0.25 * roll,
+        }),
+        Box::new(Motion::Turn {
+            origin: Vec3::new(0.0, 0.5, 0.5),
+            axis: Vec3::X,
+            from: roll,
+            to: -roll,
+        }),
+    );
+    let ring = crate::primitive::torus(
+        &Frame::WORLD.translated(Vec3::new(3.0, 0.0, 2.0)),
+        1.0,
+        0.5,
+        "ring",
+    )
+    .unwrap();
+    let b = solid(&ring, &motion, "tumble").unwrap();
+    assert!(check::check(&b).is_empty());
+    let (pieces, of) = super::turns::within_turns(&b).expect("a face cut");
+    assert!(pieces.face_count() > b.face_count());
+    assert_eq!(of.len(), pieces.face_count());
+    for g in pieces.face_ids() {
+        // Each piece named as the face it is cut from, and within one turn of its surface.
+        assert_eq!(pieces.face(g).names, b.face(of[g.index()]).names);
+        assert!(!super::write::face_form(&pieces, g).kept);
+    }
+    assert_within_step_domains(&pieces);
+    for (got, want) in [
+        (measure::volume(&pieces), measure::volume(&b)),
+        (measure::area(&pieces), measure::area(&b)),
+    ] {
+        assert!((got - want).abs() <= 1e-12 * want, "{got} vs {want}");
+    }
+    let bare = write_with(&b, "part", &WriteOptions::default().pcurves(false)).unwrap();
+    assert_eq!(instances(&bare, "ADVANCED_FACE"), pieces.face_count());
+    // The faces written, each piece as the face it is cut from.
+    let (_, mut faces) = super::write_faces(&b, "part").unwrap();
+    let mut want = of.clone();
+    faces.sort();
+    want.sort();
+    assert_eq!(faces, want);
+    round_trip(&b);
 }
 
 /// `text`, written without pcurves, with each edge's line and each face's plane given in a form

@@ -2246,6 +2246,13 @@ impl Writer {
         pds: usize,
         colour: Option<[f64; 3]>,
     ) -> Result<(usize, Vec<FaceId>)> {
+        // A face over more than a turn of its surface is written as pieces within one each, which
+        // count as the face they are cut from.
+        let cut = super::turns::within_turns(b);
+        let (b, pieces_of) = match &cut {
+            Some((pieces, of)) => (pieces, Some(of)),
+            None => (b, None),
+        };
         // Ids are one arena's: another part's vertices, edges and faces are other things.
         self.vertices.clear();
         self.edges.clear();
@@ -2300,7 +2307,12 @@ impl Writer {
                 refs(&styled)
             ));
         }
-        Ok((rep, std::mem::take(&mut self.faces)))
+        let faces = std::mem::take(&mut self.faces);
+        let faces = match pieces_of {
+            Some(of) => faces.into_iter().map(|f| of[f.index()]).collect(),
+            None => faces,
+        };
+        Ok((rep, faces))
     }
 
     fn finish(self, n: &str) -> String {
