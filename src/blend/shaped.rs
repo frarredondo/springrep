@@ -1018,6 +1018,107 @@ fn fillet_g2_raw(ctx: &Ctx, s: &Brep, edges: &[EdgeId], offset: f64, center: f64
     )
 }
 
+/// `s` with each of `edges` rounded by a section the caller gives as a Bézier curve: the points
+/// `setback` along each face from the edge are its contacts `a` and `b`, the edge's corner, where
+/// the faces' traces meet, is the apex, and each control point `(u, v)` of `ctrl` stands for
+/// `apex + u·(a − apex) + v·(b − apex)`, weighted by the same entry of `weights`. So `(1, 0)` is
+/// `a`, `(0, 0)` the apex and `(0, 1)` is `b`, whatever the angle between the faces. The curve runs
+/// from `a` to `b` tangent to each face: its second control point lies on the leg to `a` and its
+/// last but one on the leg to `b`. With three points it is [`fillet_conic`]'s conic; the polynomial
+/// quartic `(1, 0), (½, 0), (0, 0), (0, ½), (0, 1)`, every weight 1, leaves both faces with no
+/// curvature, and on a square corner bends with curvature `3/(√2·setback)` at its middle and cuts
+/// off `setback²/10` of the section.
+///
+/// The section must be its own mirror image across the corner's bisector, control point `i`
+/// being control point `n − 1 − i` with `u` and `v` exchanged and the same weight, so that which
+/// face is which does not matter; and every control point must lie in the triangle of the
+/// contacts and the apex, `u, v ≥ 0` and `u + v ≤ 1`, so the curve does too. The region between
+/// the corner and the curve is taken from a convex edge and added to a concave one. The edges it
+/// takes and how each blend ends are as for [`fillet_g2`].
+pub fn fillet_section(
+    s: &Brep,
+    edges: &[EdgeId],
+    setback: f64,
+    ctrl: &[Vec2],
+    weights: &[f64],
+    feature: &str,
+) -> Result<Brep> {
+    super::twins::fillet_section(&Ctx::NONE, s, edges, setback, ctrl, weights, feature)
+}
+
+/// [`fillet_section`] under `ctx`.
+pub(in crate::blend) fn fillet_section_in(
+    ctx: &Ctx,
+    s: &Brep,
+    edges: &[EdgeId],
+    setback: f64,
+    ctrl: &[Vec2],
+    weights: &[f64],
+    feature: &str,
+) -> Result<Brep> {
+    given_section(setback, ctrl, weights)?;
+    let raw = section_blend(ctx, s, edges, &|_| setback, &|a, apex, b| Segment::Bezier {
+        ctrl: ctrl
+            .iter()
+            .map(|p| apex + (a - apex) * p.x + (b - apex) * p.y)
+            .collect(),
+        weights: weights.to_vec(),
+    })?;
+    Ok(named_made(raw, feature))
+}
+
+/// `Err` naming what is wrong with a section [`fillet_section`] is given.
+fn given_section(setback: f64, ctrl: &[Vec2], weights: &[f64]) -> Result<()> {
+    let refuse = |why: &str| {
+        Err(Error::InvalidInput(format!(
+            "a fillet's given section {why}"
+        )))
+    };
+    // Control points are given in units of the legs, so a hair is a tiny fraction of one.
+    const HAIR: f64 = 1e-12;
+    let n = ctrl.len();
+    if !(setback > tol::LINEAR && setback.is_finite()) {
+        return refuse("needs a positive setback");
+    }
+    if !(3..=crate::geom::MAX_NURBS_DEGREE + 1).contains(&n) {
+        return refuse(&format!(
+            "has {n} control points; it takes 3 to {}",
+            crate::geom::MAX_NURBS_DEGREE + 1
+        ));
+    }
+    if weights.len() != n {
+        return refuse("needs one weight per control point");
+    }
+    if ctrl.iter().any(|p| !(p.x.is_finite() && p.y.is_finite()))
+        || weights.iter().any(|w| !(w.is_finite() && *w > 0.0))
+    {
+        return refuse("needs finite control points and positive weights");
+    }
+    let at = |p: Vec2, u: f64, v: f64| (p.x - u).abs() <= HAIR && (p.y - v).abs() <= HAIR;
+    if !at(ctrl[0], 1.0, 0.0) || !at(ctrl[n - 1], 0.0, 1.0) {
+        return refuse("must start at (1, 0) and end at (0, 1), the two contacts");
+    }
+    if ctrl[1].y.abs() > HAIR || ctrl[1].x > 1.0 - HAIR {
+        return refuse("must leave its first contact along the face, (u, 0) with u below 1");
+    }
+    let mirrored = (0..n).all(|i| {
+        let (p, q) = (ctrl[i], ctrl[n - 1 - i]);
+        (p.x - q.y).abs() <= HAIR
+            && (p.y - q.x).abs() <= HAIR
+            && (weights[i] - weights[n - 1 - i]).abs() <= HAIR * weights[i]
+    });
+    if !mirrored {
+        return refuse("must be its own mirror image across the corner's bisector");
+    }
+    if ctrl
+        .iter()
+        .any(|p| p.x < -HAIR || p.y < -HAIR || p.x + p.y > 1.0 + HAIR)
+    {
+        return refuse("must keep its control points in the triangle of its contacts and corner");
+    }
+    Ok(())
+}
+
 /// `s` with the straight convex edge `e` between two planes rounded by rolling a ball along it,
 /// whose radius runs evenly with length along the edge, from `r_from` at the end nearest `from` to
 /// `r_to` at the other. The balls' centres run along a line, their radius growing evenly along

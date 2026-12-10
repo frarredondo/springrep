@@ -6,7 +6,7 @@ use super::EdgeName;
 use crate::{
     Result,
     ctx::{Ctx, Stage},
-    math::Point3,
+    math::{Point3, Vec2},
     topo::{Brep, EdgeId, FaceId},
 };
 
@@ -215,6 +215,24 @@ pub fn fillet_g2(
     let inner = ctx.clone_without_progress();
     ctx.finish(super::shaped::fillet_g2_in(
         &inner, s, edges, offset, center, feature,
+    ))
+}
+
+/// [`crate::blend::fillet_section`], under `ctx`.
+pub fn fillet_section(
+    ctx: &Ctx,
+    s: &Brep,
+    edges: &[EdgeId],
+    setback: f64,
+    ctrl: &[Vec2],
+    weights: &[f64],
+    feature: &str,
+) -> Result<Brep> {
+    ctx.poll()?;
+    ctx.enter(Stage::Blending, None);
+    let inner = ctx.clone_without_progress();
+    ctx.finish(super::shaped::fillet_section_in(
+        &inner, s, edges, setback, ctrl, weights, feature,
     ))
 }
 

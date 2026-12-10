@@ -53,7 +53,7 @@ pub(crate) mod shaped;
 
 pub use shaped::{
     chamfer_distances, fillet_conic, fillet_conic_two_edges, fillet_faces, fillet_g2, fillet_radii,
-    fillet_setback, fillet_setback_g2, fillet_variable, full_round,
+    fillet_section, fillet_setback, fillet_setback_g2, fillet_variable, full_round,
 };
 pub use shaped::{chamfer_variable, fillet_variable_section};
 
