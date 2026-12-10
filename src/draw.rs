@@ -15,7 +15,7 @@ use crate::{
     error::{Error, Result},
     geom::{Circle, Curve, Line, Surface, Torus},
     math::{Frame, Point3, Vec2, Vec3},
-    measure::{bbox, in_face, uv_polygons},
+    measure::{bbox, in_face, uv_bounds, uv_polygons},
     rays::Rays,
     tol,
     topo::{Brep, FaceId},
@@ -264,7 +264,7 @@ fn strokes(b: &Brep, d: Vec3, tolerance: f64) -> Vec<Stroke> {
         let s = &b.face(f).surface;
         let polys = uv_polygons(b, f);
         let face_edges: Vec<&Stroke> = edges.iter().filter(|e| e.faces.contains(&f)).collect();
-        for (curve, t0, t1) in outlines(b, f, d) {
+        for (curve, t0, t1) in outlines(b, f, &polys, d) {
             let on = |t: f64| {
                 let (p, along) = curve.d1(t);
                 in_face(s, &polys, s.project(p)).is_some() && !runs_along(p, along, &face_edges)
@@ -390,10 +390,11 @@ fn grazing_angles(view: Vec3, half_angle: f64) -> Option<[f64; 2]> {
 }
 
 /// The curves on face `f`'s surface where the line of sight along `d` grazes it, each over a
-/// parameter range that covers the face: generators of a cylinder or cone, the great circle of a
-/// ball, circles of a ring torus seen along or square to its axis within `tol::ANGULAR`, and its
-/// two branches from any other view. Spindle and horn tori and other surfaces have none drawn.
-fn outlines(b: &Brep, f: FaceId, d: Vec3) -> Vec<(StrokeCurve, f64, f64)> {
+/// parameter range that covers the face: generators of a cylinder or cone cut where the face's
+/// loops `polys` cross them, the great circle of a ball, circles of a ring torus seen along or
+/// square to its axis within `tol::ANGULAR`, and its two branches from any other view. Spindle and
+/// horn tori and other surfaces have none drawn.
+fn outlines(b: &Brep, f: FaceId, polys: &[Vec<Vec2>], d: Vec3) -> Vec<(StrokeCurve, f64, f64)> {
     let s = &b.face(f).surface;
     let angles = match s {
         Surface::Cylinder(c) => grazing_angles(c.frame.dir_to_local(d), 0.0),
@@ -411,20 +412,54 @@ fn outlines(b: &Brep, f: FaceId, d: Vec3) -> Vec<(StrokeCurve, f64, f64)> {
         Surface::Torus(t) if t.major > t.minor => return torus_outlines(t, d),
         _ => return Vec::new(),
     };
-    let Some(angles) = angles else {
-        return Vec::new();
-    };
-    let polys = uv_polygons(b, f);
-    let (vlo, vhi) = polys
-        .iter()
-        .flatten()
-        .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), q| {
-            (lo.min(q.y), hi.max(q.y))
-        });
     angles
         .into_iter()
-        .filter_map(|u| {
-            let (line, len) = Line::through(s.eval(u, vlo), s.eval(u, vhi))?;
+        .flatten()
+        .flat_map(|u| generator_on_face(s, polys, u))
+        .collect()
+}
+
+/// The stretches of the generator at `u` that lie on the face bounded by `polys`, cut where the
+/// loops cross it so a hole shorter than a sampling step is not bridged.
+fn generator_on_face(s: &Surface, polys: &[Vec<Vec2>], u: f64) -> Vec<(StrokeCurve, f64, f64)> {
+    let (lo, hi) = uv_bounds(polys);
+    let us: Vec<f64> = match s.u_period() {
+        Some(period) => {
+            let k0 = ((lo.x - u) / period).floor() as i64;
+            let k1 = ((hi.x - u) / period).ceil() as i64;
+            (k0..=k1).map(|k| u + k as f64 * period).collect()
+        }
+        None => vec![u],
+    };
+    let mut vs = vec![lo.y, hi.y];
+    for poly in polys {
+        for (a, b) in poly.iter().zip(poly.iter().cycle().skip(1)) {
+            for &x in &us {
+                if (a.x <= x) != (b.x <= x) {
+                    vs.push(a.y + (b.y - a.y) * (x - a.x) / (b.x - a.x));
+                }
+            }
+        }
+    }
+    vs.sort_by(f64::total_cmp);
+    let on_face_or_boundary = |v: f64| {
+        [u, u - tol::ANGULAR, u + tol::ANGULAR]
+            .iter()
+            .any(|&x| in_face(s, polys, Vec2::new(x, v)).is_some())
+    };
+    let mut runs: Vec<(f64, f64)> = Vec::new();
+    for w in vs
+        .windows(2)
+        .filter(|w| w[1] > w[0] && on_face_or_boundary(0.5 * (w[0] + w[1])))
+    {
+        match runs.last_mut() {
+            Some(run) if run.1 == w[0] => run.1 = w[1],
+            _ => runs.push((w[0], w[1])),
+        }
+    }
+    runs.into_iter()
+        .filter_map(|(v0, v1)| {
+            let (line, len) = Line::through(s.eval(u, v0), s.eval(u, v1))?;
             Some((StrokeCurve::Kernel(Curve::Line(line)), 0.0, len))
         })
         .collect()
@@ -738,7 +773,8 @@ mod tests {
     }
 
     fn lateral_outlines(body: &Brep, direction: Vec3) -> Vec<(StrokeCurve, f64, f64)> {
-        outlines(body, lateral_face(body), direction)
+        let face = lateral_face(body);
+        outlines(body, face, &uv_polygons(body, face), direction)
     }
 
     fn assert_generators(

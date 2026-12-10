@@ -2927,7 +2927,7 @@ fn nurbs_starts(n: &NurbsSurface, polys: &[Vec<Vec2>], bb: &Aabb, i: usize) -> V
     out
 }
 
-fn uv_bounds(polys: &[Vec<Vec2>]) -> (Vec2, Vec2) {
+pub(crate) fn uv_bounds(polys: &[Vec<Vec2>]) -> (Vec2, Vec2) {
     let (mut lo, mut hi) = (
         Vec2::new(f64::INFINITY, f64::INFINITY),
         Vec2::new(f64::NEG_INFINITY, f64::NEG_INFINITY),
