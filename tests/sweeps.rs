@@ -1,15 +1,21 @@
 //! Swept solids against closed-form volume, area and box, each checked valid and watertight.
 
-use std::f64::consts::PI;
+use std::{
+    collections::BTreeSet,
+    f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2, PI, TAU},
+};
 
 use springrep::{
     Error, check,
+    geom::{Circle, Curve, NurbsCurve, Surface},
     math::{Frame, Vec2, Vec3},
     measure,
     mesh::{self, MeshOptions},
     profile::{NamedSegment, PointsInterp, Profile, ProfileLoop, Segment},
-    sweep::{extrude, revolve},
-    topo::Brep,
+    sheet::{self, Corners},
+    sweep::{along_curve, extrude, revolve},
+    tol,
+    topo::{Brep, FaceName},
 };
 
 const COARSE: MeshOptions = MeshOptions::new(0.05, 0.3);
@@ -455,13 +461,105 @@ fn bad_dimensions_are_invalid_input() {
 }
 
 #[test]
-fn a_twisted_disc_that_misses_its_fit_is_a_numerical_error() {
-    use springrep::{
-        geom::{Circle, Curve},
-        sweep::along_curve,
-    };
-    use std::f64::consts::{FRAC_PI_2, TAU};
+fn a_circle_sweep_has_walls_that_thicken() {
+    let (side, radius, thickness) = (4.0, 20.0, 1.0);
+    let path = Curve::Circle(Circle {
+        frame: Frame::WORLD,
+        radius,
+    });
+    let sketch = Frame::new(Vec3::X * radius, Vec3::Y, Vec3::X).unwrap();
+    let square = Profile::rect(Vec2::ZERO, side, side);
+    let range = (0.0, FRAC_PI_2);
+    let bent = along_curve(&square, &sketch, &path, range, 0.0, "bend").unwrap();
+    // By Pappus the volume is the section area times its centroid's travel.
+    let travel = radius * FRAC_PI_2;
+    assert!((measure::volume(&bent) - side * side * travel).abs() < tol::LINEAR);
 
+    let walls: Vec<_> = bent
+        .face_ids()
+        .filter(|&f| {
+            let names = &bent.face(f).names;
+            !names
+                .iter()
+                .any(|n| n.face == FaceName::START || n.face == FaceName::END)
+        })
+        .collect();
+    let sheet = sheet::from_faces(&bent, &walls).unwrap();
+    let thick = sheet::thicken(&sheet, thickness, 0.0, Corners::Sharp, "thick").unwrap();
+    let outer = side + 2.0 * thickness;
+    let wall_area = outer * outer - side * side;
+    assert!((measure::volume(&thick) - wall_area * travel).abs() < tol::LINEAR);
+
+    // A small twist keeps the fitted walls, so their names and ids can be compared.
+    let fitted = along_curve(&square, &sketch, &path, range, 0.01, "bend").unwrap();
+    assert!(bent.face_ids().eq(fitted.face_ids()));
+    for f in bent.face_ids() {
+        assert_eq!(bent.face(f).names, fitted.face(f).names);
+    }
+    let edge_names = |b: &Brep| {
+        b.edge_ids()
+            .map(|e| {
+                let faces = b
+                    .edge_uses(e)
+                    .iter()
+                    .map(|&c| b.coedge_face(c))
+                    .collect::<BTreeSet<_>>();
+                (e, faces)
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(edge_names(&bent), edge_names(&fitted));
+}
+
+#[test]
+fn a_circle_sweep_uses_the_circle_angle_of_a_quadratic_spline() {
+    let (side, radius) = (4.0, 20.0);
+    let (start, end) = (Vec3::X * radius, Vec3::Y * radius);
+    let arc = NurbsCurve::new(
+        2,
+        vec![2.0, 2.0, 2.0, 3.0, 3.0, 3.0],
+        vec![start, start + end, end],
+        Some(vec![1.0, FRAC_1_SQRT_2, 1.0]),
+    )
+    .unwrap();
+    let sketch = Frame::new(start, Vec3::Y, Vec3::X).unwrap();
+    let square = Profile::rect(Vec2::ZERO, side, side);
+    let bent = along_curve(
+        &square,
+        &sketch,
+        &Curve::Nurbs(Box::new(arc)),
+        (2.0, 3.0),
+        0.0,
+        "bend",
+    )
+    .unwrap();
+    let volume = side * side * radius * FRAC_PI_2;
+    assert!((measure::volume(&bent) - volume).abs() < tol::LINEAR);
+    assert!(bent.face_ids().all(|f| matches!(
+        bent.face(f).surface,
+        Surface::Plane(_) | Surface::Cylinder(_)
+    )));
+}
+
+#[test]
+fn a_circle_sweep_refuses_more_than_a_turn() {
+    let radius = 20.0;
+    let path = Curve::Circle(Circle {
+        frame: Frame::WORLD,
+        radius,
+    });
+    let sketch = Frame::new(Vec3::X * radius, Vec3::Y, Vec3::X).unwrap();
+    let square = Profile::rect(Vec2::ZERO, 4.0, 4.0);
+    let result = along_curve(&square, &sketch, &path, (0.0, TAU + 0.5), 0.0, "bend");
+    assert!(
+        matches!(result, Err(Error::InvalidInput(_))),
+        "{:?}",
+        result.as_ref().map(measure::volume)
+    );
+}
+
+#[test]
+fn a_twisted_disc_that_misses_its_fit_is_a_numerical_error() {
     let radius = 10.0;
     let path = Curve::Circle(Circle {
         frame: Frame::WORLD,
@@ -476,10 +574,7 @@ fn a_twisted_disc_that_misses_its_fit_is_a_numerical_error() {
 
 #[test]
 fn a_disc_off_a_spline_path_that_fits_within_the_tolerance_at_the_limit_is_swept() {
-    use springrep::{
-        geom::{BSpline, Curve},
-        sweep::along_curve,
-    };
+    use springrep::geom::BSpline;
 
     // A disc beside a cubic path of four spans, whose wall fits its track at the stations' limit
     // to about 2e-8 mm: short of the tenth of the tolerance the stations aim for, within the
