@@ -351,6 +351,54 @@ fn a_hole_is_lofted_with_its_match() {
 }
 
 #[test]
+fn holes_are_lofted_with_the_holes_they_lie_over_whatever_order_they_are_listed_in() {
+    // A 20 × 16 plate with a hole of radius 2 at (−5, 0) and one of radius 3 at (5, 0), as equal
+    // sections 0, 4 and 10 up: the outline listed last in the middle section and the holes in
+    // the other order in the top one. Each hole lofts with the one over it, so the loft is the
+    // holed prism, (320 − 4π − 9π)·10, one piece with two tunnels.
+    let hole = |x: f64, d: f64| Profile::circle(Vec2::new(x, 0.0), d).loops.remove(0);
+    let outline = Profile::rect(Vec2::ZERO, 20.0, 16.0).loops.remove(0);
+    let (small, big) = (hole(-5.0, 4.0), hole(5.0, 6.0));
+    let listed = |loops: Vec<ProfileLoop>| Profile { loops };
+    let b = loft(
+        &[
+            sec(
+                listed(vec![outline.clone(), small.clone(), big.clone()]),
+                at_z(0.0),
+            ),
+            sec(
+                listed(vec![small.clone(), big.clone(), outline.clone()]),
+                at_z(4.0),
+            ),
+            sec(listed(vec![outline, big, small]), at_z(10.0)),
+        ],
+        false,
+        "plate",
+    )
+    .unwrap();
+    assert!(crate::check::check(&b).is_empty());
+    let want = (320.0 - 13.0 * PI) * 10.0;
+    assert!(rel(volume(&b), want) < 1e-9, "{}", volume(&b));
+    assert_eq!(measure::betti(&b), [1, 2, 0]);
+}
+
+#[test]
+fn a_profile_s_outline_is_found_wherever_it_is_listed() {
+    // The outline listed after its hole: normalized, it comes first, counter-clockwise, and the
+    // hole after it, clockwise.
+    let hole = Profile::circle(Vec2::ZERO, 2.0).loops.remove(0);
+    let outline = Profile::rect(Vec2::ZERO, 10.0, 10.0).loops.remove(0);
+    let p = Profile {
+        loops: vec![hole, outline.clone()],
+    }
+    .normalized()
+    .unwrap();
+    assert_eq!(p.loops[0].segments.len(), outline.segments.len());
+    assert!(p.loops[0].signed_area2() > 0.0);
+    assert!(p.loops[1].signed_area2() < 0.0);
+}
+
+#[test]
 fn sections_with_unequal_holes_are_refused() {
     let sections = [
         sec(hollow_square(24.0, 20.0), at_z(0.0)),

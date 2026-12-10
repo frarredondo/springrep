@@ -380,6 +380,104 @@ pub fn loft_to_point(
     lofted(sections, Some(apex), ruled, feature)
 }
 
+/// The holes of each section after the first put in the order of the holes they loft from in the
+/// section before: each hole where it lies from its outline's centroid, in space, and the holes
+/// paired so that the sum of the distances between paired places is least, by the assignment
+/// method of H. W. Kuhn ("The Hungarian method for the assignment problem", Naval Research
+/// Logistics Quarterly 2, 1955, pp. 83–97). Holes listed in the same order stay in it unless
+/// another pairing is shorter by more than the tolerance, so a symmetric section keeps its order.
+fn match_holes(sections: &[Section], profiles: &mut [Profile]) {
+    if profiles[0].loops.len() < 3 {
+        return;
+    }
+    let places = |s: &Section, p: &Profile| -> Vec<Point3> {
+        let o = centroid(&p.loops[0]);
+        let o = s.frame.at(o.x, o.y);
+        p.loops[1..]
+            .iter()
+            .map(|l| {
+                let c = centroid(l);
+                Point3::ZERO + (s.frame.at(c.x, c.y) - o)
+            })
+            .collect()
+    };
+    for i in 1..profiles.len() {
+        let prev = places(&sections[i - 1], &profiles[i - 1]);
+        let cur = places(&sections[i], &profiles[i]);
+        let cost: Vec<Vec<f64>> = prev
+            .iter()
+            .map(|p| cur.iter().map(|c| p.dist(*c)).collect())
+            .collect();
+        let pairs = assignment(&cost);
+        let total = |to: &[usize]| -> f64 { to.iter().enumerate().map(|(r, &c)| cost[r][c]).sum() };
+        let kept: Vec<usize> = (0..prev.len()).collect();
+        if total(&kept) <= total(&pairs) + prev.len() as f64 * tol::LINEAR {
+            continue;
+        }
+        let holes = profiles[i].loops.split_off(1);
+        profiles[i]
+            .loops
+            .extend(pairs.iter().map(|&c| holes[c].clone()));
+    }
+}
+
+/// The column each row of the square `cost` is paired with so that the sum of the paired costs is
+/// least: Kuhn's assignment method, in its O(n³) form with potentials on rows and columns.
+fn assignment(cost: &[Vec<f64>]) -> Vec<usize> {
+    let n = cost.len();
+    // Rows and columns from 1; column 0 is where each row's search starts.
+    let (mut u, mut v) = (vec![0.0; n + 1], vec![0.0; n + 1]);
+    let mut row_of = vec![0usize; n + 1];
+    let mut way = vec![0usize; n + 1];
+    for r in 1..=n {
+        row_of[0] = r;
+        let mut col = 0;
+        let mut least = vec![f64::INFINITY; n + 1];
+        let mut used = vec![false; n + 1];
+        loop {
+            used[col] = true;
+            let row = row_of[col];
+            let (mut delta, mut next) = (f64::INFINITY, 0);
+            for c in 1..=n {
+                if used[c] {
+                    continue;
+                }
+                let reduced = cost[row - 1][c - 1] - u[row] - v[c];
+                if reduced < least[c] {
+                    least[c] = reduced;
+                    way[c] = col;
+                }
+                if least[c] < delta {
+                    delta = least[c];
+                    next = c;
+                }
+            }
+            for c in 0..=n {
+                if used[c] {
+                    u[row_of[c]] += delta;
+                    v[c] -= delta;
+                } else {
+                    least[c] -= delta;
+                }
+            }
+            col = next;
+            if row_of[col] == 0 {
+                break;
+            }
+        }
+        while col != 0 {
+            let prev = way[col];
+            row_of[col] = row_of[prev];
+            col = prev;
+        }
+    }
+    let mut out = vec![0; n];
+    for c in 1..=n {
+        out[row_of[c] - 1] = c - 1;
+    }
+    out
+}
+
 /// The profiles of `sections`, normalized, each with as many loops; and the direction from the
 /// first section's centre to the last's, or to `apex`, checked against the sections' planes.
 fn prepare(sections: &[Section], apex: Option<Point3>) -> Result<(Vec<Profile>, Vec3)> {
@@ -387,7 +485,7 @@ fn prepare(sections: &[Section], apex: Option<Point3>) -> Result<(Vec<Profile>, 
     if n == 0 || n + usize::from(apex.is_some()) < 2 {
         return invalid("a loft needs at least two sections, or a section and an apex");
     }
-    let profiles: Vec<Profile> = sections
+    let mut profiles: Vec<Profile> = sections
         .iter()
         .map(|s| s.profile.normalized())
         .collect::<Result<_>>()?;
@@ -395,6 +493,7 @@ fn prepare(sections: &[Section], apex: Option<Point3>) -> Result<(Vec<Profile>, 
     if profiles.iter().any(|p| p.loops.len() != loops) {
         return invalid("a loft's sections must all have as many holes");
     }
+    match_holes(sections, &mut profiles);
     if apex.is_some() && loops > 1 {
         return invalid("a loft to a point takes sections without holes");
     }

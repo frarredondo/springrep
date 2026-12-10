@@ -634,12 +634,17 @@ impl Profile {
     }
 
     /// Checks every loop is closed and that no two segments meet but at a vertex they share, and
-    /// orients the outer loop counter-clockwise and each hole clockwise.
+    /// orients the outer loop counter-clockwise and each hole clockwise. The outer loop comes
+    /// first, wherever it was given: it holds the holes, so it encloses the most area of them all.
     pub fn normalized(&self) -> Result<Profile> {
         if self.loops.is_empty() {
             return invalid("a profile needs a loop");
         }
         let mut out = self.clone();
+        let areas: Vec<f64> = out.loops.iter().map(|l| l.signed_area2().abs()).collect();
+        let outer = (1..areas.len()).fold(0, |m, k| if areas[k] > areas[m] { k } else { m });
+        let lp = out.loops.remove(outer);
+        out.loops.insert(0, lp);
         for (i, lp) in out.loops.iter_mut().enumerate() {
             for seg in &lp.segments {
                 if let Segment::Bezier { ctrl, weights } = &seg.segment {
