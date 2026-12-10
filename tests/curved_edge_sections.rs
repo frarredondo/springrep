@@ -18,8 +18,8 @@ use std::f64::consts::{FRAC_PI_2, FRAC_PI_4, PI, SQRT_2, TAU};
 use springrep::{
     Error,
     blend::{
-        EdgeName, chamfer, chamfer_distance_angle, chamfer_two_named, chamfer_variable,
-        fillet_variable_section,
+        EdgeName, chamfer, chamfer_distance_angle, chamfer_edges, chamfer_two_named,
+        chamfer_variable, fillet_variable_section,
     },
     boolean::{difference, union},
     check,
@@ -27,6 +27,7 @@ use springrep::{
     loft::{Section, loft},
     math::{Frame, Point3, Vec2, Vec3},
     measure,
+    pick::edges_named,
     profile::{NamedSegment, PointsInterp, Profile, ProfileLoop, Segment},
     sweep::{extrude, revolve},
     topo::{Brep, EdgeId, FaceId},
@@ -112,6 +113,61 @@ fn faces_of(b: &Brep, feature: &str) -> usize {
 /// reaching 2 in from its rim sweeps without folding.
 fn drum() -> Brep {
     extrude(&ellipse(10.0, 6.0, "side"), &up(0.0), 8.0, "drum").unwrap()
+}
+
+#[test]
+fn a_spline_rims_chamfer_ends_on_the_two_straight_chamfers() {
+    let x = Vec2::new(10.0, 0.0);
+    let y = Vec2::new(0.0, 10.0);
+    let profile = Profile::outline(vec![
+        NamedSegment::line(Vec2::ZERO, x, "x"),
+        NamedSegment::new(
+            Segment::Bezier {
+                ctrl: vec![x, x + y, y],
+                weights: vec![1.0, SQRT_2 / 2.0, 1.0],
+            },
+            "arc",
+        ),
+        NamedSegment::line(y, Vec2::ZERO, "y"),
+    ]);
+    let mut body = extrude(&profile, &Frame::WORLD, 5.0, "disc").unwrap();
+    let wedge = Profile::polygon(
+        &[
+            Vec2::new(0.0, 4.0),
+            Vec2::new(1.0, 5.0),
+            Vec2::new(0.0, 5.0),
+        ],
+        &["bevel", "top", "side"],
+    );
+    for (origin, normal) in [(-Vec3::X, Vec3::X), (11.0 * Vec3::Y, -Vec3::Y)] {
+        let frame = Frame::new(origin, normal, Vec3::Z.cross(normal)).unwrap();
+        let tool = extrude(&wedge, &frame, 12.0, "wedge").unwrap();
+        body = difference(&body, &tool).unwrap();
+    }
+    let edges = edges_named(
+        &body,
+        &EdgeName {
+            a: "disc.end",
+            b: "disc.arc",
+            exact: false,
+        },
+    )
+    .unwrap();
+    assert_eq!(edges.len(), 1);
+    let out = chamfer_edges(&body, &edges, 1.0, "bevel").unwrap();
+    assert!(check::check(&out).is_empty());
+
+    // At depth 1 − s the slice keeps x, y ≥ s inside the circle of radius 10 − s (#363).
+    let area = |s: f64| {
+        let r = 10.0 - s;
+        r * r * (FRAC_PI_4 - (s / r).asin()) - s * (r * r - s * s).sqrt() + s * s
+    };
+    let slices: f64 = gauss_legendre(24)
+        .iter()
+        .map(|&(x, w)| 0.5 * w * area(0.5 * (1.0 + x)))
+        .sum();
+    close(measure::volume(&out), 100.0 * PI + slices, 1e-10, "volume");
+    assert_eq!(out.face_count(), 8);
 }
 
 #[test]
