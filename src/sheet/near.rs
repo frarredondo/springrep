@@ -16,10 +16,11 @@ use crate::{
     ctx::Ctx,
     edit::near::{ball, group_slab_of, slab_groups, slab_of},
     error::{Error, Result},
-    geom::{Curve, Surface},
+    geom::{Curve, Line, Surface},
     math::{Frame, Point3, Vec2, Vec3},
     pick::{concave_edges, convex_edges},
     profile::{NamedSegment, Profile},
+    sew::{Span, simplest},
     sweep::{extrude, revolve},
     tol,
     topo::{Brep, EdgeId, FaceId, FaceName, VertexId},
@@ -212,7 +213,7 @@ fn mitred(
         if !acute(p0) {
             continue;
         }
-        let Some((nf, ng)) = line_normals(sheet, e, f, g) else {
+        let Some((nf, ng)) = line_normals(sheet, l, (t0, t1), f, g) else {
             return unsupported("a sheet creased to an acute wedge whose faces' normals turn");
         };
         let Some(bis) = (nf + ng).unit() else {
@@ -249,17 +250,19 @@ fn mitred(
     Ok(slab)
 }
 
-/// The outward normals of faces `f` and `g` along straight crease `e`, if each keeps its
+/// The outward normals of faces `f` and `g` along line `l` from `t0` to `t1`, if each keeps its
 /// direction along it, as [`plane_fixed`] decides: then the plane bisecting an acute wedge
 /// ([`mitred`]) and the sector about a convex crease ([`sector`]) are each one prism along it.
 /// Otherwise none are given, and the crease is refused.
-fn line_normals(sheet: &Brep, e: EdgeId, f: FaceId, g: FaceId) -> Option<(Vec3, Vec3)> {
-    let x = sheet.edge(e);
-    let Some(Curve::Line(l)) = &x.curve else {
-        return None;
-    };
-    let p0 = l.origin + l.dir * x.range.0;
-    let p1 = l.origin + l.dir * x.range.1;
+fn line_normals(
+    sheet: &Brep,
+    l: &Line,
+    (t0, t1): (f64, f64),
+    f: FaceId,
+    g: FaceId,
+) -> Option<(Vec3, Vec3)> {
+    let p0 = l.origin + l.dir * t0;
+    let p1 = l.origin + l.dir * t1;
     let (nf, ng) = (outward(sheet, f, p0), outward(sheet, g, p0));
     (plane_fixed(&sheet.face(f).surface, p0, p1, nf)
         && plane_fixed(&sheet.face(g).surface, p0, p1, ng))
@@ -376,13 +379,16 @@ fn sector(sheet: &Brep, e: EdgeId, d: f64, feature: &str) -> Result<Brep> {
         return unsupported("a crease of a sheet used by other than two faces");
     };
     let x = sheet.edge(e);
-    let (t0, t1) = x.range;
+    let Some(curve) = x.curve.clone() else {
+        return unsupported("a rounded crease other than a line or a circle");
+    };
+    let Span { curve, t0, t1 } = simplest(Span::new(curve, x.range.0, x.range.1));
     let at = |k: usize| t0 + (t1 - t0) * k as f64 / 4.0;
     let fixed = || unsupported("a rounded crease whose faces' normals turn along it");
-    match &x.curve {
-        Some(Curve::Line(l)) => {
+    match &curve {
+        Curve::Line(l) => {
             let p0 = l.origin + l.dir * t0;
-            let Some((nf, ng)) = line_normals(sheet, e, f, g) else {
+            let Some((nf, ng)) = line_normals(sheet, l, (t0, t1), f, g) else {
                 return fixed();
             };
             let fr = Frame::new(p0, l.dir, nf)?;
@@ -393,7 +399,7 @@ fn sector(sheet: &Brep, e: EdgeId, d: f64, feature: &str) -> Result<Brep> {
             let profile = sector_profile(Vec2::ZERO, flat(nf), flat(ng), d, feature);
             Ok(rounded(extrude(&profile, &fr, t1 - t0, feature)?, feature))
         }
-        Some(Curve::Circle(c)) => {
+        Curve::Circle(c) => {
             let axis = c.frame.z;
             // A normal as (out from the axis, along it) at parameter t, if it has no part along
             // the circle.
@@ -402,7 +408,6 @@ fn sector(sheet: &Brep, e: EdgeId, d: f64, feature: &str) -> Result<Brep> {
                 (n.dot(axis.cross(r)).abs() <= tol::ANGULAR)
                     .then(|| Vec2::new(n.dot(r), n.dot(axis)))
             };
-            let curve = x.curve.as_ref().expect("a circle");
             let normals = |t: f64| {
                 let p = curve.eval(t);
                 meridian(outward(sheet, f, p), t).zip(meridian(outward(sheet, g, p), t))

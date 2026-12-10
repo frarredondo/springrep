@@ -173,7 +173,7 @@ impl Piece {
 
 /// `s` as a line or a circle where its curve is a whole B-spline that traces one, as sweeps choose
 /// the analytic form wherever one exists; otherwise `s`.
-fn simplest(s: Span) -> Span {
+pub(crate) fn simplest(s: Span) -> Span {
     let Curve::Nurbs(n) = &s.curve else {
         return s;
     };
