@@ -5914,6 +5914,7 @@ fn rolled(
     let mut last: Vec<[(EdgeId, bool); 2]> = Vec::with_capacity(ends.len());
     let mut dropped_edges: BTreeSet<EdgeId> = BTreeSet::new();
     let mut dropped_vertices: BTreeSet<VertexId> = BTreeSet::new();
+    let mut trim_corners = BTreeMap::new();
     for (ti, e) in ends.iter().enumerate() {
         let mut found = Vec::with_capacity(2);
         for (k, cap) in caps[ti].iter().enumerate() {
@@ -5928,6 +5929,24 @@ fn rolled(
                 let x = body.edge(edge);
                 let c = x.curve.as_ref().expect("an end face's edge has a curve");
                 let starts = x.start == from;
+                let w = if starts { x.end } else { x.start };
+                // The contact ends on this edge's far corner: the edge goes whole, and the trim
+                // ends on the corner, which stays, as does the next edge round the end face.
+                if w != from && p.dist(body.vertex(w).point) <= tol::LINEAR {
+                    let onward: Vec<EdgeId> = at_vertex(w)
+                        .into_iter()
+                        .filter(|&next| next != edge && faces_of(next).contains(&e.face))
+                        .collect();
+                    let [next] = onward[..] else {
+                        return unsupported(
+                            "whose contact ends where its end face has no single next edge",
+                        );
+                    };
+                    dropped_edges.insert(edge);
+                    trim_corners.insert((ti, k), w);
+                    found.push((next, body.edge(next).start == w));
+                    break;
+                }
                 // A line, circle or ellipse runs on past its ends, so the first edge's contact may
                 // lie past the vertex, where the blend opens the end face.
                 let span = x.range.1 - x.range.0;
@@ -5948,7 +5967,6 @@ fn rolled(
                     }
                 }
                 steps += 1;
-                let w = if starts { x.end } else { x.start };
                 let onward: Vec<EdgeId> = at_vertex(w).into_iter().filter(|&o| o != edge).collect();
                 let (&[next], true) = (onward.as_slice(), steps < 6) else {
                     return unsupported("whose contact ends past more of its end face than a run");
@@ -6263,12 +6281,13 @@ fn rolled(
     }
 
     // Vertices on each segment's corners and on the trims, shared by position.
-    // A vertex where the blend dies out stays, and its contacts end on it.
-    let mut pool: Vec<VertexId> = roll
-        .vanish
-        .iter()
-        .flatten()
-        .filter_map(|end| vmap[end.vertex.index()])
+    // A vertex where the blend dies out, or where a trim ends on an end face's corner, stays, and
+    // its contacts end on it.
+    let mut pool: Vec<VertexId> = trim_corners
+        .values()
+        .copied()
+        .chain(roll.vanish.iter().flatten().map(|end| end.vertex))
+        .filter_map(|w| vmap[w.index()])
         .collect();
     let mut vertex_at = |out: &mut Brep, p: Point3| -> VertexId {
         if let Some(&w) = pool
@@ -6444,6 +6463,9 @@ fn rolled(
     }
     for (ti, l) in last.iter().enumerate() {
         for (k, &(edge, starts)) in l.iter().enumerate() {
+            if trim_corners.contains_key(&(ti, k)) {
+                continue;
+            }
             let p = match &caps[ti][k] {
                 Some(cap) => cap.at,
                 None => trims[ti].curve.eval(k as f64),
