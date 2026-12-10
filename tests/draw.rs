@@ -4,11 +4,11 @@ use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
 use springrep::{
     blend::fillet,
-    boolean::union,
+    boolean::{difference, union},
     draw::{Drawing, hidden_lines},
     geom::Surface,
     math::{Frame, Point3, Vec3},
-    primitive::{block, cylinder, torus},
+    primitive::{block, cone, cylinder, torus},
     tol,
     topo::Brep,
 };
@@ -39,6 +39,47 @@ fn a_side_view_shows_both_generators_of_a_cylinder() {
                 || (z.dist(foot) <= tol::LINEAR && a.dist(tip) <= tol::LINEAR)
         }));
     }
+}
+
+fn assert_generator_stops_at_slot(body: &Brep, top_radius: f64) {
+    let slot = block(
+        &Frame::WORLD.translated(Vec3::new(3.5, -0.2, 0.85)),
+        Vec3::new(1.0, 0.4, 0.05),
+        "slot",
+    )
+    .unwrap();
+    let cut = difference(body, &slot).unwrap();
+    let drawing = hidden_lines(&cut, Vec3::Y, CHORD).unwrap();
+    let at = |z| Point3::new(4.0 + (top_radius - 4.0) * z / 5.0, 0.0, z);
+    let mut spans: Vec<_> = drawing
+        .visible
+        .iter()
+        .filter(|line| line.iter().all(|p| p.dist(at(p.z)) <= tol::LINEAR))
+        .map(|line| {
+            let (a, b) = (line[0].z, line[line.len() - 1].z);
+            (a.min(b), a.max(b))
+        })
+        .collect();
+    spans.sort_by(|a, b| a.0.total_cmp(&b.0));
+    assert_eq!(spans.len(), 2, "visible generator spans: {spans:?}");
+    for ((a, b), (start, end)) in spans.into_iter().zip([(0.0, 0.85), (0.9, 5.0)]) {
+        assert!(
+            (a - start).abs() <= tol::LINEAR && (b - end).abs() <= tol::LINEAR,
+            "expected {start} to {end}, got {a} to {b}"
+        );
+    }
+}
+
+#[test]
+fn a_cylinder_generator_stops_at_a_short_slot() {
+    let body = cylinder(&Frame::WORLD, 4.0, 5.0, "can").unwrap();
+    assert_generator_stops_at_slot(&body, 4.0);
+}
+
+#[test]
+fn a_frustum_generator_stops_at_a_short_slot() {
+    let body = cone(&Frame::WORLD, 4.0, 3.0, 5.0, "cone").unwrap();
+    assert_generator_stops_at_slot(&body, 3.0);
 }
 
 #[test]
