@@ -983,7 +983,17 @@ impl Surface {
             }) else {
                 break;
             };
-            let next = Vec2::new(uv.x + du, uv.y + dv);
+            let mut next = Vec2::new(uv.x + du, uv.y + dv);
+            // A surface of revolution ends where its curve does: past an end, a curve that comes
+            // back to the axis there runs on across it, and the points it sweeps are the
+            // surface's own, turned half a turn, with the normal the other way.
+            if let Surface::Revolution(s) = self
+                && s.curve.period().is_none()
+            {
+                let (a, b) = s.curve.domain();
+                next.y = next.y.clamp(a, b);
+            }
+            let (du, dv) = (next.x - uv.x, next.y - uv.y);
             let done = du.abs() + dv.abs() <= 1e-15 * (1.0 + uv.x.abs() + uv.y.abs());
             if self.eval(next.x, next.y).dist(p) > r.norm() * (1.0 + 1e-12) + 1e-15 {
                 break;

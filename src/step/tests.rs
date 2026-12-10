@@ -201,6 +201,55 @@ fn spline_extrusions_and_revolutions_round_trip() {
 }
 
 #[test]
+fn a_dome_turned_from_an_ellipse_that_ends_on_its_axis_round_trips() {
+    // The quarter ellipse x²/9 + z²/4 = 1 from the plane z = 1 to the pole, closed down the axis
+    // and across, turned about z: the cap of the spheroid above z = 1, of volume
+    // π·9·∫(1 − z²/4) dz over [1, 2] = 15π/4. It is written as the whole half ellipse from pole to
+    // pole, its ends a rounding off the axis, and a point of the rim lies on the curve's run on
+    // past its end too, turned half a turn: the rim is read where the curve is, not there.
+    let x = 1.5 * 3.0_f64.sqrt();
+    let w = 3.0_f64.sqrt() / 2.0;
+    let segments = [
+        Segment::Line {
+            a: Vec2::new(0.0, 1.0),
+            b: Vec2::new(x, 1.0),
+        },
+        Segment::conic(
+            Vec2::new(x, 1.0),
+            Vec2::new(3.0_f64.sqrt(), 2.0),
+            Vec2::new(0.0, 2.0),
+            w,
+        )
+        .unwrap(),
+        Segment::Line {
+            a: Vec2::new(0.0, 2.0),
+            b: Vec2::new(0.0, 1.0),
+        },
+    ];
+    let p = Profile {
+        loops: vec![ProfileLoop {
+            segments: segments
+                .into_iter()
+                .enumerate()
+                .map(|(i, s)| NamedSegment::new(s, format!("s{i}")))
+                .collect(),
+        }],
+    };
+    let meridian = Frame::new(Point3::ZERO, -Vec3::Y, Vec3::X).unwrap();
+    let dome = revolve(&p, &meridian, Point3::ZERO, Vec3::Z, TAU, "dome").unwrap();
+    let want = 15.0 * PI / 4.0;
+    assert!((measure::volume(&dome) - want).abs() < 1e-9 * want);
+    for pcurves in [true, false] {
+        let text = write_with(&dome, "dome", &WriteOptions::default().pcurves(pcurves)).unwrap();
+        let back = read(text.as_bytes(), "back").unwrap();
+        assert!(back.rejected.is_empty(), "{:?}", back.rejected);
+        assert!(check::check(&back.brep).is_empty());
+        let v = measure::volume(&back.brep);
+        assert!((v - want).abs() < 1e-9 * want, "pcurves {pcurves}: {v}");
+    }
+}
+
+#[test]
 fn boolean_results_with_voids_round_trip() {
     let outer = block("o", [0.0, 0.0, 0.0], [10.0, 10.0, 10.0]);
     let inner = block("i", [3.0, 3.0, 3.0], [6.0, 6.0, 6.0]);
