@@ -844,6 +844,62 @@ fn a_chamfer_of_two_distances_sets_the_first_back_on_the_face_named() {
 }
 
 #[test]
+fn a_chamfer_of_two_distances_takes_its_first_face_from_anywhere_along_the_chain() {
+    use springrep::{
+        blend::chamfer_two_edges,
+        measure::{edge_at, face_at},
+    };
+    // A slab 5 high on the rectangle 20 by 12 with its corners rounded to radius 3. Its top rim is
+    // one tangent chain of four lines and four arcs, and a chamfer of one edge of it runs round
+    // the whole rim. The first distance's face may be any face beside the chain: the top, the
+    // wall under the edge named, or the wall across the slab. Set back 2 on the top and 1 on the
+    // wall, the chamfer takes the triangle of area 1 swept round the rim, its centroid 2/3 in
+    // from the wall: by Pappus, 1 · (40 + 2π(3 − 2/3)) of the straight runs' 40 and the arcs'
+    // turn. Set back 1 on the top and 2 on the wall, its centroid is 1/3 in.
+    let (r, h) = (3.0, 5.0);
+    let arc = |cx: f64, cy: f64, start: f64, name: &str| {
+        NamedSegment::arc(Vec2::new(cx, cy), r, start, FRAC_PI_2, name)
+    };
+    let line = |a: (f64, f64), b: (f64, f64), name: &str| {
+        NamedSegment::line(Vec2::new(a.0, a.1), Vec2::new(b.0, b.1), name)
+    };
+    let outline = Profile::outline(vec![
+        line((-7.0, -6.0), (7.0, -6.0), "s0"),
+        arc(7.0, -3.0, -FRAC_PI_2, "a0"),
+        line((10.0, -3.0), (10.0, 3.0), "s1"),
+        arc(7.0, 3.0, 0.0, "a1"),
+        line((7.0, 6.0), (-7.0, 6.0), "s2"),
+        arc(-7.0, 3.0, FRAC_PI_2, "a2"),
+        line((-10.0, 3.0), (-10.0, -3.0), "s3"),
+        arc(-7.0, -3.0, PI, "a3"),
+    ]);
+    let slab = extrude(&outline, &at_z(0.0), h, "slab").unwrap();
+    let whole = (240.0 - (4.0 - PI) * r * r) * h;
+    let (edge, _) = edge_at(&slab, Vec3::new(0.0, -6.0, h)).unwrap();
+    let face = |p: Vec3| face_at(&slab, p).unwrap().0;
+    let (top, under, across) = (
+        face(Vec3::new(0.0, 0.0, h)),
+        face(Vec3::new(0.0, -6.0, 2.5)),
+        face(Vec3::new(0.0, 6.0, 2.5)),
+    );
+    let side = face(Vec3::new(10.0, 0.0, 2.5));
+    for (first, inward) in [(top, 2.0), (under, 1.0), (across, 1.0), (side, 1.0)] {
+        let cut = chamfer_two_edges(&slab, edge, first, 2.0, 1.0, "cha").unwrap();
+        assert!(check::check(&cut).is_empty());
+        let taken = 40.0 + 2.0 * PI * (r - inward / 3.0);
+        let v = measure::volume(&cut);
+        assert!(
+            (v - (whole - taken)).abs() < 1e-9 * whole,
+            "{v} vs {}",
+            whole - taken
+        );
+    }
+    // The bottom lies beside no edge of the chain.
+    let bottom = face(Vec3::new(0.0, 0.0, 0.0));
+    assert!(chamfer_two_edges(&slab, edge, bottom, 2.0, 1.0, "cha").is_err());
+}
+
+#[test]
 fn a_chamfer_sets_back_along_a_ball_by_the_chord() {
     use springrep::{
         blend::chamfer_two_edges,

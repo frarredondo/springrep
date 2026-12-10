@@ -310,14 +310,13 @@ fn chamfer_two_edges_in(
 ) -> Result<Brep> {
     let (apart, names, skip) = apart_names(body, &[edge])?;
     let (a, b) = &names[0];
-    let on = format!("{APART}.f{}", first.index());
-    let (a, b) = if on == *a {
-        (a, b)
-    } else if on == *b {
-        (b, a)
-    } else {
-        return invalid("the face a chamfer's first distance lies on must be one of the edge's");
+    let Some(first_is_a) = chain_side(&apart, a, b, first, &skip)? else {
+        return invalid(
+            "the face a chamfer's first distance lies on must be one of the edge's, or one \
+             beside the tangent chain it runs round",
+        );
     };
+    let (a, b) = if first_is_a { (a, b) } else { (b, a) };
     let pair = EdgeName { a, b, exact: true };
     let kind = Kind::Chamfer {
         setback: [along_first, along_other],
@@ -325,6 +324,36 @@ fn chamfer_two_edges_in(
     let out = blend_with(ctx, &apart, &[pair], &skip, kind, feature, true, &[])
         .map_err(|e| own_error(body, e))?;
     Ok(own_names(body, out))
+}
+
+/// Whether face `first` of the body `apart` was taken from lies on the side of face `a` of the edge
+/// between faces `a` and `b`, by their names in `apart`: `Some(true)` where `first` is `a`, or a
+/// face on `a`'s side of an edge of the tangent chain the edge runs round, which a chamfer of the
+/// edge runs round too; `Some(false)` on `b`'s; `None` where it lies beside no edge of the chain.
+/// A chain keeps the faces on each side in order as it runs on ([`pick`]): along an ellipse's rim
+/// the top is on one side throughout, and the quarters of the wall below it in turn on the other.
+fn chain_side(
+    apart: &Brep,
+    a: &str,
+    b: &str,
+    first: FaceId,
+    skip: &[Point3],
+) -> Result<Option<bool>> {
+    let on = format!("{APART}.f{}", first.index());
+    if on == a || on == b {
+        return Ok(Some(on == a));
+    }
+    let picked = pick(apart, &[EdgeName { a, b, exact: true }], skip, true)?;
+    Ok(picked.iter().find_map(|pk| {
+        let side = |k: usize| has_name(apart, pk.faces[k], &on);
+        if side(0) {
+            Some(true)
+        } else if side(1) {
+            Some(false)
+        } else {
+            None
+        }
+    }))
 }
 
 /// A chamfer of `edge` itself set back `distance` on face `first`, one of the two it lies between,
@@ -359,14 +388,13 @@ fn chamfer_distance_angle_in(
     }
     let (apart, names, skip) = apart_names(body, &[edge])?;
     let (a, b) = &names[0];
-    let on = format!("{APART}.f{}", first.index());
-    let (a, b) = if on == *a {
-        (a, b)
-    } else if on == *b {
-        (b, a)
-    } else {
-        return invalid("the face a chamfer's distance lies on must be one of the edge's");
+    let Some(first_is_a) = chain_side(&apart, a, b, first, &skip)? else {
+        return invalid(
+            "the face a chamfer's distance lies on must be one of the edge's, or one beside the \
+             tangent chain it runs round",
+        );
     };
+    let (a, b) = if first_is_a { (a, b) } else { (b, a) };
     let pair = EdgeName { a, b, exact: true };
     let picked = pick(&apart, &[pair], &skip, true).map_err(|e| own_error(body, e))?;
     // A chain no constant section sweeps takes the bevel at the angle in each plane square to it,
