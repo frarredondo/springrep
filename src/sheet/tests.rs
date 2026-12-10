@@ -1,10 +1,11 @@
-use std::f64::consts::PI;
+use std::f64::consts::{FRAC_1_SQRT_2, PI};
 
 use super::*;
 use crate::{
     check,
     error::Error,
     geom::{Curve, Surface},
+    loft::{Section, loft},
     math::{Frame, Vec2, Vec3},
     measure,
     pick::faces_named,
@@ -153,6 +154,53 @@ fn an_open_box_thickened_out_rounded_is_the_cube_grown_below_its_top() {
         measure::volume(&inward),
         a.powi(3) - (a - 2.0 * t).powi(2) * (a - t),
     );
+}
+
+#[test]
+fn a_rounded_thicken_of_a_smooth_loft_reads_straight_spline_creases() {
+    let sections = [0.0, 5.0, 10.0]
+        .map(|z| Section::new(Profile::rect(Vec2::ZERO, 10.0, 10.0), at(0.0, 0.0, z)));
+    let b = loft(&sections, false, "box").unwrap();
+    let bottom = faces_named(&b, "box.start");
+    let faces: Vec<_> = b.face_ids().filter(|f| !bottom.contains(f)).collect();
+    let open = from_faces(&b, &faces).unwrap();
+    let out = thicken(&open, 1.0, 0.0, Corners::Rounded, "t").unwrap();
+    // Five slabs, eight quarter cylinders and four eighths of a unit ball.
+    let want = 500.0 + 20.0 * PI + 2.0 * PI / 3.0;
+    close(measure::volume(&out), want);
+}
+
+#[test]
+fn a_rounded_thicken_of_a_cylinder_reads_circular_spline_creases() {
+    let points = [
+        Vec2::new(5.0, 0.0),
+        Vec2::new(0.0, 5.0),
+        Vec2::new(-5.0, 0.0),
+        Vec2::new(0.0, -5.0),
+    ];
+    let profile = Profile::outline(
+        (0..4)
+            .map(|i| {
+                let (a, b) = (points[i], points[(i + 1) % 4]);
+                NamedSegment::new(
+                    Segment::Bezier {
+                        ctrl: vec![a, a + b, b],
+                        weights: vec![1.0, FRAC_1_SQRT_2, 1.0],
+                    },
+                    "rim",
+                )
+            })
+            .collect(),
+    );
+    let b = extrude(&profile, &Frame::WORLD, 10.0, "can").unwrap();
+    let bottom = faces_named(&b, "can.start");
+    let faces: Vec<_> = b.face_ids().filter(|f| !bottom.contains(f)).collect();
+    let open = from_faces(&b, &faces).unwrap();
+    let out = thicken(&open, 1.0, 0.0, Corners::Rounded, "t").unwrap();
+    // Top and wall slabs, plus the quarter disc turned at radius 5. By Pappus the disc's
+    // centroid travels 2π(5 + 4/(3π)), so the round adds 5π²/2 + 2π/3.
+    let want = 135.0 * PI + 5.0 * PI * PI / 2.0 + 2.0 * PI / 3.0;
+    close(measure::volume(&out), want);
 }
 
 #[test]
