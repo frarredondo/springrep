@@ -153,6 +153,26 @@ caps and the side meet at a vertex, as at a cone's apex: in closed form for an a
 an ellipse, and for a rational Bézier where the numerator of its derivative changes sign; a
 spline that touches is cut as its Bézier spans.
 
+A profile's loops may touch at isolated points without crossing (`Profile::normalized`): a hole
+that touches the outline, holes that touch each other, an outline that passes through one corner
+twice. At each point where two segments meet off a vertex they share, the arms of every loop
+through it, each segment leaving the point or arriving at it, are taken counter-clockwise round
+it by the direction they leave in, and tangent arms by their curvature as they leave, the one
+turning further right first. The loops only touch there when arms that leave and arms that arrive
+come by turns; two of one kind side by side are a crossing, and two tangent arms of one curvature
+run along each other, and both are refused. Where a line touches a curve, the point found within
+the tolerance is first moved, by Newton's method, to where the curve runs exactly along the line,
+so that the arms' directions are exact. An extrusion (`sweep::extrude`) cuts each segment where
+another loop touches it inside it, so every touching point is a vertex of each loop through it,
+shares that vertex and its upright edge among the loops, and follows each arriving arm to the
+leaving arm clockwise of it: the material lies between the two. Those chains bound the caps,
+one cap for each that runs counter-clockwise, with the clockwise chains inside it, and the upright
+edge, used by four faces or more, pairs each side face with the one its chain runs on to. Faces
+joined through edges or paired coedges are one sheet, so two cubes sharing an edge are one solid of
+two sheets. A revolve (`sweep::revolve`) does the same with the rings the touching points turn
+into, and a whole turn's sheets with no face from a chain round the outside are voids; it refuses
+loops that touch on the axis. The other sweeps refuse a profile whose loops touch, as unsupported.
+
 A periodic B-spline of any degree up to 3 is made from its knots and control points
 (`BSpline::periodic`, the first `p` points repeated after the rest and the knots a period apart at
 both ends) or from a control polygon alone (`BSpline::periodic_uniform`, one unit knot span to each

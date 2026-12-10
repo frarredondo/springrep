@@ -876,47 +876,6 @@ fn holes_meeting_the_outline_are_refused() {
             ("profile segments r and ht meet", p(5.0, 1.0)),
         ],
     );
-    let ellipse = |center: Vec2, minor: f64, start: f64, sweep: f64, name| {
-        let segment = Segment::Ellipse {
-            center,
-            rotation: 0.0,
-            major: 3.0,
-            minor,
-            start,
-            sweep,
-        };
-        NamedSegment::new(segment, name)
-    };
-    // The ellipse about (0, 2) with semi-axes 3 and 2 touches y = 0 at the origin. Either way round
-    // the outline, the ellipse lies on either side of its bottom's direction.
-    let touching = ProfileLoop {
-        segments: vec![
-            ellipse(p(0.0, 2.0), 2.0, 0.0, PI, "upper"),
-            ellipse(p(0.0, 2.0), 2.0, PI, PI, "lower"),
-        ],
-    };
-    let mut clockwise = outline.clone();
-    clockwise.loops[0].reverse();
-    for around in [outline.clone(), clockwise] {
-        refused_where_segments_meet(
-            extruded(&around.with_holes([touching.clone()])),
-            &[("profile segments b and lower meet", p(0.0, 0.0))],
-        );
-    }
-    // A crescent between two half ellipses about (0, 5e-8), whose ends lie 5e-8 above y = 0.
-    let crescent = ProfileLoop {
-        segments: vec![
-            ellipse(p(0.0, 5e-8), 2.0, 0.0, PI, "outer"),
-            ellipse(p(0.0, 5e-8), 1.0, PI, -PI, "inner"),
-        ],
-    };
-    refused_where_segments_meet(
-        extruded(&outline.with_holes([crescent])),
-        &[
-            ("profile segments b and outer meet", p(3.0, 0.0)),
-            ("profile segments b and outer meet", p(-3.0, 0.0)),
-        ],
-    );
     // A straight cubic along y = 0 from x = 0 to 10 lies over the outline's side from 2 to 8.
     let flat = cubic(&[10.0, 0.0, 7.0, 0.0, 3.0, 0.0, 0.0, 0.0]);
     let over = Profile::outline(vec![

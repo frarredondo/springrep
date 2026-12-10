@@ -445,7 +445,7 @@ pub fn helix(
     if square && screw.rise.abs() <= tol::LINEAR {
         return invalid("a twisted extrusion must rise");
     }
-    let mut profile = profile.normalized()?;
+    let mut profile = profile.normalized_apart()?;
     if through {
         self_contact(&profile, frame, &screw, angle)?;
     } else if !square {

@@ -180,7 +180,7 @@ pub fn along_curve(
         return helix(profile, &placed, &motion, twist.abs(), feature);
     }
     let length = arc_length(path, u0, u1);
-    let mut profile = profile.normalized()?;
+    let mut profile = profile.normalized_apart()?;
     // Loops run counter-clockwise about the motion, and the start cap's frame faces along it.
     let frame = if sketch.z.dot(t0) < 0.0 {
         for lp in &mut profile.loops {

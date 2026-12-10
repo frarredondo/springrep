@@ -2,26 +2,34 @@
 //! meet in closed form, as a region's do; an ellipse or a spline meets a line where it meets planes
 //! through the line; a segment whose ends meet, or a conic past a full turn, meets itself; and any
 //! other two curves, or a spline and itself, are refused where subdivision proves they cross. Two
-//! curves that touch without crossing over are not searched.
+//! such curves that touch without crossing over are not searched. Where lines, arcs and circles
+//! meet each other, or a line meets a curve, the arms of the loops through the point decide
+//! whether they cross or run along each other there, which is refused, or only touch, which is
+//! kept ([`super::touch`]).
 
 use std::f64::consts::TAU;
 
 use super::{
     NamedSegment, Profile, Segment,
     region::{Geom, meetings},
+    touch,
 };
 use crate::{
     Result,
     error::invalid,
     geom::{
-        plane_meets,
+        Curve, plane_meets,
         spline_crossing::{SPLIT, Search, Spline, box_of, boxes_meet, search},
     },
     math::{Aabb, Frame, Point3, Vec2, Vec3},
     tol,
 };
 
-pub(super) fn refuse_crossings(profile: &Profile) -> Result<()> {
+/// Refuses a profile two of whose segments cross, or run along each other, or one of which meets
+/// itself; returns the points where loops touch without crossing, which are vertices of no loop
+/// yet or of more than one pass of the loops through them. `oriented` is `profile` with its
+/// outline counter-clockwise and its holes clockwise, which the arms at a point are read from.
+pub(super) fn refuse_crossings(profile: &Profile, oriented: &Profile) -> Result<Vec<Vec2>> {
     let segments: Vec<(usize, usize, &NamedSegment)> = profile
         .loops
         .iter()
@@ -37,6 +45,15 @@ pub(super) fn refuse_crossings(profile: &Profile) -> Result<()> {
             ));
         }
     }
+    let meet = |a: &NamedSegment, b: &NamedSegment, p: Vec2| {
+        let (first, second) = (a.label(), b.label());
+        invalid(format!(
+            "profile segments {first} and {second} meet at ({:.6}, {:.6})",
+            p.x, p.y
+        ))
+    };
+    // Where two segments meet off a vertex they share: each such point, and the two.
+    let mut met: Vec<(Vec2, usize, usize)> = Vec::new();
     let boxes: Vec<Aabb> = segments.iter().map(|s| segment_box(&s.2.segment)).collect();
     for (i, j) in pairs_of_meeting_boxes(&boxes) {
         let ((la, ia, a), (lb, ib, b)) = (segments[i], segments[j]);
@@ -53,18 +70,27 @@ pub(super) fn refuse_crossings(profile: &Profile) -> Result<()> {
             shared.extend([b.segment.end(), a.segment.start()]);
         }
         let off_shared = |p: &Vec2| shared.iter().all(|v| v.dist(*p) > tol::LINEAR);
-        if let Some(p) = meeting_points(&a.segment, &b.segment, (a_then_b, b_then_a), &off_shared)
-            .into_iter()
-            .find(off_shared)
-        {
-            let (first, second) = (a.label(), b.label());
-            return invalid(format!(
-                "profile segments {first} and {second} meet at ({:.6}, {:.6})",
-                p.x, p.y
-            ));
+        match meeting_points(&a.segment, &b.segment, (a_then_b, b_then_a), &off_shared) {
+            // Two curves found to cross by subdivision cross.
+            Meetings::Crossing(Some(p)) => return meet(a, b, p),
+            Meetings::Crossing(None) => {}
+            Meetings::Points(points) => {
+                met.extend(points.into_iter().filter(off_shared).map(|p| (p, i, j)));
+            }
         }
     }
-    Ok(())
+    // Each point the arms of the loops through it show they only touch at.
+    let mut touches: Vec<Vec2> = Vec::new();
+    for (p, i, j) in met {
+        if touches.iter().any(|q| q.dist(p) <= 2.0 * touch::REACH) {
+            continue;
+        }
+        if touch::ordered(touch::arms_at(oriented, p)).is_err() {
+            return meet(segments[i].2, segments[j].2, p);
+        }
+        touches.push(p);
+    }
+    Ok(touches)
 }
 
 fn segment_box(segment: &Segment) -> Aabb {
@@ -107,6 +133,12 @@ fn pairs_of_meeting_boxes(boxes: &[Aabb]) -> Vec<(usize, usize)> {
     out
 }
 
+/// Where two segments meet: points that may be touches or crossings, or a crossing proven.
+enum Meetings {
+    Points(Vec<Vec2>),
+    Crossing(Option<Vec2>),
+}
+
 /// The points where two segments meet, their ends included, for lines and arcs; where a line meets
 /// a curve; and where two other curves are proven to cross at a point `keep` takes, the first's
 /// end the second's start when `joins` says so.
@@ -115,11 +147,13 @@ fn meeting_points(
     b: &Segment,
     joins: (bool, bool),
     keep: &dyn Fn(&Vec2) -> bool,
-) -> Vec<Vec2> {
+) -> Meetings {
     match (Geom::of(a), Geom::of(b)) {
-        (Some(g), Some(h)) => meetings(&g, &h).into_iter().map(|(s, _)| g.at(s)).collect(),
-        (Some(Geom::Line { a: p, b: q }), _) => line_meetings(p, q, b),
-        (_, Some(Geom::Line { a: p, b: q })) => line_meetings(p, q, a),
+        (Some(g), Some(h)) => {
+            Meetings::Points(meetings(&g, &h).into_iter().map(|(s, _)| g.at(s)).collect())
+        }
+        (Some(Geom::Line { a: p, b: q }), _) => Meetings::Points(line_meetings(p, q, b, keep)),
+        (_, Some(Geom::Line { a: p, b: q })) => Meetings::Points(line_meetings(p, q, a, keep)),
         _ => {
             let (x, y) = (Spline::of(a), Spline::of(b));
             let pair = match joins {
@@ -127,15 +161,16 @@ fn meeting_points(
                 (_, true) => Search::pair(y.whole(), x.whole(), true),
                 _ => Search::pair(x.whole(), y.whole(), false),
             };
-            search(vec![pair], keep).into_iter().collect()
+            Meetings::Crossing(search(vec![pair], keep))
         }
     }
 }
 
 /// Where an ellipse or a spline comes within the tolerance of the line from `a` to `b`: where it
 /// meets the plane through the line square to the sketch, or the planes square to the line at its
-/// ends, which a stretch running along the line onto it crosses, and its own ends.
-fn line_meetings(a: Vec2, b: Vec2, curve: &Segment) -> Vec<Vec2> {
+/// ends, which a stretch running along the line onto it crosses, and its own ends; of those `keep`
+/// takes, each moved to where the curve touches the line, if it does there.
+fn line_meetings(a: Vec2, b: Vec2, curve: &Segment, keep: &dyn Fn(&Vec2) -> bool) -> Vec<Vec2> {
     let line = Geom::Line { a, b };
     let along = (b - a) / a.dist(b);
     let placed = curve.place(&Frame::WORLD);
@@ -145,12 +180,52 @@ fn line_meetings(a: Vec2, b: Vec2, curve: &Segment) -> Vec<Vec2> {
         .into_iter()
         .flat_map(|pl| plane_meets(&placed.curve, placed.range, pl, tol::LINEAR))
         .chain([t0, t1])
-        .map(|t| {
+        .filter(|&t| {
             let p = placed.curve.eval(t);
+            let p = Vec2::new(p.x, p.y);
+            line.closest(p).0 <= tol::LINEAR && keep(&p)
+        })
+        .map(|t| {
+            let p = placed
+                .curve
+                .eval(tangency(&placed.curve, (t0, t1), t, along, &line));
             Vec2::new(p.x, p.y)
         })
-        .filter(|&p| line.closest(p).0 <= tol::LINEAR)
         .collect()
+}
+
+/// Where the curve runs nearly along the line at `t`, the parameter nearby where it runs exactly
+/// along it, if the curve there still lies within the tolerance of the line: the point where it
+/// touches the line, which a search for where it meets the line finds only to within a span
+/// along which it lies within the tolerance. Newton's method on the cross product of the curve's
+/// direction with the line's. `t` itself elsewhere.
+fn tangency(curve: &Curve, (t0, t1): (f64, f64), t: f64, along: Vec2, line: &Geom) -> f64 {
+    let flat = |v: Vec3| Vec2::new(v.x, v.y);
+    let (_, d, _) = curve.d2(t);
+    let d = flat(d);
+    if d.cross(along).abs() > 1e-2 * d.norm() {
+        return t;
+    }
+    let mut s = t;
+    for _ in 0..32 {
+        let (_, d1, d2) = curve.d2(s);
+        let (f, df) = (flat(d1).cross(along), flat(d2).cross(along));
+        if df == 0.0 || !df.is_finite() {
+            return t;
+        }
+        let next = (s - f / df).clamp(t0, t1);
+        let done = (next - s).abs() <= 1e-15 * (1.0 + s.abs());
+        s = next;
+        if done {
+            break;
+        }
+    }
+    let p = curve.eval(s);
+    if line.closest(Vec2::new(p.x, p.y)).0 <= tol::LINEAR {
+        s
+    } else {
+        t
+    }
 }
 
 fn self_crossing(segment: &Segment) -> Option<Vec2> {

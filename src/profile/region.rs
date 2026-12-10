@@ -620,7 +620,7 @@ impl Region {
     /// The region `profile` encloses. Only lines, arcs and whole circles bound a region.
     pub fn of(profile: &Profile) -> Result<Region> {
         let mut loops = Vec::new();
-        for lp in &profile.normalized()?.loops {
+        for lp in &profile.normalized_apart()?.loops {
             let mut segs = Vec::new();
             for s in &lp.segments {
                 let Some(geom) = Geom::of(&s.segment) else {
