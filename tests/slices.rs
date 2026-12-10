@@ -5,7 +5,7 @@
 use std::f64::consts::{PI, TAU};
 
 use springrep::{
-    boolean::difference_all,
+    boolean::{difference_all, union},
     loft::{Section, loft},
     math::{Frame, Point3, Vec2, Vec3},
     measure::{self, SectionEdge, SliceCurve},
@@ -654,4 +654,51 @@ fn a_plane_that_only_touches_a_face_cuts_nothing() {
     let (len, area) = totals([got[0].edges.as_slice()], o, Vec3::Z);
     close(len, 8.0, 1e-9);
     close(area, 4.0, 1e-9);
+}
+
+/// A block from `lo` to `hi`, its sides along the axes.
+fn block_between(lo: [f64; 3], hi: [f64; 3]) -> Brep {
+    let c = Vec2::new(0.5 * (lo[0] + hi[0]), 0.5 * (lo[1] + hi[1]));
+    let p = Profile::rect(c, hi[0] - lo[0], hi[1] - lo[1]);
+    extrude(&p, &at(lo[2]), hi[2] - lo[2], "blk").unwrap()
+}
+
+#[test]
+fn a_plane_along_a_face_cuts_all_the_plane_the_solid_holds() {
+    // A plane in a face cuts the part of the plane the solid holds, whichever way its normal
+    // points: a 10 × 20 × 30 box at its bottom or top, the 10 × 20 rectangle, 60 round and of area
+    // 200; a step, 20 × 20 × 5 under 10 × 20 × 5, at its ledge, the whole 20 × 20 floor, 80 round
+    // and of area 400; and a block of 10 × 20 × 5 under one set 5 aside along x, at the plane
+    // between them, the 15 × 20 rectangle their feet make together, 70 round and of area 300,
+    // though neither side's cap holds the other's.
+    let bx = block_between([0.0; 3], [10.0, 20.0, 30.0]);
+    let step = union(
+        &block_between([0.0; 3], [20.0, 20.0, 5.0]),
+        &block_between([0.0, 0.0, 5.0], [10.0, 20.0, 10.0]),
+    )
+    .unwrap();
+    let staggered = union(
+        &block_between([0.0; 3], [10.0, 20.0, 5.0]),
+        &block_between([5.0, 0.0, 5.0], [15.0, 20.0, 10.0]),
+    )
+    .unwrap();
+    let cases = [
+        (&bx, 0.0, 60.0, 200.0),
+        (&bx, 30.0, 60.0, 200.0),
+        (&step, 5.0, 80.0, 400.0),
+        (&staggered, 5.0, 70.0, 300.0),
+    ];
+    for (b, z, len, area) in cases {
+        for n in [Vec3::Z, -Vec3::Z] {
+            let o = Point3::new(0.0, 0.0, z);
+            let got = measure::section_curves(b, o, n).unwrap();
+            assert_eq!(got.len(), 1, "z {z} along {n:?}: {got:#?}");
+            let (l, a) = totals(got.iter().map(Vec::as_slice), o, n);
+            close(l, len, 1e-12);
+            close(a.abs(), area, 1e-12);
+            close(measure::section_area(b, o, n).unwrap(), area, 1e-12);
+            let pts = measure::section(b, o, n, 1e-3).unwrap();
+            assert_eq!(pts.len(), 1, "z {z} along {n:?}");
+        }
+    }
 }

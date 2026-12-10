@@ -6,11 +6,37 @@ use crate::{
     error::{Error, Result},
     geom::{Curve, Surface},
     math::{Point3, Vec3},
-    measure, tol,
+    measure, sheet, tol,
     topo::{Brep, FaceId},
 };
 
-/// The part of `s` on the normal's side of the plane, and its faces lying on the plane: the cut.
+/// Whether the plane face `f` of `b` lies in the plane through `origin` square to the unit `n`.
+fn in_plane(b: &Brep, f: FaceId, origin: Point3, n: Vec3) -> bool {
+    match &b.face(f).surface {
+        Surface::Plane(pl) => {
+            pl.frame.z.cross(n).norm() <= 1e-9
+                && (pl.frame.origin - origin).dot(n).abs() <= 10.0 * tol::LINEAR
+        }
+        _ => false,
+    }
+}
+
+/// The part of `s` on the unit normal's side of the plane, and its faces lying on the plane.
+fn side(s: &Brep, origin: Point3, n: Vec3) -> Result<(Brep, Vec<FaceId>)> {
+    let cut = boolean::intersection(s, &half_space(s, origin, n)?)?;
+    let caps = cut
+        .face_ids()
+        .filter(|&f| in_plane(&cut, f, origin, n))
+        .collect();
+    Ok((cut, caps))
+}
+
+/// A solid and its faces lying on the plane, which together cover the part of the plane `s` holds:
+/// the cut. Where the plane crosses `s` that is the cap of the part on the normal's side. Where it
+/// lies along faces of `s`, the part on either side holds only some of it: below a ledge the cap
+/// is the whole floor, above it only the step's foot, and at a box's top the part above is empty.
+/// Then the cut is the union of the two sides' caps, each thickened away from the plane into a
+/// slab on one side of it, and the faces of their union on the plane.
 fn caps(s: &Brep, origin: Point3, normal: Vec3) -> Result<(Brep, Vec<FaceId>)> {
     if s.solid_ids().next().is_none() {
         return Ok((s.clone(), Vec::new()));
@@ -18,18 +44,31 @@ fn caps(s: &Brep, origin: Point3, normal: Vec3) -> Result<(Brep, Vec<FaceId>)> {
     let n = normal
         .unit()
         .ok_or_else(|| Error::InvalidInput("a plane needs a normal".into()))?;
-    let cut = boolean::intersection(s, &half_space(s, origin, n)?)?;
-    let caps = cut
+    let above = side(s, origin, n)?;
+    if !s.face_ids().any(|f| in_plane(s, f, origin, n)) {
+        return Ok(above);
+    }
+    let below = side(s, origin, -n)?;
+    if above.1.is_empty() {
+        return Ok(below);
+    }
+    if below.1.is_empty() {
+        return Ok(above);
+    }
+    // Both slabs lie below the plane: the caps above it face down the normal and are thickened to
+    // their front, those below face up it and are thickened to their back.
+    let depth = 0.1 * measure::loose_bbox(s).diagonal().max(1.0);
+    let slab = |(cut, caps): &(Brep, Vec<FaceId>), front: bool| -> Result<Brep> {
+        let sheet = sheet::from_faces(cut, caps)?;
+        let (f, b) = if front { (depth, 0.0) } else { (0.0, depth) };
+        sheet::thicken(&sheet, f, b, sheet::Corners::Sharp, "section")
+    };
+    let held = boolean::union(&slab(&above, true)?, &slab(&below, false)?)?;
+    let caps = held
         .face_ids()
-        .filter(|&f| match &cut.face(f).surface {
-            Surface::Plane(pl) => {
-                pl.frame.z.cross(n).norm() <= 1e-9
-                    && (pl.frame.origin - origin).dot(n).abs() <= 10.0 * tol::LINEAR
-            }
-            _ => false,
-        })
+        .filter(|&f| in_plane(&held, f, origin, n))
         .collect();
-    Ok((cut, caps))
+    Ok((held, caps))
 }
 
 /// Where the plane through `origin` square to `normal` cuts the boundary of `s`: each closed curve
