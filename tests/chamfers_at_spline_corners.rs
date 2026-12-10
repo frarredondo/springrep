@@ -2,7 +2,7 @@ use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2, PI};
 
 use springrep::{
     Error,
-    blend::chamfer,
+    blend::{chamfer, fillet},
     check,
     geom::{BSpline, Surface},
     loft::{Section, loft},
@@ -110,7 +110,25 @@ fn assert_volume(body: &Brep, want: f64, tolerance: f64, case: &str) {
 }
 
 #[test]
-fn a_chamfer_can_end_on_a_spline_wall_that_bends_away() {
+fn a_blend_can_end_on_a_spline_wall_that_bends_away() {
+    let radius: f64 = 2.0;
+    let disc_radius = 2.0 * radius;
+    let prism = quarter(disc_radius, rational_wall(disc_radius, disc_radius));
+    let rounded = fillet(&prism, &X_EDGE, radius, "round").expect("spline wall fillet");
+    // At y from the x edge the cut is radius − √(y(2 radius − y)) deep and
+    // √(disc_radius² − y²) wide. With disc_radius = 2 radius the product of the
+    // roots becomes (2 radius − y)√(y(y + 2 radius)), whose integral from 0 to radius is curved_part.
+    let sqrt3 = 3.0_f64.sqrt();
+    let curved_part = radius.powi(3) * (2.0 * sqrt3 - 1.5 * (2.0 + sqrt3).ln());
+    let removed = radius * under_circle(disc_radius, radius) - curved_part;
+    assert_volume(
+        &rounded,
+        quarter_volume(disc_radius) - removed,
+        1e-7,
+        "spline wall fillet",
+    );
+    assert_eq!(rounded.face_count(), 6, "spline wall fillet faces");
+
     let (r, d) = (10.0, 1.0);
     let want = volume_after_x_chamfer(r, d);
     for (wall, case) in quarter_discs(r) {

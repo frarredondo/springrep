@@ -3985,8 +3985,9 @@ fn inward_point(body: &Brep, e: EdgeId, v: VertexId, step: f64) -> Point3 {
 fn free_end(body: &Brep, pk: &Picked, o: &Outline, v: VertexId) -> Result<End> {
     let unsupported = || {
         Err(Error::Unsupported(
-            "a blend whose edge ends where more than one other face, or a face other than a \
-             plane, cylinder or cone, meets it"
+            "a blend whose edge ends where more than one other face meets it, or on a face that is \
+             neither a plane, cylinder or cone nor an extrusion or spline surface falling away \
+             from the vertex of a convex edge"
                 .into(),
         ))
     };
