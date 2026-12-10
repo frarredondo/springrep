@@ -61,6 +61,7 @@ use crate::hash::HashMap;
 use std::collections::BTreeSet;
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
+mod behind;
 mod corner;
 mod flat_corner;
 mod mixed;
@@ -1212,22 +1213,23 @@ fn blend_settled(
                 }
                 (made, _) => made,
             };
-            // Where that refuses too, a chain whose rolled runs and swept ones do not cross at its
-            // sharp corners is made a part at a time: the swept edges first, each running past a
-            // corner into the face it meets there, then every edge left picked again
-            // from that and rolled over the rounds just made ([`over_rounds`]), which
-            // crosses them as the two would have crossed together.
+            // Where that refuses too, make mixed chains in two passes. Fillets sweep first so
+            // the ball can cross the rounds just made ([`over_rounds`]); chamfers roll first so
+            // the swept pieces can run through the bevels into the air they leave ([`bends_away`]).
             let made = match (made, kind) {
-                (Err(e), Kind::Fillet { .. }) if e != Error::Canceled => {
-                    // Every such chain's swept edges at once, so the rolled ones are all
-                    // made from the one body that follows, which no boolean has yet
-                    // given local tolerances.
+                (Err(e), _) if e != Error::Canceled => {
+                    // For fillets, make all the swept edges at once so the ball can roll
+                    // on the resulting body before any boolean has given it local tolerances.
                     let alone = |i: usize| swept(&picked[i]) && slides(&picked[i]).is_none();
+                    let leads = |i: usize| match kind {
+                        Kind::Fillet { .. } => alone(i),
+                        Kind::Chamfer { .. } => !alone(i),
+                    };
                     let first: Vec<Picked> = groups
                         .iter()
                         .filter(|g| g.iter().any(|&i| alone(i)) && !g.iter().all(|&i| alone(i)))
                         .flatten()
-                        .filter(|&&i| alone(i))
+                        .filter(|&&i| leads(i))
                         .map(|&i| picked[i].clone())
                         .collect();
                     if first.is_empty() || group.iter().all(|&i| alone(i)) {
@@ -3978,8 +3980,8 @@ fn inward_point(body: &Brep, e: EdgeId, v: VertexId, step: f64) -> Point3 {
     curve.eval(if v == edge.start { t0 + dt } else { t1 - dt })
 }
 
-/// The end of a piece whose edge meets no other picked edge at `v`: square on the one other face
-/// there, or trimmed by that face's plane, cylinder or cone.
+/// The end of a piece whose edge meets no other picked edge at `v`, square on the one other face
+/// there or trimmed where it runs past that face.
 fn free_end(body: &Brep, pk: &Picked, o: &Outline, v: VertexId) -> Result<End> {
     let unsupported = || {
         Err(Error::Unsupported(
@@ -4022,9 +4024,36 @@ fn free_end(body: &Brep, pk: &Picked, o: &Outline, v: VertexId) -> Result<End> {
         }
         Surface::Cylinder(c) => about(c.frame, c.radius, 0.0, q),
         Surface::Cone(c) => about(c.frame, c.radius, c.half_angle.tan(), q),
+        _ if run::convex(body, pk.coedges[0]) == Some(true)
+            && bends_away(body, *f, at, n, along, o) =>
+        {
+            Clip::Plane {
+                origin: at,
+                keep: if (q - at).dot(n) >= 0.0 { n } else { -n },
+            }
+        }
         _ => return unsupported(),
     };
     Ok(End::Trim(clip))
+}
+
+/// Whether face `f`, which an edge ends on at `at` with `n` its outward normal there, falls away
+/// behind its tangent plane wherever a piece run on past `at` could reach it, the edge leaving
+/// `at` along `along` and so running past it against `along`, out through the face. The piece is
+/// then trimmed by that plane and removes what it would if trimmed by the face: at such a corner the
+/// body near the vertex lies all behind the plane. Decided from control points ([`behind`]) on an
+/// extrusion, by its curve, and on a B-spline surface; no other face is.
+fn bends_away(body: &Brep, f: FaceId, at: Point3, n: Vec3, along: Vec3, o: &Outline) -> bool {
+    let out = -along.dot(n);
+    if out < GLANCING {
+        return false;
+    }
+    let reach = 4.0 * o.radius / out;
+    match &body.face(f).surface {
+        Surface::Extrusion(x) => behind::extrusion_behind(&x.curve, x.dir, at, n, reach),
+        Surface::Nurbs(s) => behind::nurbs_behind(s, at, n, reach),
+        _ => false,
+    }
 }
 
 /// The end of a straight piece at a corner `v` where several planes besides its edge's own two
