@@ -702,3 +702,100 @@ fn a_fillet_over_smaller_rounds_beside_a_concave_wall_closes_with_exact_patches(
     );
     assert_eq!(faces_of(&pocket, "nurbs"), 2);
 }
+
+/// A box `l1 × l2 × h` whose top edge along x at y = 0 is rounded `r1`, then whose top edge along y
+/// at x = l1 is rounded `r2 > r1` alone. Its chain runs on round the first round's end and down
+/// the upright edge at (l1, 0), turning more tightly than the ball: the path of centres, the line
+/// (l1 − r2, y, h − r2) along the top edge and (l1 − r2, r2, z) down the upright, turns square at
+/// T = (l1 − r2, r2, h − r2). Outside the ball about T of radius r2·(1 + 1/sin 45°) the result is
+/// exact: both runs are cylinders of r2 about those lines, what is left of the first round is its
+/// cylinder of r1, and the rest is the box's planes. Within it the corner lies between what the
+/// pivoting ball leaves and the solid before the second call.
+#[test]
+fn a_second_round_wider_than_the_first_is_exact_outside_the_turn_and_within_its_limits() {
+    use springrep::{
+        blend::fillet_edges,
+        boolean::{intersection, union_all},
+        math::Point3,
+        measure::{edge_at, face_at},
+        primitive,
+    };
+    let (l1, l2, h) = (12.0, 11.0, 7.0);
+    let p = Point3::new;
+    let at = |q: Point3| Frame::WORLD.translated(q - p(0.0, 0.0, 0.0));
+    let block = |lo: Point3, hi: Point3| primitive::block(&at(lo), hi - lo, "x").unwrap();
+    let rod = |a: Point3, b: Point3, r: f64| {
+        let f = Frame::from_axis(a, (b - a).unit().unwrap()).unwrap();
+        primitive::cylinder(&f, r, a.dist(b), "rod").unwrap()
+    };
+    for (r1, r2) in [(1.5, 1.575), (1.5, 2.0), (1.5, 2.25), (1.2, 1.7)] {
+        let b = block(p(0.0, 0.0, 0.0), p(l1, l2, h));
+        let (front, _) = edge_at(&b, p(6.0, 0.0, h)).unwrap();
+        let first = fillet_edges(&b, &[front], r1, "f1").unwrap();
+        let (side, _) = edge_at(&first, p(l1, (r1 + l2) / 2.0, h)).unwrap();
+        let got = fillet_edges(&first, &[side], r2, "f2").unwrap();
+        assert!(check::check(&got).is_empty(), "{r2}");
+        let t = p(l1 - r2, r2, h - r2);
+        let reach = r2 * (1.0 + 2f64.sqrt());
+        let outside = |q: Point3| q.dist(t) > reach + 1e-6;
+        // Each point of the result's boundary outside the reach lies on its surface, in its region.
+        let e = 1e-7;
+        let from = |a: f64, b: f64, ca: f64, cb: f64, r: f64| (a - ca).hypot(b - cb) - r;
+        let exact = |q: Point3| {
+            let (x, y, z) = (q.x, q.y, q.z);
+            x.abs() < e
+                || (y - l2).abs() < e
+                || z.abs() < e
+                || ((x - l1).abs() < e && y >= r2 - e && z <= h - r2 + e)
+                || (y.abs() < e && x <= l1 - r2 + e && z <= h - r1 + e)
+                || ((z - h).abs() < e && x <= l1 - r2 + e && y >= r1 - e)
+                || (from(y, z, r1, h - r1, r1).abs() < e && x <= l1 - r2 + e)
+                || (from(x, z, l1 - r2, h - r2, r2).abs() < e && y >= r2 - e)
+                || (from(x, y, l1 - r2, r2, r2).abs() < e && z <= h - r2 + e)
+        };
+        let m = mesh::tessellate(&got, &MeshOptions::new(1e-3, 0.3)).unwrap();
+        for &q in m.positions.iter().filter(|&&q| outside(q)) {
+            assert!(exact(q), "r2 {r2}: {q:?} lies on no exact surface");
+        }
+        // And each point of those exact surfaces outside the reach lies on the result: the first
+        // round from x = 0 to l1 − r2, the top run along y from r2 to l2, the upright run down z
+        // from h − r2.
+        for i in 0..=40 {
+            let u = f64::from(i) / 40.0;
+            for j in 0..=20 {
+                let (s, c) = (f64::from(j) / 20.0 * PI / 2.0).sin_cos();
+                for q in [
+                    p(u * (l1 - r2), r1 * (1.0 - c), h - r1 + r1 * s),
+                    p(l1 - r2 + r2 * c, r2 + u * (l2 - r2), h - r2 + r2 * s),
+                    p(l1 - r2 + r2 * c, r2 * (1.0 - s), u * (h - r2)),
+                ] {
+                    if outside(q) {
+                        let d = face_at(&got, q).unwrap().1;
+                        assert!(d <= 1e-7, "r2 {r2}: {q:?} is {d} off the result");
+                    }
+                }
+            }
+        }
+        // What the pivoting ball leaves: the first solid to x = l1 − r2, the slab inside the path
+        // of centres, a rod of r2 along each run's centres and the ball at the turn.
+        let z = h - r2;
+        let pivot = union_all(&[
+            &intersection(&first, &block(p(0.0, 0.0, 0.0), p(l1 - r2, l2, h))).unwrap(),
+            &block(p(l1 - r2, r2, 0.0), p(l1, l2, z)),
+            &rod(t, p(l1 - r2, l2, z), r2),
+            &rod(p(l1 - r2, r2, 0.0), t, r2),
+            &primitive::sphere(&at(t), r2, "ball").unwrap(),
+        ])
+        .unwrap();
+        let least = intersection(&pivot, &first).unwrap();
+        let (v, v_least) = (measure::volume(&got), measure::volume(&least));
+        let held = measure::volume(&intersection(&least, &got).unwrap());
+        let within = measure::volume(&intersection(&got, &first).unwrap());
+        assert!(
+            (held - v_least).abs() <= 1e-9 * v_least,
+            "r2 {r2}: {held} of {v_least}"
+        );
+        assert!((within - v).abs() <= 1e-9 * v, "r2 {r2}: {within} of {v}");
+        assert!(v_least < v && v < measure::volume(&first), "r2 {r2}");
+    }
+}
