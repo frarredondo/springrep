@@ -4,9 +4,9 @@
 //!
 //! The frame is carried along by double reflection (W. Wang, B. Jüttler, D. Zheng and Y. Liu,
 //! "Computation of rotation minimizing frames", ACM Transactions on Graphics 27(1), 2008) in
-//! steps fine enough to be exact to rounding. Each side face is a rational B-spline whose columns are
-//! cubics through each profile control point's track at stations along the path; the stations
-//! double until every column stays within a tenth of the tolerance of its track between them.
+//! steps fine enough to be exact to rounding. Each fitted side face is a rational B-spline whose
+//! columns are cubics through each profile control point's track at stations along the path; the
+//! stations double until every column stays within a tenth of the tolerance of its track between them.
 
 use super::helix::{Helix, Motion, Seg, assemble, helix};
 use crate::{
@@ -16,7 +16,8 @@ use crate::{
     loft::rail::{Across, Hom, Rail, hom, interpolation_pieces, point},
     math::{Frame, Point3, Vec3},
     profile::Profile,
-    sweep::extrude,
+    sew::{Span, simplest},
+    sweep::{extrude, revolve},
     tol,
 };
 
@@ -140,7 +141,9 @@ fn straight(path: &Curve, u0: f64, u1: f64) -> Option<f64> {
 }
 
 /// Sweeps `profile`, drawn on `sketch`'s xy plane, along `path` over `range`, turning it through
-/// `twist` radians by the end. The sketch lies at the path's start square to it.
+/// `twist` radians by the end. The sketch lies at the path's start square to it. An untwisted
+/// circular path, including a whole quadratic B-spline recognized as a circle, gives [`revolve`]'s
+/// solid, and more than a turn is invalid input.
 pub fn along_curve(
     profile: &Profile,
     sketch: &Frame,
@@ -178,6 +181,22 @@ pub fn along_curve(
             sign: twist.signum(),
         };
         return helix(profile, &placed, &motion, twist.abs(), feature);
+    }
+    if twist.abs() <= tol::ANGULAR
+        && let Span {
+            curve: Curve::Circle(circle),
+            t0: a,
+            t1: b,
+        } = simplest(Span::new(path.clone(), u0, u1))
+    {
+        return revolve(
+            profile,
+            sketch,
+            circle.frame.origin,
+            circle.frame.z,
+            b - a,
+            feature,
+        );
     }
     let length = arc_length(path, u0, u1);
     let mut profile = profile.normalized_apart()?;
