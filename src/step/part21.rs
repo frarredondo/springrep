@@ -336,17 +336,33 @@ impl<'a> Lexer<'a> {
         if self.peek() == Some(b'(') {
             self.i += 1;
             while self.peek() != Some(b')') {
-                let k = self.keyword()?;
+                let k = spelled(self.keyword()?);
                 parts.push((k, self.list()?));
             }
             self.i += 1;
         } else {
-            let k = self.keyword()?;
+            let k = spelled(self.keyword()?);
             parts.push((k, self.list()?));
         }
         self.expect(b';')?;
         Ok(Entity { parts })
     }
+}
+
+/// The type name `k` as the reader knows it. Some writers name the B-splines whose knots are
+/// implied by their kind, `UNIFORM_SURFACE` and its like, after the B-spline they are, as
+/// `UNIFORM_B_SPLINE_SURFACE`; both name the same thing.
+fn spelled(k: String) -> String {
+    let plain = match k.as_str() {
+        "UNIFORM_B_SPLINE_CURVE" => "UNIFORM_CURVE",
+        "QUASI_UNIFORM_B_SPLINE_CURVE" => "QUASI_UNIFORM_CURVE",
+        "BEZIER_B_SPLINE_CURVE" => "BEZIER_CURVE",
+        "UNIFORM_B_SPLINE_SURFACE" => "UNIFORM_SURFACE",
+        "QUASI_UNIFORM_B_SPLINE_SURFACE" => "QUASI_UNIFORM_SURFACE",
+        "BEZIER_B_SPLINE_SURFACE" => "BEZIER_SURFACE",
+        _ => return k,
+    };
+    plain.to_owned()
 }
 
 fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {

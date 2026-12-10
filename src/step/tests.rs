@@ -4129,6 +4129,185 @@ fn a_parabola_edge_is_read_as_its_exact_arc() {
     assert_reads_as(&text, volume, area, "parabola");
 }
 
+/// A prism `h` high standing on the region between the conic `conic`, placed at `(3, −2, 1)` with
+/// its axis along x, and the chord across it at local `x = xe` from `y = −ye` to `ye`. Its curved
+/// side is the conic, unbounded as the file names it, swept up z.
+fn conic_prism(conic: &str, xe: f64, ye: f64, h: f64) -> String {
+    let p = |x: f64, y: f64, z: f64| format!("({:?},{:?},{:?})", 3.0 + x, -2.0 + y, 1.0 + z);
+    step_file(&format!(
+        "#1=DIRECTION('',(0.,0.,1.));
+#2=DIRECTION('',(1.,0.,0.));
+#3=DIRECTION('',(0.,0.,-1.));
+#4=DIRECTION('',(0.,1.,0.));
+#5=DIRECTION('',(0.,-1.,0.));
+#10=CARTESIAN_POINT('',{p1});
+#11=CARTESIAN_POINT('',{p2});
+#12=CARTESIAN_POINT('',{p3});
+#13=CARTESIAN_POINT('',{p4});
+#14=VERTEX_POINT('',#10);
+#15=VERTEX_POINT('',#11);
+#16=VERTEX_POINT('',#12);
+#17=VERTEX_POINT('',#13);
+#20=CARTESIAN_POINT('',{o0});
+#21=AXIS2_PLACEMENT_3D('',#20,#1,#2);
+#22={conic}('',#21,{conic_args});
+#23=CARTESIAN_POINT('',{oh});
+#24=AXIS2_PLACEMENT_3D('',#23,#1,#2);
+#25={conic}('',#24,{conic_args});
+#30=VECTOR('',#5,{len:?});
+#31=LINE('',#11,#30);
+#32=LINE('',#13,#30);
+#33=VECTOR('',#1,{h:?});
+#34=LINE('',#10,#33);
+#35=LINE('',#11,#33);
+#40=EDGE_CURVE('',#14,#15,#22,.T.);
+#41=EDGE_CURVE('',#16,#17,#25,.T.);
+#42=EDGE_CURVE('',#15,#14,#31,.T.);
+#43=EDGE_CURVE('',#17,#16,#32,.T.);
+#44=EDGE_CURVE('',#14,#16,#34,.T.);
+#45=EDGE_CURVE('',#15,#17,#35,.T.);
+#50=ORIENTED_EDGE('',*,*,#40,.T.);
+#51=ORIENTED_EDGE('',*,*,#42,.T.);
+#52=EDGE_LOOP('',(#50,#51));
+#53=FACE_OUTER_BOUND('',#52,.T.);
+#54=AXIS2_PLACEMENT_3D('',#20,#3,#2);
+#55=PLANE('',#54);
+#56=ADVANCED_FACE('',(#53),#55,.T.);
+#60=ORIENTED_EDGE('',*,*,#41,.F.);
+#61=ORIENTED_EDGE('',*,*,#43,.F.);
+#62=EDGE_LOOP('',(#60,#61));
+#63=FACE_OUTER_BOUND('',#62,.T.);
+#64=PLANE('',#24);
+#65=ADVANCED_FACE('',(#63),#64,.T.);
+#70=ORIENTED_EDGE('',*,*,#40,.F.);
+#71=ORIENTED_EDGE('',*,*,#44,.T.);
+#72=ORIENTED_EDGE('',*,*,#41,.T.);
+#73=ORIENTED_EDGE('',*,*,#45,.F.);
+#74=EDGE_LOOP('',(#70,#71,#72,#73));
+#75=FACE_OUTER_BOUND('',#74,.T.);
+#76=VECTOR('',#1,1.);
+#77=SURFACE_OF_LINEAR_EXTRUSION('',#22,#76);
+#78=ADVANCED_FACE('',(#75),#77,.F.);
+#80=ORIENTED_EDGE('',*,*,#42,.F.);
+#81=ORIENTED_EDGE('',*,*,#45,.T.);
+#82=ORIENTED_EDGE('',*,*,#43,.T.);
+#83=ORIENTED_EDGE('',*,*,#44,.F.);
+#84=EDGE_LOOP('',(#80,#81,#82,#83));
+#85=FACE_OUTER_BOUND('',#84,.T.);
+#86=AXIS2_PLACEMENT_3D('',#10,#2,#4);
+#87=PLANE('',#86);
+#88=ADVANCED_FACE('',(#85),#87,.T.);
+#90=CLOSED_SHELL('',(#56,#65,#78,#88));
+#91=MANIFOLD_SOLID_BREP('',#90);",
+        p1 = p(xe, -ye, 0.0),
+        p2 = p(xe, ye, 0.0),
+        p3 = p(xe, -ye, h),
+        p4 = p(xe, ye, h),
+        o0 = p(0.0, 0.0, 0.0),
+        oh = p(0.0, 0.0, h),
+        conic_args = match conic {
+            "PARABOLA" => "2.".to_owned(),
+            _ => "1.,1.".to_owned(),
+        },
+        len = 2.0 * ye,
+    ))
+}
+
+#[test]
+fn a_surface_swept_from_a_bare_parabola_or_hyperbola_is_read_exactly() {
+    // A conic no edge bounds is the curve a surface sweeps. The parabola of focal distance 2,
+    // x = y²/8, cut by x = 2 at y = ±4, bounds a region of area 16 − 128/24 = 32/3; 3 high, the
+    // prism holds 32. Its faces: the two ends, the flat side 8 × 3, and the curved side 3 times
+    // the arc, ∫√(1 + y²/16) dy over ±4 = 4(√2 + asinh 1).
+    let text = conic_prism("PARABOLA", 2.0, 4.0, 3.0);
+    let r2 = 2.0_f64.sqrt();
+    let area = 64.0 / 3.0 + 24.0 + 12.0 * (r2 + 1.0_f64.asinh());
+    assert_reads_as(&text, 32.0, area, "parabola");
+    // The hyperbola x = cosh u, y = sinh u, cut by x = 2 at y = ±√3, bounds a region of area
+    // 4√3 − ∫√(1 + y²) dy = 2√3 − ln(2 + √3); 2 high, the prism holds twice that. The curved side
+    // is 2 times the arc ∫√(cosh 2u) du over ±acosh 2, taken here by Gauss–Legendre on 64 panels.
+    let r3 = 3.0_f64.sqrt();
+    let volume = 2.0 * (2.0 * r3 - (2.0 + r3).ln());
+    let u = 2.0_f64.acosh();
+    let (panels, mut arc) = (64, 0.0);
+    let gl = [
+        (-0.861_136_311_594_052_6, 0.347_854_845_137_453_9),
+        (-0.339_981_043_584_856_3, 0.652_145_154_862_546_1),
+        (0.339_981_043_584_856_3, 0.652_145_154_862_546_1),
+        (0.861_136_311_594_052_6, 0.347_854_845_137_453_9),
+    ];
+    for k in 0..panels {
+        let (a, b) = (
+            -u + 2.0 * u * k as f64 / panels as f64,
+            -u + 2.0 * u * (k + 1) as f64 / panels as f64,
+        );
+        for (x, w) in gl {
+            let t = 0.5 * (a + b) + 0.5 * (b - a) * x;
+            arc += 0.5 * (b - a) * w * (2.0 * t).cosh().sqrt();
+        }
+    }
+    let area = 2.0 * (2.0 * r3 - (2.0 + r3).ln()) + 2.0 * 2.0 * r3 + 2.0 * arc;
+    let text = conic_prism("HYPERBOLA", 2.0, r3, 2.0);
+    assert_reads_as(&text, volume, area, "hyperbola");
+}
+
+#[test]
+fn splines_named_after_the_b_spline_they_are_read_as_their_plain_kind() {
+    // UNIFORM_B_SPLINE_SURFACE and its like name the same spline as UNIFORM_SURFACE and its like.
+    let points: String = (0..9)
+        .map(|i| {
+            let (x, y) = (i % 3, i / 3);
+            let z = if i == 4 { 2.0 } else { 0.0 };
+            format!("#{}=CARTESIAN_POINT('',({x}.,{y}.,{z:?}));", i + 1)
+        })
+        .collect();
+    let net = "((#1,#2,#3),(#4,#5,#6),(#7,#8,#9))";
+    let row = "(#1,#5,#9,#6)";
+    let pairs = [
+        ("UNIFORM_SURFACE", "UNIFORM_B_SPLINE_SURFACE", net, true),
+        (
+            "QUASI_UNIFORM_SURFACE",
+            "QUASI_UNIFORM_B_SPLINE_SURFACE",
+            net,
+            true,
+        ),
+        ("BEZIER_SURFACE", "BEZIER_B_SPLINE_SURFACE", net, true),
+        ("UNIFORM_CURVE", "UNIFORM_B_SPLINE_CURVE", row, false),
+        (
+            "QUASI_UNIFORM_CURVE",
+            "QUASI_UNIFORM_B_SPLINE_CURVE",
+            row,
+            false,
+        ),
+        ("BEZIER_CURVE", "BEZIER_B_SPLINE_CURVE", "(#1,#5,#9)", false),
+    ];
+    for (plain, long, ctrl, surface) in pairs {
+        let tail = if surface {
+            format!("2,2,{ctrl},.UNSPECIFIED.,.F.,.F.,.F.")
+        } else {
+            format!("2,{ctrl},.UNSPECIFIED.,.F.,.F.")
+        };
+        let text = format!(
+            "ISO-10303-21;\nDATA;\n{points}#20={plain}('',{tail});#21={long}('',{tail});\
+             ENDSEC;\nEND-ISO-10303-21;\n"
+        );
+        let file = super::part21::parse(text.as_bytes()).unwrap();
+        let mut g = super::geometry::Geometry::new(&file);
+        if surface {
+            let (a, b) = (g.surface(20).unwrap(), g.surface(21).unwrap());
+            for (u, v) in [(0.0, 0.0), (0.3, 0.7), (1.0, 1.0)] {
+                assert_eq!(a.eval(u, v), b.eval(u, v), "{long}");
+            }
+        } else {
+            let (a, b) = (g.curve(20).unwrap(), g.curve(21).unwrap());
+            assert_eq!(a.domain(), b.domain(), "{long}");
+            for t in [0.0, 0.4, 1.0] {
+                assert_eq!(a.eval(t), b.eval(t), "{long}");
+            }
+        }
+    }
+}
+
 #[test]
 fn an_open_conic_that_closes_on_itself_is_refused() {
     let text = step_file(

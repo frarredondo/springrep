@@ -511,11 +511,25 @@ impl<'a> Geometry<'a> {
         if start.dist(end) <= tol::LINEAR {
             return bad(at, "an open conic cannot close on itself");
         }
+        self.conic_between(at, kind == "HYPERBOLA", a, start, end)
+            .map(Some)
+    }
+
+    /// The arc of the `HYPERBOLA` (or else the `PARABOLA`) `at`, of attributes `a`, from `start`
+    /// to `end`, as [`Self::conic_arc`] makes it.
+    fn conic_between(
+        &mut self,
+        at: u64,
+        hyperbola: bool,
+        a: &[Param],
+        start: Point3,
+        end: Point3,
+    ) -> Result<Curve> {
         let f = self.placement(self.reference(at, a.get(1))?)?;
         let (ps, pe) = (f.to_local(start), f.to_local(end));
         let place = |x: f64, y: f64| f.origin + f.x * x + f.y * y;
         let (mut ctrl, mut weights, mut knots) = (vec![start], vec![1.0], vec![0.0; 3]);
-        if kind == "HYPERBOLA" {
+        if hyperbola {
             let (sa, sb) = (self.length(at, a.get(2))?, self.length(at, a.get(3))?);
             let (u0, u1) = ((ps.y / sb).asinh(), (pe.y / sb).asinh());
             let pieces = ((u1 - u0).abs() / (2.0 * CONIC_SHAPE.sqrt().acosh())).ceil() as usize;
@@ -543,7 +557,48 @@ impl<'a> Geometry<'a> {
             knots.extend([1.0; 3]);
         }
         let c = NurbsCurve::new(2, knots, ctrl, Some(weights))?;
-        Ok(Some(Curve::Nurbs(Box::new(c))))
+        Ok(Curve::Nurbs(Box::new(c)))
+    }
+
+    /// A `HYPERBOLA` (or else a `PARABOLA`) `id`, of attributes `a`, that no edge bounds, as a
+    /// surface sweeps it: its arc ([`Self::conic_between`]) out to [`Self::reach`] past its
+    /// placement's centre on either side of its axis, beyond every point of the file. The edges
+    /// of faces on the surface are arcs of the same conic, each read on its own.
+    fn whole_conic(&mut self, id: u64, hyperbola: bool, a: &[Param]) -> Result<Curve> {
+        let f = self.placement(self.reference(id, a.get(1))?)?;
+        let y = self.reach() + f.origin.norm();
+        let x = if hyperbola {
+            let (sa, sb) = (self.length(id, a.get(2))?, self.length(id, a.get(3))?);
+            if !(sa > 0.0 && sb > 0.0) {
+                return bad(id, "a hyperbola needs positive semi-axes");
+            }
+            sa * (y / sb).asinh().cosh()
+        } else {
+            let focal = self.length(id, a.get(2))?;
+            if focal.is_nan() || focal <= 0.0 {
+                return bad(id, "a parabola needs a positive focal distance");
+            }
+            y * y / (4.0 * focal)
+        };
+        let place = |y: f64| f.origin + f.x * x + f.y * y;
+        self.conic_between(id, hyperbola, a, place(-y), place(y))
+    }
+
+    /// How far from the origin, in mm, a curve must reach to pass every point the file holds:
+    /// twice the diagonal of the cube of its largest coordinate, and 1 more.
+    fn reach(&self) -> f64 {
+        let mut m: f64 = 0.0;
+        for e in &self.file.entities {
+            let Some(a) = e.part("CARTESIAN_POINT") else {
+                continue;
+            };
+            for c in a.get(1).and_then(Param::as_list).unwrap_or(&[]) {
+                if let Some(x) = c.as_f64().filter(|x| x.is_finite()) {
+                    m = m.max(x.abs());
+                }
+            }
+        }
+        2.0 * 3f64.sqrt() * m * self.units.length + 1.0
     }
 
     /// The surface `PCURVE` `id` lies on, and its curve in that surface's parameter plane over the
@@ -648,6 +703,8 @@ impl<'a> Geometry<'a> {
             "SURFACE_CURVE" | "SEAM_CURVE" | "INTERSECTION_CURVE" | "TRIMMED_CURVE" => {
                 self.curve(self.reference(id, a.get(1))?)
             }
+            "HYPERBOLA" => self.whole_conic(id, true, a),
+            "PARABOLA" => self.whole_conic(id, false, a),
             other => unsupported(id, &format!("curve {other}")),
         }
     }
