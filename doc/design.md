@@ -2562,9 +2562,9 @@ solid never pinches.
   edges, those within the tolerance of the shell left out, before the solid is taken as read: the
   outer shell of the solid read whole, or, where that read is rejected, the outer shell read
   alone. A void with a point outside lies beside the outer shell or passes through it, as one body
-  of a compound may through another, and is read as a solid of its own, however the file turns
-  it, and `Import::separated` names it; its healing and tolerances are reported for that solid. A
-  strict read rejects the solid instead, naming those voids. On a surface closed both ways (a torus,
+  of a compound may through another. Such shells bound no solid, and every read refuses the solid
+  as invalid input, naming those voids: read as a body of its own, a void would turn material the
+  file takes away into material it adds. On a surface closed both ways (a torus,
   a sphere) either sense of a loop bounds a region, so a bound's flag alone picks the face, and some
   files flag a loop against the way they list it. A bound of such a face whose every edge shared
   with a settled face runs the same way as that face's use is turned; faces on other surfaces are

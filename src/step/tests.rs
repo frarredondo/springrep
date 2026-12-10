@@ -6586,18 +6586,32 @@ fn written_as_voids(text: &str) -> (String, Vec<u64>) {
     (out, ids)
 }
 
-/// The volume of each solid of `b`, in its order.
-fn solid_volumes(b: &Brep) -> Vec<f64> {
-    b.solid_ids()
-        .map(|s| measure::volume(&boolean::solids_of(b, &[s])))
-        .collect()
+/// Reads `text` by default and strictly, and asserts each read rejects its one solid, a void of it
+/// lying outside its outer shell, naming each of `voids`; and that the file read as one part is
+/// an error.
+fn void_outside_refused(text: &str, voids: &[u64]) {
+    for options in [ReadOptions::default(), ReadOptions::default().strict(true)] {
+        let imp = read_with(text.as_bytes(), "imp", &options).unwrap();
+        assert_eq!(imp.brep.solid_ids().count(), 0);
+        assert!(imp.turned_bounds.is_empty() && imp.healed.is_empty());
+        assert_eq!(imp.rejected.len(), 1, "{:?}", imp.rejected);
+        let why = &imp.rejected[0];
+        assert!(why.contains("outside the outer shell"), "{why}");
+        for v in voids {
+            assert!(why.contains(&format!("#{v}")), "{why}");
+        }
+    }
+    assert!(matches!(
+        super::read_part(text.as_bytes(), "imp"),
+        Err(crate::Error::InvalidResult(_))
+    ));
 }
 
 /// A cube of 10 mm listed as the void of another beside it, touching it along a face or 2 mm
-/// apart: neither is a void of the other, so each is read as a solid of its own, of 1000 mm³, and
-/// the import says which shells were. A strict read rejects the solid, saying why.
+/// apart: neither is a void of the other, so the shells bound no solid and the solid is refused,
+/// by a strict read and a lenient one alike.
 #[test]
-fn voids_outside_the_outer_shell_are_read_as_solids_of_their_own() {
+fn voids_outside_the_outer_shell_are_refused() {
     for gap in [0.0, 2.0] {
         let mut b = block("a", [0.0, 0.0, 0.0], [10.0, 10.0, 10.0]);
         b.append(&block(
@@ -6608,122 +6622,37 @@ fn voids_outside_the_outer_shell_are_read_as_solids_of_their_own() {
         let (text, voids) = written_as_voids(&write(&b, "board").unwrap());
         assert_eq!(instances(&text, "BREP_WITH_VOIDS"), 1);
         assert_eq!(instances(&text, "MANIFOLD_SOLID_BREP"), 0);
-        let imp = read(text.as_bytes(), "imp").unwrap();
-        assert!(imp.rejected.is_empty(), "gap {gap}: {:?}", imp.rejected);
-        assert!(check::check_each(&imp.brep).is_empty());
-        let volumes = solid_volumes(&imp.brep);
-        assert_eq!(volumes.len(), 2);
-        for v in volumes {
-            assert!((v - 1000.0).abs() < 1e-9, "gap {gap}: {v}");
-        }
-        assert_eq!(imp.separated.len(), 1);
-        let s = &imp.separated[0];
-        assert_eq!((s.index, &s.shells), (0, &voids));
-        assert_eq!(imp.bodies.len(), 2);
-        assert!(imp.bodies.iter().all(|x| x.step_id == s.step_id));
-        // As one part, the two cubes are one box of 2000 mm³ where they touch.
-        let part = super::read_part(text.as_bytes(), "imp").unwrap();
-        assert!((measure::volume(&part) - 2000.0).abs() < 1e-9);
-        let solids = if gap == 0.0 { 1 } else { 2 };
-        assert_eq!(part.solid_ids().count(), solids);
-        let strict = read_with(text.as_bytes(), "imp", &ReadOptions::default().strict(true));
-        let strict = strict.unwrap();
-        assert_eq!(strict.brep.solid_ids().count(), 0);
-        assert!(strict.separated.is_empty());
-        let why = &strict.rejected[0];
-        let named = format!("void shell #{} lies outside the outer shell", voids[0]);
-        assert!(why.contains(&named), "{why}");
+        void_outside_refused(&text, &voids);
     }
 }
 
-/// Of two voids listed, one inside the outer cube and one beside it: the first stays a void, and
-/// the second is a solid of its own. The cube of 10 mm less the void of 3 mm holds 973 mm³.
+/// Of two voids listed, one inside the outer cube and one beside it: the solid is refused, naming
+/// the one beside it. The void inside alone is a solid with a void, as the file means it: the cube
+/// of 10 mm less the void of 3 mm, 973 mm³.
 #[test]
-fn a_void_inside_stays_a_void_beside_one_read_as_a_solid() {
+fn a_void_beside_the_outer_shell_is_refused_and_one_inside_kept() {
     let mut b = block("a", [0.0, 0.0, 0.0], [10.0, 10.0, 10.0]);
     b.append(&block("v", [3.0, 3.0, 3.0], [6.0, 6.0, 6.0]));
     b.append(&block("b", [10.0, 0.0, 0.0], [20.0, 10.0, 10.0]));
     let (text, voids) = written_as_voids(&write(&b, "board").unwrap());
-    let imp = read(text.as_bytes(), "imp").unwrap();
-    assert!(imp.rejected.is_empty(), "{:?}", imp.rejected);
-    assert!(check::check_each(&imp.brep).is_empty());
-    let volumes = solid_volumes(&imp.brep);
-    assert_eq!(volumes.len(), 2);
-    assert!((volumes[0] - 973.0).abs() < 1e-9, "{volumes:?}");
-    assert!((volumes[1] - 1000.0).abs() < 1e-9, "{volumes:?}");
-    assert_eq!(imp.separated.len(), 1);
-    assert_eq!(imp.separated[0].shells, voids[1..]);
-    // The void inside alone is a solid with a void, as the file means it.
+    void_outside_refused(&text, &voids[1..]);
     let mut c = block("a", [0.0, 0.0, 0.0], [10.0, 10.0, 10.0]);
     c.append(&block("v", [3.0, 3.0, 3.0], [6.0, 6.0, 6.0]));
     let (text, _) = written_as_voids(&write(&c, "board").unwrap());
     let imp = read(text.as_bytes(), "imp").unwrap();
-    assert!(imp.rejected.is_empty() && imp.separated.is_empty());
+    assert!(imp.rejected.is_empty(), "{:?}", imp.rejected);
     assert!((measure::volume(&imp.brep) - 973.0).abs() < 1e-9);
     assert_eq!(imp.brep.solid_ids().count(), 1);
 }
 
 /// A block listed as the void of a cube it passes through, as one body of a compound may through
-/// another: it lies partly outside the cube, so it is no void, and is read as a solid of its own.
-/// The cube of 10 mm holds 1000 mm³ and the block of 4 × 3 × 3 mm, 36 mm³.
+/// another: it lies partly outside the cube, so it is no void, and the solid is refused.
 #[test]
-fn a_void_passing_through_the_outer_shell_is_read_as_a_solid_of_its_own() {
+fn a_void_passing_through_the_outer_shell_is_refused() {
     let mut b = block("a", [0.0, 0.0, 0.0], [10.0, 10.0, 10.0]);
     b.append(&block("v", [8.0, 3.0, 3.0], [12.0, 6.0, 6.0]));
     let (text, voids) = written_as_voids(&write(&b, "board").unwrap());
-    let imp = read(text.as_bytes(), "imp").unwrap();
-    assert!(imp.rejected.is_empty(), "{:?}", imp.rejected);
-    // Read as a void, the block would make a solid that passes through itself.
-    assert!(imp.crossed.is_empty());
-    assert!(check::check_each(&imp.brep).is_empty());
-    let volumes = solid_volumes(&imp.brep);
-    assert_eq!(volumes.len(), 2);
-    assert!((volumes[0] - 1000.0).abs() < 1e-9, "{volumes:?}");
-    assert!((volumes[1] - 36.0).abs() < 1e-9, "{volumes:?}");
-    assert_eq!(imp.separated.len(), 1);
-    assert_eq!(imp.separated[0].shells, voids);
-}
-
-/// Two cubes of 10 mm, 2 mm apart, the second listed as a void of the first, with a vertex of the
-/// second moved off its corner: 20 nm, which healing moves back, or 30 µm in a file that states
-/// 10 µm, which it keeps with a tolerance. The second cube is read as a solid of its own, and the
-/// healing or the tolerance is reported for it, the second solid read, not the first.
-#[test]
-fn healing_and_tolerances_of_a_void_read_as_a_solid_name_that_solid() {
-    let mut b = block("a", [0.0, 0.0, 0.0], [10.0, 10.0, 10.0]);
-    b.append(&block("b", [12.0, 0.0, 0.0], [22.0, 10.0, 10.0]));
-    let (text, voids) = written_as_voids(&write(&b, "board").unwrap());
-    let vp = text
-        .lines()
-        .rfind(|l| l.contains("=VERTEX_POINT("))
-        .unwrap();
-    for (d, stated) in [(2e-5, None), (0.03, Some(0.01))] {
-        let mut text = with_point_moved(&text, vp, Vec3::new(d, 0.0, 0.0));
-        if let Some(u) = stated {
-            text = with_uncertainty(&text, u);
-        }
-        let imp = read(text.as_bytes(), "imp").unwrap();
-        assert!(imp.rejected.is_empty(), "{:?}", imp.rejected);
-        assert_eq!(imp.separated.len(), 1);
-        assert_eq!(imp.separated[0].shells, voids);
-        assert_eq!(imp.brep.solid_ids().count(), 2);
-        let volumes = solid_volumes(&imp.brep);
-        assert!((volumes[0] - 1000.0).abs() < 1e-9, "{volumes:?}");
-        // A corner moved by d changes the volume by at most d times the area of its three faces.
-        assert!((volumes[1] - 1000.0).abs() <= d * 300.0, "{volumes:?}");
-        if stated.is_none() {
-            assert_eq!(imp.healed.len(), 1, "{:?}", imp.healed);
-            let h = &imp.healed[0];
-            assert_eq!(h.index, 1, "{h:?}");
-            assert!(h.at.x >= 12.0 - 1e-3, "{h:?}");
-            assert!(imp.tolerant.is_empty(), "{:?}", imp.tolerant);
-        } else {
-            assert_eq!(imp.tolerant.len(), 1, "{:?}", imp.tolerant);
-            let t = &imp.tolerant[0];
-            assert_eq!(t.index, 1, "{t:?}");
-            assert!(t.vertices >= 1 && t.largest >= d, "{t:?}");
-        }
-    }
+    void_outside_refused(&text, &voids);
 }
 
 /// Reads `text`, a hand-made solid of torus or sphere faces closed by discs, by default and
@@ -6914,80 +6843,16 @@ fn torus_with_void_outside(outer_against: bool, void_against: bool) -> String {
 }
 
 #[test]
-fn a_torus_bound_turned_in_a_void_read_as_a_solid_of_its_own_is_reported_at_that_solid() {
-    // Each solid reads as the band, volume (pi r^2)(R pi/2) = 20 pi^2, R = 10 and r = 2, whichever
-    // bounds are flagged against their edges; a bound turned in the copy is reported at the
-    // second solid, of whose faces it is one.
-    let band = 20.0 * PI * PI;
+fn a_torus_band_with_a_void_outside_it_is_refused_however_its_bounds_are_flagged() {
+    // A void lying outside the band is refused whichever bounds are flagged against their edges,
+    // and no bound is reported turned.
     for (outer_against, void_against) in
         [(true, true), (false, true), (true, false), (false, false)]
     {
         let text = torus_with_void_outside(outer_against, void_against);
         assert_eq!(instances(&text, "BREP_WITH_VOIDS"), 1);
         assert_eq!(instances(&text, "MANIFOLD_SOLID_BREP"), 0);
-        let imp = read(text.as_bytes(), "band").unwrap();
-        assert!(imp.rejected.is_empty(), "{:?}", imp.rejected);
-        assert!(imp.healed.is_empty() && imp.tolerant.is_empty());
-        let b = &imp.brep;
-        assert!(
-            check::check_each(b).is_empty(),
-            "{:?}",
-            check::check_each(b)
-        );
-        let volumes = solid_volumes(b);
-        assert_eq!(volumes.len(), 2);
-        for v in &volumes {
-            assert!((v - band).abs() <= 1e-9 * band, "{volumes:?}");
-        }
-        assert_eq!(imp.separated.len(), 1);
-        assert_eq!(
-            (imp.separated[0].index, &imp.separated[0].shells[..]),
-            (0, &[154][..])
-        );
-        let reported: Vec<(usize, u64, usize)> = imp
-            .turned_bounds
-            .iter()
-            .map(|t| (t.index, t.face_step_id, t.bounds))
-            .collect();
-        let mut expected = Vec::new();
-        if outer_against {
-            expected.push((0, 52, 1));
-        }
-        if void_against {
-            expected.push((1, 152, 1));
-        }
-        assert_eq!(reported, expected);
-        let solids: Vec<_> = b.solid_ids().collect();
-        for t in &imp.turned_bounds {
-            let shell = b.face(t.face).shell.unwrap();
-            assert_eq!(b.shell(shell).solid, Some(solids[t.index]));
-            // The face reported is the original's, about the origin, or the copy's, 50 mm along X.
-            let Surface::Torus(s) = &b.face(t.face).surface else {
-                panic!("face {t:?} is not on a torus");
-            };
-            let x = if t.face_step_id == 52 { 0.0 } else { 50.0 };
-            assert!(
-                (s.frame.origin - Point3::new(x, 0.0, 0.0)).norm() < 1e-12,
-                "{t:?}"
-            );
-            // A quarter of the torus's 4 pi^2 R r.
-            let a = measure::face_area(b, t.face);
-            assert!((a - 20.0 * PI * PI).abs() <= 1e-9 * a, "{a}");
-        }
-        // A strict read rejects the solid, its void lying outside it, and so turns nothing.
-        let strict = read_with(
-            text.as_bytes(),
-            "band",
-            &ReadOptions::default().strict(true),
-        );
-        let strict = strict.unwrap();
-        assert_eq!(strict.brep.solid_ids().count(), 0);
-        assert!(strict.turned_bounds.is_empty() && strict.separated.is_empty());
-        let why = &strict.rejected[0];
-        assert!(
-            why.contains("void shell #154 lies outside the outer shell"),
-            "{why}"
-        );
+        void_outside_refused(&text, &[154]);
     }
 }
 

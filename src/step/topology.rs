@@ -2120,15 +2120,12 @@ fn file_track(
 }
 
 /// A solid read, its faces' STEP ids and names in order, how far healing moved the geometry of
-/// each of its solids it moved, by the solid's position, the instances of the void shells that
-/// lie outside its outer shell and were read as solids of their own, in the order the solids follow
-/// the first, and the faces whose bounds it read against the file's flags ([`agree_senses`]): each
+/// each of its solids it moved, by the solid's position, and the faces whose bounds it read against the file's flags ([`agree_senses`]): each
 /// face's position among its faces and how many of its bounds.
 pub(super) type ReadSolid = (
     Brep,
     Vec<(u64, String)>,
     Vec<(usize, heal::Healed)>,
-    Vec<u64>,
     Vec<(usize, usize)>,
 );
 
@@ -2673,16 +2670,15 @@ fn agree_senses(raw: &mut Raw) -> Result<Vec<(usize, usize)>> {
 
 /// Builds the solid of a `MANIFOLD_SOLID_BREP` or `BREP_WITH_VOIDS`, healed where its geometry
 /// disagrees with itself, and checked. Returns the solid, its faces' STEP ids and names in order,
-/// how far healing moved the geometry of each solid read, and the void shells read as solids of
-/// their own. `strict`
+/// and how far healing moved the geometry of each solid read. `strict`
 /// builds it only where the file's geometry already agrees with itself, and is an error naming
 /// where it does not.
 ///
 /// A void is a hole in the material its outer shell bounds (ISO 10303-42, `brep_with_voids`). Some
 /// files write a compound of bodies as one solid whose "voids" are the other bodies, outside the
-/// outer shell and often touching it, or passing through it. Each void with a point outside the
-/// outer shell is read as a solid of its own instead, and returned to be reported; a strict read
-/// rejects the solid, saying why.
+/// outer shell and often touching it, or passing through it. Such shells bound no solid, and the
+/// solid is refused, naming the voids outside: read as bodies of their own they would turn material
+/// the file takes away into material it adds.
 pub(super) fn solid(ctx: &Ctx, geo: &mut Geometry, id: u64, strict: bool) -> Result<ReadSolid> {
     if geo
         .file
@@ -2691,7 +2687,7 @@ pub(super) fn solid(ctx: &Ctx, geo: &mut Geometry, id: u64, strict: bool) -> Res
     {
         return tessellated(geo, id).map(|b| {
             let names = vec![(0, String::new()); b.face_count()];
-            (b, names, Vec::new(), Vec::new(), Vec::new())
+            (b, names, Vec::new(), Vec::new())
         });
     }
     let mut rd = Reader {
@@ -2710,17 +2706,16 @@ pub(super) fn solid(ctx: &Ctx, geo: &mut Geometry, id: u64, strict: bool) -> Res
     let read = |raw: Raw| built(ctx, raw, uncertainty, ours, strict);
     let first = |healed: Option<heal::Healed>| healed.map(|h| (0, h)).into_iter().collect();
     if raw.shells.len() == 1 {
-        return read(raw)
-            .map(|(b, names, healed, turned)| (b, names, first(healed), Vec::new(), turned));
+        return read(raw).map(|(b, names, healed, turned)| (b, names, first(healed), turned));
     }
     // A void lies inside the outer shell, so one with a point outside it, beyond the tolerance, is
     // no void: it lies beside the outer shell, touching it or not, or passes through it, as one
     // body of a compound does through another. Read as voids, such shells make edges four faces
     // use where they touch, or a solid that passes through itself where they cross. Each void is
     // placed against the outer shell of the solid read whole, or, where that read is rejected, of
-    // the outer shell read alone; a solid whose voids all lie inside is read once.
+    // the outer shell read alone; a solid whose voids all lie inside is read once, and one with a
+    // void outside is refused.
     let whole = read(raw.clone());
-    let mut outer = None;
     let against = |b: &Brep, faces: &[FaceId]| -> Vec<usize> {
         (1..raw.shells.len())
             .filter(|&k| classify::any_outside(b, faces, &shell_points(&raw, k)))
@@ -2735,55 +2730,23 @@ pub(super) fn solid(ctx: &Ctx, geo: &mut Geometry, id: u64, strict: bool) -> Res
                 .collect();
             against(b, &faces)
         }
-        Err(_) => {
-            outer = read(shells_of(&raw, &[0])).ok();
-            outer.as_ref().map_or_else(Vec::new, |(b, _, _, _)| {
-                against(b, &b.face_ids().collect::<Vec<_>>())
-            })
-        }
+        Err(_) => read(shells_of(&raw, &[0])).map_or_else(
+            |_| Vec::new(),
+            |(b, _, _, _)| against(&b, &b.face_ids().collect::<Vec<_>>()),
+        ),
     };
     if outside.is_empty() {
-        return whole
-            .map(|(b, names, healed, turned)| (b, names, first(healed), Vec::new(), turned));
+        return whole.map(|(b, names, healed, turned)| (b, names, first(healed), turned));
     }
+    // Its shells bound no solid: a void outside them takes away material the solid never held,
+    // and read as a body of its own it would add material the file takes away.
     let named: Vec<String> = outside.iter().map(|&k| format!("#{}", listed[k])).collect();
-    if strict {
-        return Err(Error::InvalidInput(format!(
-            "void shell{} {} lie{} outside the outer shell, which a void of a solid does not; a \
-             strict read does not read them as solids of their own",
-            if outside.len() == 1 { "" } else { "s" },
-            named.join(", "),
-            if outside.len() == 1 { "s" } else { "" },
-        )));
-    }
-    let kept: Vec<usize> = (0..raw.shells.len())
-        .filter(|k| !outside.contains(k))
-        .collect();
-    let (mut b, mut names, healed, mut turned) = match outer {
-        Some(outer) if kept.len() == 1 => outer,
-        _ => read(shells_of(&raw, &kept))?,
-    };
-    let mut healed: Vec<(usize, heal::Healed)> = first(healed);
-    for (&k, name) in outside.iter().zip(&named) {
-        let (part, more, moved, also) = read(shells_of(&raw, &[k])).map_err(|e| {
-            Error::InvalidInput(format!(
-                "void shell {name} lies outside the outer shell, and read as a solid of its own: \
-                 {e}"
-            ))
-        })?;
-        healed.extend(moved.map(|h| (b.solid_ids().count(), h)));
-        // The part's faces follow those read before it.
-        turned.extend(also.into_iter().map(|(f, n)| (names.len() + f, n)));
-        b.append(&part);
-        names.extend(more);
-    }
-    Ok((
-        b,
-        names,
-        healed,
-        outside.iter().map(|&k| listed[k]).collect(),
-        turned,
-    ))
+    Err(Error::InvalidInput(format!(
+        "void shell{} {} lie{} outside the outer shell, so the solid's shells bound no solid",
+        if outside.len() == 1 { "" } else { "s" },
+        named.join(", "),
+        if outside.len() == 1 { "s" } else { "" },
+    )))
 }
 
 /// The part of `raw` bounded by its shells `keep`, in that order, with its own copies of the

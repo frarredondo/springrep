@@ -19,7 +19,6 @@ fn same(a: &Import, b: &Import) -> bool {
         && a.healed == b.healed
         && a.tolerant == b.tolerant
         && a.crossed == b.crossed
-        && a.separated == b.separated
         && a.turned_bounds == b.turned_bounds
         && a.bodies == b.bodies
         && a.face_colours == b.face_colours

@@ -69,8 +69,12 @@ pub struct Import {
     /// solid is kept as the file has it: an imported mesh stitched with folds microns deep is still
     /// the part, and other systems keep it too.
     pub crossed: Vec<Crossed>,
-    /// One entry per placed solid written with voids outside its outer shell, each of which was
-    /// read as a solid of its own, in placement order. A strict read rejects such a solid instead.
+    /// Always empty. A solid whose void shell lies outside its outer shell bounds no solid, and
+    /// every read now refuses it in `rejected`; it is no longer read as several solids.
+    #[deprecated(
+        since = "2.3.0",
+        note = "always empty: a void outside its outer shell is refused"
+    )]
     pub separated: Vec<Separated>,
     /// One entry per face of a placed solid whose bounds the read takes in the sense the faces
     /// across their edges agree with rather than the sense the file's flags give them, in
@@ -130,19 +134,17 @@ pub struct Crossed {
     pub depth: f64,
 }
 
-/// A placed solid whose file lists, among its voids, shells that lie outside its outer shell. A
-/// void is a hole in the material the outer shell bounds (ISO 10303-42, `brep_with_voids`), so such
-/// a file writes a compound of bodies as one solid; the read keeps each of those shells as a solid
-/// of its own, bounded by it as the file has it, however the file turns it.
+/// A placed solid whose file lists, among its voids, shells that lie outside its outer shell.
+/// Such shells bound no solid, and every read refuses the solid, so no read gives one of these:
+/// it is kept only as the type of the deprecated `Import::separated`.
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 pub struct Separated {
-    /// The position among `Import::brep`'s solids of the solid the outer shell bounds, with any
-    /// voids inside it; the solids read from the shells outside it follow it, in `shells`' order.
+    /// The position among `Import::brep`'s solids of the solid the outer shell bounds.
     pub index: usize,
     /// The solid's STEP instance.
     pub step_id: u64,
-    /// The shells read as solids of their own, by the instances the solid lists them as.
+    /// The shells outside the outer shell, by the instances the solid lists them as.
     pub shells: Vec<u64>,
 }
 
@@ -172,8 +174,7 @@ pub struct TurnedBound {
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 pub struct Tolerant {
-    /// The solid's position among `Import::brep`'s solids. A void read as a solid of its own (see
-    /// [`Separated`]) is reported apart, at its own position.
+    /// The solid's position among `Import::brep`'s solids.
     pub index: usize,
     /// The solid's STEP instance.
     pub step_id: u64,
@@ -192,8 +193,7 @@ pub struct Tolerant {
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 pub struct Healing {
-    /// The solid's position among `Import::brep`'s solids. A void read as a solid of its own (see
-    /// [`Separated`]) is reported apart, at its own position.
+    /// The solid's position among `Import::brep`'s solids.
     pub index: usize,
     /// The solid's STEP instance.
     pub step_id: u64,
@@ -887,7 +887,6 @@ pub(super) fn read_in(
     let mut healed = Vec::new();
     let mut tolerant = Vec::new();
     let mut crossed = Vec::new();
-    let mut separated = Vec::new();
     let mut turned_bounds = Vec::new();
     let mut crossings: HashMap<Key, Vec<check::SelfCrossing>> = HashMap::default();
     let mut counter = 0usize;
@@ -899,7 +898,7 @@ pub(super) fn read_in(
         ctx.poll()?;
         match &built[&pl.key()] {
             Err(e) => rejected.push(format!("#{}: {e}", pl.solid)),
-            Ok((b, names, heal, stated, apart, turned)) => {
+            Ok((b, names, heal, stated, turned)) => {
                 let found = crossings
                     .entry(pl.key())
                     .or_insert_with(|| check::self_crossings(b))
@@ -942,8 +941,7 @@ pub(super) fn read_in(
                 }
                 if b.has_tolerances() {
                     let (vs, es) = b.tolerant();
-                    // A solid read with voids outside it as solids of their own is several, each
-                    // reported apart.
+                    // Each solid the read gives is reported at its own position.
                     let (vertex_in, edge_in) = solid_of_each(b);
                     for (k, _) in b.solid_ids().enumerate() {
                         let vs: Vec<f64> = vs
@@ -970,13 +968,6 @@ pub(super) fn read_in(
                             past_stated: vs.iter().chain(&es).filter(past).count(),
                         });
                     }
-                }
-                if !apart.is_empty() {
-                    separated.push(Separated {
-                        index,
-                        step_id: pl.solid,
-                        shells: apart.clone(),
-                    });
                 }
                 let first = out.face_count();
                 let solid_index = index;
@@ -1006,7 +997,7 @@ pub(super) fn read_in(
                     colour: colours.get(&pl.solid).copied(),
                 }));
                 for &(k, bounds) in turned {
-                    // A solid read with voids outside it as solids of their own is several.
+                    // Each solid the read gives is reported at its own position.
                     let within = b.face_ids().nth(k).and_then(|f| b.face(f).shell);
                     let within = within.and_then(|sh| b.shell(sh).solid);
                     turned_bounds.push(TurnedBound {
@@ -1018,7 +1009,7 @@ pub(super) fn read_in(
                     });
                 }
                 for x in found {
-                    // A solid read with voids outside it as solids of their own is several.
+                    // Each solid the read gives is reported at its own position.
                     let within = b.face(x.a).shell.and_then(|sh| b.shell(sh).solid);
                     crossed.push(Crossed {
                         index: solid_index + within.map_or(0, |s| s.index()),
@@ -1031,6 +1022,7 @@ pub(super) fn read_in(
             }
         }
     }
+    #[allow(deprecated)]
     Ok(Import {
         brep: out,
         rejected,
@@ -1038,7 +1030,7 @@ pub(super) fn read_in(
         healed,
         tolerant,
         crossed,
-        separated,
+        separated: Vec::new(),
         turned_bounds,
         bodies,
         face_colours,
@@ -1153,8 +1145,8 @@ fn colours(file: &File) -> HashMap<u64, [f64; 3]> {
 }
 
 /// A solid, its faces' ids and names, how far healing moved each of its solids it moved, by the
-/// solid's position, the uncertainty its file states, the void shells outside its outer shell
-/// read as solids of their own, and the faces whose bounds the read turned, as
+/// solid's position, the uncertainty its file states, and the faces whose bounds the read turned,
+/// as
 /// [`topology::ReadSolid`].
 type Built = std::result::Result<
     (
@@ -1162,7 +1154,6 @@ type Built = std::result::Result<
         Vec<(u64, String)>,
         Vec<(usize, Healed)>,
         Option<f64>,
-        Vec<u64>,
         Vec<(usize, usize)>,
     ),
     String,
@@ -1288,8 +1279,8 @@ fn build_all(ctx: &Ctx, file: &File, keys: &[Key], strict: bool) -> Result<HashM
                 |geo| {
                     geo.use_scaled(context, f64::from_bits(scale))
                         .and_then(|_| topology::solid(&inner, geo, solid, strict))
-                        .map(|(b, names, healed, apart, turned)| {
-                            (b, names, healed, geo.uncertainty(), apart, turned)
+                        .map(|(b, names, healed, turned)| {
+                            (b, names, healed, geo.uncertainty(), turned)
                         })
                         .map_err(|e| e.to_string())
                 },
