@@ -9,6 +9,11 @@
 //! further. A convex chain whose runs end and turn at convex corners is the same turned inside
 //! out: each piece runs on into the air and is cut from the body.
 //!
+//! The body behind a wall may be thinner than the run on past it: a tub's side 2 thick behind
+//! the wall its floor round ends against. Past the plane square to the chain at an end, a piece
+//! is first cut back to the open side of each flat wall there ([`past_the_walls`]), so nothing
+//! of it reaches through the wall and out of the far side.
+//!
 //! Where a run ends against a narrow face, its contact reaches past it, onto the face beyond: a
 //! pocket's corner whose walls are joined by a strip narrower than the fillet. A trim by the end
 //! face alone would leave the contact on the next face's edge, off the end face; run on into the
@@ -221,14 +226,9 @@ pub(super) fn blend(
             against: Vec::new(),
             found: None,
         };
-        pieces.push(rolling::solid(
-            ctx,
-            body,
-            &chain,
-            radius,
-            &names,
-            &[],
-            &spec,
+        let piece = rolling::solid(ctx, body, &chain, radius, &names, &[], &spec)?;
+        pieces.push(past_the_walls(
+            ctx, body, picked, members, &stops, piece, concave,
         )?);
         keeps.push(keep);
         totals.push(
@@ -379,6 +379,50 @@ pub(super) fn blend(
         return unsupported(&format!("whose result does not check: {}", problems[0]));
     }
     Ok(Some(out))
+}
+
+/// `piece`, the run `members` rolled on past its ends, less what it reaches past the plane of
+/// each flat wall at an end in `stops`: behind the wall where the piece adds material, in front
+/// of it where it takes material away. The fillet's own corner, where the ball can roll no
+/// further, lies on the open side of every wall there, and what lies past one belongs to the
+/// body there or, where the body behind the wall is thinner than the run on, to neither. Only
+/// what lies past the plane square to the chain at the end is taken: the run before it is the
+/// fillet's, which a wall's plane run on may cross.
+fn past_the_walls(
+    ctx: &Ctx,
+    body: &Brep,
+    picked: &[Picked],
+    members: &[usize],
+    stops: &[VertexId],
+    mut piece: Brep,
+    concave: bool,
+) -> Result<Brep> {
+    for &i in members {
+        let e = body.edge(picked[i].edge);
+        for v in [e.start, e.end] {
+            if !stops.contains(&v) {
+                continue;
+            }
+            let Some(along) = leaving(body, picked[i].edge, v) else {
+                continue;
+            };
+            let at = body.vertex(v).point;
+            for f in faces_at(body, v) {
+                if picked[i].faces.contains(&f)
+                    || !matches!(body.face(f).surface, Surface::Plane(_))
+                {
+                    continue;
+                }
+                ctx.poll()?;
+                let n = outward(body, f, at);
+                let wall = boolean::half_space(&piece, at, if concave { -n } else { n })?;
+                let past = boolean::half_space(&piece, at, -along)?;
+                let cut = boolean::intersection(&wall, &past)?;
+                piece = boolean::difference(&piece, &cut)?;
+            }
+        }
+    }
+    Ok(piece)
 }
 
 /// The facts that the contact edges of `tool`, a piece closed off both its faces behind its

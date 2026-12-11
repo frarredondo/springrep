@@ -3,14 +3,18 @@
 //! mouth until it touches the bore's rim, the edge where the bore meets the wall, and its contact
 //! rides that edge until the wall begins again. The round runs from the floor to the rim itself,
 //! and adds nothing to the bore.
+//!
+//! The tub is the room turned inside out: a block less the room, its foot along the wall a concave
+//! edge whose round adds material, the ball rolling in the room outside the solid and riding the
+//! bore's rim from that side. Its round fills just what the room's takes away.
 
 use springrep::{
     blend::fillet_edges,
-    boolean::union,
+    boolean::{difference, union},
     check,
     math::{Frame, Vec2, Vec3},
     measure,
-    primitive::cylinder,
+    primitive::{block, cylinder},
     profile::{NamedSegment, Profile, Segment},
     sweep::extrude,
     topo::{Brep, EdgeId, FaceId},
@@ -55,6 +59,15 @@ fn room(axis: Vec3) -> Brep {
     let room = extrude(&plan, &frame, 8.0, "room").unwrap();
     let from = Frame::from_axis(at() - axis * 3.0, axis).unwrap();
     union(&room, &cylinder(&from, BORE, 7.0, "bore").unwrap()).unwrap()
+}
+
+/// The block (−2, −2, −3) to (14, 12, 8) less [`room`]: open at the room's top, the bore running
+/// out through its side x = 14, and 2 thick behind the room's front and back, less than the round
+/// runs on past the wall's ends.
+fn tub(axis: Vec3) -> Brep {
+    let corner = Frame::new(Vec3::new(-2.0, -2.0, -3.0), Vec3::Z, Vec3::X).unwrap();
+    let outer = block(&corner, Vec3::new(16.0, 14.0, 11.0), "tub").unwrap();
+    difference(&outer, &room(axis)).unwrap()
 }
 
 fn faces(b: &Brep, k: EdgeId) -> Vec<FaceId> {
@@ -134,7 +147,13 @@ fn from_rim(c: Vec3, axis: Vec3) -> f64 {
 /// along edges that lie on the bore and on the wall; and every point of a face of it that does
 /// is a point of a ball of the round's radius that touches the floor and the rim.
 fn rides(axis: Vec3) -> Brep {
-    let body = room(axis);
+    rides_in(&room(axis), axis, -1.0)
+}
+
+/// [`rides`] on `body`, the ball's centre lying `side` times the radius along each face's outward
+/// normal: in from the face where the ball rolls inside the solid, out where it rolls outside.
+fn rides_in(body: &Brep, axis: Vec3, side: f64) -> Brep {
+    let body = body.clone();
     let out = fillet_edges(&body, &[foot(&body)], R, "r").unwrap();
     assert!(
         check::check(&out).is_empty(),
@@ -174,7 +193,7 @@ fn rides(axis: Vec3) -> Brep {
     // above the floor, and the radius from the rim.
     for &f in &riding {
         for (p, n) in measure::face_samples(&out, f, 12) {
-            let c = p - n * R;
+            let c = p + n * (side * R);
             assert!((c.z - R).abs() <= 1e-6, "centre {} above the floor", c.z);
             let d = from_rim(c, axis);
             assert!((d - R).abs() <= 1e-6, "centre {d} from the rim");
@@ -210,4 +229,30 @@ fn a_floor_round_rides_the_rim_of_a_bore_square_to_its_wall() {
 #[test]
 fn a_floor_round_rides_the_rim_of_a_bore_that_leans_through_its_wall() {
     rides(Vec3::new(0.8, 0.5, -0.15));
+}
+
+/// The tub's round along the foot of its wall rides the bore's rim from outside the solid, and
+/// adds to the tub what the room's round takes from the room: as much volume, and the same change
+/// in area, the round's own face less the strips of the floor and the wall it covers.
+fn tub_rides(axis: Vec3) {
+    let body = tub(axis);
+    let out = rides_in(&body, axis, 1.0);
+    let room = room(axis);
+    let rounded = fillet_edges(&room, &[foot(&room)], R, "r").unwrap();
+    let added = measure::volume(&out) - measure::volume(&body);
+    let taken = measure::volume(&room) - measure::volume(&rounded);
+    assert!((added - taken).abs() <= 1e-6, "{added} against {taken}");
+    let grown = measure::area(&out) - measure::area(&body);
+    let lost = measure::area(&rounded) - measure::area(&room);
+    assert!((grown - lost).abs() <= 1e-6, "{grown} against {lost}");
+}
+
+#[test]
+fn a_tub_s_floor_round_rides_the_rim_of_a_bore_square_to_its_wall() {
+    tub_rides(Vec3::X);
+}
+
+#[test]
+fn a_tub_s_floor_round_rides_the_rim_of_a_bore_that_leans_through_its_wall() {
+    tub_rides(Vec3::new(0.8, 0.5, -0.15));
 }

@@ -291,11 +291,12 @@ struct Slide {
     reversed: bool,
 }
 
-/// A concave edge of a side's own face, away from the chain's vertices, where a ball rolling
-/// inside the body finds the body opening out past the face: the rim of a bore cut through a
-/// wall above the edge being rounded. Where the strip is wider than the face there, no surface
-/// stops the ball past the edge, and it leans over until it touches the edge itself, which its
-/// contact then rides ([`Roll::rim_foot`]).
+/// An edge of a side's own face, away from the chain's vertices, that bends the other way from the
+/// chain, where the space the ball rolls in opens out past the face: the rim of a bore cut through
+/// a wall above the edge being rounded, a concave edge where the ball rolls inside the body round a
+/// convex chain, a convex one where it rolls outside round a concave chain. Where the strip is
+/// wider than the face there, no surface stops the ball past the edge, and it leans over until it
+/// touches the edge itself, which its contact then rides ([`Roll::rim_foot`]).
 struct Rim {
     edge: EdgeId,
     /// The side whose contact may ride the edge.
@@ -1746,7 +1747,8 @@ impl Roll<'_> {
     /// `lift` away ([`tool`]): from the ball's centre through the contact, which off a face is
     /// its normal. On a [`Rim`] or within four lifts of one that way may lead into the opening
     /// past the rim, where the face across it leans over the contact's own: there it is turned
-    /// toward that face's outward normal, by as much as takes it 0.3 clear of the face at the rim
+    /// toward the side of that face the solid lies on, its outward normal's round a convex chain
+    /// and against it round a concave one, by as much as takes it 0.3 clear of the face at the rim
     /// itself and by less, evenly, out to four lifts from it, so the way turns smoothly as the
     /// contact comes onto the rim.
     fn behind_way(&self, k: usize, sec: &Section, lift: f64) -> Option<Vec3> {
@@ -1772,7 +1774,9 @@ impl Roll<'_> {
                 continue;
             }
             nearest = d;
-            let across = outward(self.body, rim.other, e);
+            // Behind a convex chain's contact the piece lies outside the body, on the side the
+            // face across the rim faces; behind a concave chain's, inside it, against that face.
+            let across = outward(self.body, rim.other, e) * -self.side;
             let turn = ((-away.dot(across)).max(0.0) + 0.3) * (1.0 - d / reach);
             out = (away + across * turn).unit()?;
         }
@@ -5621,10 +5625,11 @@ fn rolled(
                                 reversed: co.reversed,
                             });
                         }
-                        // (Outside the body, a strip wider than its face runs on over the
-                        // face's convex edge on the face's surface, and the faces beyond trim
-                        // it: [`super::over_rounds`].)
-                        if near && ride && convex && run::convex(body, c) == Some(false) {
+                        // (An edge the ball cannot lean onto, cutting into neither face, is not
+                        // ridden ([`Roll::rim_foot`]): there the strip runs on over it on the
+                        // face's surface and the faces beyond trim it, as a round run over one
+                        // made earlier is ([`super::over_rounds`]).)
+                        if near && ride && run::convex(body, c) == Some(!convex) {
                             // The chain's samples near the edge, each by how far along its link.
                             let beside: Vec<f64> = along
                                 .iter()
