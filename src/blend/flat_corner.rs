@@ -66,6 +66,9 @@ pub(super) fn find(
     if convex && concave {
         return unsupported("a corner whose edges are convex and concave");
     }
+    if concave && edges_at.len() != 3 {
+        return unsupported("a concave corner of more than three edges");
+    }
     let picked_at: BTreeSet<_> = at.iter().map(|&i| picked[i].edge).collect();
     if picked_at != edges_at {
         return unsupported("a corner with an edge that is not chamfered");
@@ -235,11 +238,12 @@ mod tests {
                 }
             })
             .collect();
-        assert_eq!(picked.len(), 3);
+        assert!(picked.len() >= 3);
         let sections: Vec<_> = picked.iter().map(|p| section(body, p).unwrap()).collect();
         let kind = Kind::Chamfer { setback: [1.0; 2] };
         let outlines: Vec<_> = sections.iter().map(|s| outline(s, kind).unwrap()).collect();
-        let error = find(body, &picked, &sections, &outlines, &[0, 1, 2], v).unwrap_err();
+        let at: Vec<_> = (0..picked.len()).collect();
+        let error = find(body, &picked, &sections, &outlines, &at, v).unwrap_err();
         assert!(
             matches!(error, Error::Unsupported(ref message) if message == why),
             "{error:?}"
@@ -289,6 +293,34 @@ mod tests {
             &body,
             Vec3::ZERO,
             "chamfers meeting at a corner where faces meet tangentially",
+        );
+    }
+
+    #[test]
+    fn flat_corner_refuses_a_concave_corner_of_four_edges() {
+        // A square pyramid pit: four concave edges meet at its bottom.
+        let block = primitive::block(&Frame::WORLD, Vec3::new(20.0, 20.0, 10.0), "block").unwrap();
+        let points = [
+            Vec3::new(10.0, 10.0, 5.0),
+            Vec3::new(3.0, 3.0, 12.0),
+            Vec3::new(17.0, 3.0, 12.0),
+            Vec3::new(17.0, 17.0, 12.0),
+            Vec3::new(3.0, 17.0, 12.0),
+        ];
+        let triangles = [
+            [1, 2, 3],
+            [1, 3, 4],
+            [0, 2, 1],
+            [0, 3, 2],
+            [0, 4, 3],
+            [0, 1, 4],
+        ];
+        let pyramid = mesh::solid(&points, &triangles).unwrap();
+        let body = boolean::difference(&block, &pyramid).unwrap();
+        refuse_corner(
+            &body,
+            points[0],
+            "chamfers meeting at a concave corner of more than three edges",
         );
     }
 }
