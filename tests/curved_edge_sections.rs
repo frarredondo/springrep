@@ -193,14 +193,15 @@ fn a_chamfer_reaching_past_an_elliptic_rims_bend_is_refused_rather_than_folded()
     // axis. A chamfer of 3.5 sets its bevel back 3.5 in on the top, short of the centre of
     // curvature, and is made, by Pappus as above. One of 3.7 sets it back past that centre: the
     // planes square to the rim there cross before they reach the bevel, whose sections would sweep
-    // back over the ones before them, the bevel folding over itself. It is refused.
+    // back over the ones before them, the bevel folding over itself. It is refused as past its
+    // limit.
     let (a, b, h, d) = (10.0, 6.0, 8.0, 3.5);
     let out = chamfer(&drum(), &[("drum.end", "drum.side")], d, "c").unwrap();
     assert!(check::check(&out).is_empty());
     let volume = PI * a * b * h - 0.5 * d * d * (perimeter(a, b) - TAU * d / 3.0);
     close(measure::volume(&out), volume, 1e-11, "volume");
     match chamfer(&drum(), &[("drum.end", "drum.side")], 3.7, "c") {
-        Err(Error::Unsupported(m)) => assert!(m.contains("fold"), "{m}"),
+        Err(Error::InvalidInput(m)) => assert!(m.contains("fold"), "{m}"),
         other => panic!("a folded bevel: {:?}", other.map(|b| measure::volume(&b))),
     }
 }

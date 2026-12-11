@@ -1766,12 +1766,12 @@ fn blend_settled(
             // through a ball's pole meets the section between two pieces of its edge there; the
             // tools can.
             Some(Err(why)) if why != sew::ON_BODY_VERTEX => {
-                return Err(Error::Unsupported(format!("{corner}: {why}")));
+                return Err(at_corner(corner, &why));
             }
             Some(Err(_)) | None => {
                 // An end that cannot be built at all says why.
                 if let Some(why) = beyonds.iter().flatten().find_map(|b| b.as_ref().err()) {
-                    return Err(Error::Unsupported(format!("{corner}: {why}")));
+                    return Err(at_corner(corner, why));
                 }
                 // A corner of two blends that take material away is not cut as a tool: what the
                 // two runs share there is not yet shown to be what the higher of them bounds
@@ -3564,6 +3564,17 @@ fn outline(s: &Section, kind: Kind) -> Result<Outline> {
         Kind::Fillet { radius } => {
             let sign = if s.convex { -1.0 } else { 1.0 };
             let c = fillet_centre(s, radius, sign)?;
+            // Round a whole circular edge the ball's centres run round a circle of radius `c.x`:
+            // one that would lie past the axis is no circle, and no ball rolls there. (An arc of a
+            // longer chain is turned otherwise, the ball rolling on round the corner it makes.)
+            if let Path::Ring { full: true, .. } = s.path
+                && c.x < -tol::LINEAR
+            {
+                return Err(Error::InvalidInput(format!(
+                    "a fillet of radius {radius} whose ball's centre passes the axis of the \
+                     circular edge it rolls round"
+                )));
+            }
             let mut t = [Vec2::ZERO; 2];
             for (k, tk) in t.iter_mut().enumerate() {
                 *tk = match s.touched(k).0 {
@@ -5086,8 +5097,20 @@ fn meridian_past(
     Some(if k == 0 { -past } else { past })
 }
 
+/// The refusal of blends that cross past a corner, `why` one of them cannot be built: an input
+/// past its limit where that is why, else one not yet supported.
+fn at_corner(corner: &str, why: &str) -> Error {
+    let m = format!("{corner}: {why}");
+    if why == UNDER_END {
+        Error::InvalidInput(m)
+    } else {
+        Error::Unsupported(m)
+    }
+}
+
 /// Why a blend on a circle cannot end on a plane its section passes by: nearer the axis than the
-/// plane comes, the blend would run on round its circle under the face it ends on.
+/// plane comes, the blend would run on round its circle under the face it ends on. No ball rolls
+/// there, so the input is past its limit.
 const UNDER_END: &str = "a blend on a circle whose section runs on round it under the face it \
                          ends on";
 
@@ -5225,7 +5248,7 @@ fn piece(s: &Section, o: &Outline, ends: [End; 2], feature: &str) -> Result<Brep
                         ) {
                             Some(t) if wide => turn[k] = turn[k].min(t),
                             Some(_) => {}
-                            None => return Err(Error::Unsupported(UNDER_END.into())),
+                            None => return Err(Error::InvalidInput(UNDER_END.into())),
                         }
                     }
                 }

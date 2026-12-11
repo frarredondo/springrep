@@ -165,6 +165,16 @@ fn unsupported<T>(why: &str) -> Result<T> {
     Err(Error::Unsupported(format!("a rolling-ball fillet {why}")))
 }
 
+/// The refusal of a blend whose fixed sections reach past the chain's centre of curvature
+/// ([`Roll::folds`]): swept there the section turns back through itself, so no blend of that size
+/// is a solid's face, and the input is past its limit.
+fn folds_back<T>() -> Result<T> {
+    Err(Error::InvalidInput(
+        "a rolling-ball fillet whose sections fold back past the chain's centre of curvature"
+            .into(),
+    ))
+}
+
 /// One cross-section: the ball's centre and its contact point and face on each side, and the
 /// section's radius, or `None` for a bevel's straight line between the contacts. A bevel's
 /// `centre` is the contacts' sum less the chain's point, the far corner of the parallelogram the
@@ -3947,9 +3957,7 @@ fn fit_or_slow(roll: &Roll, a: f64, b: f64, hasty: bool) -> Result<Option<Segmen
                 worst = worst.max(roll.foot_on(s.face[k], p).0.dist(p));
             }
             if roll.folds(roll.place_in(link, t), &s)? {
-                return unsupported(
-                    "whose sections fold back past the chain's centre of curvature",
-                );
+                return folds_back();
             }
         }
         from = Some(secs[0].guess());
@@ -3957,9 +3965,7 @@ fn fit_or_slow(roll: &Roll, a: f64, b: f64, hasty: bool) -> Result<Option<Segmen
         before = (!moved).then_some((found, halfway));
         for (&t, s) in params.iter().zip(&secs) {
             if roll.folds(roll.place_in(link, t), s)? {
-                return unsupported(
-                    "whose sections fold back past the chain's centre of curvature",
-                );
+                return folds_back();
             }
         }
         let segment = |splines: Vec<BSpline>, surface: NurbsSurface| {
@@ -5135,12 +5141,10 @@ pub(super) fn swept(
         Shape::Bevel { .. } | Shape::Angled { .. } => Some("a chamfer along a curved edge"),
     };
     let made = swept_either(ctx, body, picked, shape, from, names, spines);
+    let named = |m: String, what: &str| m.replacen("a rolling-ball fillet", what, 1);
     match (made, what) {
-        (Err(Error::Unsupported(m)), Some(what)) => Err(Error::Unsupported(m.replacen(
-            "a rolling-ball fillet",
-            what,
-            1,
-        ))),
+        (Err(Error::Unsupported(m)), Some(what)) => Err(Error::Unsupported(named(m, what))),
+        (Err(Error::InvalidInput(m)), Some(what)) => Err(Error::InvalidInput(named(m, what))),
         (made, _) => made,
     }
 }

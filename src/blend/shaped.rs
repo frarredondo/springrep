@@ -1148,6 +1148,18 @@ pub(in crate::blend) fn fillet_variable_in(
     r_to: f64,
     feature: &str,
 ) -> Result<Brep> {
+    // A closed edge has no end for the radius to change between: with its two radii one, the
+    // round is the fillet of that radius.
+    let x = s.edge(e);
+    if x.start == x.end && x.curve.is_some() {
+        if (r_from - r_to).abs() > tol::LINEAR {
+            return Err(Error::InvalidInput(format!(
+                "a variable fillet on a closed edge, which has no end for its radius to run \
+                 from {r_from} to {r_to} between"
+            )));
+        }
+        return crate::blend::fillet_edges_in(ctx, s, &[e], r_from, feature);
+    }
     Ok(named_made(
         fillet_variable_raw(ctx, s, e, from, r_from, r_to)?,
         feature,

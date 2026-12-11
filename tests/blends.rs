@@ -5,7 +5,7 @@ use std::f64::consts::{FRAC_PI_2, PI};
 
 use springrep::{
     Error,
-    blend::{chamfer, fillet},
+    blend::{chamfer, fillet, fillet_variable},
     boolean::{difference, union},
     check,
     geom::Surface,
@@ -2507,19 +2507,25 @@ fn a_rim_round_whose_strip_runs_off_its_wall_below_the_floor_of_its_hole_is_refu
     assert!(rim.section(0.0)[0] < 26.25);
     for walls in [&[0][..], &[0, 1]] {
         let pairs: Vec<(&str, &str)> = walls.iter().map(|&w| (WALLS[w].0, "ball.skin")).collect();
-        let Err(Error::Unsupported(why)) = fillet(&body, &pairs, 5.92, "rim") else {
-            panic!("a rim round off its wall, walls {walls:?}");
-        };
         // Its contact on the wall, 23.7 from the line through the ball's centre square to it,
-        // never reaches the end wall's plane 26.25 out either: said either way, it is true.
-        assert!(
-            why.ends_with(
-                "a blend whose strip runs off the face it rolls on, past the edges beyond its end"
-            ) || why.ends_with(
-                "a blend on a circle whose section runs on round it under the face it ends on"
+        // never reaches the end wall's plane 26.25 out either: said either way, it is true. That
+        // the section runs on under the face it ends on puts the input past its limit.
+        match fillet(&body, &pairs, 5.92, "rim") {
+            Err(Error::InvalidInput(why)) => assert!(
+                why.ends_with(
+                    "a blend on a circle whose section runs on round it under the face it ends on"
+                ),
+                "{why}"
             ),
-            "{why}"
-        );
+            Err(Error::Unsupported(why)) => assert!(
+                why.ends_with(
+                    "a blend whose strip runs off the face it rolls on, past the edges beyond its \
+                     end"
+                ),
+                "{why}"
+            ),
+            other => panic!("a rim round off its wall, walls {walls:?}: {other:?}"),
+        }
     }
 }
 
@@ -2671,7 +2677,7 @@ fn a_large_rim_round_whose_section_never_reaches_its_end_walls_is_refused_by_nam
     )
     .unwrap();
     let body = difference(&ball, &post).unwrap();
-    let Err(Error::Unsupported(why)) = fillet(&body, &[("post.u_max", "ball.skin")], 12.0, "rim")
+    let Err(Error::InvalidInput(why)) = fillet(&body, &[("post.u_max", "ball.skin")], 12.0, "rim")
     else {
         panic!("a rim round under its end walls");
     };
@@ -2821,7 +2827,8 @@ fn a_foot_round_whose_contact_never_reaches_the_wall_it_ends_on_is_refused_by_na
     for r in [5.92, 12.0] {
         let plane = (wall_place(c, s, 1).0 + r) * BALL / (BALL + r);
         assert!((BALL * BALL - plane * plane).sqrt() < 30.25);
-        let Err(Error::Unsupported(why)) = fillet(&body, &[("post.u_max", "ball.skin")], r, "foot")
+        let Err(Error::InvalidInput(why)) =
+            fillet(&body, &[("post.u_max", "ball.skin")], r, "foot")
         else {
             panic!("a round that never reaches its end, at {r}");
         };
@@ -3090,4 +3097,55 @@ fn a_fillet_ending_where_its_rim_bows_out_past_the_chain_angle_dies_into_the_rim
     assert_dies_into(&body, 0.0, 2.0, 0.0, x1, |x| {
         50.0 - (2525.0 - (x + 5.0) * (x + 5.0)).sqrt()
     });
+}
+
+#[test]
+fn a_rim_fillet_whose_ball_would_pass_the_axis_is_refused_as_invalid() {
+    // A disc of radius 5 and height 12, its top rim rounded. The ball's centres run round a
+    // circle of radius 5 − r: a round of 4.9 is made, by Pappus its spandrel r²(1 − π/4) taken
+    // at its centroid r(10 − 3π)/(12 − 3π) in from the rim. One a hair over 5 would put the
+    // centres past the axis, and no ball rolls there.
+    let body = disc("d", 0.0, 10.0, 12.0);
+    let r = 4.9;
+    let b = fillet(&body, &[("d.end", "d.side")], r, "f").unwrap();
+    assert!(check::check(&b).is_empty());
+    let spandrel = r * r * (1.0 - PI / 4.0);
+    let x = 5.0 - r * (10.0 - 3.0 * PI) / (12.0 - 3.0 * PI);
+    let volume = 300.0 * PI - 2.0 * PI * x * spandrel;
+    let v = measure::volume(&b);
+    assert!(
+        (v - volume).abs() <= 1e-9 * volume,
+        "volume {v} vs {volume}"
+    );
+    match fillet(&body, &[("d.end", "d.side")], 5.0 + 2e-5, "f") {
+        Err(Error::InvalidInput(m)) => assert!(m.contains("passes the axis"), "{m}"),
+        other => panic!(
+            "a ball past the axis: {:?}",
+            other.map(|b| measure::volume(&b))
+        ),
+    }
+}
+
+#[test]
+fn a_variable_fillet_on_a_closed_edge_is_the_fillet_or_refused() {
+    // A closed edge has no end for a variable fillet's radius to change between: with its two
+    // radii one it is the fillet of that radius; with them unequal it is refused as invalid.
+    let body = disc("d", 0.0, 10.0, 12.0);
+    let rim = body
+        .edge_ids()
+        .find(|&e| {
+            let x = body.edge(e);
+            x.start == x.end && (body.vertex(x.start).point.z - 12.0).abs() <= tol::LINEAR
+        })
+        .expect("the top rim");
+    let from = body.vertex(body.edge(rim).start).point;
+    let plain = fillet(&body, &[("d.end", "d.side")], 1.5, "f").unwrap();
+    let same = fillet_variable(&body, rim, from, 1.5, 1.5, "f").unwrap();
+    assert!(check::check(&same).is_empty());
+    let (v, w) = (measure::volume(&same), measure::volume(&plain));
+    assert!((v - w).abs() <= 1e-9 * w, "volume {v} vs {w}");
+    match fillet_variable(&body, rim, from, 1.0, 1.5, "f") {
+        Err(Error::InvalidInput(m)) => assert!(m.contains("closed edge"), "{m}"),
+        other => panic!("radii that change round a closed edge: {:?}", other.err()),
+    }
 }
