@@ -821,7 +821,12 @@ are merged last, as pieces. What face–face takes from the steps below it:
   true one for the pair in place of intersecting the surfaces. A rolled round that runs over a
   cylinder made earlier meets it along a crease that starts where the two and the face beside them
   share one tangent plane; a trace across the fitted round comes to that point only to a micron,
-  where the crease found from the round's own sections starts there exactly.
+  where the crease found from the round's own sections starts there exactly. The crease is fitted
+  in stretches split where the round's law changes, as where its chain's links meet; the stretches
+  one pair of faces holds one after another are given joined, as one curve, since the boolean takes
+  a curve's end inside both faces for where the meeting stops. The same crease is given where the
+  two rounds are made in one fillet, to the boolean that makes the corner they share and to those
+  that join their pieces to the body.
 
 ### Tangent contact, in order
 

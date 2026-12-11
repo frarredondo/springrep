@@ -2507,6 +2507,140 @@ fn by_tools(
     Ok(out)
 }
 
+/// The face cuts ([`boolean::FaceCut`]) for every pair of a face of `a` and one of `b` whose
+/// surfaces both hold the whole of a stretch of one of `creases` and whose boxes reach it: where
+/// the creases are where those surfaces meet, found from what they were made from, the boolean
+/// takes them whole. A crease's stretches that one pair holds one after another are given as one
+/// curve ([`stretches_joined`]): the boolean takes a curve's end inside both faces for where the meeting
+/// stops.
+pub(super) fn cuts_along(
+    a: &Brep,
+    b: &Brep,
+    creases: &[rolling::tool::Crease],
+) -> Vec<boolean::FaceCut> {
+    let holding = |x: &Brep, c: &crate::geom::BSpline| -> Vec<FaceId> {
+        let range = c.domain();
+        let at: Vec<Point3> = (0..=16)
+            .map(|k| c.eval(range.0 + (range.1 - range.0) * k as f64 / 16.0))
+            .collect();
+        x.face_ids()
+            .filter(|&f| {
+                let s = &x.face(f).surface;
+                let bx = crate::measure::face_box(x, f);
+                let pad = 10.0 * tol::LINEAR;
+                at.iter()
+                    .any(|p| (0..3).all(|k| p[k] >= bx.min[k] - pad && p[k] <= bx.max[k] + pad))
+                    && at
+                        .iter()
+                        .all(|&p| boolean::csi::signed_distance(s, p).abs() <= tol::LINEAR)
+            })
+            .collect()
+    };
+    let mut out: Vec<boolean::FaceCut> = Vec::new();
+    let mut give = |pair: [FaceId; 2], run: &[crate::geom::BSpline]| {
+        let Ok(c) = stretches_joined(run) else { return };
+        let curve = Curve::BSpline(c);
+        let range = curve.domain();
+        match out.iter_mut().find(|x| x.faces == pair) {
+            Some(x) => x.curves.push((curve, range)),
+            None => out.push(boolean::FaceCut {
+                faces: pair,
+                curves: vec![(curve, range)],
+                points: Vec::new(),
+            }),
+        }
+    };
+    for crease in creases {
+        let pairs: Vec<Vec<[FaceId; 2]>> = crease
+            .iter()
+            .map(|c| {
+                let hb = holding(b, c);
+                holding(a, c)
+                    .into_iter()
+                    .flat_map(|fa| hb.iter().map(move |&fb| [fa, fb]))
+                    .collect()
+            })
+            .collect();
+        // Each pair's runs of stretches it holds one after another.
+        let mut seen: Vec<[FaceId; 2]> = Vec::new();
+        for ps in &pairs {
+            for &pair in ps {
+                if seen.contains(&pair) {
+                    continue;
+                }
+                seen.push(pair);
+                let mut k = 0;
+                while k < crease.len() {
+                    if !pairs[k].contains(&pair) {
+                        k += 1;
+                        continue;
+                    }
+                    let first = k;
+                    while k < crease.len() && pairs[k].contains(&pair) {
+                        k += 1;
+                    }
+                    give(pair, &crease[first..k]);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Clamped splines, each starting where the one before it ends and running on along the same
+/// tangent, as one spline through each joint with a knot of full multiplicity there: each
+/// stretch's parameter is scaled so the joined spline runs on at one speed across each joint, as
+/// well as in one direction, and steps only in curvature, as a crease does where the laws of the
+/// surfaces it lies on change.
+fn stretches_joined(parts: &[crate::geom::BSpline]) -> Result<crate::geom::BSpline> {
+    let Some(first) = parts.first() else {
+        return Err(Error::InvalidInput("no stretch to join".into()));
+    };
+    if parts.len() == 1 {
+        return Ok(first.clone());
+    }
+    let degree = first.degree();
+    let mut knots: Vec<f64> = vec![first.domain().0; degree + 1];
+    let mut ctrl: Vec<Vec3> = vec![first.control_points()[0]];
+    // Where the stretch starts in the joined parameter, and how much its own is scaled by there.
+    let (mut at, mut scale) = (first.domain().0, 1.0f64);
+    for (i, part) in parts.iter().enumerate() {
+        let (d0, d1) = part.domain();
+        let k = part.knots();
+        let clamped = k[..=degree].iter().all(|&t| t == d0)
+            && k[k.len() - degree - 1..].iter().all(|&t| t == d1);
+        if part.degree() != degree || !clamped || part.is_periodic() {
+            return Err(Error::InvalidInput(
+                "stretches to join differ in kind".into(),
+            ));
+        }
+        if i > 0 {
+            let before = &parts[i - 1];
+            let speed = before.eval_ders(before.domain().1, 1)[1].norm() / scale;
+            let own = part.eval_ders(d0, 1)[1].norm();
+            if speed <= 0.0 || own <= 0.0 {
+                return Err(Error::InvalidInput("a stretch to join stops".into()));
+            }
+            scale = own / speed;
+        }
+        knots.extend(
+            k[degree + 1..k.len() - degree - 1]
+                .iter()
+                .map(|t| at + (t - d0) / scale),
+        );
+        at += (d1 - d0) / scale;
+        knots.extend(std::iter::repeat_n(at, degree));
+        let c = part.control_points();
+        // The joint: where the stretch before ends and this one starts, a hair apart where each
+        // was settled from its own start.
+        let last = ctrl.len() - 1;
+        ctrl[last] = (ctrl[last] + c[0]) * 0.5;
+        ctrl.extend_from_slice(&c[1..]);
+    }
+    knots.push(at);
+    crate::geom::BSpline::new(degree, knots, ctrl)
+}
+
 /// Each edge of one solid that lies on a face of the other, as facts for a boolean of the two. A
 /// corner patch is tangent to the pieces it joins along the curves they share, where a boolean left
 /// to find the meeting finds it only to within the band the two stay within the tolerance over.

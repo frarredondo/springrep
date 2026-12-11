@@ -32,11 +32,14 @@
 use std::collections::BTreeSet;
 use std::f64::consts::{PI, TAU};
 
-use super::{Clip, Kind, Picked, clipped, faces_at, leaving, outward, rolling, run, shared_edges};
+use super::{
+    Clip, Kind, Picked, clipped, cuts_along, faces_at, leaving, outward, rolling,
+    rolling::tool::Crease, run, shared_edges,
+};
 use crate::{
     Error, Result, boolean, check,
     ctx::Ctx,
-    geom::{BSpline, Curve, Cylinder, Surface, Torus},
+    geom::{BSpline, Cylinder, Surface, Torus},
     math::{Aabb, Frame, Point3, Vec2},
     profile::{NamedSegment, Profile},
     sweep, tol,
@@ -112,7 +115,7 @@ fn piece(
     group: &[usize],
     radius: f64,
     feature: &str,
-) -> Result<Option<(Brep, Vec<BSpline>)>> {
+) -> Result<Option<(Brep, Vec<Crease>)>> {
     // An open chain, every edge concave, running straight on through each inner vertex.
     let mut uses: std::collections::BTreeMap<VertexId, Vec<usize>> = Default::default();
     for &i in group {
@@ -198,7 +201,7 @@ fn piece(
     let tool = rolling::solid(ctx, body, &chain, radius, &names, &[], &spec)?;
     let rolled = spec.found.as_ref().map(|c| c.take()).unwrap_or_default();
     let end_cuts = rolled.ends;
-    let creases: Vec<BSpline> = rolled.meets.into_iter().flatten().collect();
+    let creases: Vec<Crease> = rolled.meets.into_iter().flatten().collect();
     let mut bb = Aabb::EMPTY;
     for f in tool.face_ids() {
         let fb = crate::measure::face_box(&tool, f);
@@ -281,47 +284,6 @@ fn piece(
     Ok(Some((piece, creases)))
 }
 
-/// The face cuts ([`boolean::FaceCut`]) for every pair of a face of `a` and one of `b` whose
-/// surfaces both hold the whole of one of `curves` and whose boxes reach it: where the curves are
-/// where those surfaces meet, found from what they were made from, the boolean takes them whole.
-fn cuts_along(a: &Brep, b: &Brep, curves: &[BSpline]) -> Vec<boolean::FaceCut> {
-    let mut out: Vec<boolean::FaceCut> = Vec::new();
-    for c in curves {
-        let curve = Curve::BSpline(c.clone());
-        let range = curve.domain();
-        let at: Vec<Point3> = (0..=16)
-            .map(|k| curve.eval(range.0 + (range.1 - range.0) * k as f64 / 16.0))
-            .collect();
-        let holding = |x: &Brep| -> Vec<FaceId> {
-            x.face_ids()
-                .filter(|&f| {
-                    let s = &x.face(f).surface;
-                    let bx = crate::measure::face_box(x, f);
-                    let pad = 10.0 * tol::LINEAR;
-                    at.iter()
-                        .any(|p| (0..3).all(|k| p[k] >= bx.min[k] - pad && p[k] <= bx.max[k] + pad))
-                        && at
-                            .iter()
-                            .all(|&p| boolean::csi::signed_distance(s, p).abs() <= tol::LINEAR)
-                })
-                .collect()
-        };
-        for fa in holding(a) {
-            for fb in holding(b) {
-                match out.iter_mut().find(|x| x.faces == [fa, fb]) {
-                    Some(x) => x.curves.push((curve.clone(), range)),
-                    None => out.push(boolean::FaceCut {
-                        faces: [fa, fb],
-                        curves: vec![(curve.clone(), range)],
-                        points: Vec::new(),
-                    }),
-                }
-            }
-        }
-    }
-    out
-}
-
 /// `piece` less what lies past the plane through `at` with normal `keep`, within `reach` of `at`,
 /// where the piece's rolled face meets that plane along `cut`, found from the roll's own sections
 /// ([`rolling::tool::Rolled::ends`]). The plane's trim of the rolled face runs on tangent to the
@@ -349,7 +311,7 @@ fn cut_back(
     }) else {
         return unsupported("whose end box has no face on its end's plane");
     };
-    let cuts: Vec<boolean::FaceCut> = cuts_along(piece, &wrong, std::slice::from_ref(cut))
+    let cuts: Vec<boolean::FaceCut> = cuts_along(piece, &wrong, &[vec![cut.clone()]])
         .into_iter()
         .filter(|c| c.faces[1] == lid)
         .collect();

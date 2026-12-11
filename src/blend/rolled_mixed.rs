@@ -23,7 +23,13 @@
 //!   both share past both walls is joined to the first. A rod's foot round crosses so where the rod stands through
 //!   a plane wall into a cylindrical deck above it.
 //!   Adding material, that is an eave's corner, under a house's convex corner; taking it away it is
-//!   the same turned inside out, a rim round over a concave corner of its walls.
+//!   the same turned inside out, a rim round over a concave corner of its walls. Where one run's
+//!   round is a cylinder (a run along a line between a plane and a cylinder beside it, as a bar's
+//!   hub round to a wall) and the other's is rolled across it, the runs along lines are rolled
+//!   first and the other is asked for the crease between its rolled surface and that cylinder,
+//!   found from its own sections ([`rolling::tool::Rolled::meets`]); the booleans that make the
+//!   corner and join the pieces take it whole. Where the two rounds and the face they share have
+//!   one tangent plane, a trace across the fitted round comes to that point only to its fit.
 //! - **Cut at a free end**, where the chain ends on one other face, a plane, across which the
 //!   chain's other edges bend both ways: the run is cut by that plane, keeping the side its edge
 //!   lies on, as a free end's trim is.
@@ -36,7 +42,7 @@
 use std::collections::BTreeSet;
 
 use super::{
-    Clip, Kind, Picked, SIDE_MARK, bend_between, clipped, faces_at, leaving, outward,
+    Clip, Kind, Picked, SIDE_MARK, bend_between, clipped, cuts_along, faces_at, leaving, outward,
     rolled_into::contacts_on_body, rolling, run, shared_edges, sides_on_body,
 };
 use crate::{
@@ -44,7 +50,7 @@ use crate::{
     boolean::domain::Where,
     check,
     ctx::Ctx,
-    geom::{Curve, NurbsSurface, Surface},
+    geom::{Curve, Cylinder, NurbsSurface, Surface},
     hash::HashMap,
     math::{Aabb, Point3, Vec3},
     rays::{Rays, Side},
@@ -558,6 +564,8 @@ pub(super) fn blend(
     let mut runs_on = 0.0f64;
     let mut keeps: Vec<Option<usize>> = Vec::with_capacity(runs.len());
     let mut totals: Vec<f64> = Vec::with_capacity(runs.len());
+    let mut plans: Vec<(Vec<Picked>, Vec<BTreeSet<FaceName>>, rolling::tool::Spec)> =
+        Vec::with_capacity(runs.len());
     let count = runs.len() as f64;
     for (r, members) in runs.iter().enumerate() {
         ctx.poll()?;
@@ -655,15 +663,6 @@ pub(super) fn blend(
             against: Vec::new(),
             found: None,
         };
-        tools.push(rolling::solid(
-            ctx,
-            body,
-            &chain,
-            radius,
-            &names,
-            &[],
-            &spec,
-        )?);
         keeps.push(keep);
         totals.push(
             chain
@@ -674,7 +673,58 @@ pub(super) fn blend(
                 })
                 .sum(),
         );
+        plans.push((chain, names, spec));
     }
+
+    // Each run rolled, those along straight edges first. A run whose round is a cylinder runs
+    // along a line, and a run that crosses it past a corner is asked for the crease between its
+    // own rolled surface and that cylinder, found from its sections
+    // ([`rolling::tool::Rolled::meets`]): where the two rounds and the face they share have one
+    // tangent plane, a trace across a fitted round comes to that point only to its fit.
+    let straight = |r: usize| {
+        runs[r]
+            .iter()
+            .all(|&i| matches!(body.edge(picked[i].edge).curve, Some(Curve::Line(_))))
+    };
+    let mut order: Vec<usize> = (0..runs.len()).collect();
+    order.sort_by_key(|&r| !straight(r));
+    let run_names: Vec<BTreeSet<FaceName>> = runs
+        .iter()
+        .map(|members| members.iter().flat_map(|&i| names_of(i)).collect())
+        .collect();
+    let mut made: Vec<Option<Brep>> = vec![None; runs.len()];
+    let mut creases: Vec<Vec<rolling::tool::Crease>> = vec![Vec::new(); runs.len()];
+    for &r in &order {
+        ctx.poll()?;
+        let against: Vec<Cylinder> = ends_of(&runs[r])
+            .iter()
+            .filter_map(|&(_, _, e)| match e {
+                End::Cross(j) => made[run_index(j)].as_ref().map(|t| (run_index(j), t)),
+                _ => None,
+            })
+            .flat_map(|(q, t)| {
+                t.face_ids()
+                    .filter_map(|f| match &t.face(f).surface {
+                        Surface::Cylinder(c)
+                            if t.face(f).names.iter().any(|n| run_names[q].contains(n)) =>
+                        {
+                            Some(c.clone())
+                        }
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        let (chain, names, spec) = &mut plans[r];
+        spec.found = (!against.is_empty()).then(Default::default);
+        spec.against = against;
+        made[r] = Some(rolling::solid(ctx, body, chain, radius, names, &[], spec)?);
+        if let Some(found) = &spec.found {
+            creases[r] = found.take().meets.into_iter().flatten().collect();
+        }
+    }
+    tools.extend(made.into_iter().map(|t| t.expect("every run is rolled")));
+    let every_crease: Vec<rolling::tool::Crease> = creases.iter().flatten().cloned().collect();
 
     // The box a cut cuts within: about the whole of every run.
     let mut bb = Aabb::EMPTY;
@@ -844,8 +894,19 @@ pub(super) fn blend(
         // Each run's contact lies on its own wall, which the other run is cut at: where its
         // round touches that cut face along the contact, the boolean is told the edge lies on
         // the face.
+        let crease: Vec<rolling::tool::Crease> = [&creases[ra], &creases[rb]]
+            .into_iter()
+            .flatten()
+            .cloned()
+            .collect();
+        // ... and where one run's round is a cylinder and the other's crosses it, they meet
+        // along the crease found from the other's sections, given whole.
+        let known = |x: &Brep, y: &Brep| boolean::Known {
+            facts: shared_edges(x, y),
+            cuts: cuts_along(x, y, &crease),
+        };
         let inter = |x: &Brep, y: &Brep| {
-            boolean::boolean_in(ctx, x, y, boolean::Op::Intersection, &shared_edges(x, y))
+            boolean::boolean_known(ctx, x, y, boolean::Op::Intersection, &known(x, y))
         };
         let ways: [&dyn Fn() -> Result<Brep>; 5] = [
             &|| inter(&past_b(&tools[ra])?, &past_a(&tools[rb])?),
@@ -880,8 +941,7 @@ pub(super) fn blend(
         // piece's face), the first that came out is joined to the body alone, after both
         // pieces, to the same effect.
         let union = |x: &Brep, y: &Brep| {
-            let facts = shared_edges(x, y);
-            boolean::boolean_in(ctx, x, y, boolean::Op::Union, &facts)
+            boolean::boolean_known(ctx, x, y, boolean::Op::Union, &known(x, y))
         };
         let mut first: Result<Brep> = Err(Error::Canceled);
         let mut joined = false;
@@ -1066,7 +1126,13 @@ pub(super) fn blend(
         } else {
             boolean::Op::Difference
         };
-        match boolean::boolean_in(ctx, &out, &tool, op, &facts) {
+        // A piece joined after one it crosses meets that one's round along the crease found
+        // from its sections, as the corner between them did.
+        let known = boolean::Known {
+            cuts: cuts_along(&out, &tool, &every_crease),
+            facts,
+        };
+        match boolean::boolean_known(ctx, &out, &tool, op, &known) {
             Ok(joined) => out = joined,
             Err(Error::Canceled) => return Err(Error::Canceled),
             Err(_) if !again && !queue.is_empty() => queue.push_back((r, piece, true)),

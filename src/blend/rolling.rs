@@ -4327,7 +4327,7 @@ fn meets_cylinder(
     roll: &Roll,
     (lo, hi): (f64, f64),
     cyl: &crate::geom::Cylinder,
-) -> Result<Vec<BSpline>> {
+) -> Result<Vec<tool::Crease>> {
     let (o, z, r) = (cyl.frame.origin, cyl.frame.z, cyl.radius);
     let gap = |p: Point3| {
         let d = p - o;
@@ -4461,27 +4461,26 @@ fn meets_cylinder(
                 }
             }
         };
-        // Each branch split where the chain's links meet and at its ends: across such a break
-        // the sections' path turns by a step in curvature.
-        let pieces: Vec<(f64, f64)> = branches
-            .iter()
-            .flat_map(|&(a, b)| {
-                let mut cuts: Vec<f64> = vec![a];
-                cuts.extend(breaks.iter().copied().filter(|&x| x > a && x < b));
-                cuts.push(b);
-                cuts.windows(2).map(|w| (w[0], w[1])).collect::<Vec<_>>()
-            })
-            .collect();
+        // Each branch split where the chain's links meet and at its ends, into stretches that
+        // run on from each other along one tangent: across such a break the sections' path
+        // turns by a step in curvature.
         out.clear();
         let mut fits = true;
-        for &(s0, s1) in &pieces {
-            match fit_round_the_cylinder(ctx, s0, s1, &point, &angle)? {
-                Some(curve) => out.push(curve),
-                None => {
-                    fits = false;
-                    break;
+        'branches: for &(a, b) in &branches {
+            let mut cuts: Vec<f64> = vec![a];
+            cuts.extend(breaks.iter().copied().filter(|&x| x > a && x < b));
+            cuts.push(b);
+            let mut crease = Vec::with_capacity(cuts.len() - 1);
+            for w in cuts.windows(2) {
+                match fit_round_the_cylinder(ctx, w[0], w[1], &point, &angle)? {
+                    Some(curve) => crease.push(curve),
+                    None => {
+                        fits = false;
+                        break 'branches;
+                    }
                 }
             }
+            out.push(crease);
         }
         if fits {
             return Ok(out);

@@ -80,8 +80,13 @@ pub(in crate::blend) struct Rolled {
     pub ends: Vec<(crate::topo::VertexId, crate::geom::BSpline)>,
     /// For each of [`Spec::against`], the branches along which the rolled surface meets it; none
     /// where they cannot be found so.
-    pub meets: Vec<Vec<crate::geom::BSpline>>,
+    pub meets: Vec<Vec<Crease>>,
 }
+
+/// A branch of where two surfaces meet, as stretches each fitted on its own: each starts where
+/// the one before it ends and runs on along the same tangent, and they are split where the
+/// surfaces' own laws change, as where a chain's links meet.
+pub(in crate::blend) type Crease = Vec<crate::geom::BSpline>;
 
 /// Whether a segment that is `piece` outright is built so in a solid: a cylinder is, its contacts
 /// lines and the faces behind them planes, and a torus, its contacts circles about its axis and
