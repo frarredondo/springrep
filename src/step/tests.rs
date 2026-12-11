@@ -541,8 +541,8 @@ fn ruled_surfaces_are_written_as_the_same_surface() {
     }
 }
 
-/// A part of two blocks placed by an assembly, in inches, as other systems write them. With
-/// `cycle`, the part also uses itself.
+/// A part of two blocks placed by an assembly under blank names, in inches, as other systems write
+/// them. With `cycle`, the part also uses itself.
 fn assembly_text(cycle: bool) -> String {
     let part = block("b", [0.0; 3], [1.0; 3]);
     assert!(check::check(&part).is_empty());
@@ -595,7 +595,7 @@ fn assembly_text(cycle: bool) -> String {
             .iter()
             .take(if cycle { 3 } else { 2 })
             .map(|(place, k, parent)| format!(
-                "#91{k}0=NEXT_ASSEMBLY_USAGE_OCCURRENCE('{k}','','',#{parent},#{pd},$);
+                "#91{k}0=NEXT_ASSEMBLY_USAGE_OCCURRENCE('{k}',' ','',#{parent},#{pd},$);
 #91{k}1=ITEM_DEFINED_TRANSFORMATION('','',#9020,#{place});
 #91{k}2=(REPRESENTATION_RELATIONSHIP('','',#{rep},#9014) \
        REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION(#91{k}1) SHAPE_REPRESENTATION_RELATIONSHIP());
@@ -638,6 +638,8 @@ fn assemblies_place_each_instance_in_file_units() {
         assert_eq!(body.step_id, solid);
         assert_eq!(body.representation, Some(holder));
         assert_eq!(body.path, [9012, used, holder]);
+        assert_eq!(body.instance, [" "]);
+        assert_eq!(body.uses, [used]);
         assert_eq!(body.placement, Affine { m, t });
         let (copy, ids) = imp.body(i);
         assert_eq!(copy.solid_ids().count(), 1);
