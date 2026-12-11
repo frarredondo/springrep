@@ -176,10 +176,20 @@ fn gap(a: f64, b: f64, total: f64, closed: bool) -> f64 {
     }
 }
 
-/// The refusal of a blend whose fixed sections reach past the chain's centre of curvature
-/// ([`Roll::folds`]): swept there the section turns back through itself, so no blend of that size
-/// is a solid's face, and the input is past its limit.
-fn folds_back<T>() -> Result<T> {
+/// The refusal of a blend whose sections reach past the chain's center of curvature
+/// ([`Roll::folds`]). Swept there a fixed section, a bevel's or a circle's, turns back through
+/// itself, so no blend of that size is a solid's face, and the input is past its limit. A ball's
+/// round is the envelope of the balls along its centers' path, whichever planes it is cut by:
+/// where its sections square to the chain fold, the chain turns more tightly there than the faces
+/// it lies between let a ball touching both reach, as an edge's curve drawn in to its vertex
+/// within a few tolerances of an end does. That is a limit of the sections, not of the round:
+/// they are taken another way, or the round is not built.
+fn folds_back<T>(ball: bool) -> Result<T> {
+    if ball {
+        return unsupported(
+            "whose sections square to its chain fold back past the chain's center of curvature",
+        );
+    }
     Err(Error::InvalidInput(
         "a rolling-ball fillet whose sections fold back past the chain's centre of curvature"
             .into(),
@@ -380,6 +390,17 @@ struct Slid {
     hops: Vec<Hop>,
     /// Whether the contact lies on each slide's far face anywhere.
     far: Vec<bool>,
+}
+
+/// Where side `k`'s contact passes from one face of the junction at inner vertex `joint` to the
+/// other by way of a far face both slide onto ([`passes`]).
+struct Pass {
+    k: usize,
+    joint: usize,
+    /// The junction's edge, which the contact never crosses, and its end the two slide edges
+    /// share, which the strip covers.
+    edge: EdgeId,
+    vertex: VertexId,
 }
 
 /// Where an open chain's end face, carried on past its corner, closes the blend's end on a
@@ -1994,7 +2015,24 @@ impl Roll<'_> {
     /// `own`: where it crosses each one's edge, between the own face and the far one; where it
     /// passes from one slide's far face straight onto another's ([`Hop`]); and which slides' far
     /// faces it lies on anywhere there.
+    ///
+    /// A change between any other face and one of these is another's to find: a far face may be
+    /// entered from one own face, over its slide's edge, and left onto another, over that one's,
+    /// as a corner's patch is between a root's round and the underside; each own face's scan
+    /// finds the crossing over its own edge. A change between own faces is a junction's
+    /// ([`Roll::crossing`]).
     fn slid(&self, k: usize, own: FaceId, lo: f64, hi: f64) -> Result<Slid> {
+        /// Where side `k`'s contact lies: on the own face, on a slide's far face, or on neither.
+        #[derive(Clone, Copy, PartialEq)]
+        enum At {
+            Own,
+            Far(usize),
+            Off(FaceId),
+        }
+        let far = |at: At| match at {
+            At::Far(si) => Some(si),
+            _ => None,
+        };
         let mine: Vec<usize> = (0..self.slides.len())
             .filter(|&si| self.slides[si].k == k && self.slides[si].own == own)
             .collect();
@@ -2005,13 +2043,20 @@ impl Roll<'_> {
             guess.set(Some(sec.guess()));
             Ok(sec)
         };
-        // The slide whose far face holds the contact, if any does.
-        let on = |t: f64| -> Result<Option<usize>> {
+        // Which of the own face and the slides' far faces holds the contact, if either does.
+        let on = |t: f64| -> Result<At> {
             let face = section(t)?.face[k];
-            Ok(mine
-                .iter()
-                .copied()
-                .find(|&si| self.slides[si].onto == face))
+            Ok(
+                match mine
+                    .iter()
+                    .copied()
+                    .find(|&si| self.slides[si].onto == face)
+                {
+                    Some(si) => At::Far(si),
+                    None if face == own => At::Own,
+                    None => At::Off(face),
+                },
+            )
         };
         let mut out = Slid {
             crossings: Vec::new(),
@@ -2023,7 +2068,7 @@ impl Roll<'_> {
         for m in 1..=steps {
             let t = lo + step * m as f64;
             let here = on(t)?;
-            for si in [before, here].into_iter().flatten() {
+            for si in [before, here].into_iter().filter_map(far) {
                 out.far[si] = true;
             }
             // Every change between this step and the last, each found by halving and then to
@@ -2049,15 +2094,14 @@ impl Roll<'_> {
                 }
                 // Between two far faces the contact may find itself in neither for a hair's
                 // breadth, on the edge between them: it has passed from the one onto the other.
-                if was.is_some() && next.is_none() {
+                if far(was).is_some() && far(next).is_none() {
                     let hair = (1e-6 * self.radius).min(0.5 * (t - b));
-                    if let Some(q) = on(b + hair)?
-                        && Some(q) != was
-                    {
-                        (b, next) = (b + hair, Some(q));
+                    let q = on(b + hair)?;
+                    if far(q).is_some() && q != was {
+                        (b, next) = (b + hair, q);
                     }
                 }
-                if let Some(si) = next {
+                if let Some(si) = far(next) {
                     out.far[si] = true;
                 }
                 let reach = 0.25 * step;
@@ -2076,7 +2120,7 @@ impl Roll<'_> {
                     }
                 };
                 match (was, next) {
-                    (Some(p), Some(q)) => {
+                    (At::Far(p), At::Far(q)) => {
                         let (Some(vertex), Some(edge)) = self.between(p, q) else {
                             return unsupported(
                                 "whose contact passes between two faces that share no edge",
@@ -2098,7 +2142,7 @@ impl Roll<'_> {
                         });
                         from = at;
                     }
-                    (Some(si), None) | (None, Some(si)) => {
+                    (At::Far(si), At::Own) | (At::Own, At::Far(si)) => {
                         let sl = &self.slides[si];
                         let g = |x: f64| -> Result<Option<f64>> {
                             Ok(self.beyond(sl, self.foot_on(sl.own, section(x)?.centre).0))
@@ -2122,7 +2166,23 @@ impl Roll<'_> {
                         out.crossings.push((si, at));
                         from = at;
                     }
-                    (None, None) => unreachable!("a change is between two states"),
+                    // Between a far face and another own face that slides onto it too: that own
+                    // face's scan finds the crossing over its slide's edge.
+                    (At::Far(si), At::Off(other)) | (At::Off(other), At::Far(si))
+                        if self.slides.iter().any(|sl| {
+                            sl.k == k && sl.own == other && sl.onto == self.slides[si].onto
+                        }) => {}
+                    // Leaving a far face onto any other, it would jump.
+                    (At::Far(_), At::Off(_)) | (At::Off(_), At::Far(_)) => {
+                        return unsupported(
+                            "whose contact runs off the next face other than back over the \
+                             tangent edge it came by: there the ball's contact would jump from \
+                             that face back onto its own, and no ball rolls on touching both",
+                        );
+                    }
+                    // Between own faces, or others: a junction's change, or another scan's.
+                    (At::Off(_), _) | (_, At::Off(_)) => {}
+                    (At::Own, At::Own) => unreachable!("a change is between two states"),
                 }
                 from = from.max(b);
                 was = next;
@@ -4025,7 +4085,7 @@ fn fit_or_slow(roll: &Roll, a: f64, b: f64, hasty: bool) -> Result<Option<Segmen
                 worst = worst.max(roll.foot_on(s.face[k], p).0.dist(p));
             }
             if roll.folds(roll.place_in(link, t), &s)? {
-                return folds_back();
+                return folds_back(roll.shape.ball());
             }
         }
         from = Some(secs[0].guess());
@@ -4033,7 +4093,7 @@ fn fit_or_slow(roll: &Roll, a: f64, b: f64, hasty: bool) -> Result<Option<Segmen
         before = (!moved).then_some((found, halfway));
         for (&t, s) in params.iter().zip(&secs) {
             if roll.folds(roll.place_in(link, t), s)? {
-                return folds_back();
+                return folds_back(roll.shape.ball());
             }
         }
         let segment = |splines: Vec<BSpline>, surface: NurbsSurface| {
@@ -6003,20 +6063,6 @@ fn rolled(
         *out.borrow_mut() = tool::Rolled { ends, meets };
     }
 
-    // Where each side's contact crosses its junction at each inner vertex.
-    let mut crossing: Vec<[Option<f64>; 2]> = Vec::with_capacity(inner);
-    // (Each crossing with the centre of the ball it was found with.)
-    let mut balls: Vec<(f64, Point3)> = Vec::new();
-    for i in 0..inner {
-        let mut c = [None, None];
-        for (k, ck) in c.iter_mut().enumerate() {
-            *ck = roll.crossing(i, k)?.map(|(t, c)| {
-                balls.push((roll.wrap(t), c));
-                roll.wrap(t)
-            });
-        }
-        crossing.push(c);
-    }
     // Where each side's contact crosses a slide's edge between the blend's ends, and whether it
     // lies on the slide's far face anywhere there.
     let mut slid: Vec<Vec<f64>> = vec![Vec::new(); roll.slides.len()];
@@ -6060,6 +6106,27 @@ fn rolled(
         }
     }
     let sliding = onto_far.contains(&true);
+    // Where a side's contact passes from one face of a junction to the other by way of a far face
+    // both slide onto, in over the one's slide edge and out over the other's, it never crosses the
+    // junction's edge: the strip covers that edge's end the two slide edges share.
+    let passes = passes(&roll, &slid);
+    // Where each side's contact crosses its junction at each inner vertex, but where it passes it.
+    let mut crossing: Vec<[Option<f64>; 2]> = Vec::with_capacity(inner);
+    // (Each crossing with the centre of the ball it was found with.)
+    let mut balls: Vec<(f64, Point3)> = Vec::new();
+    for i in 0..inner {
+        let mut c = [None, None];
+        for (k, ck) in c.iter_mut().enumerate() {
+            if passes.iter().any(|ps| ps.joint == i && ps.k == k) {
+                continue;
+            }
+            *ck = roll.crossing(i, k)?.map(|(t, c)| {
+                balls.push((roll.wrap(t), c));
+                roll.wrap(t)
+            });
+        }
+        crossing.push(c);
+    }
     // Where each side's contact comes onto a rim of its own face or leaves one.
     let mut rode: Vec<f64> = Vec::new();
     for rim in &roll.rims {
@@ -6101,9 +6168,10 @@ fn rolled(
         }
     }
     // The cuts: every crossing, and each inner vertex the blend does not run on through. It runs
-    // on through a vertex where the chain is tangent, the sections lie square to the chain about
-    // no exactly known pipe, and no contact slides over an edge off the chain's vertices
-    // ([`Stretch`]). The edges either side may name the blend differently, as two picked by
+    // on through a vertex where the chain is tangent and the sections lie square to the chain
+    // about no exactly known pipe ([`Stretch`]), whatever faces its contacts lie on there: a
+    // contact slid onto a far face is cut where it crosses the slide's edge, not at the chain's
+    // vertex, and a cut there would end two segments in sections that agree only to the fit. The edges either side may name the blend differently, as two picked by
     // different pairs of faces do: the ball's contacts change face where they cross onto the
     // next, not at the chain's vertex, and each face is named for the pair its contacts touch
     // ([`Roll::names_over`]).
@@ -6111,7 +6179,6 @@ fn rolled(
     let runs_on = |i: usize| {
         let (l, m) = (&roll.links[i], &roll.links[(i + 1) % n]);
         join && !spine
-            && !sliding
             && past == Past::Curve
             && roll.exact.is_none()
             && (tangent(l, false) + tangent(m, true)).norm() <= tol::TANGENT
@@ -6323,6 +6390,12 @@ fn rolled(
     let mut last: Vec<[(EdgeId, bool); 2]> = Vec::with_capacity(ends.len());
     let mut dropped_edges: BTreeSet<EdgeId> = BTreeSet::new();
     let mut dropped_vertices: BTreeSet<VertexId> = BTreeSet::new();
+    // A passed junction's edge lies wholly under the strip, from the chain's vertex to the end the
+    // slide edges share: it goes, and that end with it.
+    for ps in &passes {
+        dropped_edges.insert(ps.edge);
+        dropped_vertices.insert(ps.vertex);
+    }
     let mut trim_corners = BTreeMap::new();
     for (ti, e) in ends.iter().enumerate() {
         let mut found = Vec::with_capacity(2);
@@ -6891,7 +6964,8 @@ fn rolled(
     // between, under the strip, go with the blend. An end of the edge lies under the strip
     // where the contact hops over it, and clear of it otherwise: from a clear end the first
     // piece stays, and every other after it.
-    let covered = |v: VertexId| hops.iter().any(|h| h.vertex == v);
+    let covered =
+        |v: VertexId| hops.iter().any(|h| h.vertex == v) || passes.iter().any(|ps| ps.vertex == v);
     let mut events: Vec<Vec<Point3>> = vec![Vec::new(); roll.slides.len()];
     for (si, ts) in slid.iter().enumerate() {
         for &t in ts {
@@ -8214,6 +8288,53 @@ fn rim_nearest(c: &Curve, points: &[(f64, Point3)], p: Point3, range: (f64, f64)
         }
     }
     t
+}
+
+/// The junctions each side's contact passes by way of a far face rather than crossing: two
+/// slides of side `k` onto one far face, each crossed once (`slid`), from the junction's two
+/// faces, whose edges share an end that the junction's edge, a chain vertex's, also ends on. The
+/// contact enters the far face from the one and leaves it onto the other there, as round a
+/// corner's patch between a root's round and the underside.
+fn passes(roll: &Roll, slid: &[Vec<f64>]) -> Vec<Pass> {
+    let body = roll.body;
+    let ends = |e: EdgeId| [body.edge(e).start, body.edge(e).end];
+    let mut out = Vec::new();
+    for (joint, pair) in roll.joints.iter().enumerate() {
+        for (k, j) in pair.iter().enumerate() {
+            let Some(j) = j.as_ref().filter(|j| !j.seam) else {
+                continue;
+            };
+            let once = |own: FaceId| {
+                (0..roll.slides.len())
+                    .filter(|&si| {
+                        let sl = &roll.slides[si];
+                        sl.k == k && sl.own == own && slid[si].len() == 1
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let (before, after) = (once(j.before), once(j.after));
+            let found = before.iter().find_map(|&a| {
+                after.iter().find_map(|&b| {
+                    let (sa, sb) = (&roll.slides[a], &roll.slides[b]);
+                    if sa.onto != sb.onto {
+                        return None;
+                    }
+                    ends(sa.edge)
+                        .into_iter()
+                        .find(|v| ends(sb.edge).contains(v) && ends(j.edge).contains(v))
+                })
+            });
+            if let Some(vertex) = found {
+                out.push(Pass {
+                    k,
+                    joint,
+                    edge: j.edge,
+                    vertex,
+                });
+            }
+        }
+    }
+    out
 }
 
 fn nearest_param(c: &Curve, p: Point3, range: (f64, f64)) -> Result<f64> {

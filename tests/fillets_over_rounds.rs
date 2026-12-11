@@ -320,10 +320,13 @@ fn a_mixed_corner_fillets_its_concave_edge_first_and_rolls_the_rim_round_it() {
 }
 
 #[test]
-fn concave_fillets_meeting_at_a_boss_s_sharp_corner_cross_in_a_crease() {
+fn concave_fillets_meeting_at_a_boss_s_sharp_corner_swing_round_it() {
     // Base fillets on two sides of a sharp 10 × 10 × 4 boss meet at its convex vertical edge,
-    // which stays sharp. Each run is 10 long; past the corner the material goes only where both
-    // add it, r³(5/3 − π/2) as at an inner corner.
+    // which stays sharp. Each run is 10 long. Were they to run on past the corner into each
+    // other's wall, the material would go where both add it, r³(5/3 − π/2) as at an inner corner.
+    // The ball instead swings round the vertical edge in the air, touching it, as it does round
+    // the L's inner corner in the solid, and adds the quarter turn of the fillet's section about
+    // the edge: (π/4)·r³(5/3 − π/2).
     let r = 1.5;
     let boss = on_block(&Profile::rect(Vec2::ZERO, 10.0, 10.0), false, "boss");
     let b = fillet(
@@ -337,10 +340,10 @@ fn concave_fillets_meeting_at_a_boss_s_sharp_corner_cross_in_a_crease() {
     assert!(check::check(&b).is_empty());
     assert!(watertight(&b));
     let (area, _) = fillet_section(r);
-    let want = 4400.0 + 2.0 * 10.0 * area + r.powi(3) * (5.0 / 3.0 - PI / 2.0);
+    let want = 4400.0 + 2.0 * 10.0 * area + (PI / 4.0) * r.powi(3) * (5.0 / 3.0 - PI / 2.0);
     let got = measure::volume(&b);
     assert!((got - want).abs() < 1e-9 * want, "volume {got} for {want}");
-    assert_eq!(faces_of(&b, "torus"), 0);
+    assert_eq!(faces_of(&b, "torus"), 1);
 }
 
 #[test]

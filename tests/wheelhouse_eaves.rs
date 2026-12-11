@@ -12,6 +12,7 @@
 use std::f64::consts::{PI, TAU};
 
 use springrep::{
+    Error,
     blend::{fillet, fillet_edges},
     boolean::{half_space, intersection, union},
     check,
@@ -100,13 +101,17 @@ fn convex(planes: &[[f64; 4]]) -> Brep {
 /// The wheelhouse under its roof, a slab 3 thick leaning 5.5°: with `rims`, the roof's lower rim
 /// rounded 0.4 first.
 fn wheelhouse(rims: bool) -> Brep {
+    wheelhouse_rimmed(rims.then_some(RIM))
+}
+
+/// The wheelhouse under its roof, its lower rim rounded `rim` first where given.
+fn wheelhouse_rimmed(rim: Option<f64>) -> Brep {
     let n = Vec3::new(-S55, 0., C55);
     let plane = Frame::new(n * 35.7974, n, Vec3::new(C55, 0., S55)).unwrap();
     let roof = extrude(&Profile::outline(outline(&EAVES)), &plane, 3., "roof").unwrap();
-    let roof = if rims {
-        fillet(&roof, &RIMS, 0.4, "rim").unwrap()
-    } else {
-        roof
+    let roof = match rim {
+        Some(r) => fillet(&roof, &RIMS, r, "rim").unwrap(),
+        None => roof,
     };
     union(&convex(&HOUSE), &roof).unwrap()
 }
@@ -1032,9 +1037,14 @@ const CORNER: f64 = 0.5;
 /// The house standing on a deck, a plate up to `DECK` round its foot, under its roof: with
 /// `rims`, the roof's lower rim rounded first.
 fn on_deck(rims: bool) -> Brep {
+    on_deck_rimmed(rims.then_some(RIM))
+}
+
+/// [`on_deck`] with the roof's lower rim rounded `rim` first where given.
+fn on_deck_rimmed(rim: Option<f64>) -> Brep {
     let at = Frame::new(Vec3::new(-20., -15., 0.), Vec3::Z, Vec3::X).unwrap();
     let deck = block(&at, Vec3::new(45., 30., DECK), "deck").unwrap();
-    union(&deck, &wheelhouse(rims)).unwrap()
+    union(&deck, &wheelhouse_rimmed(rim)).unwrap()
 }
 
 /// The house's upright corners as edges of `body`: each edge between faces on the planes of the
@@ -1286,20 +1296,25 @@ fn a_corner_round_up_between_eaves_rolled_onto_the_rim_is_refused() {
     // run on, as between the cylinders; but where the two fitted eaves cross, their crease
     // meets the walls' edge at a vertex a few microns loose, and no ball is rolled along a
     // chain on a body with local tolerances near it. The round is refused there. A crossing
-    // lies only a little over the tolerance, by an amount the platform's maths library moves:
-    // where the one at a back corner closes within it, the ball rolls on and is refused at that
-    // corner for another reason, where the faces it rolls between become tangent. Either way
-    // the round is refused at a back corner.
-    let body = on_deck(true);
-    let eaves = fillet_edges(&body, &eave_edges(&body), R, "eave").unwrap();
-    assert!(eaves.has_tolerances());
-    let edges: Vec<EdgeId> = corner_edges(&eaves).iter().map(|c| c.0).collect();
-    assert_eq!(edges.len(), 4);
-    let why = fillet_edges(&eaves, &edges, CORNER, "corner")
-        .unwrap_err()
-        .to_string();
-    assert!(
-        why.contains("on a body with local tolerances") || why.contains("at (-8.203"),
-        "{why}"
-    );
+    // lies only a little over the tolerance, by an amount the platform's maths library moves.
+    // Where the one at a back corner closes within it, the crease's curve is drawn in to its
+    // vertex there, turning sharply over its last few microns, and the ball's sections square
+    // to it fold there: a limit of those sections, not of the round, so the refusal is that
+    // the round is not built, not that it is past a limit. Either way the round is refused,
+    // naming the back corner it dies out at. A rim a hair wider (1e-8) closes that crossing on
+    // every platform.
+    for rim in [RIM, RIM + 1e-8] {
+        let body = on_deck_rimmed(Some(rim));
+        let eaves = fillet_edges(&body, &eave_edges(&body), R, "eave").unwrap();
+        assert!(eaves.has_tolerances());
+        let edges: Vec<EdgeId> = corner_edges(&eaves).iter().map(|c| c.0).collect();
+        assert_eq!(edges.len(), 4);
+        let err = fillet_edges(&eaves, &edges, CORNER, "corner").unwrap_err();
+        let why = err.to_string();
+        assert!(matches!(err, Error::Unsupported(_)), "{rim}: {why}");
+        assert!(
+            why.contains("on a body with local tolerances") || why.contains("at (-8.203"),
+            "{rim}: {why}"
+        );
+    }
 }

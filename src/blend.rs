@@ -999,7 +999,7 @@ fn too_big(body: &Brep, picked: &[Picked], kind: Kind, e: Error) -> Error {
 }
 
 /// [`blend`] of the edges `picked` from `pairs`; where `swing`, a fillet's ball swings round each
-/// sharp concave edge two of its pieces meet over ([`corner::sharp`]).
+/// sharp edge two of its pieces meet over, bent the other way to them ([`corner::sharp`]).
 #[allow(clippy::too_many_arguments)]
 fn blend_picked(
     ctx: &Ctx,
@@ -1934,7 +1934,7 @@ fn blend_settled(
     })();
     // Each corner tool, the pieces it lies between, and whether it joins the first of them.
     let mut corner_tools: Vec<(usize, usize, Brep, bool)> = Vec::new();
-    // The swings round sharp concave edges, which sewing closes with their patches.
+    // The swings round sharp edges, which sewing closes with their patches.
     let mut swings: Vec<sew::Swing> = Vec::new();
     for sw in swallowed {
         let index = |e: EdgeId| picked.iter().position(|pk| pk.edge == e);

@@ -282,7 +282,8 @@ fn half_lugged() -> Brep {
 fn a_lug_root_fillet_lying_wholly_under_the_waist_is_cut_off_by_it() {
     // The lug's roots, R 2: along its side y = 10 from x = −30 to 0, and along its inner side
     // x = 0 from y = 10 to 15, where the plate's underside narrows to nothing between the root
-    // and the waist. The two meet round the lug's corner in a mitre on the plane x + y = 10. The
+    // and the waist. The two meet round the lug's corner, the ball swinging round its upright
+    // edge in the air, each root ending on the plane through the edge square to it. The
     // inner root lies wholly past the plane of the back, which the waist is tangent to, so the
     // waist is a round of the corner between the back and the lug's inner side; no root runs out
     // to its end there, and the inner root is cut off by the waist as the whole lug's is.
@@ -293,13 +294,15 @@ fn a_lug_root_fillet_lying_wholly_under_the_waist_is_cut_off_by_it() {
         .map(|&(a, b)| EdgeName { a, b, exact: true })
         .collect();
     // In the section square to a root, `x` from the wall: its spandrel is w(x) = R − √(x(2R − x))
-    // deep. The side's root is 30 long and its section (1 − π/4)·R². Each root runs on past the
-    // lug's corner to the mitre, the point `x` from its wall a further `x`: ∫ x·w dx over [0, R],
-    // with x = R(1 − cos ψ), is R³(5/6 − π/4), and its round there R²(π/2 − 1). The inner root
-    // keeps L(x) = WAIST − √(x(2·WAIST − x)) of its length, as in `expected`, and adds its patch
-    // to the waist.
+    // deep. The side's root is 30 long and its section (1 − π/4)·R². The swing turns that section
+    // a quarter turn about the lug's upright edge: by Pappus, π/2 times its first moment about the
+    // edge, ∫ x·w dx over [0, R] with x = R(1 − cos ψ), R³(5/6 − π/4). Its patch is the quarter
+    // arc of the section's round, πR/2 long with its centroid R − 2R/π from the edge, turned the
+    // same: R²(π²/4 − π/2); under it the underside loses the quarter disc of radius R its contacts
+    // sweep. The inner root keeps L(x) = WAIST − √(x(2·WAIST − x)) of its length, as in
+    // `expected`, and adds its patch to the waist.
     let section = (1.0 - PI / 4.0) * R * R;
-    let past = R.powi(3) * (5.0 / 6.0 - PI / 4.0);
+    let moment = R.powi(3) * (5.0 / 6.0 - PI / 4.0);
     let on_arc = |psi: f64| {
         let x = R * (1.0 - psi.cos());
         let sqrt_x = (2.0 * R).sqrt() * (psi / 2.0).sin();
@@ -327,11 +330,12 @@ fn a_lug_root_fillet_lying_wholly_under_the_waist_is_cut_off_by_it() {
     );
     let round = R * simpson(|psi| on_arc(psi).0, 0.0, FRAC_PI_2, n);
     let (_, _, patch) = expected();
-    let volume = 30.0 * section + inner + 2.0 * past;
+    let volume = 30.0 * section + inner + FRAC_PI_2 * moment;
     // The side's round, its strips on the lug and the underside, and its end on the plate's side
-    // x = −30; the corner's rounds and the square of underside under them; the inner root's
+    // x = −30; the corner's patch and the quarter disc of underside under it; the inner root's
     // round and strips; and the waist's patch.
-    let area = 30.0 * (FRAC_PI_2 * R - 2.0 * R) + section + 2.0 * R * R * (FRAC_PI_2 - 1.0) - R * R
+    let area = 30.0 * (FRAC_PI_2 * R - 2.0 * R) + section + R * R * (PI * PI / 4.0 - FRAC_PI_2)
+        - FRAC_PI_4 * R * R
         + round
         - R * WAIST
         - face
@@ -350,7 +354,8 @@ fn a_lug_root_fillet_lying_wholly_under_the_waist_is_cut_off_by_it() {
         area,
         1e-8,
     );
-    assert_eq!(b.name_counts().get("root.round_1").copied(), Some(1));
+    // The inner root's round, and the corner's patch, which carries both roots' names.
+    assert_eq!(b.name_counts().get("root.round_1").copied(), Some(2));
     near("waist's foot", waist_floor(&b), -R, 1e-6);
 }
 
@@ -458,152 +463,316 @@ fn bisect(f: impl Fn(f64) -> f64, mut lo: f64, mut hi: f64) -> f64 {
 }
 
 /// What the round of radius R along [`half_lugged`]'s back takes away once its roots are
-/// filleted, R too: along the back, round the waist, and down the curve where the waist meets
-/// the inner root, to (0, 15, −2), where it dies out.
+/// filleted, R too: along the back, round the waist, over the patch the roots' ball left swinging
+/// round the lug's upright edge, and down the curve where the waist meets the inner root, to
+/// (0, 15, −2), where it dies out.
 ///
 /// Along the back, from the tip x = 40 to the waist, it takes the spandrel (1 − π/4)R². Round the
 /// waist, on the underside, every half plane through the waist's axis holds the same spandrel,
 /// the square [WAIST, ρ] × [0, R] in distance from the axis and height, ρ = WAIST + R, less the
 /// quarter disc about (ρ, R): by Pappus's theorem it takes ∫ (distance) dA, R²(WAIST + R/2) −
-/// (π/4)R²(ρ − 4R/(3π)), per unit of the angle turned, until the contact on the underside reaches
-/// the root's, x = R, at the turn asin((WAIST − R)/ρ) from the back. From there the ball touches
-/// the waist and the root, its centre on the cylinders of radius ρ about the waist's axis and
-/// q = 2R about the root's: c(α) = (R − q sin α, 15 − √(ρ² − (c_x − WAIST)²), −R + q cos α), α
-/// from 0 to π/2, where the two offset cylinders touch r behind (0, 15, −2). As in
-/// [`crossed_round`], the round there is the pipe of radius R about c, and it takes ∫ (S − κ·M)
-/// dσ: S the section in the plane square to c between the arc and the traces there of the root
-/// (and, until the chain leaves the underside, of the underside) and of the waist, and M its
-/// first moment about c, by Green's theorem round it. The root's trace is
-/// (R − R sin β, y, −R + R cos β) and the waist's (WAIST + WAIST cos θ, 15 + WAIST sin θ, z), y
-/// and z each found from the plane, and the corner is where the plane meets the chain, on the
-/// waist's curve with the root or with the underside, found by bisection. At α = 0 the plane is
-/// upright and the waist's trace the upright line through its contact.
+/// (π/4)R²(ρ − 4R/(3π)), per unit of the angle turned. The patch is the horn torus about the
+/// upright line through (0, b), b = HALF − WAIST, its tube's circle of radius R at z = −R, and
+/// it meets the underside along the quarter circle of radius R about (0, b). The contact on the
+/// underside reaches that circle where it is R from (0, b) and ρ from the waist's axis:
+/// x + (y − b) = e, e = (R² + 2·WAIST² − ρ²)/(2·WAIST), so x = (e + √(2R² − e²))/2, at the turn
+/// asin((WAIST − x)/ρ) from the back. A little short of that turn the half plane already cuts
+/// the patch, between the waist and the contact, where the circle bulges across it: there the
+/// spandrel runs down to the patch, `R − √(R² − (R − d)²)` below the underside at `d` from
+/// (0, b), and that is added, ∫∫ (distance)·(depth), over the chord and the turn.
+///
+/// From there the ball touches the waist and the patch, its center ρ from the waist's axis and
+/// q = 2R from the tube's circle: at ϱ from the upright line and the angle φ round it from the
+/// lug's side, c = (ϱ cos φ, b − ϱ sin φ, −R + q cos α) with ϱ = R − q sin α, and the waist
+/// gives sin φ − cos φ = (ρ² − 2·WAIST² − ϱ²)/(2·WAIST·ϱ) = √2·F, φ = π/4 + asin F. It runs
+/// from α = 0 to the seam φ = 0 between the patch and the root, ϱ = WAIST − √(ρ² − WAIST²).
+/// The center turns ever faster about the upright line as ϱ falls, so the stretch is taken in
+/// ln ϱ. From the seam on the ball touches the waist and the root, its center on the cylinders
+/// of radius ρ about the waist's axis and q about the root's:
+/// c(α) = (R − q sin α, 15 − √(ρ² − (c_x − WAIST)²), −R + q cos α), α on to π/2, where the two
+/// offset cylinders touch R behind (0, 15, −2).
+///
+/// As in [`crossed_round`], the round along both is the pipe of radius R about c, and it takes
+/// ∫ (S − κ·M) dσ: S the section in the plane square to c between the ball's arc, the traces
+/// there of the faces under the ball, from its contact to the chain, and the trace of the waist,
+/// and M its first moment about c, by Green's theorem round it. Under the ball the plane cuts
+/// the patch, (ϱ' cos φ, b − ϱ' sin φ, −R + R cos β) with ϱ' = R − R sin β, β found from the plane
+/// at each φ; then the underside, in a straight line from where the patch ends on it; or the
+/// root, (R − R sin β, y, −R + R cos β), y found from the plane, from the seam, and the underside
+/// after it. The waist's trace is (WAIST + WAIST cos θ, 15 + WAIST sin θ, z), z found from the
+/// plane, and the corner is where the plane meets the chain, on the waist's curve with the
+/// underside or with the root, found by bisection. At α = 0 the plane is upright and the waist's
+/// trace the upright line through its contact.
 fn lug_back_round() -> f64 {
     let (r, w, h) = (R, WAIST, HALF);
-    let (rho, q) = (w + r, 2.0 * R);
+    let (rho, q, b) = (w + r, 2.0 * R, HALF - WAIST);
     let n = 200;
     let straight = (40.0 - w) * (1.0 - PI / 4.0) * r * r;
-    let ring = (r * r * (w + r / 2.0) - PI / 4.0 * r * r * (rho - 4.0 * r / (3.0 * PI)))
-        * ((w - R) / rho).asin();
-    // ρ² − (c_x − WAIST)² = 2q·sin²(π/4 − α/2)·(ρ + WAIST − R + q sin α), so c_y is smooth to the
-    // end: c_y = 15 − √(2q)·g·f, g = sin(π/4 − α/2) and f = √(ρ + WAIST − R + q sin α).
-    let spine = |a: f64| -> (Vec3, Vec3, Vec3) {
-        let (s, c) = a.sin_cos();
-        let k = w + rho - R;
-        let f = (k + q * s).sqrt();
-        let df = q * c / (2.0 * f);
-        let ddf = -q * s / (2.0 * f) - q * c * df / (2.0 * f * f);
-        let g = (FRAC_PI_4 - a / 2.0).sin();
-        let dg = -0.5 * (FRAC_PI_4 - a / 2.0).cos();
-        let ddg = -0.25 * g;
-        let m = (2.0 * q).sqrt();
-        (
-            Vec3::new(R - q * s, h - m * g * f, -R + q * c),
-            Vec3::new(-q * c, -m * (dg * f + g * df), -q * s),
-            Vec3::new(q * s, -m * (ddg * f + 2.0 * dg * df + g * ddf), -q * c),
-        )
+    let e = (r * r + 2.0 * w * w - rho * rho) / (2.0 * w);
+    let reached = 0.5 * (e + (2.0 * r * r - e * e).sqrt());
+    let turn = ((w - reached) / rho).asin();
+    let ring = (r * r * (w + r / 2.0) - PI / 4.0 * r * r * (rho - 4.0 * r / (3.0 * PI))) * turn;
+    // The half plane at the turn θ runs along (−sin θ, −cos θ) from the waist's axis, passing
+    // √(2·WAIST² − a²) from (0, b) at the distance a = WAIST(sin θ + cos θ) along it.
+    let dip = simpson(
+        |th| {
+            let along = w * (th.sin() + th.cos());
+            let off2 = 2.0 * w * w - along * along;
+            if off2 >= r * r {
+                return 0.0;
+            }
+            let half = (r * r - off2).sqrt();
+            simpson(
+                |s| {
+                    let d = (off2 + (s - along) * (s - along)).sqrt();
+                    s * (r - (r * r - (r - d) * (r - d)).max(0.0).sqrt())
+                },
+                along - half,
+                (along + half).min(rho),
+                n,
+            )
+        },
+        FRAC_PI_4 - (r / (w * 2f64.sqrt())).asin(),
+        turn,
+        n,
+    );
+    // The bottom the ball rolls on, under the chain: the root for x < R, the underside beyond.
+    let waist_y = |x: f64| h - (w * w - (x - w) * (x - w)).sqrt();
+    let chain = |x: f64| {
+        let z = if x < r {
+            -r + (r * r - (r - x) * (r - x)).sqrt()
+        } else {
+            0.0
+        };
+        Vec3::new(x, waist_y(x), z)
     };
+    // speed·(S − κ·M) at the center `c` with its derivatives `d1` and `d2`, the ball's contact
+    // under it `pr`: on the patch at the angle `on_patch` round it, or else on the root at the
+    // angle `a` round that.
+    let section = |a: f64, c: Vec3, d1: Vec3, d2: Vec3, pr: Vec3, on_patch: Option<f64>| -> f64 {
+        let speed = d1.norm();
+        let t = d1 / speed;
+        let kappa = (d2 - t * d2.dot(t)) / (speed * speed);
+        let on_waist = Vec3::new(w, h, c.z);
+        let pw = on_waist + (c - on_waist) * (w / rho);
+        let (m0, m1) = ((pw - c) / r, (pr - c) / r);
+        let dphi = m0.cross(m1).norm().atan2(m0.dot(m1));
+        let u = (m1 - m0 * m0.dot(m1)).unit().unwrap();
+        let e1 = kappa.unit().unwrap();
+        let e2 = t.cross(e1);
+        let plane = |p: Vec3| t.dot(p - c);
+        // ½∮(X dY − Y dX) and ½∮X² dY along a piece of the section's boundary, X along κ.
+        let green = |path: &dyn Fn(f64) -> (Vec3, Vec3), from: f64, to: f64| -> [f64; 2] {
+            let part = |moment: bool| {
+                simpson(
+                    |x| {
+                        let (p, dp) = path(x);
+                        let (a, b) = ((p - c).dot(e1), (p - c).dot(e2));
+                        let (da, db) = (dp.dot(e1), dp.dot(e2));
+                        if moment {
+                            0.5 * a * a * db
+                        } else {
+                            0.5 * (a * db - b * da)
+                        }
+                    },
+                    from,
+                    to,
+                    n,
+                )
+            };
+            [part(false), part(true)]
+        };
+        let arc = |f: f64| {
+            let (sf, cf) = f.sin_cos();
+            (c + (m0 * cf + u * sf) * r, (u * cf - m0 * sf) * r)
+        };
+        let root = |be: f64| {
+            let (sb, cb) = be.sin_cos();
+            let (x, z) = (R - R * sb, -R + R * cb);
+            let (dx, dz) = (-R * cb, -R * sb);
+            let y = c.y - (t.x * (x - c.x) + t.z * (z - c.z)) / t.y;
+            let dy = -(t.x * dx + t.z * dz) / t.y;
+            (Vec3::new(x, y, z), Vec3::new(dx, dy, dz))
+        };
+        // The plane holds the patch's point at φ and β where
+        // ϱ'(β)·(t_x cos φ − t_y sin φ) + t_z·z(β) = t·c − b·t_y: with H = t_x cos φ − t_y sin φ,
+        // t_z cos β − H sin β = (t·c − b·t_y)/R − H + t_z, and β is the root on the patch
+        // nearer its top.
+        let level = t.dot(c) - b * t.y;
+        let beta = |phi: f64| {
+            let hc = t.x * phi.cos() - t.y * phi.sin();
+            let lag = hc.atan2(t.z);
+            let reach = ((level / r - hc + t.z) / hc.hypot(t.z))
+                .clamp(-1.0, 1.0)
+                .acos();
+            let on = |be: f64| (be + PI).rem_euclid(2.0 * PI) - PI;
+            let (b0, b1) = (on(reach - lag), on(-reach - lag));
+            let fits = |be: f64| (-1e-9..=FRAC_PI_2 + 1e-9).contains(&be);
+            match (fits(b0), fits(b1)) {
+                (true, true) => b0.min(b1),
+                (true, false) => b0,
+                (false, true) => b1,
+                (false, false) => {
+                    if b0.abs() < b1.abs() {
+                        b0
+                    } else {
+                        b1
+                    }
+                }
+            }
+        };
+        let patch = |phi: f64| {
+            let be = beta(phi);
+            let (sp, cp) = phi.sin_cos();
+            let (sb, cb) = be.sin_cos();
+            let (far, z) = (R - R * sb, -R + R * cb);
+            // β turns with φ as the plane's equation stays level.
+            let by_phi = far * (-t.x * sp - t.y * cp);
+            let by_beta = -R * cb * (t.x * cp - t.y * sp) - t.z * R * sb;
+            let dbe = -by_phi / by_beta;
+            let (dfar, dz) = (-R * cb * dbe, -R * sb * dbe);
+            (
+                Vec3::new(far * cp, b - far * sp, z),
+                Vec3::new(dfar * cp - far * sp, -dfar * sp - far * cp, dz),
+            )
+        };
+        let corner = chain(bisect(|x| plane(chain(x)), 1e-9, w));
+        let to_corner = |from: Vec3| move |s: f64| (from + (corner - from) * s, corner - from);
+        let mut pieces = vec![green(&arc, 0.0, dphi)];
+        match on_patch {
+            Some(phi) => {
+                // Where the patch's trace comes up to the underside, β = 0:
+                // cos(φ + ψ) = (t·c − b·t_y)/(R·|t_xy|), ψ the plane's own turn; the nearest
+                // such φ short of the contact's, if any lies on the patch. Otherwise the trace
+                // runs on to the seam.
+                let turned = t.y.atan2(t.x);
+                let cosine = level / (r * t.x.hypot(t.y));
+                let mut out: Option<f64> = None;
+                if cosine.abs() <= 1.0 {
+                    for sign in [1.0, -1.0] {
+                        for k in [-1.0, 0.0, 1.0] {
+                            let at = sign * cosine.acos() - turned + 2.0 * PI * k;
+                            if at >= 0.0 && at < phi - 1e-9 && out.is_none_or(|o| at > o) {
+                                out = Some(at);
+                            }
+                        }
+                    }
+                }
+                match out {
+                    Some(at) => {
+                        pieces.push(green(&patch, phi, at));
+                        let from = Vec3::new(r * at.cos(), b - r * at.sin(), 0.0);
+                        pieces.push(green(&to_corner(from), 0.0, 1.0));
+                    }
+                    None => {
+                        pieces.push(green(&patch, phi, 0.0));
+                        let seam = beta(0.0);
+                        if corner.x < r {
+                            pieces.push(green(&root, seam, ((r - corner.x) / r).asin()));
+                        } else {
+                            pieces.push(green(&root, seam, 0.0));
+                            pieces.push(green(&to_corner(root(0.0).0), 0.0, 1.0));
+                        }
+                    }
+                }
+            }
+            None => pieces.push(green(&root, a, ((r - corner.x) / r).asin())),
+        }
+        let around = |p: Vec3| (p.y - h).atan2(p.x - w);
+        if t.z == 0.0 {
+            let upright = |z: f64| (Vec3::new(pw.x, pw.y, z), Vec3::Z);
+            pieces.push(green(&upright, corner.z, pw.z));
+        } else {
+            let waist = |th: f64| {
+                let (st, ct) = th.sin_cos();
+                let (x, y) = (w + w * ct, h + w * st);
+                let (dx, dy) = (-w * st, w * ct);
+                let z = c.z + (t.x * (c.x - x) + t.y * (c.y - y)) / t.z;
+                let dz = -(t.x * dx + t.y * dy) / t.z;
+                (Vec3::new(x, y, z), Vec3::new(dx, dy, dz))
+            };
+            let to = around(pw);
+            let from = to + (around(corner) - to + PI).rem_euclid(2.0 * PI) - PI;
+            pieces.push(green(&waist, from, to));
+        }
+        let [s, m] = pieces
+            .iter()
+            .fold([0.0, 0.0], |acc, x| [acc[0] + x[0], acc[1] + x[1]]);
+        speed * (s.abs() - kappa.norm() * m * s.signum())
+    };
+    // On the patch, in v = ln ϱ: α = asin((R − ϱ)/q), dα = −ϱ/(q cos α) dv. With
+    // N = ρ² − 2·WAIST², F = (N − ϱ²)/(2√2·WAIST·ϱ), F' = −(ϱ² + N)/(2√2·WAIST·ϱ²) and
+    // F'' = N/(√2·WAIST·ϱ³) by ϱ.
+    let level = rho * rho - 2.0 * w * w;
+    let seam = w - (w * w + level).sqrt();
+    let on_patch = simpson(
+        |v| {
+            let far = v.exp();
+            let a = ((R - far) / q).asin();
+            let (s, co) = a.sin_cos();
+            let (d_far, dd_far) = (-q * co, q * s);
+            let root2 = 2f64.sqrt();
+            let f = (level - far * far) / (2.0 * root2 * w * far);
+            let df = -(far * far + level) / (2.0 * root2 * w * far * far);
+            let ddf = level / (root2 * w * far.powi(3));
+            let g = (1.0 - f * f).sqrt();
+            let phi = FRAC_PI_4 + f.asin();
+            let (by_far, by_far2) = (df / g, ddf / g + f * df * df / g.powi(3));
+            let d_phi = by_far * d_far;
+            let dd_phi = by_far2 * d_far * d_far + by_far * dd_far;
+            let (sp, cp) = phi.sin_cos();
+            let c = Vec3::new(far * cp, b - far * sp, -R + q * co);
+            let d1 = Vec3::new(
+                d_far * cp - far * sp * d_phi,
+                -d_far * sp - far * cp * d_phi,
+                -q * s,
+            );
+            let d2 = Vec3::new(
+                dd_far * cp
+                    - 2.0 * d_far * sp * d_phi
+                    - far * cp * d_phi * d_phi
+                    - far * sp * dd_phi,
+                -dd_far * sp - 2.0 * d_far * cp * d_phi + far * sp * d_phi * d_phi
+                    - far * cp * dd_phi,
+                -q * co,
+            );
+            let tube = Vec3::new(R * cp, b - R * sp, -R);
+            let pr = tube + (c - tube) * (R / q);
+            section(a, c, d1, d2, pr, Some(phi)) * far / (q * co)
+        },
+        seam.ln(),
+        R.ln(),
+        n,
+    );
+    // On the root: ρ² − (c_x − WAIST)² = 2q·sin²(π/4 − α/2)·(ρ + WAIST − R + q sin α), so c_y is
+    // smooth to the end: c_y = 15 − √(2q)·g·f, g = sin(π/4 − α/2) and
+    // f = √(ρ + WAIST − R + q sin α).
     let dying = simpson(
         |a| {
             if a == FRAC_PI_2 {
                 return 0.0;
             }
-            let (c, d1, d2) = spine(a);
-            let speed = d1.norm();
-            let t = d1 / speed;
-            let kappa = (d2 - t * d2.dot(t)) / (speed * speed);
-            let on_waist = Vec3::new(w, h, c.z);
-            let pw = on_waist + (c - on_waist) * (w / rho);
+            let (s, co) = a.sin_cos();
+            let k = w + rho - R;
+            let f = (k + q * s).sqrt();
+            let df = q * co / (2.0 * f);
+            let ddf = -q * s / (2.0 * f) - q * co * df / (2.0 * f * f);
+            let g = (FRAC_PI_4 - a / 2.0).sin();
+            let dg = -0.5 * (FRAC_PI_4 - a / 2.0).cos();
+            let ddg = -0.25 * g;
+            let m = (2.0 * q).sqrt();
+            let c = Vec3::new(R - q * s, h - m * g * f, -R + q * co);
+            let d1 = Vec3::new(-q * co, -m * (dg * f + g * df), -q * s);
+            let d2 = Vec3::new(q * s, -m * (ddg * f + 2.0 * dg * df + g * ddf), -q * co);
             let on_root = Vec3::new(R, c.y, -R);
             let pr = on_root + (c - on_root) * (R / q);
-            let (m0, m1) = ((pw - c) / r, (pr - c) / r);
-            let dphi = m0.cross(m1).norm().atan2(m0.dot(m1));
-            let u = (m1 - m0 * m0.dot(m1)).unit().unwrap();
-            let e1 = kappa.unit().unwrap();
-            let e2 = t.cross(e1);
-            let plane = |p: Vec3| t.dot(p - c);
-            // ½∮(X dY − Y dX) and ½∮X² dY along a piece of the section's boundary, X along κ.
-            let green = |path: &dyn Fn(f64) -> (Vec3, Vec3), from: f64, to: f64| -> [f64; 2] {
-                let part = |moment: bool| {
-                    simpson(
-                        |x| {
-                            let (p, dp) = path(x);
-                            let (a, b) = ((p - c).dot(e1), (p - c).dot(e2));
-                            let (da, db) = (dp.dot(e1), dp.dot(e2));
-                            if moment {
-                                0.5 * a * a * db
-                            } else {
-                                0.5 * (a * db - b * da)
-                            }
-                        },
-                        from,
-                        to,
-                        n,
-                    )
-                };
-                [part(false), part(true)]
-            };
-            let arc = |f: f64| {
-                let (sf, cf) = f.sin_cos();
-                (c + (m0 * cf + u * sf) * r, (u * cf - m0 * sf) * r)
-            };
-            let root = |b: f64| {
-                let (sb, cb) = b.sin_cos();
-                let (x, z) = (R - R * sb, -R + R * cb);
-                let (dx, dz) = (-R * cb, -R * sb);
-                let y = c.y - (t.x * (x - c.x) + t.z * (z - c.z)) / t.y;
-                let dy = -(t.x * dx + t.z * dz) / t.y;
-                (Vec3::new(x, y, z), Vec3::new(dx, dy, dz))
-            };
-            let underside = |x: f64| {
-                let y = c.y - (t.x * (x - c.x) - t.z * c.z) / t.y;
-                (Vec3::new(x, y, 0.0), Vec3::new(1.0, -t.x / t.y, 0.0))
-            };
-            let waist_y = |x: f64| h - (w * w - (x - w) * (x - w)).sqrt();
-            let chain_on_root = |b: f64| {
-                let x = R - R * b.sin();
-                Vec3::new(x, waist_y(x), -R + R * b.cos())
-            };
-            let chain_on_underside = |x: f64| Vec3::new(x, waist_y(x), 0.0);
-            let mut pieces = vec![green(&arc, 0.0, dphi)];
-            let corner =
-                if a > 0.0 && plane(chain_on_root(0.0)) * plane(chain_on_root(FRAC_PI_2)) < 0.0 {
-                    let b = bisect(|b| plane(chain_on_root(b)), 0.0, FRAC_PI_2);
-                    pieces.push(green(&root, a, b));
-                    chain_on_root(b)
-                } else {
-                    let x = bisect(|x| plane(chain_on_underside(x)), R, w);
-                    pieces.push(green(&root, a, 0.0));
-                    pieces.push(green(&underside, R, x));
-                    chain_on_underside(x)
-                };
-            let around = |p: Vec3| (p.y - h).atan2(p.x - w);
-            if a == 0.0 {
-                let upright = |z: f64| (Vec3::new(pw.x, pw.y, z), Vec3::Z);
-                pieces.push(green(&upright, corner.z, pw.z));
-            } else {
-                let waist = |th: f64| {
-                    let (st, ct) = th.sin_cos();
-                    let (x, y) = (w + w * ct, h + w * st);
-                    let (dx, dy) = (-w * st, w * ct);
-                    let z = c.z + (t.x * (c.x - x) + t.y * (c.y - y)) / t.z;
-                    let dz = -(t.x * dx + t.y * dy) / t.z;
-                    (Vec3::new(x, y, z), Vec3::new(dx, dy, dz))
-                };
-                let to = around(pw);
-                let from = to + (around(corner) - to + PI).rem_euclid(2.0 * PI) - PI;
-                pieces.push(green(&waist, from, to));
-            }
-            let [s, m] = pieces
-                .iter()
-                .fold([0.0, 0.0], |acc, x| [acc[0] + x[0], acc[1] + x[1]]);
-            speed * (s.abs() - kappa.norm() * m * s.signum())
+            section(a, c, d1, d2, pr, None)
         },
-        0.0,
+        ((R - seam) / q).asin(),
         FRAC_PI_2,
         n,
     );
-    straight + ring + dying
+    straight + ring + dip + on_patch + dying
 }
 
 #[test]

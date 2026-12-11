@@ -142,7 +142,7 @@ fn parts(tool: &Brep, i: usize) -> Option<Parts> {
     (!blends.is_empty()).then_some(Parts { blends, uses })
 }
 
-/// The patch where the ball swings round a sharp concave edge between two convex pieces
+/// The patch where the ball swings round a sharp edge between two pieces bent the other way
 /// ([`super::corner::sharp`]): the two pieces, and the corner tool whose `patch` face it is.
 pub(super) struct Swing {
     pub pieces: [usize; 2],
