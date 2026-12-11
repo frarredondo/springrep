@@ -10,20 +10,21 @@ use crate::hash::HashMap;
 use std::collections::BTreeSet;
 use std::f64::consts::{PI, TAU};
 
-use super::slab::sewn_slab;
+use super::slab::{coedge_normal, offset_curve, offset_wall, sewn_slab};
 use crate::{
     boolean,
     ctx::Ctx,
     edit::near::{ball, group_slab_of, slab_groups, slab_of},
     error::{Error, Result},
-    geom::{Curve, Line, Surface},
+    geom::{Circle, Curve, Line, NurbsSurface, Surface},
+    loft::rail::{Hom, hom, interpolation_pieces, point},
     math::{Frame, Point3, Vec2, Vec3},
     pick::{concave_edges, convex_edges},
     profile::{NamedSegment, Profile},
-    sew::{Span, simplest},
+    sew::{Piece, Span, sew, simplest},
     sweep::{extrude, revolve},
     tol,
-    topo::{Brep, EdgeId, FaceId, FaceName, VertexId},
+    topo::{Brep, CoedgeId, EdgeId, FaceId, FaceName, VertexId},
 };
 
 /// The feature of the names that mark, while a thicken runs, the faces lying on sheet face `i`: no
@@ -82,11 +83,17 @@ pub(super) fn front(sheet: &Brep, d: f64, feature: &str) -> Result<Brep> {
         }
     }
     let convex = convex_edges(sheet)?;
+    let mut fitted_ends = BTreeSet::new();
     for &e in &convex {
-        parts.push(sector(sheet, e, d, feature)?);
+        let (part, fitted) = sector(sheet, e, d, feature)?;
+        parts.push(part);
+        if fitted {
+            let edge = sheet.edge(e);
+            fitted_ends.extend([edge.start, edge.end]);
+        }
     }
     for v in corners(sheet, &convex)? {
-        parts.push(corner(sheet, v, d, feature)?);
+        parts.push(corner(sheet, v, d, feature, fitted_ends.contains(&v))?);
     }
     let refs: Vec<&Brep> = parts.iter().collect();
     boolean::union_all(&refs)
@@ -373,19 +380,21 @@ fn rounded(mut b: Brep, feature: &str) -> Brep {
 
 /// The sector of the tube of radius `d` about crease `e` between its two faces' normals: a straight
 /// crease's whose normals keep their directions along it, extruded, and a circle's whose normals
-/// turn with it about its axis, turned.
-fn sector(sheet: &Brep, e: EdgeId, d: f64, feature: &str) -> Result<Brep> {
-    let Some((f, g)) = faces_of(sheet, e) else {
+/// turn with it about its axis, turned. Any other curve takes a fitted sector, which the returned
+/// flag marks.
+fn sector(sheet: &Brep, e: EdgeId, d: f64, feature: &str) -> Result<(Brep, bool)> {
+    let &[cf, cg] = sheet.edge_uses(e) else {
         return unsupported("a crease of a sheet used by other than two faces");
     };
+    let (f, g) = (sheet.coedge_face(cf), sheet.coedge_face(cg));
     let x = sheet.edge(e);
-    let Some(curve) = x.curve.clone() else {
-        return unsupported("a rounded crease other than a line or a circle");
+    let Some(source) = &x.curve else {
+        return unsupported("a rounded crease along a degenerate edge");
     };
-    let Span { curve, t0, t1 } = simplest(Span::new(curve, x.range.0, x.range.1));
+    let Span { curve, t0, t1 } = simplest(Span::new(source.clone(), x.range.0, x.range.1));
     let at = |k: usize| t0 + (t1 - t0) * k as f64 / 4.0;
     let fixed = || unsupported("a rounded crease whose faces' normals turn along it");
-    match &curve {
+    let solid = match &curve {
         Curve::Line(l) => {
             let p0 = l.origin + l.dir * t0;
             let Some((nf, ng)) = line_normals(sheet, l, (t0, t1), f, g) else {
@@ -397,7 +406,7 @@ fn sector(sheet: &Brep, e: EdgeId, d: f64, feature: &str) -> Result<Brep> {
                 Vec2::new(l.x, l.y)
             };
             let profile = sector_profile(Vec2::ZERO, flat(nf), flat(ng), d, feature);
-            Ok(rounded(extrude(&profile, &fr, t1 - t0, feature)?, feature))
+            extrude(&profile, &fr, t1 - t0, feature)?
         }
         Curve::Circle(c) => {
             let axis = c.frame.z;
@@ -436,13 +445,159 @@ fn sector(sheet: &Brep, e: EdgeId, d: f64, feature: &str) -> Result<Brep> {
             let x0 = c.frame.radial(t0);
             let plane = Frame::new(c.frame.origin, -axis.cross(x0), x0)?;
             let turn = (t1 - t0).min(TAU);
-            Ok(rounded(
-                revolve(&profile, &plane, c.frame.origin, axis, turn, feature)?,
-                feature,
-            ))
+            revolve(&profile, &plane, c.frame.origin, axis, turn, feature)?
         }
-        _ => unsupported("a rounded crease other than a line or a circle"),
+        _ => {
+            if x.start == x.end {
+                return unsupported("a rounded crease that closes on itself");
+            }
+            let solid = fitted_sector(sheet, [cf, cg], source, x.range, d, feature)?;
+            return Ok((rounded(solid, feature), true));
+        }
+    };
+    Ok((rounded(solid, feature), false))
+}
+
+const ROUND_FIT: f64 = tol::LINEAR / 10.0;
+const MAX_ROUND_STATIONS: usize = 512;
+
+fn arc_controls(c: Point3, a: Vec3, b: Vec3, d: f64) -> Result<[Hom; 3]> {
+    let w = (0.5 * (1.0 + a.dot(b).clamp(-1.0, 1.0))).sqrt();
+    if w <= tol::ANGULAR {
+        return unsupported("a rounded crease whose faces fold back on each other");
     }
+    // The end tangents meet at the middle control, weighted by the cosine of half the turn.
+    let middle = c + (a + b) * (d / (2.0 * w * w));
+    Ok([hom(c + a * d, 1.0), hom(middle, w), hom(c + b * d, 1.0)])
+}
+
+fn arc_middle(controls: [Hom; 3]) -> Point3 {
+    point(std::array::from_fn(|i| {
+        0.25 * controls[0][i] + 0.5 * controls[1][i] + 0.25 * controls[2][i]
+    }))
+}
+
+fn fit_round(
+    curve: &Curve,
+    (t0, t1): (f64, f64),
+    arc_at: impl Fn(f64) -> Result<[Hom; 3]>,
+) -> Result<NurbsSurface> {
+    let mut breaks = vec![t0];
+    breaks.extend(curve.breakpoints(t0, t1));
+    breaks.push(t1);
+    let limit = (MAX_ROUND_STATIONS - 1) / (breaks.len() - 1);
+    if limit < 3 {
+        return Err(Error::Numerical(
+            "a rounded crease with too many spans to fit its arcs".into(),
+        ));
+    }
+    let mut per = 8.min(limit);
+    loop {
+        let fine: Vec<_> = breaks
+            .windows(2)
+            .flat_map(|b| {
+                (0..2 * per).map(move |k| b[0] + (b[1] - b[0]) * k as f64 / (2 * per) as f64)
+            })
+            .chain([t1])
+            .collect();
+        let arcs: Vec<_> = fine.iter().map(|&t| arc_at(t)).collect::<Result<_>>()?;
+        let stations: Vec<_> = fine.iter().step_by(2).copied().collect();
+        let along = interpolation_pieces(&stations, per)?;
+        let rows: [Vec<Hom>; 3] = std::array::from_fn(|k| {
+            let data: Vec<_> = arcs.iter().step_by(2).map(|arc| arc[k]).collect();
+            along.apply(&data)
+        });
+        let mut worst: f64 = 0.0;
+        for i in (1..fine.len()).step_by(2) {
+            let got = std::array::from_fn(|k| along.eval(&rows[k], fine[i]));
+            for (control, target) in got.into_iter().zip(arcs[i]) {
+                worst = worst.max(point(control).dist(point(target)));
+            }
+            worst = worst.max(arc_middle(got).dist(arc_middle(arcs[i])));
+        }
+        if worst <= ROUND_FIT || (per == limit && worst <= tol::LINEAR) {
+            let count = rows[0].len();
+            let (points, weights) = (0..count)
+                .flat_map(|i| rows.iter().map(move |row| (point(row[i]), row[i][3])))
+                .unzip();
+            return NurbsSurface::new(
+                (along.degree, 2),
+                (along.knots, vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0]),
+                (count, 3),
+                points,
+                Some(weights),
+            );
+        }
+        if per == limit {
+            return Err(Error::Numerical(format!(
+                "a rounded crease whose round misses its arcs by {worst:e} mm at the fit limit"
+            )));
+        }
+        per = (2 * per).min(limit);
+    }
+}
+
+fn fitted_sector(
+    sheet: &Brep,
+    [cf, cg]: [CoedgeId; 2],
+    curve: &Curve,
+    range: (f64, f64),
+    d: f64,
+    feature: &str,
+) -> Result<Brep> {
+    let (t0, t1) = range;
+    let nf = |t| coedge_normal(sheet, cf, t);
+    let ng = |t| coedge_normal(sheet, cg, t);
+    let round = fit_round(curve, range, |t| {
+        arc_controls(curve.eval(t), nf(t), ng(t), d)
+    })?;
+    let far_f = offset_curve(sheet, cf, curve, range, d)?;
+    let far_g = offset_curve(sheet, cg, curve, range, d)?;
+    let end = |t| {
+        let (c, a, b) = (curve.eval(t), nf(t), ng(t));
+        let Some(axis) = a.cross(b).unit() else {
+            return unsupported("a rounded crease whose faces' normals are parallel at an end");
+        };
+        let arc = Span::new(
+            Curve::Circle(Circle {
+                frame: Frame::new(c, axis, a)?,
+                radius: d,
+            }),
+            0.0,
+            a.dot(b).clamp(-1.0, 1.0).acos(),
+        );
+        let cap = Piece::planar(
+            vec![vec![
+                Span::line(c, c + a * d)?,
+                arc.clone(),
+                Span::line(c + b * d, c)?,
+            ]],
+            "end",
+        )?;
+        Ok((arc, cap))
+    };
+    let (arc0, cap0) = end(t0)?;
+    let (arc1, cap1) = end(t1)?;
+    sew(
+        &[
+            offset_wall(curve, &far_f, range, false)?,
+            offset_wall(curve, &far_g, range, false)?,
+            Piece::bounded(
+                Surface::Nurbs(Box::new(round)),
+                vec![vec![
+                    Span::new(far_f, t0, t1),
+                    arc1,
+                    Span::new(far_g, t1, t0),
+                    Span::new(arc0.curve, arc0.t1, arc0.t0),
+                ]],
+                "round",
+            ),
+            cap0,
+            cap1,
+        ],
+        tol::LINEAR,
+        feature,
+    )
 }
 
 /// The vertices of `sheet` where two or more creases in `convex` meet other than running on into
@@ -490,7 +645,7 @@ fn corners(sheet: &Brep, convex: &[EdgeId]) -> Result<Vec<VertexId>> {
 /// The part of the ball of radius `d` about corner `v` within the cone its faces' normals span:
 /// the ball cut by each plane through `v` that two of the normals span and the rest lie on one side
 /// of.
-fn corner(sheet: &Brep, v: VertexId, d: f64, feature: &str) -> Result<Brep> {
+fn corner(sheet: &Brep, v: VertexId, d: f64, feature: &str, fitted: bool) -> Result<Brep> {
     let p = sheet.vertex(v).point;
     let mut normals: Vec<Vec3> = Vec::new();
     for c in sheet.coedge_ids() {
@@ -503,6 +658,11 @@ fn corner(sheet: &Brep, v: VertexId, d: f64, feature: &str) -> Result<Brep> {
             .iter()
             .any(|m| m.cross(n).norm() <= tol::ANGULAR && m.dot(n) > 0.0)
         {
+            if fitted && normals.iter().any(|m| m.dot(n).abs() > tol::ANGULAR) {
+                return unsupported(
+                    "a rounded corner of a curved crease whose normals are not square",
+                );
+            }
             normals.push(n);
         }
     }

@@ -203,6 +203,107 @@ fn a_rounded_thicken_of_a_cylinder_reads_circular_spline_creases() {
     close(measure::volume(&out), want);
 }
 
+fn round_areas(solid: &Brep) -> Vec<f64> {
+    faces_named(solid, "t.round")
+        .into_iter()
+        .filter(|&f| matches!(solid.face(f).surface, Surface::Nurbs(_)))
+        .map(|f| measure::face_area(solid, f))
+        .collect()
+}
+
+fn half_ellipse_sheet(chord: bool) -> (Brep, f64, f64) {
+    let (a, b, h) = (4.0, 2.0, 5.0);
+    let profile = Profile::outline(vec![
+        NamedSegment::new(
+            Segment::Ellipse {
+                center: Vec2::ZERO,
+                rotation: 0.0,
+                major: a,
+                minor: b,
+                start: 0.0,
+                sweep: PI,
+            },
+            "arc",
+        ),
+        NamedSegment::line(Vec2::new(-a, 0.0), Vec2::new(a, 0.0), "chord"),
+    ]);
+    let prism = extrude(&profile, &Frame::WORLD, h, "p").unwrap();
+    let mut keep = vec!["p.end", "p.arc"];
+    if chord {
+        keep.push("p.chord");
+    }
+    let sheet = from_faces(&prism, &named(&prism, &keep)).unwrap();
+    let len = crate::numeric::integrate(&mut |t| (a * t.sin()).hypot(b * t.cos()), 0.0, PI, 1e-13);
+    // The top slab, the wall slab after a turn of π, and the swept quarter disc
+    // whose first moment along the outward normal is 1/3.
+    let volume = PI * a * b / 2.0 + h * (len + PI / 2.0) + PI * len / 4.0 + PI / 3.0;
+    (sheet, len, volume)
+}
+
+#[test]
+fn a_rounded_thicken_follows_a_half_ellipse() {
+    let (sheet, len, want) = half_ellipse_sheet(false);
+    let solid = thicken(&sheet, 1.0, 0.0, Corners::Rounded, "t").unwrap();
+    assert!(check::check(&solid).is_empty());
+    close(measure::volume(&solid), want);
+    let areas = round_areas(&solid);
+    assert_eq!(areas.len(), 1);
+    close(areas[0], PI * len / 2.0 + PI);
+}
+
+#[test]
+fn a_rounded_half_ellipse_with_its_chord_wall_has_eighth_ball_corners() {
+    let (sheet, _, without_chord) = half_ellipse_sheet(true);
+    let solid = thicken(&sheet, 1.0, 0.0, Corners::Rounded, "t").unwrap();
+    assert!(check::check(&solid).is_empty());
+    // The chord slab, its top and upright quarter cylinders, and two eighths of the unit ball.
+    let want = without_chord + 8.0 * 5.0 + PI / 4.0 * (8.0 + 2.0 * 5.0) + PI / 3.0;
+    close(measure::volume(&solid), want);
+}
+
+fn bowed_loft() -> Brep {
+    let sections = [(0.0, 10.0), (5.0, 12.0), (10.0, 10.0)]
+        .map(|(z, w)| Section::new(Profile::rect(Vec2::ZERO, w, w), at(0.0, 0.0, z)));
+    loft(&sections, false, "b").unwrap()
+}
+
+#[test]
+fn a_rounded_thicken_follows_bowed_loft_walls() {
+    let loft = bowed_loft();
+    let walls = from_faces(&loft, &named(&loft, &["b.side"])).unwrap();
+    for d in [1.0, 0.5] {
+        let solid = thicken(&walls, d, 0.0, Corners::Rounded, "t").unwrap();
+        assert!(check::check(&solid).is_empty());
+        // The corner follows (q, q, z), q = 6 − (z − 5)²/25. Its normal bisector turns by
+        // sqrt(2)·q″/s² per unit height, where s is the crease speed. At angle φ from
+        // the bisector the round's area element is d·(s − d·sqrt(2)·q″·cos(φ)/s²).
+        let mut element = |z: f64| {
+            let slope = -2.0 * (z - 5.0) / 25.0;
+            let speed = (1.0 + 2.0 * slope * slope).sqrt();
+            let half_turn = speed.recip().atan();
+            let turn = -2.0 * std::f64::consts::SQRT_2 / (25.0 * speed * speed);
+            2.0 * d * (speed * half_turn - d * turn * half_turn.sin())
+        };
+        let want = crate::numeric::integrate(&mut element, 0.0, 10.0, 1e-13);
+        let areas = round_areas(&solid);
+        assert_eq!(areas.len(), 4);
+        for area in areas {
+            close(area, want);
+        }
+    }
+}
+
+#[test]
+fn a_rounded_bowed_loft_with_its_top_refuses_non_square_corners() {
+    let loft = bowed_loft();
+    let sheet = from_faces(&loft, &named(&loft, &["b.side", "b.end"])).unwrap();
+    let got = thicken(&sheet, 1.0, 0.0, Corners::Rounded, "t");
+    assert!(
+        matches!(&got, Err(Error::Unsupported(why)) if why.contains("not square")),
+        "{got:?}"
+    );
+}
+
 #[test]
 fn a_cylinder_and_a_half_one_thickened_are_tubes() {
     let can = cylinder(&Frame::WORLD, 5.0, 10.0, "can").unwrap();

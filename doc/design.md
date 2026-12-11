@@ -2070,6 +2070,13 @@ two sides are united along the sheet.
   and two faces that meet tangentially share a slab's side. A corner on the boundary or beside a
   crease turned the other way is refused.
 
+  A crease other than a line or a circle takes a round whose sections at the fit stations are
+  exact rational quadratic arcs about the crease. Along it, the three homogeneous rows are fit on
+  doubling stations until the control tracks and the middle of the arc are within a tenth of the
+  linear tolerance, using at most 512 stations. The sector is sewn with the same walls as the
+  slabs and with planar ends. A crease that closes on itself, or a corner involving a fitted
+  sector whose face normals are not pairwise square, is refused.
+
   A straight crease's sector and bisecting plane are each one prism along it, so both faces must
   keep their tangent planes along it. That is decided from each surface's definition, not from
   points along the line: always on a plane, a cylinder, a cone or an extrusion; on a surface of

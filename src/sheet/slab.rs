@@ -68,27 +68,7 @@ pub(super) fn sewn_slab(sheet: &Brep, f: FaceId, d: f64, feature: &str) -> Resul
             let (lo, hi) = x.range;
             let moved_curve = offset_curve(sheet, c, curve, (lo, hi), d)?;
             let (t0, t1) = if co.reversed { (hi, lo) } else { (lo, hi) };
-            let (a0, a1) = (curve.eval(t0), curve.eval(t1));
-            let (b0, b1) = (moved_curve.eval(t0), moved_curve.eval(t1));
-            let wall = vec![
-                Span::new(curve.clone(), t0, t1),
-                Span::line(a1, b1)?,
-                Span::new(moved_curve.clone(), t1, t0),
-                Span::line(b0, a0)?,
-            ];
-            walls.push(match &moved_curve {
-                Curve::Line(_) => Piece::planar(vec![wall], "side")?,
-                _ => Piece::bounded(
-                    Surface::Ruled(Box::new(Ruled {
-                        a: curve.clone(),
-                        a_range: (lo, hi),
-                        b: moved_curve.clone(),
-                        b_range: (lo, hi),
-                    })),
-                    vec![wall],
-                    "side",
-                ),
-            });
+            walls.push(offset_wall(curve, &moved_curve, (lo, hi), co.reversed)?);
             below.push(Span::new(curve.clone(), t0, t1));
             above.push(Span::new(moved_curve, t0, t1));
         }
@@ -110,24 +90,54 @@ pub(super) fn sewn_slab(sheet: &Brep, f: FaceId, d: f64, feature: &str) -> Resul
     })
 }
 
+pub(super) fn offset_wall(
+    curve: &Curve,
+    moved: &Curve,
+    range: (f64, f64),
+    reversed: bool,
+) -> Result<Piece> {
+    let (t0, t1) = if reversed { (range.1, range.0) } else { range };
+    let wall = vec![
+        Span::new(curve.clone(), t0, t1),
+        Span::line(curve.eval(t1), moved.eval(t1))?,
+        Span::new(moved.clone(), t1, t0),
+        Span::line(moved.eval(t0), curve.eval(t0))?,
+    ];
+    if matches!(moved, Curve::Line(_)) {
+        return Piece::planar(vec![wall], "side");
+    }
+    Ok(Piece::bounded(
+        Surface::Ruled(Box::new(Ruled {
+            a: curve.clone(),
+            a_range: range,
+            b: moved.clone(),
+            b_range: range,
+        })),
+        vec![wall],
+        "side",
+    ))
+}
+
+pub(super) fn coedge_normal(sheet: &Brep, c: CoedgeId, t: f64) -> Vec3 {
+    let face = sheet.face(sheet.coedge_face(c));
+    let uv = sheet.coedge_uvs(c, &[t])[0];
+    let n = face.surface.normal(uv.x, uv.y);
+    if face.reversed { -n } else { n }
+}
+
 /// Edge `curve` of coedge `c` over `range` moved `d` along its face's outward normal at each of
 /// its points, the normal taken where the coedge lies in the face's parameters: a line moved along
 /// its one normal where the face's surface keeps its tangent plane along it, otherwise the moved
 /// points fitted by a cubic in the edge's own parameter.
-fn offset_curve(
+pub(super) fn offset_curve(
     sheet: &Brep,
     c: CoedgeId,
     curve: &Curve,
     range: (f64, f64),
     d: f64,
 ) -> Result<Curve> {
-    let face = sheet.face(sheet.coedge_face(c));
-    let surface = &face.surface;
-    let outward = |t: f64| -> Vec3 {
-        let uv = sheet.coedge_uvs(c, &[t])[0];
-        let n = surface.normal(uv.x, uv.y);
-        if face.reversed { -n } else { n }
-    };
+    let surface = &sheet.face(sheet.coedge_face(c)).surface;
+    let outward = |t| coedge_normal(sheet, c, t);
     let (p0, p1) = (curve.eval(range.0), curve.eval(range.1));
     if let Curve::Line(l) = curve {
         let n = outward(range.0);
