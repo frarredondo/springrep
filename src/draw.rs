@@ -987,6 +987,19 @@ mod tests {
     }
 
     #[test]
+    fn a_scene_canceled_at_its_second_poll_is_canceled() {
+        let cube = primitive::block(&Frame::WORLD, Vec3::new(10.0, 10.0, 10.0), "cube").unwrap();
+        let drawn = crate::ctx::draw::scene(
+            &crate::ctx::Ctx::canceling_at(2),
+            &[&cube],
+            -Vec3::Z,
+            0.01,
+            false,
+        );
+        assert!(matches!(drawn, Err(Error::Canceled)));
+    }
+
+    #[test]
     fn an_axial_view_of_a_tilted_cylinder_draws_no_generators() {
         let frame = Frame::new(Vec3::ZERO, Vec3::new(1.0, 2.0, 3.0), Vec3::X).unwrap();
         let body = primitive::cylinder(&frame, 5.0, 2.0, "post").unwrap();
