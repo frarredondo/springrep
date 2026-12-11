@@ -8,6 +8,7 @@
 //! of matched edges is brought to one degree and knot vector, and its control points are carried
 //! across the sections: linearly when ruled or with two sections, otherwise by the lowest-degree
 //! Bézier through the first and last sections that fits the others within the linear tolerance.
+//! With an end condition ([`loft_with`]) they are carried by a cubic spline instead.
 
 mod developable;
 mod guide;
@@ -47,6 +48,44 @@ pub struct Section {
 impl Section {
     pub const fn new(profile: Profile, frame: Frame) -> Section {
         Section { profile, frame }
+    }
+}
+
+/// How a smooth loft's sides leave its first section or reach its last.
+#[derive(Clone, Debug, Default, PartialEq)]
+#[non_exhaustive]
+pub enum EndCondition {
+    /// When the other end is set, a natural end with zero second derivative in the cubic fit.
+    /// When both ends are free, the loft uses its usual fit.
+    #[default]
+    Free,
+    /// Square to the section's plane and pointing along the loft.
+    Normal {
+        /// A finite positive multiple of the mean length of the matched control points'
+        /// polylines across the sections, over all loops, per unit of chord-length parameter.
+        magnitude: f64,
+    },
+}
+
+/// End conditions for [`loft_with`].
+#[derive(Clone, Debug, Default, PartialEq)]
+#[non_exhaustive]
+pub struct LoftOptions {
+    /// How the sides leave the first section.
+    pub start: EndCondition,
+    /// How the sides reach the last section. A loft to a point takes none.
+    pub end: EndCondition,
+}
+
+impl LoftOptions {
+    /// These options with [`start`](LoftOptions::start) set to `start`.
+    pub fn start(self, start: EndCondition) -> LoftOptions {
+        LoftOptions { start, ..self }
+    }
+
+    /// These options with [`end`](LoftOptions::end) set to `end`.
+    pub fn end(self, end: EndCondition) -> LoftOptions {
+        LoftOptions { end, ..self }
     }
 }
 
@@ -307,8 +346,8 @@ fn match_rings(rings: &mut [Ring]) -> Result<()> {
     Ok(())
 }
 
-/// The section parameters by chord length over every control point.
-fn chord_params(columns: &[Vec<Rail>], n: usize) -> Vec<f64> {
+/// The normalized section parameters and total chord length over every control point.
+fn chord_params(columns: &[Vec<Rail>], n: usize) -> (Vec<f64>, f64) {
     let mut acc = vec![0.0; n];
     for s in 1..n {
         let d: f64 = columns
@@ -325,17 +364,18 @@ fn chord_params(columns: &[Vec<Rail>], n: usize) -> Vec<f64> {
         acc[s] = acc[s - 1] + d;
     }
     let total = acc[n - 1];
-    if total > 0.0 {
+    let params = if total > 0.0 {
         acc.iter().map(|a| a / total).collect()
     } else {
         (0..n).map(|s| s as f64 / (n - 1) as f64).collect()
-    }
+    };
+    (params, total)
 }
 
 /// How the control points run across the sections of a smooth loft: the lowest-degree Bézier
 /// that passes within the linear tolerance of every section, or a cubic through them all.
 fn across(columns: &[Vec<Rail>], n: usize) -> Result<Across> {
-    let params = chord_params(columns, n);
+    let (params, _) = chord_params(columns, n);
     if n == 2 {
         return rail::bezier_fit(&params, 1);
     }
@@ -364,7 +404,7 @@ fn across(columns: &[Vec<Rail>], n: usize) -> Result<Across> {
 /// sections with different edge counts split that edge, each part carries its name. Every section
 /// has as many holes, and each hole is lofted with the one at its place in the next section.
 pub fn loft(sections: &[Section], ruled: bool, feature: &str) -> Result<Brep> {
-    lofted(sections, None, ruled, feature)
+    lofted(sections, None, ruled, &LoftOptions::default(), feature)
 }
 
 /// Lofts through `sections` in order and on to the point `apex`, which lies beyond the last
@@ -377,7 +417,46 @@ pub fn loft_to_point(
     ruled: bool,
     feature: &str,
 ) -> Result<Brep> {
-    lofted(sections, Some(apex), ruled, feature)
+    lofted(
+        sections,
+        Some(apex),
+        ruled,
+        &LoftOptions::default(),
+        feature,
+    )
+}
+
+/// [`loft`], or [`loft_to_point`] with an `apex`, with optional end conditions.
+///
+/// With a [`Normal`](EndCondition::Normal) end, the loft is smooth even through two sections.
+/// Each control column is fitted in homogeneous coordinates by a cubic spline through all
+/// sections, with a knot at each section and a natural end at any free end. The derivative scale
+/// is measured before the fit or further refinement of the matched columns.
+///
+/// Returns [`Error::InvalidInput`] for a condition on a ruled loft or at the apex, or if the
+/// magnitude is not finite and positive.
+pub fn loft_with(
+    sections: &[Section],
+    apex: Option<Point3>,
+    ruled: bool,
+    options: &LoftOptions,
+    feature: &str,
+) -> Result<Brep> {
+    let ends = [&options.start, &options.end];
+    if ruled && ends.iter().any(|&e| *e != EndCondition::Free) {
+        return invalid("a ruled loft takes no end condition");
+    }
+    if apex.is_some() && options.end != EndCondition::Free {
+        return invalid("a loft to a point takes no end condition at the point");
+    }
+    for end in ends {
+        if let EndCondition::Normal { magnitude } = *end
+            && !(magnitude.is_finite() && magnitude > 0.0)
+        {
+            return invalid("an end condition's magnitude must be finite and positive");
+        }
+    }
+    lofted(sections, apex, ruled, options, feature)
 }
 
 /// The holes of each section after the first put in the order of the holes they loft from in the
@@ -595,9 +674,8 @@ fn ruled_bands(pieces: &[Vec<Piece>], columns: &[Vec<Rail>]) -> Result<Vec<Band>
         .collect()
 }
 
-/// One smooth band through every row.
-fn smooth_band(columns: &[Vec<Rail>], rows: usize) -> Result<Band> {
-    let acr = across(columns, rows)?;
+/// One smooth band through every row using the given fit across the sections.
+fn smooth_band(columns: &[Vec<Rail>], rows: usize, acr: &Across) -> Result<Band> {
     let picked: Vec<usize> = (0..rows).collect();
     let sides = columns
         .iter()
@@ -612,7 +690,7 @@ fn smooth_band(columns: &[Vec<Rail>], rows: usize) -> Result<Band> {
         .collect();
     let surfaces = columns
         .iter()
-        .map(|col| skin(col, &picked, &acr).map(Some))
+        .map(|col| skin(col, &picked, acr).map(Some))
         .collect::<Result<_>>()?;
     Ok(Band {
         lo: 0,
@@ -681,12 +759,19 @@ fn coedge(edge: EdgeId, reversed: bool, pcurve: PCurve) -> CoedgeSpec {
     }
 }
 
-fn lofted(sections: &[Section], apex: Option<Point3>, ruled: bool, feature: &str) -> Result<Brep> {
+fn lofted(
+    sections: &[Section],
+    apex: Option<Point3>,
+    ruled: bool,
+    options: &LoftOptions,
+    feature: &str,
+) -> Result<Brep> {
     let (profiles, along) = prepare(sections, apex)?;
-    let mut b = Brep::new();
-    let mut faces = Vec::new();
-    let (mut first, mut last) = (Vec::new(), Vec::new());
+    let ends = [&options.start, &options.end];
+    let conditioned = ends.iter().any(|&e| *e != EndCondition::Free);
+    let (mut length, mut points) = (0.0, 0);
     let mut frames = None;
+    let mut matched = Vec::new();
     for li in 0..profiles[0].loops.len() {
         let mut rings: Vec<Ring> = sections
             .iter()
@@ -701,12 +786,38 @@ fn lofted(sections: &[Section], apex: Option<Point3>, ruled: bool, feature: &str
         if let Some(a) = apex {
             pieces.push(vec![Piece::point(a); pieces[0].len()]);
         }
-        let rows = pieces.len();
         let columns = columns_of(&pieces)?;
-        let bands = if ruled || rows == 2 {
+        let params = conditioned.then(|| {
+            let (params, total) = chord_params(&columns, pieces.len());
+            length += total;
+            points += columns.iter().map(|col| col[0].pw.len()).sum::<usize>();
+            params
+        });
+        matched.push((pieces, columns, params));
+    }
+    let frames =
+        frames.ok_or_else(|| Error::InvalidInput("a loft section has no outline".into()))?;
+    let given = std::array::from_fn(|i| match *ends[i] {
+        EndCondition::Free => None,
+        EndCondition::Normal { magnitude } => {
+            Some(frames[i].z * (magnitude * (length / points as f64)))
+        }
+    });
+    let mut b = Brep::new();
+    let mut faces = Vec::new();
+    let (mut first, mut last) = (Vec::new(), Vec::new());
+    for (pieces, columns, params) in matched {
+        let rows = pieces.len();
+        let bands = if let Some(params) = params {
+            vec![smooth_band(
+                &columns,
+                rows,
+                &rail::clamped(&params, given)?,
+            )?]
+        } else if ruled || rows == 2 {
             ruled_bands(&pieces, &columns)?
         } else {
-            vec![smooth_band(&columns, rows)?]
+            vec![smooth_band(&columns, rows, &across(&columns, rows)?)?]
         };
         let names: Vec<Names> = pieces[0].iter().map(|p| p.names.clone()).collect();
         let s = skin::add_sides(&mut b, &pieces, &columns, &bands, &names, feature)?;
@@ -714,7 +825,6 @@ fn lofted(sections: &[Section], apex: Option<Point3>, ruled: bool, feature: &str
         first.push(s.first);
         last.push(s.last);
     }
-    let frames = frames.expect("a profile has a loop");
     close(b, faces, frames, &first, &last, feature)
 }
 
