@@ -2552,6 +2552,11 @@ solid never pinches.
   from the root down, and its surface colour where a presentation style names the solid. A face
   styled on its own is in `face_colours`. Only a surface style counts: a curve's colour is not a
   body's.
+  Each body also gives the representation that holds its solid, the ids of its uses then mapped
+  items in `path`, root first, and the `placement` from representation coordinates in
+  millimetres to the import, including scale and reflection. `face_sources` gives each face's
+  STEP id by arena face id, or zero for a face made by the reader. `Import::body` copies one
+  placed solid and gives the source ids by the copy's face ids.
 - **Reading** walks the product structure (`NEXT_ASSEMBLY_USAGE_OCCURRENCE` with its placing
   transformation, shape representations joined by plain relationships, mapped items) to every
   solid's placements, converts units, builds each distinct solid once (in parallel, those with the

@@ -494,7 +494,7 @@ pub fn outer_parts(x: &Brep, s: SolidId) -> Result<Vec<(Brep, Vec<FaceId>)>> {
 type Copied = (Brep, HashMap<EdgeId, EdgeId>, HashMap<FaceId, FaceId>);
 
 /// [`solids_of`], with the copy's id of each edge and face copied.
-fn copy_solids(x: &Brep, solids: &[SolidId]) -> Copied {
+pub(crate) fn copy_solids(x: &Brep, solids: &[SolidId]) -> Copied {
     copy_shells(
         x,
         solids.iter().map(|&s| {
