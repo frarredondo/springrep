@@ -809,6 +809,14 @@ are merged last, as pieces. What face–face takes from the steps below it:
   that are combined. A blend tool's section sides are swept along the faces its edge joins, so every
   edge of a side face lies on each face of the body on that face's surface; the blend hands those
   over with each tool.
+- **Face cuts from the operation.** Within the crate a caller may also hand over, for a pair of
+  faces, the curves along which their surfaces meet, found from what the faces were made from
+  (`FaceCut`, with the facts in `Known`). The boolean checks each curve at 65 points, and each given
+  point, against `LINEAR` on both surfaces, an untrue cut being `Error::InvalidInput`, and takes a
+  true one for the pair in place of intersecting the surfaces. A rolled round that runs over a
+  cylinder made earlier meets it along a crease that starts where the two and the face beside them
+  share one tangent plane; a trace across the fitted round comes to that point only to a micron,
+  where the crease found from the round's own sections starts there exactly.
 
 ### Tangent contact, in order
 

@@ -462,16 +462,22 @@ fn the_crown_s_round_runs_over_the_walls_rounds_made_first_or_with_it() {
         assert!(fitted_walls.is_empty(), "{fitted_walls:?}");
         // Where the crown's round, a wall's round and the hub meet, all three share one tangent
         // plane, and the crease between the two rounds starts with no angle between them. A
-        // trace of it comes to that point only to about a micron, and the vertex there is
-        // that loose: no looser, no edge is, and no edge shorter than the rounds are wide is
-        // left there.
+        // trace of it across the crown's fitted round comes to that point only to about a
+        // micron. Made after the walls', the crown's round is cut along the crease found from
+        // its own sections, which starts there exactly, and nothing is left loose. Made with
+        // them, the crease is still traced, and the vertex there is that loose: no looser, no
+        // edge is, and no edge shorter than the rounds are wide is left there.
         let (vertices, edges) = b.tolerant();
         assert!(edges.is_empty(), "{edges:?}");
-        assert!(vertices.iter().all(|&(_, t)| t < 2e-6), "{vertices:?}");
+        if steps.len() == 1 {
+            assert!(vertices.iter().all(|&(_, t)| t < 2e-6), "{vertices:?}");
+        } else {
+            assert!(vertices.is_empty(), "{vertices:?}");
+        }
         // No sliver is left on a wall's round, a cylinder far narrower than the hub or a spline
-        // surface fitted to it, where the two rounds meet. At the crown round's other end, where it is cut off on the flat's
-        // plane, the round, the hub and the flat meet at one corner, which some targets close
-        // on two exact vertices some microns apart: that corner is not this test's.
+        // surface fitted to it, where the two rounds meet. At the crown round's other end, where
+        // it is cut off on the flat's plane, the round, the hub and the flat meet at one corner:
+        // that corner is not this test's.
         let mut on_wall_round: Vec<EdgeId> = Vec::new();
         for f in b.face_ids() {
             let cylinder =

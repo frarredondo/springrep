@@ -652,6 +652,8 @@ pub(super) fn blend(
             // only as far as the plane halving the corner: the faces beyond are the next run's,
             // whose ball cuts deeper there.
             own_past: ends_of(members).iter().any(|&(_, _, e)| e == End::Past),
+            against: Vec::new(),
+            found: None,
         };
         tools.push(rolling::solid(
             ctx,

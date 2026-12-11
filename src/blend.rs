@@ -1057,7 +1057,7 @@ fn blend_settled(
     // its edge ended before that round was made, and an edge that lies wholly past it has none.
     // A round no picked edge runs out to the end of, every edge it is found by lying wholly past
     // its wall, is crossed by nothing: those edges are blended as they lie, against the round's
-    // surface ([`glancing_run`]).
+    // surface ([`surface_run`]).
     let found: Vec<Vec<Earlier>> = picked
         .iter()
         .map(|pk| match kind {
@@ -4502,17 +4502,19 @@ fn overrun(o: &Outline, clip: &Clip, at: Point3, along: Vec3) -> Result<f64> {
 /// tangent plane to say how far the piece must run on.
 const GLANCING: f64 = 0.05;
 
-/// A straight piece's run past end `k` onto a cylinder or cone it meets at a glancing angle,
-/// solved against the surface itself: the tangent plane there would send the piece on without
-/// bound, where the curved surface takes in its whole section within a short run. The run is the
-/// middle of the first stretch past the end over which every point of the end section lies on
-/// the side `clip` takes away, and with it how far back along the piece any point lies on that
-/// side. Where no such stretch exists but the end section already lies on that side or on the
+/// A straight piece's run past end `k` onto a cylinder or cone, solved against the surface
+/// itself, not its tangent plane at the vertex: where it meets the surface at a glancing angle the
+/// plane would send the piece on without bound, and where the surface bows away from the piece's
+/// side the plane sends it on past where the surface comes back, the run then cutting material
+/// beyond the face's far end. The run is the middle of the first stretch past the end over which
+/// every point of the end section lies on the side `clip` takes away, and with it how far back
+/// along the piece the surface reaches where it comes nearest the end, past which the piece is
+/// kept. Where no such stretch exists but the end section already lies on that side or on the
 /// surface at the vertex, as where the edge runs on tangentially into a rounded edge and the
 /// surface touches the section along one of its faces, the run is nil: the piece stops at the
 /// vertex and the surface, carried on past its face, cuts it back. None where the end is not of
 /// that kind, or neither holds.
-fn glancing_run(s: &Section, o: &Outline, clip: &Clip, k: usize) -> Option<(f64, f64)> {
+fn surface_run(s: &Section, o: &Outline, clip: &Clip, k: usize) -> Option<(f64, f64)> {
     let Path::Prism { frame, .. } = s.path else {
         return None;
     };
@@ -4527,12 +4529,6 @@ fn glancing_run(s: &Section, o: &Outline, clip: &Clip, k: usize) -> Option<(f64,
         return None;
     };
     let onward = if k == 1 { frame.z } else { -frame.z };
-    let at = s.path.place(s.p, k == 1);
-    let rel = at - origin;
-    let radial = (rel - axis * rel.dot(axis)).unit()?;
-    if (radial - axis * slope).unit_or_zero().dot(onward).abs() >= GLANCING {
-        return None;
-    }
     let cap = cap_points(o);
     // Each cap point p + onward·t lies off the surface by f(t) = A·t² + 2B·t + C, negative inside.
     // With it, how far off zero f may be for a point the tolerance puts on the surface.
@@ -4566,9 +4562,9 @@ fn glancing_run(s: &Section, o: &Outline, clip: &Clip, k: usize) -> Option<(f64,
             if inside { c > -slack } else { c < slack }
         },
     );
-    let mut roots: Vec<f64> = quadratics
+    let crossings: Vec<Vec<f64>> = quadratics
         .iter()
-        .flat_map(|&[a, b, c, _]| {
+        .map(|&[a, b, c, _]| {
             let disc = b * b - a * c;
             if a.abs() <= f64::EPSILON || disc < 0.0 {
                 return Vec::new();
@@ -4577,7 +4573,14 @@ fn glancing_run(s: &Section, o: &Outline, clip: &Clip, k: usize) -> Option<(f64,
             vec![(-b - sq) / a, (-b + sq) / a]
         })
         .collect();
-    let back = roots.iter().fold(0.0f64, |m, &t| m.max(-t));
+    // How far back a point's line meets the surface nearest the end: past that crossing it lies
+    // on the side kept. A further crossing is the surface's far side, the far wall of a cylinder
+    // the piece runs within, and bounds nothing this end takes off.
+    let back = crossings
+        .iter()
+        .filter_map(|ts| ts.iter().copied().filter(|&t| t <= 0.0).reduce(f64::max))
+        .fold(0.0f64, |m, t| m.max(-t));
+    let mut roots: Vec<f64> = crossings.into_iter().flatten().collect();
     roots.retain(|&t| t > 0.0);
     roots.push(0.0);
     roots.sort_by(f64::total_cmp);
@@ -4680,14 +4683,15 @@ fn end_reach(s: &Section, o: &Outline, end: End, k: usize) -> Result<(Point3, f6
     let (ext, back) = match end {
         End::Exact => (0.0, 0.0),
         End::Short(d) => (-d, 0.0),
-        End::Trim(clip) => match glancing_run(s, o, &clip, k).or_else(|| ring_stop(s, o, &clip, k))
-        {
-            Some(run) => run,
-            None => {
-                let ext = overrun(o, &clip, at, along)?;
-                (ext, ext)
+        End::Trim(clip) => {
+            match surface_run(s, o, &clip, k).or_else(|| ring_stop(s, o, &clip, k)) {
+                Some(run) => run,
+                None => {
+                    let ext = overrun(o, &clip, at, along)?;
+                    (ext, ext)
+                }
             }
-        },
+        }
     };
     Ok((at, ext, back))
 }

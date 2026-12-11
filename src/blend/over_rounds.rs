@@ -20,8 +20,10 @@
 //! own, as the hub's round to a wall the crown falls to. The second's contact on the hub is a
 //! line the chain's own contact comes to, and there the chain's round, the earlier round and the
 //! hub all share one tangent plane: the crease between the two rounds starts at that point with
-//! no angle between them. A trace of the crease comes to the point only to about a micron, and
-//! the booleans close it on a vertex that loose.
+//! no angle between them. A trace of the crease across the chain's fitted round comes to the point
+//! only to about a micron. The crease is found instead from the roll's own sections, starting at
+//! the point exactly ([`rolling::tool::Rolled::meets`]), and handed to the booleans that cut the
+//! piece by the earlier round and join it to the body, which take it whole.
 //!
 //! A chain that runs over rounds of both kinds, as the crown's does where the hub was rounded to
 //! the walls and to the flat before it, is refused still: what the first kind's piece keeps of
@@ -34,7 +36,7 @@ use super::{Clip, Kind, Picked, clipped, faces_at, leaving, outward, rolling, ru
 use crate::{
     Error, Result, boolean, check,
     ctx::Ctx,
-    geom::{Cylinder, Surface, Torus},
+    geom::{BSpline, Curve, Cylinder, Surface, Torus},
     math::{Aabb, Frame, Point3, Vec2},
     profile::{NamedSegment, Profile},
     sweep, tol,
@@ -81,10 +83,15 @@ pub(super) fn blend(
     // Faces of a piece that are no part of the blend or of a round made again lie inside the
     // body, which takes them in.
     let mut out = body.clone();
-    for p in pieces {
+    for (p, creases) in pieces {
         ctx.poll()?;
-        let facts = shared_edges(&out, &p);
-        out = boolean::boolean_in(ctx, &out, &p, boolean::Op::Union, &facts)
+        // The rounds made earlier meet the piece's rolled faces along the creases it was cut
+        // along: the same meeting again, given whole.
+        let known = boolean::Known {
+            facts: shared_edges(&out, &p),
+            cuts: cuts_along(&out, &p, &creases),
+        };
+        out = boolean::boolean_known(ctx, &out, &p, boolean::Op::Union, &known)
             .map_err(|x| failed("the piece joined to the body", x))?;
     }
     let problems = check::check(&out);
@@ -95,8 +102,9 @@ pub(super) fn blend(
 }
 
 /// The piece of the fillet of `radius` along the picked edges `group`, an open concave tangent
-/// chain, where it runs over rounds made earlier; none where it runs over none, or the chain is
-/// not such a one.
+/// chain, where it runs over rounds made earlier, with the creases along which its rolled faces
+/// meet those of the rounds that are cylinders, found from the roll's own sections; none where it
+/// runs over none, or the chain is not such a one.
 fn piece(
     ctx: &Ctx,
     body: &Brep,
@@ -104,7 +112,7 @@ fn piece(
     group: &[usize],
     radius: f64,
     feature: &str,
-) -> Result<Option<Brep>> {
+) -> Result<Option<(Brep, Vec<BSpline>)>> {
     // An open chain, every edge concave, running straight on through each inner vertex.
     let mut uses: std::collections::BTreeMap<VertexId, Vec<usize>> = Default::default();
     for &i in group {
@@ -165,6 +173,13 @@ fn piece(
     };
     let keep = (0..2).find(|&k| one_plane(k));
     let lift = 0.1 * radius;
+    let rounds: Vec<Cylinder> = found
+        .iter()
+        .filter_map(|e| match &body.face(e.face).surface {
+            Surface::Cylinder(c) => Some(c.clone()),
+            _ => None,
+        })
+        .collect();
     let spec = rolling::tool::Spec {
         run: 4.0 * radius,
         keep,
@@ -173,9 +188,17 @@ fn piece(
         // lie off the faces they touch by more than the booleans take as on them.
         join: false,
         own_past: false,
+        // Where the rolled surface meets each round made earlier that is a cylinder: the crease
+        // between the two starts where the round, the face it stands beside and the rolled
+        // surface share one tangent plane, which no trace across the fitted surface comes to.
+        against: rounds.clone(),
+        found: Some(Default::default()),
     };
     ctx.poll()?;
     let tool = rolling::solid(ctx, body, &chain, radius, &names, &[], &spec)?;
+    let rolled = spec.found.as_ref().map(|c| c.take()).unwrap_or_default();
+    let end_cuts = rolled.ends;
+    let creases: Vec<BSpline> = rolled.meets.into_iter().flatten().collect();
     let mut bb = Aabb::EMPTY;
     for f in tool.face_ids() {
         let fb = crate::measure::face_box(&tool, f);
@@ -206,13 +229,17 @@ fn piece(
         let n = outward(body, f, at);
         let back = leaving(body, picked[i].edge, v).expect("checked above");
         let keep = if back.dot(n) > 0.0 { n } else { -n };
-        piece = clipped(
-            &piece,
-            &Clip::Plane { origin: at, keep },
-            at,
-            reach,
-            feature,
-        )?;
+        let cut = end_cuts.iter().find(|(w, _)| *w == v).map(|(_, c)| c);
+        piece = match cut {
+            Some(cut) => cut_back(ctx, &piece, (at, keep), reach, cut, feature)?,
+            None => clipped(
+                &piece,
+                &Clip::Plane { origin: at, keep },
+                at,
+                reach,
+                feature,
+            )?,
+        };
     }
 
     // The piece's part inside the cylinder the rounds lie against cut away: so the piece has a face
@@ -241,14 +268,96 @@ fn piece(
         ctx.poll()?;
         let side = *sides[e.side].first().expect("a chain has faces");
         let walls = walled(body, e, side, &bb, feature)?;
-        let facts = shared_edges(&piece, &walls);
-        piece = boolean::boolean_in(ctx, &piece, &walls, boolean::Op::Intersection, &facts)
+        let known = boolean::Known {
+            facts: shared_edges(&piece, &walls),
+            cuts: cuts_along(&piece, &walls, &creases),
+        };
+        piece = boolean::boolean_known(ctx, &piece, &walls, boolean::Op::Intersection, &known)
             .map_err(|x| failed("what it keeps of its piece", x))?;
     }
     if piece.face_count() == 0 {
         return unsupported("whose piece is cut away whole");
     }
-    Ok(Some(piece))
+    Ok(Some((piece, creases)))
+}
+
+/// The face cuts ([`boolean::FaceCut`]) for every pair of a face of `a` and one of `b` whose
+/// surfaces both hold the whole of one of `curves` and whose boxes reach it: where the curves are
+/// where those surfaces meet, found from what they were made from, the boolean takes them whole.
+fn cuts_along(a: &Brep, b: &Brep, curves: &[BSpline]) -> Vec<boolean::FaceCut> {
+    let mut out: Vec<boolean::FaceCut> = Vec::new();
+    for c in curves {
+        let curve = Curve::BSpline(c.clone());
+        let range = curve.domain();
+        let at: Vec<Point3> = (0..=16)
+            .map(|k| curve.eval(range.0 + (range.1 - range.0) * k as f64 / 16.0))
+            .collect();
+        let holding = |x: &Brep| -> Vec<FaceId> {
+            x.face_ids()
+                .filter(|&f| {
+                    let s = &x.face(f).surface;
+                    let bx = crate::measure::face_box(x, f);
+                    let pad = 10.0 * tol::LINEAR;
+                    at.iter()
+                        .any(|p| (0..3).all(|k| p[k] >= bx.min[k] - pad && p[k] <= bx.max[k] + pad))
+                        && at
+                            .iter()
+                            .all(|&p| boolean::csi::signed_distance(s, p).abs() <= tol::LINEAR)
+                })
+                .collect()
+        };
+        for fa in holding(a) {
+            for fb in holding(b) {
+                match out.iter_mut().find(|x| x.faces == [fa, fb]) {
+                    Some(x) => x.curves.push((curve.clone(), range)),
+                    None => out.push(boolean::FaceCut {
+                        faces: [fa, fb],
+                        curves: vec![(curve.clone(), range)],
+                        points: Vec::new(),
+                    }),
+                }
+            }
+        }
+    }
+    out
+}
+
+/// `piece` less what lies past the plane through `at` with normal `keep`, within `reach` of `at`,
+/// where the piece's rolled face meets that plane along `cut`, found from the roll's own sections
+/// ([`rolling::tool::Rolled::ends`]). The plane's trim of the rolled face runs on tangent to the
+/// contacts' faces at its ends, as at the corner where a hub, the crown's round and the flat cut
+/// across the crown meet: a trace across the fitted face can wander across the hub's circle there
+/// a few microns from the corner, and which way is the rounding's. The cut is handed to the
+/// boolean whole instead, for each face of the piece it lies on.
+fn cut_back(
+    ctx: &Ctx,
+    piece: &Brep,
+    (at, keep): (Point3, crate::math::Vec3),
+    reach: f64,
+    cut: &BSpline,
+    feature: &str,
+) -> Result<Brep> {
+    let square = Profile::rect(Vec2::ZERO, 2.0 * reach, 2.0 * reach);
+    let wrong = sweep::extrude(&square, &Frame::from_axis(at, -keep)?, reach, feature)?;
+    // The box's face on the plane.
+    let Some(lid) = wrong.face_ids().find(|&f| match &wrong.face(f).surface {
+        Surface::Plane(pl) => {
+            super::parallel(pl.frame.z, keep)
+                && (pl.frame.origin - at).dot(keep).abs() <= tol::LINEAR
+        }
+        _ => false,
+    }) else {
+        return unsupported("whose end box has no face on its end's plane");
+    };
+    let cuts: Vec<boolean::FaceCut> = cuts_along(piece, &wrong, std::slice::from_ref(cut))
+        .into_iter()
+        .filter(|c| c.faces[1] == lid)
+        .collect();
+    let known = boolean::Known {
+        facts: Default::default(),
+        cuts,
+    };
+    boolean::boolean_known(ctx, piece, &wrong, boolean::Op::Difference, &known)
 }
 
 /// The refusal where `what` does not come out: the boolean's reason after it.

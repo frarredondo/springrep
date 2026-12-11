@@ -1459,7 +1459,7 @@ fn a_hair_moved_copy_whose_meeting_passes_a_hair_from_its_poles_combines_with_it
 }
 
 fn combined_unsnapped(a: &Brep, b: &Brep, op: Op) -> Result<Brep> {
-    combine(&crate::ctx::Ctx::NONE, a, b, op, &Facts::default())
+    combine(&crate::ctx::Ctx::NONE, a, b, op, &Known::default())
 }
 
 #[test]
@@ -1605,7 +1605,7 @@ fn ruling_out_far_pairs_leaves_every_result_as_it_was() {
                     w.find_near();
                     assert!(w.near.is_some());
                 }
-                w.finish(op, &Facts::default()).unwrap()
+                w.finish(op, &Known::default()).unwrap()
             };
             let (with, without) = (run(true), run(false));
             assert_eq!(with.face_count(), without.face_count(), "{op:?}");

@@ -4309,6 +4309,265 @@ impl Trim {
     }
 }
 
+/// Where the rolled ball's surface meets `cyl` over raw `s` in `span`, from the roll's own
+/// sections: each branch a curve through the point across each section that lies on the cylinder,
+/// fitted to [`FIT`] of the linear tolerance over how far round the cylinder its points lie
+/// ([`fit_round_the_cylinder`]). A branch ends where its point comes to a contact,
+/// where that contact crosses the cylinder or only touches it. A round made earlier beside a face
+/// the ball rolls on stands tangent to that face along a line, and the ball's contact touches the
+/// round there at one point, where the face, the round and the rolled surface share one tangent
+/// plane: no trace across a fitted surface comes to that point but to its fit, while the branch
+/// starts there exactly, at the least of the gap between the contact and the cylinder, a root of
+/// the gap's rate along the chain. A branch is also split where its point comes to a contact and
+/// leaves it again, and where the chain's links meet: the crossing turns there by an angle or a
+/// step in curvature, which one cubic does not follow. Refused where a section crosses the
+/// cylinder more than once.
+fn meets_cylinder(
+    ctx: &Ctx,
+    roll: &Roll,
+    (lo, hi): (f64, f64),
+    cyl: &crate::geom::Cylinder,
+) -> Result<Vec<BSpline>> {
+    let (o, z, r) = (cyl.frame.origin, cyl.frame.z, cyl.radius);
+    let gap = |p: Point3| {
+        let d = p - o;
+        (d - z * d.dot(z)).norm() - r
+    };
+    // How far round the cylinder a point lies from its frame's `x`.
+    let angle = |p: Point3| {
+        let d = p - o;
+        d.dot(cyl.frame.y).atan2(d.dot(cyl.frame.x))
+    };
+    let guess = std::cell::Cell::new(None);
+    let section = |s: f64| -> Result<Section> {
+        let sec = roll.section(s, guess.get())?;
+        guess.set(Some(sec.guess()));
+        Ok(sec)
+    };
+    // The `v` across a section at which it lies on the cylinder.
+    let across = |sec: &Section| -> Result<Option<f64>> {
+        const STEPS: usize = 32;
+        let g = |v: f64| -> Result<f64> { Ok(gap(sec.at(v)?)) };
+        let mut found = None;
+        let mut prev = (0.0, g(0.0)?);
+        for k in 1..=STEPS {
+            let v = k as f64 / STEPS as f64;
+            let gv = g(v)?;
+            if prev.1 != 0.0 && gv != 0.0 && prev.1.signum() != gv.signum() {
+                if found.is_some() {
+                    return unsupported("whose section crosses a round made earlier twice");
+                }
+                found = Some(bracketed_root(prev.0, v, prev.1, gv, g)?);
+            }
+            prev = (v, gv);
+        }
+        Ok(found)
+    };
+    // The gap's rate along the chain, by central differences a millionth of the span apart.
+    let h = 1e-6 * (hi - lo).abs().max(1.0);
+    // Where a contact touches the cylinder between `a` and `b`, if one does: the least of its gap
+    // to it, a root of the gap's rate, where that gap is nil.
+    let touch = |a: f64, b: f64| -> Result<Option<f64>> {
+        for k in 0..2 {
+            let g = |s: f64| -> Result<f64> { Ok(gap(section(s)?.contact[k])) };
+            let rate = |s: f64| -> Result<f64> { Ok((g(s + h)? - g(s - h)?) / (2.0 * h)) };
+            let (ra, rb) = (rate(a)?, rate(b)?);
+            if ra == 0.0 || rb == 0.0 || ra.signum() == rb.signum() {
+                continue;
+            }
+            let s = bracketed_root(a, b, ra, rb, rate)?;
+            if g(s)?.abs() <= SETTLED {
+                return Ok(Some(s));
+            }
+        }
+        Ok(None)
+    };
+    // Where a branch between `a`, whose section crosses the cylinder, and `b`, whose does not,
+    // comes to a contact: where a contact crosses the cylinder, or else where one touches it.
+    let end = |a: f64, b: f64| -> Result<f64> {
+        for k in 0..2 {
+            let g = |s: f64| -> Result<f64> { Ok(gap(section(s)?.contact[k])) };
+            let (ga, gb) = (g(a)?, g(b)?);
+            if ga != 0.0 && gb != 0.0 && ga.signum() != gb.signum() {
+                return bracketed_root(a, b, ga, gb, g);
+            }
+        }
+        match touch(a, b)? {
+            Some(s) => Ok(s),
+            None => unsupported("whose crossing with a round made earlier ends off its contacts"),
+        }
+    };
+    // Where the chain's links meet and where it ends, past which it runs on by another law.
+    let breaks: Vec<f64> = roll
+        .links
+        .iter()
+        .map(|l| l.s0)
+        .chain([roll.total])
+        .collect();
+    let mut out = Vec::new();
+    for &n in &SAMPLES {
+        ctx.poll()?;
+        // The branches over `n` steps: each the steps whose sections cross, and how it ends.
+        let ss: Vec<f64> = (0..=n)
+            .map(|i| lo + (hi - lo) * i as f64 / n as f64)
+            .collect();
+        let mut vs = Vec::with_capacity(n + 1);
+        for &s in &ss {
+            vs.push(across(&section(s)?)?);
+        }
+        let mut branches: Vec<(f64, f64)> = Vec::new();
+        let mut i = 0;
+        while i <= n {
+            if vs[i].is_none() {
+                i += 1;
+                continue;
+            }
+            let first = i;
+            while i < n && vs[i + 1].is_some() {
+                i += 1;
+            }
+            let s0 = match first {
+                0 => lo,
+                _ => end(ss[first], ss[first - 1])?,
+            };
+            let s1 = match i {
+                _ if i == n => hi,
+                _ => end(ss[i], ss[i + 1])?,
+            };
+            // Within the branch, where its point comes to a contact and leaves it again: the
+            // contact touches the cylinder there, and two arcs of the crossing meet at an angle.
+            let mut at = s0;
+            for j in first + 1..i {
+                let off = |j: usize| vs[j].map_or(f64::INFINITY, |v| v.min(1.0 - v));
+                if off(j) <= off(j - 1)
+                    && off(j) <= off(j + 1)
+                    && let Some(t) = touch(ss[j - 1], ss[j + 1])?
+                {
+                    branches.push((at, t));
+                    at = t;
+                }
+            }
+            branches.push((at, s1));
+            i += 1;
+        }
+        // Each branch's points at even steps of `s`, its ends on the contacts where it has them.
+        let point = |s: f64| -> Result<Point3> {
+            let sec = section(s)?;
+            match across(&sec)? {
+                Some(v) => sec.at(v),
+                None => {
+                    let k = usize::from(gap(sec.contact[1]).abs() < gap(sec.contact[0]).abs());
+                    Ok(sec.contact[k])
+                }
+            }
+        };
+        // Each branch split where the chain's links meet and at its ends: across such a break
+        // the sections' path turns by a step in curvature.
+        let pieces: Vec<(f64, f64)> = branches
+            .iter()
+            .flat_map(|&(a, b)| {
+                let mut cuts: Vec<f64> = vec![a];
+                cuts.extend(breaks.iter().copied().filter(|&x| x > a && x < b));
+                cuts.push(b);
+                cuts.windows(2).map(|w| (w[0], w[1])).collect::<Vec<_>>()
+            })
+            .collect();
+        out.clear();
+        let mut fits = true;
+        for &(s0, s1) in &pieces {
+            match fit_round_the_cylinder(ctx, s0, s1, &point, &angle)? {
+                Some(curve) => out.push(curve),
+                None => {
+                    fits = false;
+                    break;
+                }
+            }
+        }
+        if fits {
+            return Ok(out);
+        }
+    }
+    unsupported("whose crossing with a round made earlier does not fit within the tolerance")
+}
+
+/// A curve on a cylinder from the point `point(s0)` to `point(s1)`, through `point(s)` between,
+/// fitted to [`FIT`] of the linear tolerance over how far round the cylinder its points lie,
+/// `angle`, not over `s`: where the crossing of a ball rolled along a chain with a cylinder comes
+/// near where a section only grazes the cylinder, the crossing runs fast along `s` and the
+/// fit over `s` takes thousands of sections, while round the cylinder it runs evenly. Each node is
+/// the `s` whose point lies at the node's angle, a root bracketed by the nodes found already.
+/// None where it does not fit with as many nodes as [`SAMPLES`] allows, or where the angle does
+/// not run one way between the ends.
+fn fit_round_the_cylinder(
+    ctx: &Ctx,
+    s0: f64,
+    s1: f64,
+    point: &impl Fn(f64) -> Result<Point3>,
+    angle: &impl Fn(Point3) -> f64,
+) -> Result<Option<BSpline>> {
+    let (p0, p1) = (point(s0)?, point(s1)?);
+    let a0 = angle(p0);
+    // The angle of a point turned to run on from `a0`, without a jump at a half turn.
+    let turned = |p: Point3| {
+        let d = angle(p) - a0;
+        d - std::f64::consts::TAU * (d / std::f64::consts::TAU).round()
+    };
+    let span = turned(p1);
+    if span == 0.0 {
+        return Ok(None);
+    }
+    // Each node found: its share `u` of the way round from `p0` to `p1`, its `s`, and its point.
+    let mut known: Vec<(f64, f64, Point3)> = vec![(0.0, s0, p0), (1.0, s1, p1)];
+    let at = |known: &[(f64, f64, Point3)], u: f64| -> Result<Option<(f64, f64, Point3)>> {
+        let k = known.partition_point(|x| x.0 < u);
+        if k < known.len() && known[k].0 == u {
+            return Ok(Some(known[k]));
+        }
+        let (lo, hi) = (known[k - 1], known[k]);
+        let g = |s: f64| -> Result<f64> { Ok(turned(point(s)?) / span - u) };
+        let (glo, ghi) = (lo.0 - u, hi.0 - u);
+        if glo >= 0.0 || ghi <= 0.0 {
+            return Ok(None);
+        }
+        let s = bracketed_root(lo.1, hi.1, glo, ghi, g)?;
+        Ok(Some((u, s, point(s)?)))
+    };
+    for &m in &SAMPLES {
+        ctx.poll()?;
+        let mut nodes = Vec::with_capacity(m + 1);
+        for j in 0..=m {
+            let u = j as f64 / m as f64;
+            let Some(x) = at(&known, u)? else {
+                return Ok(None);
+            };
+            nodes.push(x);
+        }
+        for x in &nodes {
+            let k = known.partition_point(|y| y.0 < x.0);
+            if known.get(k).is_none_or(|y| y.0 != x.0) {
+                known.insert(k, *x);
+            }
+        }
+        let params: Vec<f64> = nodes.iter().map(|x| x.0).collect();
+        let pts: Vec<Point3> = nodes.iter().map(|x| x.2).collect();
+        let curve = BSpline::interpolate_at(&pts, &params)?;
+        let mut worst = 0.0f64;
+        for w in nodes.windows(2) {
+            let u = 0.5 * (w[0].0 + w[1].0);
+            let Some(x) = at(&known, u)? else {
+                return Ok(None);
+            };
+            let k = known.partition_point(|y| y.0 < u);
+            known.insert(k, x);
+            worst = worst.max(curve.eval(u).dist(x.2));
+        }
+        if worst <= FIT * tol::LINEAR {
+            return Ok(Some(curve));
+        }
+    }
+    Ok(None)
+}
+
 fn fit_trim(ctx: &Ctx, roll: &Roll, e: &End, from: f64) -> Result<Trim> {
     for &n in &SAMPLES {
         let vs: Vec<f64> = (0..=n).map(|i| i as f64 / n as f64).collect();
@@ -5521,8 +5780,9 @@ fn rolled(
         }
         None => None,
     };
-    let mut ends: Vec<End> = Vec::new();
-    if !closed && square.is_none() {
+    // An open chain's ends, each on the one other face there, as a blend sewn into the body ends.
+    let end_list = || -> Result<Vec<End>> {
+        let mut ends: Vec<End> = Vec::new();
         for (at_start, li) in [(true, 0), (false, n - 1)] {
             // Where the faces become tangent, the blend dies out on the chain's end, untrimmed.
             if roll.vanish[usize::from(!at_start)].is_some() {
@@ -5599,8 +5859,43 @@ fn rolled(
                 onward: if at_start { -1.0 } else { 1.0 },
             });
         }
+        Ok(ends)
+    };
+    let mut ends: Vec<End> = Vec::new();
+    if !closed && square.is_none() {
+        ends = end_list()?;
     }
     let mut trims = trims_of(ctx, &roll, &mut ends)?;
+    // A piece made as a solid of its own runs on square past its ends; where asked, the curves a
+    // sewn blend would end along there are found all the same, from the roll's own sections.
+    if let Some((spec, span)) = square
+        && let Some(out) = &spec.found
+    {
+        let found = if closed {
+            Ok(Vec::new())
+        } else {
+            end_list().and_then(|mut es| {
+                let ts = trims_of(ctx, &roll, &mut es)?;
+                Ok(es
+                    .iter()
+                    .zip(ts)
+                    .map(|(e, t)| (e.vertex, t.curve))
+                    .collect())
+            })
+        };
+        let ends = match found {
+            Err(Error::Canceled) => return Err(Error::Canceled),
+            found => found.unwrap_or_default(),
+        };
+        let mut meets = Vec::with_capacity(spec.against.len());
+        for cyl in &spec.against {
+            meets.push(match meets_cylinder(ctx, &roll, span, cyl) {
+                Err(Error::Canceled) => return Err(Error::Canceled),
+                found => found.unwrap_or_default(),
+            });
+        }
+        *out.borrow_mut() = tool::Rolled { ends, meets };
+    }
 
     // Where each side's contact crosses its junction at each inner vertex.
     let mut crossing: Vec<[Option<f64>; 2]> = Vec::with_capacity(inner);

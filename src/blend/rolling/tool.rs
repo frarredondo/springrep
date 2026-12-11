@@ -59,6 +59,28 @@ pub(in crate::blend) struct Spec {
     /// continued, whatever faces of the body lie there, as where the piece runs on past a corner
     /// into the air ([`super::super::rolled_mixed`]).
     pub own_past: bool,
+    /// Cylinders the caller will cut the piece by, whose meetings with the rolled surface are
+    /// found into [`Spec::found`].
+    pub against: Vec<crate::geom::Cylinder>,
+    /// Where set, what a caller that cuts the piece back takes from the roll's own sections
+    /// rather than from a trace across the fitted surface ([`Rolled`]).
+    pub found: Option<Found>,
+}
+
+/// Where [`Spec::found`] puts what it finds.
+pub(in crate::blend) type Found = std::rc::Rc<std::cell::RefCell<Rolled>>;
+
+/// Curves found from a piece's roll, each to [`super::FIT`] of the linear tolerance, for a caller
+/// that cuts the piece back by the faces they lie on.
+#[derive(Clone, Debug, Default)]
+pub(in crate::blend) struct Rolled {
+    /// At each end of the chain, its vertex and the curve along which a blend sewn into the body
+    /// would end on the one other face there, found as such a blend's is: the piece runs on square
+    /// past its ends. None for an end that cannot be made so.
+    pub ends: Vec<(crate::topo::VertexId, crate::geom::BSpline)>,
+    /// For each of [`Spec::against`], the branches along which the rolled surface meets it; none
+    /// where they cannot be found so.
+    pub meets: Vec<Vec<crate::geom::BSpline>>,
 }
 
 /// Whether a segment that is `piece` outright is built so in a solid: a cylinder is, its contacts
@@ -1397,6 +1419,8 @@ mod tests {
             lift: 0.1 * ball,
             join: true,
             own_past: false,
+            against: Vec::new(),
+            found: None,
         };
         let names = vec![BTreeSet::new()];
         let piece = rolling::solid(&Ctx::NONE, &body, &chain, ball, &names, &[], &spec).unwrap();
@@ -1441,6 +1465,8 @@ mod tests {
             lift: 0.1 * ball,
             join: true,
             own_past: false,
+            against: Vec::new(),
+            found: None,
         };
         let names = vec![BTreeSet::new()];
         rolling::solid(&Ctx::NONE, body, &chain, ball, &names, &[], &spec).unwrap()
@@ -1552,6 +1578,8 @@ mod tests {
             lift: 0.1 * ball,
             join: true,
             own_past: false,
+            against: Vec::new(),
+            found: None,
         };
         let names = vec![BTreeSet::new()];
         let piece =

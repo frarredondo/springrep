@@ -814,7 +814,7 @@ fn rotation_invariant(s: &Surface, axis: Axis) -> bool {
     }
 }
 
-fn tangent_at(a: &Surface, b: &Surface, p: Point3) -> bool {
+pub(crate) fn tangent_at(a: &Surface, b: &Surface, p: Point3) -> bool {
     let (ua, ub) = (a.project(p), b.project(p));
     a.normal(ua.x, ua.y).cross(b.normal(ub.x, ub.y)).norm() <= tol::TANGENT
 }

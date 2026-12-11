@@ -298,6 +298,8 @@ pub(super) fn blend(
             lift,
             join: true,
             own_past: false,
+            against: Vec::new(),
+            found: None,
         };
         let tool = rolling::solid(ctx, body, &chain, radius, &names, &[], &spec)?;
         tools.push(tool);

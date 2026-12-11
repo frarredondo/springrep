@@ -150,13 +150,43 @@ pub(crate) fn boolean_with(a: &Brep, b: &Brep, op: Op, facts: &Facts) -> Result<
 
 /// [`boolean_with`] under `ctx`.
 pub(crate) fn boolean_in(ctx: &Ctx, a: &Brep, b: &Brep, op: Op, facts: &Facts) -> Result<Brep> {
-    Ok(simplify::merge_edges(combined(ctx, a, b, op, facts)?))
+    let known = Known {
+        facts: facts.clone(),
+        cuts: Vec::new(),
+    };
+    boolean_known(ctx, a, b, op, &known)
+}
+
+/// Faces `faces[0]` of input 0 and `faces[1]` of input 1 meet along `curves`, each over its
+/// range, and at `points`, and nowhere else: the whole meeting of their surfaces about the two
+/// faces, as the operation built it. Where a trace would leave to rounding how two surfaces meet
+/// where they touch, as one fitted to a shape the operation knows exactly does, the operation gives
+/// the meeting from that shape instead. The boolean checks that each curve and point lies on both
+/// faces' surfaces.
+#[derive(Clone, Debug)]
+pub(crate) struct FaceCut {
+    pub faces: [FaceId; 2],
+    pub curves: Vec<(Curve, (f64, f64))>,
+    pub points: Vec<Point3>,
+}
+
+/// What an operation knows by construction about how the two inputs meet: [`Facts`], and the
+/// face pairs whose meeting it gives whole ([`FaceCut`]).
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Known {
+    pub facts: Facts,
+    pub cuts: Vec<FaceCut>,
+}
+
+/// [`boolean_in`], taking also the face pairs' meetings in `known`.
+pub(crate) fn boolean_known(ctx: &Ctx, a: &Brep, b: &Brep, op: Op, known: &Known) -> Result<Brep> {
+    Ok(simplify::merge_edges(combined(ctx, a, b, op, known)?))
 }
 
 /// [`boolean_with`] before redundant vertices are dissolved.
-fn combined(ctx: &Ctx, a: &Brep, b: &Brep, op: Op, facts: &Facts) -> Result<Brep> {
+fn combined(ctx: &Ctx, a: &Brep, b: &Brep, op: Op, facts: &Known) -> Result<Brep> {
     // Facts name `b`'s own faces and edges, which a snapped copy would renumber.
-    if !facts.on_face.is_empty() {
+    if !facts.facts.on_face.is_empty() || !facts.cuts.is_empty() {
         return combined_as(ctx, a, b, op, facts).and_then(|out| not_lost(a, b, op, out));
     }
     let snapped = snap::snapped(a, b, snap::Reach::Exact);
@@ -188,7 +218,7 @@ fn not_lost(a: &Brep, b: &Brep, op: Op, out: Brep) -> Result<Brep> {
     ))
 }
 
-fn combined_as(ctx: &Ctx, a: &Brep, b: &Brep, op: Op, facts: &Facts) -> Result<Brep> {
+fn combined_as(ctx: &Ctx, a: &Brep, b: &Brep, op: Op, facts: &Known) -> Result<Brep> {
     ctx.poll()?;
     let (ba, bb) = (SolidBoxes::new(a), SolidBoxes::new(b));
     if let Some(out) = without_coincident(ctx, a, &ba, b, &bb, op, facts)? {
@@ -243,7 +273,7 @@ fn without_coincident(
     b: &Brep,
     bb: &SolidBoxes,
     op: Op,
-    facts: &Facts,
+    facts: &Known,
 ) -> Result<Option<Brep>> {
     let widest = |x: &Brep| {
         let (vs, es) = x.tolerant();
@@ -295,14 +325,14 @@ fn without_coincident(
         Op::Union if rest_b.is_empty() => a.clone(),
         Op::Union => {
             let cb = copy_solids(b, &rest_b);
-            boolean_in(ctx, a, &cb.0, op, &follow(facts, None, Some(&cb)))?
+            boolean_known(ctx, a, &cb.0, op, &follow(facts, None, Some(&cb)))?
         }
         Op::Intersection => {
             let mut out = if rest_a.is_empty() || rest_b.is_empty() {
                 Brep::new()
             } else {
                 let (ca, cb) = (copy_solids(a, &rest_a), copy_solids(b, &rest_b));
-                boolean_in(ctx, &ca.0, &cb.0, op, &follow(facts, Some(&ca), Some(&cb)))?
+                boolean_known(ctx, &ca.0, &cb.0, op, &follow(facts, Some(&ca), Some(&cb)))?
             };
             out.append(&solids_of(a, &pick(ba, &matched, true)));
             out
@@ -312,7 +342,7 @@ fn without_coincident(
         Op::Difference if rest_a.is_empty() => Brep::new(),
         Op::Difference => {
             let ca = copy_solids(a, &rest_a);
-            boolean_in(ctx, &ca.0, b, op, &follow(facts, Some(&ca), None))?
+            boolean_known(ctx, &ca.0, b, op, &follow(facts, Some(&ca), None))?
         }
     }))
 }
@@ -320,7 +350,8 @@ fn without_coincident(
 /// `facts` about the inputs restated for copies of some of their solids, `None` for an input
 /// passed whole. The copies number their edges and faces afresh, and a fact about a solid left out
 /// has nothing left to say.
-fn follow(facts: &Facts, a: Option<&Copied>, b: Option<&Copied>) -> Facts {
+fn follow(known: &Known, a: Option<&Copied>, b: Option<&Copied>) -> Known {
+    let facts = &known.facts;
     let edge = |c: Option<&Copied>, e: EdgeId| c.map_or(Some(e), |c| c.1.get(&e).copied());
     let face = |c: Option<&Copied>, f: FaceId| c.map_or(Some(f), |c| c.2.get(&f).copied());
     let on_face = facts
@@ -335,7 +366,20 @@ fn follow(facts: &Facts, a: Option<&Copied>, b: Option<&Copied>) -> Facts {
             })
         })
         .collect();
-    Facts { on_face }
+    let cuts = known
+        .cuts
+        .iter()
+        .filter_map(|c| {
+            Some(FaceCut {
+                faces: [face(a, c.faces[0])?, face(b, c.faces[1])?],
+                ..c.clone()
+            })
+        })
+        .collect();
+    Known {
+        facts: Facts { on_face },
+        cuts,
+    }
 }
 
 /// How far from `q`, a point where surfaces `a` and `b` meet along `dir`, a curve lying within `t`
@@ -517,7 +561,7 @@ fn copy_shells<'a>(x: &Brep, groups: impl IntoIterator<Item = (&'a [ShellId], us
     (out, edges, face_ids)
 }
 
-fn combine(ctx: &Ctx, a: &Brep, b: &Brep, op: Op, facts: &Facts) -> Result<Brep> {
+fn combine(ctx: &Ctx, a: &Brep, b: &Brep, op: Op, facts: &Known) -> Result<Brep> {
     ctx.poll()?;
     let mut w = Work::new([a, b]);
     w.ctx = ctx;
@@ -621,6 +665,8 @@ struct Work<'a> {
     hits: Vec<Hit>,
     /// Each edge base that lies in the surface of a face of the other solid, with that face.
     on_face: BTreeSet<(usize, usize)>,
+    /// The meeting of each face pair the caller gave whole ([`FaceCut`]), by the pair's faces.
+    cuts: HashMap<(usize, usize), (Vec<ssi::SsiCurve>, Vec<Point3>)>,
     /// How many vertices of the pool are the inputs' own.
     inputs: usize,
     /// Each placed meeting where an edge runs tangent to a face: the vertex, the edge base and the
@@ -1017,6 +1063,7 @@ impl<'a> Work<'a> {
             canon: Vec::new(),
             hits: Vec::new(),
             on_face: BTreeSet::new(),
+            cuts: HashMap::default(),
             inputs: 0,
             met: Vec::new(),
             touch_points: Vec::new(),
@@ -1327,7 +1374,7 @@ impl<'a> Work<'a> {
     }
 
     /// Every step of the boolean after setting up.
-    fn finish(mut self, op: Op, facts: &Facts) -> Result<Brep> {
+    fn finish(mut self, op: Op, facts: &Known) -> Result<Brep> {
         self.take_facts(facts)?;
         self.meet()?;
         self.ctx.poll()?;
@@ -1555,7 +1602,9 @@ impl<'a> Work<'a> {
 
     /// Records each fact that an edge lies on a face, once it is checked at the edge's ends and
     /// quarter points.
-    fn take_facts(&mut self, facts: &Facts) -> Result<()> {
+    fn take_facts(&mut self, known: &Known) -> Result<()> {
+        self.take_cuts(&known.cuts)?;
+        let facts = &known.facts;
         for f in &facts.on_face {
             let (side, other) = match f.side {
                 0 => (0, 1),
@@ -1594,6 +1643,52 @@ impl<'a> Work<'a> {
                 )));
             }
             self.on_face.insert((bi, fi));
+        }
+        Ok(())
+    }
+
+    /// The face pairs' meetings the caller gave, each curve checked on both faces' surfaces at
+    /// even steps along it, ends included.
+    fn take_cuts(&mut self, cuts: &[FaceCut]) -> Result<()> {
+        const STEPS: usize = 64;
+        for c in cuts {
+            let (Some(&fa), Some(&fb)) = (
+                self.face_of[0].get(c.faces[0].index()),
+                self.face_of[1].get(c.faces[1].index()),
+            ) else {
+                return Err(Error::InvalidInput(
+                    "a face cut names a face not in its input".into(),
+                ));
+            };
+            let (sa, sb) = (&self.faces[fa].dom.surface, &self.faces[fb].dom.surface);
+            let on = |p: Point3| {
+                csi::signed_distance(sa, p).abs() <= tol::LINEAR
+                    && csi::signed_distance(sb, p).abs() <= tol::LINEAR
+            };
+            let refused = || {
+                Error::InvalidInput(format!(
+                    "the meeting given for faces {} and {} does not lie on both",
+                    c.faces[0].index(),
+                    c.faces[1].index()
+                ))
+            };
+            let mut curves = Vec::with_capacity(c.curves.len());
+            for (curve, range) in &c.curves {
+                let at = |k: usize| range.0 + (range.1 - range.0) * k as f64 / STEPS as f64;
+                if !(0..=STEPS).all(|k| on(curve.eval(at(k)))) {
+                    return Err(refused());
+                }
+                curves.push(ssi::SsiCurve {
+                    curve: curve.clone(),
+                    range: *range,
+                    closed: curve.eval(range.0).dist(curve.eval(range.1)) <= tol::LINEAR,
+                    tangent: ssi::tangent_at(sa, sb, curve.eval(at(STEPS / 2))),
+                });
+            }
+            if !c.points.iter().all(|&p| on(p)) {
+                return Err(refused());
+            }
+            self.cuts.insert((fa, fb), (curves, c.points.clone()));
         }
         Ok(())
     }
@@ -2112,7 +2207,12 @@ impl<'a> Work<'a> {
                     a: self.breps[xa.side].memo(xa.id),
                     b: self.breps[xb.side].held_memo(xb.id),
                 };
-                match ssi::intersect_in(ctx, Some(faces), sa, sb, &region, &mut seeds) {
+                let given = self.cuts.get(&(fa, fb)).cloned();
+                let found = match given {
+                    Some((curves, points)) => Ok(Ssi::Curves { curves, points }),
+                    None => ssi::intersect_in(ctx, Some(faces), sa, sb, &region, &mut seeds),
+                };
+                match found {
                     Ok(r) => r,
                     Err(Error::Canceled) => return Err(Error::Canceled),
                     // Faces that meet along a tolerant edge lying on both are that contact, as

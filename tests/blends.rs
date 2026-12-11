@@ -3048,3 +3048,46 @@ fn a_ribs_end_rounded_near_half_its_width_keeps_its_strip_only_past_the_toleranc
         );
     }
 }
+
+#[test]
+fn a_fillet_ending_where_its_rim_bows_out_past_the_chain_angle_dies_into_the_rim_and_no_further() {
+    // A plate 4 thick whose side y = 0 runs from x = 0 to 60. At x = 0 its rim turns onto an arc
+    // about (−5, 50) through the origin, atan(5/50) ≈ 5.7° from the side, past the 5° within which
+    // the arc would run on in the chain. The arc bows out below y = 0 and comes back to it at
+    // x = −10, ending 5e-8 above it in a reflex corner with the toe. The fillet of 2 on the side's
+    // top edge dies into the arc's cylinder carried on past the origin, and runs past the origin
+    // only as far as the cylinder takes in its whole section: not on to where the circle, past
+    // the arc's far end, comes back above y = 0 and the plate's top over the toe is material.
+    let (c, radius, lift) = (Vec2::new(-5.0, 50.0), 2525f64.sqrt(), 5e-8);
+    let end = Vec2::new(c.x - (radius * radius - (c.y - lift).powi(2)).sqrt(), lift);
+    let at = |p: Vec2| (p.y - c.y).atan2(p.x - c.x);
+    let line = |a: Vec2, b: Vec2, name: &str| seg(Segment::Line { a, b }, name);
+    let corners = [
+        Vec2::new(0.0, 0.0),
+        Vec2::new(60.0, 0.0),
+        Vec2::new(60.0, 20.0),
+        Vec2::new(-20.0, 20.0),
+        Vec2::new(-20.0, -0.5),
+    ];
+    let mut segments = vec![seg(
+        Segment::Arc {
+            center: c,
+            radius,
+            start: at(end),
+            sweep: at(corners[0]) - at(end),
+        },
+        "rim",
+    )];
+    for (i, name) in ["side", "end", "back", "heel"].iter().enumerate() {
+        segments.push(line(corners[i], corners[i + 1], name));
+    }
+    segments.push(line(corners[4], end, "toe"));
+    let profile = Profile {
+        loops: vec![ProfileLoop { segments }],
+    };
+    let body = extrude(&profile, &at_z(0.0), 4.0, "p").unwrap();
+    let x1 = (2525.0f64 - 48.0 * 48.0).sqrt() - 5.0;
+    assert_dies_into(&body, 0.0, 2.0, 0.0, x1, |x| {
+        50.0 - (2525.0 - (x + 5.0) * (x + 5.0)).sqrt()
+    });
+}
