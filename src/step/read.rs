@@ -15,6 +15,7 @@ use super::{
 use crate::{
     Error, Result, check,
     ctx::{Ctx, Stage},
+    edit::Affine,
     math::Point3,
     threads, tol,
     topo::{Brep, FaceId, FaceName, SolidId},
@@ -84,6 +85,24 @@ pub struct Import {
     pub bodies: Vec<Body>,
     /// The faces the file gives a colour of their own, apart from their body's.
     pub face_colours: Vec<(FaceId, [f64; 3])>,
+    /// The STEP instance each face was read from (`ADVANCED_FACE` or `FACE_SURFACE`), by face
+    /// id in `brep`. Zero for a face the read made, as in a tessellated solid.
+    pub face_sources: Vec<u64>,
+}
+
+impl Import {
+    /// Copies the placed solid at `body` in [`Self::bodies`] into its own arena. The accompanying
+    /// source ids are indexed by the copy's face ids.
+    ///
+    /// Panics if `body`, its solid id, or a copied face's source index is out of range.
+    pub fn body(&self, body: usize) -> (Brep, Vec<u64>) {
+        let (part, _, faces) = crate::boolean::copy_solids(&self.brep, &[self.bodies[body].solid]);
+        let mut sources = vec![0; part.face_count()];
+        for (from, to) in faces {
+            sources[to.index()] = self.face_sources[from.index()];
+        }
+        (part, sources)
+    }
 }
 
 /// An assembly use placed by the first of several relationships that agree within uncertainty.
@@ -107,6 +126,19 @@ pub struct Body {
     pub solid: SolidId,
     /// The file's id of the solid it came from; an assembly places one solid many times.
     pub step_id: u64,
+    /// The STEP representation that holds the solid, where one does. Without product
+    /// structure this is the first holder with a context, or the first holder if none has one.
+    pub representation: Option<u64>,
+    /// The STEP ids of the route the reader took to the solid, outermost first: the root
+    /// `PRODUCT_DEFINITION`, then each assembly use, shape representation and mapped item on the
+    /// way. A representation linked without a transformation follows the one the reader entered,
+    /// and the last id is the representation holding the solid. Distinct placements have distinct
+    /// paths unless one item list repeats a reference. Empty for solids read without a product
+    /// placement.
+    pub path: Vec<u64>,
+    /// The map from the solid's representation coordinates in millimetres to its imported
+    /// position, including any relative scale and reflection.
+    pub placement: Affine,
     /// The name of the product whose shape holds the solid, where the file has products.
     pub name: Option<String>,
     /// The uses that place it, from the root assembly down: each use's name, or its id where it
@@ -232,12 +264,15 @@ struct Placements {
 /// A solid to build, the representation context its units come from, and where it goes.
 struct Placement {
     solid: u64,
+    representation: Option<u64>,
     context: Option<u64>,
     at: Placing,
     /// The product definition whose shape holds the solid.
     product: Option<u64>,
     /// The assembly uses that place it, root first.
     uses: Vec<u64>,
+    /// The route for `Body::path`, prepended as the traversals unwind.
+    path: Vec<u64>,
 }
 
 impl Placement {
@@ -402,6 +437,7 @@ impl<'a> Assembly<'a> {
             let Some((items, context)) = representation(self.file, r) else {
                 continue;
             };
+            let first = out.solids.len();
             for it in items {
                 let Some(e) = self.file.get(it) else { continue };
                 if SOLIDS.contains(&e.kind()) {
@@ -410,19 +446,31 @@ impl<'a> Assembly<'a> {
                     }
                     out.solids.push(Placement {
                         solid: it,
+                        representation: Some(r),
                         context,
                         at: *at,
                         product: None,
                         uses: Vec::new(),
+                        path: Vec::new(),
                     });
                 } else if let Some(p) = e.part("MAPPED_ITEM") {
                     match self.mapped(geo, it, p, context) {
                         Ok((src, place)) => {
+                            let first = out.solids.len();
                             self.rep_solids(geo, src, &place.then(at), path, out)?;
+                            for placed in &mut out.solids[first..] {
+                                placed.path.insert(0, it);
+                            }
                         }
                         Err(e) => out.rejected.push(format!("#{it}: {e}")),
                     }
                 }
+            }
+            for placed in &mut out.solids[first..] {
+                if r != rep {
+                    placed.path.insert(0, r);
+                }
+                placed.path.insert(0, rep);
             }
         }
         Ok(())
@@ -664,7 +712,11 @@ impl<'a> Assembly<'a> {
             for &rep in &shape {
                 if !read.contains(&rep) {
                     read.extend(self.linked(rep));
+                    let first = out.solids.len();
                     self.rep_solids(geo, rep, at, &mut Vec::new(), out)?;
+                    for placed in &mut out.solids[first..] {
+                        placed.path.insert(0, used);
+                    }
                 }
             }
             let (below, related_use) = below_children.entry(child).or_insert_with(|| {
@@ -706,12 +758,12 @@ impl<'a> Assembly<'a> {
         }
         path.push(pd);
         if let Some(at) = at {
-            let own = out.solids.len();
             for &rep in self.reps.get(&pd).into_iter().flatten() {
+                let first = out.solids.len();
                 self.rep_solids(geo, rep, at, &mut Vec::new(), out)?;
-            }
-            for p in &mut out.solids[own..] {
-                p.product = Some(pd);
+                for p in &mut out.solids[first..] {
+                    p.product = Some(pd);
+                }
             }
             self.place_uses_without_relationship(geo, pd, at, out)?;
         }
@@ -736,6 +788,7 @@ impl<'a> Assembly<'a> {
             self.walk(geo, child, child_at.as_ref(), path, seen, out)?;
             for p in &mut out.solids[below..] {
                 p.uses.insert(0, used);
+                p.path.insert(0, used);
             }
         }
         path.pop();
@@ -755,6 +808,7 @@ impl<'a> Assembly<'a> {
         roots.dedup();
         let mut seen = HashSet::default();
         for pd in roots {
+            let first = out.solids.len();
             self.walk(
                 geo,
                 pd,
@@ -763,6 +817,9 @@ impl<'a> Assembly<'a> {
                 &mut seen,
                 &mut out,
             )?;
+            for p in &mut out.solids[first..] {
+                p.path.insert(0, pd);
+            }
         }
         // A product no root reaches sits on a cycle of assembly uses.
         let mut unreached: Vec<u64> = self
@@ -855,22 +912,31 @@ pub(super) fn read_in(
     if placements.is_empty() && rejected.is_empty() {
         // Without a product structure, a solid takes its units and uncertainty from a
         // representation that holds it, if one does.
-        let mut contexts: HashMap<u64, u64> = HashMap::default();
+        let mut holders = HashMap::default();
         for &id in &file.ids {
-            if let Some((items, Some(context))) = representation(&file, id) {
+            if let Some((items, context)) = representation(&file, id) {
                 for it in items {
-                    contexts.entry(it).or_insert(context);
+                    let holder = holders.entry(it).or_insert((id, context));
+                    if holder.1.is_none() && context.is_some() {
+                        *holder = (id, context);
+                    }
                 }
             }
         }
         for (i, e) in file.entities.iter().enumerate() {
             if SOLIDS.contains(&e.kind()) {
+                let solid = file.ids[i];
+                let (representation, context) = holders
+                    .get(&solid)
+                    .map_or((None, None), |&(rep, context)| (Some(rep), context));
                 placements.push(Placement {
-                    solid: file.ids[i],
-                    context: contexts.get(&file.ids[i]).copied(),
+                    solid,
+                    representation,
+                    context,
                     at: Placing::IDENTITY,
                     product: None,
                     uses: Vec::new(),
+                    path: Vec::new(),
                 });
             }
         }
@@ -894,6 +960,7 @@ pub(super) fn read_in(
     let colours = colours(&file);
     let mut bodies = Vec::new();
     let mut face_colours = Vec::new();
+    let mut face_sources = Vec::new();
     for pl in ctx.counting(Stage::Checking, placements.into_iter()) {
         ctx.poll()?;
         match &built[&pl.key()] {
@@ -975,6 +1042,7 @@ pub(super) fn read_in(
                 let mut own_colours = Vec::new();
                 let faces = copy.face_ids().collect::<Vec<_>>();
                 for (k, (f, (step, name))) in faces.into_iter().zip(names).enumerate() {
+                    face_sources.push(*step);
                     if let Some(&c) = colours.get(step) {
                         own_colours.push((k, c));
                     }
@@ -992,6 +1060,9 @@ pub(super) fn read_in(
                 bodies.extend(solids.into_iter().map(|solid| Body {
                     solid,
                     step_id: pl.solid,
+                    representation: pl.representation,
+                    path: pl.path.clone(),
+                    placement: pl.at.affine(),
                     name: pl.product.and_then(|pd| product_name(&file, pd)),
                     instance: pl.uses.iter().map(|&u| use_name(&file, u)).collect(),
                     colour: colours.get(&pl.solid).copied(),
@@ -1034,6 +1105,7 @@ pub(super) fn read_in(
         turned_bounds,
         bodies,
         face_colours,
+        face_sources,
     })
 }
 

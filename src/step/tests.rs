@@ -3,8 +3,9 @@ use std::f64::consts::{PI, TAU};
 use super::{ReadOptions, WriteOptions, read, read_part_with, read_with, write, write_with};
 use crate::{
     boolean, check,
+    edit::Affine,
     geom::{Circle, Cone, Curve, Line, Ruled, Surface},
-    math::{Frame, Point3, Vec2, Vec3},
+    math::{Frame, Point3, Transform, Vec2, Vec3},
     measure, mesh,
     profile::{NamedSegment, PointsInterp, Profile, ProfileLoop, Segment},
     sweep::{extrude, revolve},
@@ -20,6 +21,15 @@ fn block(id: &str, lo: [f64; 3], hi: [f64; 3]) -> Brep {
     let frame = Frame::new(Vec3::new(0.0, 0.0, lo[2]), Vec3::Z, Vec3::X).unwrap();
     let p = Profile::rect(c, hi[0] - lo[0], hi[1] - lo[1]);
     extrude(&p, &frame, hi[2] - lo[2], id).unwrap()
+}
+
+fn step_ids(file: &super::part21::File, kind: &str) -> Vec<u64> {
+    file.ids
+        .iter()
+        .copied()
+        .zip(&file.entities)
+        .filter_map(|(id, e)| e.has(kind).then_some(id))
+        .collect()
 }
 
 fn xz() -> Frame {
@@ -534,7 +544,9 @@ fn ruled_surfaces_are_written_as_the_same_surface() {
 /// A part of two blocks placed by an assembly, in inches, as other systems write them. With
 /// `cycle`, the part also uses itself.
 fn assembly_text(cycle: bool) -> String {
-    let part = write(&block("b", [0.0, 0.0, 0.0], [1.0, 1.0, 1.0]), "blk").unwrap();
+    let part = block("b", [0.0; 3], [1.0; 3]);
+    assert!(check::check(&part).is_empty());
+    let part = write(&part, "blk").unwrap();
     let data = part
         .split("DATA;\n")
         .nth(1)
@@ -604,11 +616,38 @@ fn assemblies_place_each_instance_in_file_units() {
     let text = assembly_text(false);
     let imp = read(text.as_bytes(), "imp").unwrap();
     assert!(imp.rejected.is_empty(), "{:?}", imp.rejected);
-    let b = imp.brep;
+    let b = &imp.brep;
     assert_eq!(b.solid_ids().count(), 2);
     let inch: f64 = 25.4;
-    assert!((measure::volume(&b) - 2.0 * inch.powi(3)).abs() < 1e-9 * inch.powi(3));
-    let bb = measure::bbox(&b);
+    let file = super::part21::parse(text.as_bytes()).unwrap();
+    let holder = step_ids(&file, "ADVANCED_BREP_SHAPE_REPRESENTATION")[0];
+    let solid = step_ids(&file, "MANIFOLD_SOLID_BREP")[0];
+    let sources = step_ids(&file, "ADVANCED_FACE");
+    let placements = [
+        (9110, Transform::IDENTITY.r, Vec3::new(10.0, 0.0, 0.0)),
+        (
+            9120,
+            [[1.0, 0.0, 0.0], [0.0, 0.0, -1.0], [0.0, 1.0, 0.0]],
+            Vec3::new(0.0, 0.0, 5.0),
+        ),
+    ];
+    assert_eq!(imp.bodies.len(), 2);
+    assert_eq!(imp.face_sources, sources.repeat(2));
+    for (i, (used, m, t)) in placements.into_iter().enumerate() {
+        let body = &imp.bodies[i];
+        assert_eq!(body.step_id, solid);
+        assert_eq!(body.representation, Some(holder));
+        assert_eq!(body.path, [9012, used, holder]);
+        assert_eq!(body.placement, Affine { m, t });
+        let (copy, ids) = imp.body(i);
+        assert_eq!(copy.solid_ids().count(), 1);
+        assert!(check::check(&copy).is_empty());
+        assert_eq!(ids.len(), copy.face_count());
+        assert_eq!(ids, sources);
+        assert!((measure::bbox(&copy).min.x - t.x).abs() < 1e-9);
+    }
+    assert!((measure::volume(b) - 2.0 * inch.powi(3)).abs() < 1e-9 * inch.powi(3));
+    let bb = measure::bbox(b);
     // The first block moves 10 mm along x; the second turns y→z, z→−y and rises 5 mm.
     assert!(
         (bb.min - Vec3::new(0.0, -inch, 0.0)).max_abs() < 1e-9,
@@ -1198,6 +1237,7 @@ fn faceted_solids_read_their_polygons() {
         d += &format!("#{}=FACE_SURFACE('',(#{}),#{},.T.);\n", b + 7, b + 1, b + 6);
         faces.push(format!("#{}", b + 7));
     }
+    faces.reverse();
     d += &format!(
         "#200=CLOSED_SHELL('',({}));\n#201=FACETED_BREP('',#200);",
         faces.join(",")
@@ -1206,6 +1246,10 @@ fn faceted_solids_read_their_polygons() {
     assert!(imp.rejected.is_empty(), "{:?}", imp.rejected);
     assert!(check::check(&imp.brep).is_empty());
     assert_eq!(imp.brep.face_count(), 6);
+    assert_eq!(
+        imp.face_sources,
+        (0..6).rev().map(|i| 107 + 10 * i).collect::<Vec<_>>()
+    );
     assert!((measure::volume(&imp.brep) - 24.0).abs() < 1e-12);
 }
 
@@ -2892,6 +2936,7 @@ fn a_map_to_a_missing_representation_is_reported() {
 #[test]
 fn a_part_placed_by_a_map_is_read_once_where_the_map_puts_it() {
     let part = block("b", [0.0, 0.0, 0.0], [1.0, 2.0, 3.0]);
+    assert!(check::check(&part).is_empty());
     let text = mapped_part(
         &part,
         9020,
@@ -2909,11 +2954,26 @@ fn a_part_placed_by_a_map_is_read_once_where_the_map_puts_it() {
     let occurrence_shape = "#9101=PRODUCT_DEFINITION_SHAPE('','',#9100);
 #9102=SHAPE_DEFINITION_REPRESENTATION(#9101,#9014);
 ";
-    for links in [occurrence.clone(), occurrence + occurrence_shape] {
-        let input = text.replace("ENDSEC;\nEND-ISO", &format!("{links}ENDSEC;\nEND-ISO"));
+    let parent_shape = text.replace("ENDSEC;\nEND-ISO", &format!("{occurrence}ENDSEC;\nEND-ISO"));
+    let shared_shape = parent_shape.replace(
+        "ENDSEC;\nEND-ISO",
+        &format!("{occurrence_shape}ENDSEC;\nEND-ISO"),
+    );
+    let used_shape =
+        shared_shape.replace("#9015=SHAPE_DEFINITION_REPRESENTATION(#9013,#9014);", "");
+    let file = super::part21::parse(text.as_bytes()).unwrap();
+    let holder = step_ids(&file, "ADVANCED_BREP_SHAPE_REPRESENTATION")[0];
+    for (input, path) in [
+        (parent_shape, &[9012, 9014, 9016, holder][..]),
+        (shared_shape, &[9012, 9014, 9016, holder][..]),
+        (used_shape, &[9012, 9100, 9014, 9016, holder][..]),
+    ] {
         let imp = read(input.as_bytes(), "imp").unwrap();
         assert!(imp.rejected.is_empty(), "{:?}", imp.rejected);
         assert_eq!(imp.bodies.len(), 1);
+        assert_eq!(imp.bodies[0].path, path);
+        assert!(imp.bodies[0].instance.is_empty());
+        assert!(check::check(&imp.brep).is_empty());
         let bb = measure::bbox(&imp.brep);
         // The map moves the block 10 mm along x.
         assert!(
@@ -2930,7 +2990,9 @@ fn a_part_placed_by_a_map_is_read_once_where_the_map_puts_it() {
 fn block_with_off_centre_bore() -> Brep {
     let plate = Profile::rect(Vec2::new(0.5, 1.0), 1.0, 2.0);
     let bore = Profile::circle(Vec2::new(0.25, 0.5), 0.25);
-    extrude(&plate.with_holes(bore.loops), &Frame::WORLD, 3.0, "plate").unwrap()
+    let part = extrude(&plate.with_holes(bore.loops), &Frame::WORLD, 3.0, "plate").unwrap();
+    assert!(check::check(&part).is_empty());
+    part
 }
 
 fn assert_bored_block(
@@ -2983,6 +3045,13 @@ fn assert_reflected_bore(axis3: &str) {
     assert_eq!(imp.bodies.len(), 2);
     let b = imp.brep;
     // The target maps (x, y, z) to (10 − 2x, 2y, 2z).
+    assert_eq!(
+        imp.bodies[1].placement,
+        Affine {
+            m: [[-2.0, 0.0, 0.0], [0.0, 2.0, 0.0], [0.0, 0.0, 2.0]],
+            t: Vec3::new(10.0, 0.0, 0.0),
+        }
+    );
     assert_bored_block(
         &b,
         imp.bodies[1].solid,
@@ -3024,6 +3093,21 @@ fn nested_reflections_compose_around_a_rotated_mapping_origin() {
     let imp = read(text.as_bytes(), "imp").unwrap();
     assert!(imp.rejected.is_empty(), "{:?}", imp.rejected);
     assert_eq!(imp.bodies.len(), 2);
+    let file = super::part21::parse(text.as_bytes()).unwrap();
+    let holder = step_ids(&file, "ADVANCED_BREP_SHAPE_REPRESENTATION")[0];
+    let own = &imp.bodies[0];
+    let mapped = &imp.bodies[1];
+    assert_eq!(mapped.representation, Some(holder));
+    assert_eq!(own.path, [step_ids(&file, "PRODUCT_DEFINITION")[0], holder]);
+    assert_eq!(mapped.path, [9012, 9014, 9016, 9042, 9044, holder]);
+    assert_eq!(
+        own.placement,
+        Affine {
+            m: Transform::IDENTITY.r,
+            t: Vec3::ZERO,
+        }
+    );
+    assert_eq!(imp.face_sources, step_ids(&file, "ADVANCED_FACE").repeat(2));
     let b = imp.brep;
     assert_bored_block(
         &b,
@@ -3035,6 +3119,10 @@ fn nested_reflections_compose_around_a_rotated_mapping_origin() {
     );
     // The inner map is (14 − 2y, 2 − 2x, 2z − 6). The outer map scales by 1/2,
     // reflects Y, and translates by (0, 10, 2), giving (7 − y, 9 + x, z − 1).
+    for p in [Vec3::ZERO, Vec3::X, Vec3::Y, Vec3::Z] {
+        let expected = Vec3::new(7.0 - p.y, 9.0 + p.x, p.z - 1.0);
+        assert!(mapped.placement.point(p).dist(expected) <= 1e-12);
+    }
     assert_bored_block(
         &b,
         imp.bodies[1].solid,
@@ -3044,6 +3132,78 @@ fn nested_reflections_compose_around_a_rotated_mapping_origin() {
         1.0,
     );
     assert!(check::check(&b).is_empty());
+}
+
+#[test]
+fn paths_tell_apart_each_route_to_a_solid() {
+    let part = block("b", [0.0; 3], [1.0, 2.0, 3.0]);
+    let text = mapped_part(
+        &part,
+        9020,
+        "#9016=MAPPED_ITEM('',#9096,#9020);
+         #9030=SHAPE_REPRESENTATION('',(#9016),#9099);
+         #9032=SHAPE_DEFINITION_REPRESENTATION(#9013,#9030);
+",
+    );
+    let file = super::part21::parse(text.as_bytes()).unwrap();
+    let part_definition = step_ids(&file, "PRODUCT_DEFINITION")[0];
+    let part_shape = step_ids(&file, "PRODUCT_DEFINITION_SHAPE")[0];
+    let holder = step_ids(&file, "ADVANCED_BREP_SHAPE_REPRESENTATION")[0];
+    // The two products share both the direct representation and the first mapped representation.
+    let shared = format!(
+        "#9200=SHAPE_DEFINITION_REPRESENTATION(#{part_shape},#9014);\n\
+         #9201=SHAPE_DEFINITION_REPRESENTATION(#9013,#{holder});\n"
+    );
+    let shared = text.replace("ENDSEC;\nEND-ISO", &format!("{shared}ENDSEC;\nEND-ISO"));
+    // The map is reached again through a linked representation, then through two
+    // representations of one assembly use.
+    let bound = "#9032=SHAPE_DEFINITION_REPRESENTATION(#9013,#9030);";
+    let linked = text.replace(
+        bound,
+        "#9032=SHAPE_REPRESENTATION_RELATIONSHIP('','',#9014,#9030);",
+    );
+    let occurrence = format!(
+        "#9100=NEXT_ASSEMBLY_USAGE_OCCURRENCE('1','','',#9012,#{part_definition},$);
+         #9101=PRODUCT_DEFINITION_SHAPE('','',#9100);
+         #9102=SHAPE_DEFINITION_REPRESENTATION(#9101,#9014);
+         #9103=SHAPE_DEFINITION_REPRESENTATION(#9101,#9030);"
+    );
+    let used = text.replace(bound, "").replace(
+        "#9015=SHAPE_DEFINITION_REPRESENTATION(#9013,#9014);",
+        &occurrence,
+    );
+    for (input, expected) in [
+        (
+            shared,
+            &[
+                &[part_definition, holder][..],
+                &[part_definition, 9014, 9016, holder],
+                &[9012, 9014, 9016, holder],
+                &[9012, 9030, 9016, holder],
+                &[9012, holder],
+            ][..],
+        ),
+        (
+            linked,
+            &[
+                &[part_definition, holder][..],
+                &[9012, 9014, 9016, holder],
+                &[9012, 9014, 9030, 9016, holder],
+            ],
+        ),
+        (
+            used,
+            &[
+                &[9012, 9100, 9014, 9016, holder][..],
+                &[9012, 9100, 9030, 9016, holder],
+            ],
+        ),
+    ] {
+        let imp = read(input.as_bytes(), "imp").unwrap();
+        assert!(imp.rejected.is_empty(), "{:?}", imp.rejected);
+        let paths: Vec<&[u64]> = imp.bodies.iter().map(|b| &b.path[..]).collect();
+        assert_eq!(paths, expected);
+    }
 }
 
 #[test]
@@ -3657,6 +3817,7 @@ END-ISO-10303-21;
     assert!(check::check(&imp.brep).is_empty());
     assert!((measure::volume(&imp.brep) - 1.0 / 6.0).abs() < 1e-12);
     assert_eq!(imp.brep.face_count(), 4);
+    assert_eq!(imp.face_sources, [0; 4]);
 }
 
 #[test]

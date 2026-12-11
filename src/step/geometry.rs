@@ -5,6 +5,7 @@ use crate::hash::{HashMap, HashSet};
 use super::part21::{Entity, File, Param};
 use crate::{
     Error, Result,
+    edit::Affine,
     geom::{
         BSpline, Circle, Cone, Curve, Cylinder, Ellipse, Extrusion, Line, NurbsCurve, NurbsSurface,
         Plane, Revolution, Sphere, Surface, Torus,
@@ -112,6 +113,13 @@ impl Placing {
     /// Applies the basis and origin to a point already in scaled units.
     pub(super) fn place_scaled_point(&self, p: Point3) -> Point3 {
         self.origin + self.vector(p)
+    }
+
+    pub(super) fn affine(&self) -> Affine {
+        Affine {
+            m: self.matrix().map(|row| row.map(|x| x * self.scale)),
+            t: self.origin,
+        }
     }
 
     fn matrix(&self) -> [[f64; 3]; 3] {

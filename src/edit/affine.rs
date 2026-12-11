@@ -77,7 +77,7 @@ fn similarity(a: &Affine) -> Option<[[f64; 3]; 3]> {
 }
 
 /// `x ↦ m·x + t`, `m` given by rows.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Affine {
     pub m: [[f64; 3]; 3],
     pub t: Vec3,
