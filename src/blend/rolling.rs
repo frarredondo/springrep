@@ -165,6 +165,17 @@ fn unsupported<T>(why: &str) -> Result<T> {
     Err(Error::Unsupported(format!("a rolling-ball fillet {why}")))
 }
 
+/// How far apart places `a` and `b` along a chain of length `total` lie: round a closed chain
+/// the shorter way, so a place found a hair before its end lies a hair from its start.
+fn gap(a: f64, b: f64, total: f64, closed: bool) -> f64 {
+    if closed {
+        let d = (a - b).rem_euclid(total);
+        d.min(total - d)
+    } else {
+        (a - b).abs()
+    }
+}
+
 /// The refusal of a blend whose fixed sections reach past the chain's centre of curvature
 /// ([`Roll::folds`]): swept there the section turns back through itself, so no blend of that size
 /// is a solid's face, and the input is past its limit.
@@ -6178,7 +6189,10 @@ fn rolled(
         .filter(|&i| !runs_on(i))
         .map(at_vertex_s)
         .filter(|&t| !chorded(t))
-        .filter(|&t| !own.iter().any(|&a| (a - t).abs() <= 1e-9 * total.max(1.0)))
+        .filter(|&t| {
+            !own.iter()
+                .any(|&a| gap(a, t, total, closed) <= 1e-9 * total.max(1.0))
+        })
         .collect();
     for (w, end) in roll.vanish.iter().enumerate() {
         let Some(end) = end else {
@@ -6204,11 +6218,9 @@ fn rolled(
     anchors.sort_by(f64::total_cmp);
     anchors.dedup_by(|a, b| (*a - *b).abs() <= 1e-9 * total.max(1.0));
     let near_anchor = |t: f64| {
-        anchors.iter().any(|&a| {
-            let d = (t - a).abs();
-            let d = if closed { d.min(total - d) } else { d };
-            d <= 1e-9 * total.max(1.0)
-        })
+        anchors
+            .iter()
+            .any(|&a| gap(t, a, total, closed) <= 1e-9 * total.max(1.0))
     };
     let free: Vec<f64> = (0..inner)
         .filter(|&i| runs_on(i))
@@ -6409,15 +6421,7 @@ fn rolled(
         cuts.push(hi);
     }
     cuts.sort_by(f64::total_cmp);
-    let close = |a: f64, b: f64| {
-        let d = if closed {
-            let d = (a - b).rem_euclid(total);
-            d.min(total - d)
-        } else {
-            (a - b).abs()
-        };
-        d <= 1e-9 * total.max(1.0)
-    };
+    let close = |a: f64, b: f64| gap(a, b, total, closed) <= 1e-9 * total.max(1.0);
     let mut bounds: Vec<f64> = Vec::new();
     for t in cuts {
         if !bounds.iter().any(|&b| close(t, b)) {
@@ -8251,6 +8255,22 @@ fn nearest_param(c: &Curve, p: Point3, range: (f64, f64)) -> Result<f64> {
 mod tests {
     use super::*;
     use crate::{math::Frame, measure, primitive::slab};
+
+    #[test]
+    fn round_a_closed_chain_a_place_a_hair_before_its_end_is_a_hair_from_its_start() {
+        // A crossing found a hair short of a closed chain's end lies at its start: a vertex there
+        // is the crossing's, and no cut the segments either side may be joined across.
+        let total = 31.963590574969384;
+        let found = total - 5.1e-12;
+        assert!(gap(found, 0.0, total, true) <= 1e-9 * total);
+        assert!(gap(0.0, found, total, true) <= 1e-9 * total);
+        assert!(gap(found + total, 0.0, total, true) <= 1e-9 * total);
+        // Halfway round is as far as two places on it lie.
+        assert_eq!(gap(8.0, 24.0, 32.0, true), 16.0);
+        assert_eq!(gap(2.0, 30.0, 32.0, true), 4.0);
+        // An open chain's ends are its length apart.
+        assert_eq!(gap(found, 0.0, total, false), found);
+    }
 
     /// `body`'s top and front edge rounded `r`, the chain run on past its ends as `past` says, or
     /// as [`swept`] chooses where `None`.

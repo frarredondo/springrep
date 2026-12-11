@@ -541,6 +541,62 @@ fn a_rolling_ball_round_a_closed_junction_across_a_seam_matches_one_clear_of_it(
 }
 
 #[test]
+fn a_rolling_ball_round_a_junction_from_where_a_seam_crosses_it_is_the_same_at_any_turn() {
+    use springrep::primitive::cylinder;
+    // A tee: the bar of radius 6 along x joined by the stem of radius 4.8 up z, the saddle
+    // junction rounded 1. The junction's chain starts where the stem's seam crosses it, and the
+    // ball's contact crosses the seam there, found a hair before the chain's end or after its
+    // start as the arithmetic falls: either is the start. Turning the stem about its axis turns
+    // only its seam, so every turn gives the same solid. The bar lies on its side as a quarter
+    // turn about y in double precision leaves it, and the last turn is the one the conformance
+    // suite's pipe tee draws.
+    let rounded = |x: Vec3| {
+        let bar = cylinder(
+            &Frame::new(
+                Vec3::new(-15.0, 0.0, 0.0),
+                Vec3::X,
+                Vec3::new(0.0, (FRAC_PI_2).cos(), 1.0),
+            )
+            .unwrap(),
+            6.0,
+            30.0,
+            "bar",
+        )
+        .unwrap();
+        let stem = cylinder(
+            &Frame::new(Vec3::ZERO, Vec3::Z, x).unwrap(),
+            0.8 * 6.0,
+            14.0,
+            "stem",
+        )
+        .unwrap();
+        let tee = union(&bar, &stem).unwrap();
+        // (−4.8, 0, 6) lies on both sides.
+        let (junction, _) = measure::edge_at(&tee, Vec3::new(-4.8, 0.0, 6.0)).unwrap();
+        let b = fillet_edges(&tee, &[junction], 1.0, "r").unwrap();
+        assert!(check::check(&b).is_empty(), "{x:?}");
+        (measure::volume(&b), measure::area(&b))
+    };
+    let clear = rounded(Vec3::new(1.0f64.cos(), 1.0f64.sin(), 0.0));
+    let turns = [
+        Vec3::X,
+        Vec3::new(0.05f64.cos(), -0.05f64.sin(), 0.0),
+        Vec3::new(0.9984183824565981, -0.05622040174838792, 0.0),
+    ];
+    for x in turns {
+        let got = rounded(x);
+        assert!(
+            (got.0 - clear.0).abs() < 1e-9 * clear.0,
+            "{x:?}: {got:?} {clear:?}"
+        );
+        assert!(
+            (got.1 - clear.1).abs() < 1e-9 * clear.1,
+            "{x:?}: {got:?} {clear:?}"
+        );
+    }
+}
+
+#[test]
 fn a_rolling_ball_past_the_edge_of_a_spline_face_rolls_on_its_continuation() {
     use springrep::primitive::slab;
     // A slab on the square 20 × 20 whose spline top is the plane z = 5 + x/10 + y/20, its edge on
