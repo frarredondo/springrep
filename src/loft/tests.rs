@@ -19,6 +19,161 @@ fn rel(a: f64, b: f64) -> f64 {
     (a - b).abs() / b.abs()
 }
 
+fn square(side: f64, z: f64) -> Section {
+    sec(Profile::rect(Vec2::ZERO, side, side), at_z(z))
+}
+
+fn normal_ends(magnitude: f64) -> LoftOptions {
+    let condition = EndCondition::Normal { magnitude };
+    LoftOptions::default()
+        .start(condition.clone())
+        .end(condition)
+}
+
+/// Integrate 4s² z′ over [0, end], with s the half-width and s and z given by their coefficients.
+fn square_slice_volume(s: [f64; 4], z: [f64; 4], end: f64) -> f64 {
+    let mut volume = 0.0;
+    for (i, a) in s.into_iter().enumerate() {
+        for (j, b) in s.into_iter().enumerate() {
+            for (k, c) in z.into_iter().enumerate().skip(1) {
+                let power = i + j + k;
+                volume += 4.0 * a * b * c * k as f64 * end.powi(power as i32) / power as f64;
+            }
+        }
+    }
+    volume
+}
+
+fn height_with_equal_end_slopes(d: f64) -> [f64; 4] {
+    [0.0, d, 30.0 - 3.0 * d, 2.0 * d - 20.0]
+}
+
+#[test]
+fn end_conditions_make_a_two_section_loft_leave_square() {
+    let sections = [square(10.0, 0.0), square(20.0, 10.0)];
+    let side_normal = |b: &Brep, p: Point3| {
+        let side = FaceName::new("lf", "u_max");
+        let face = b
+            .face_ids()
+            .find(|&f| b.face(f).names.contains(&side))
+            .unwrap();
+        let surface = &b.face(face).surface;
+        let uv = surface.project(p);
+        surface.normal(uv.x, uv.y)
+    };
+    let base = Vec3::new(5.0, 0.0, 0.0);
+    let top = Vec3::new(10.0, 0.0, 10.0);
+    let free = loft_with(&sections, None, false, &LoftOptions::default(), "lf").unwrap();
+    let want = square_slice_volume([5.0, 5.0, 0.0, 0.0], [0.0, 10.0, 0.0, 0.0], 1.0);
+    assert!(rel(volume(&free), want) < tol::ANGULAR);
+    assert!((side_normal(&free, base).z + 1.0 / 5f64.sqrt()).abs() < tol::ANGULAR);
+
+    for magnitude in [1.0, 2.0] {
+        let b = loft_with(&sections, None, false, &normal_ends(magnitude), "lf").unwrap();
+        let d = magnitude * 150f64.sqrt();
+        let want = square_slice_volume(
+            [5.0, 0.0, 15.0, -10.0],
+            height_with_equal_end_slopes(d),
+            1.0,
+        );
+        assert!(
+            rel(volume(&b), want) < tol::ANGULAR,
+            "magnitude {magnitude}: {} vs {want}",
+            volume(&b)
+        );
+        for p in [base, top] {
+            assert!(side_normal(&b, p).z.abs() < tol::ANGULAR);
+        }
+    }
+}
+
+#[test]
+fn end_conditions_leave_the_free_end_natural() {
+    let start = square(10.0, 0.0);
+    let end = square(20.0, 10.0);
+    let options = LoftOptions::default().start(EndCondition::Normal { magnitude: 1.0 });
+    let d = 150f64.sqrt();
+    let z = [0.0, d, 1.5 * (10.0 - d), 0.5 * (d - 10.0)];
+    for (sections, apex, half_width) in [
+        (&[start.clone(), end][..], None, [5.0, 0.0, 7.5, -2.5]),
+        (&[start][..], Some(Vec3::Z * 10.0), [5.0, 0.0, -7.5, 2.5]),
+    ] {
+        let b = loft_with(sections, apex, false, &options, "lf").unwrap();
+        let want = square_slice_volume(half_width, z, 1.0);
+        assert!(
+            rel(volume(&b), want) < tol::ANGULAR,
+            "apex {apex:?}: {} vs {want}",
+            volume(&b)
+        );
+    }
+}
+
+#[test]
+fn end_conditions_keep_the_middle_section() {
+    let sections = [square(10.0, 0.0), square(20.0, 5.0), square(10.0, 10.0)];
+    let b = loft_with(&sections, None, false, &normal_ends(1.0), "lf").unwrap();
+    let d = 300f64.sqrt();
+    // The second half mirrors the first about z = 5.
+    let want = 2.0
+        * square_slice_volume(
+            [5.0, 0.0, 60.0, -80.0],
+            height_with_equal_end_slopes(d),
+            0.5,
+        );
+    assert!(
+        rel(volume(&b), want) < tol::ANGULAR,
+        "{} vs {want}",
+        volume(&b)
+    );
+}
+
+#[test]
+fn end_conditions_count_the_holes_in_the_chord_length() {
+    let sections = [
+        sec(hollow_square(10.0, 5.0), at_z(0.0)),
+        sec(hollow_square(20.0, 10.0), at_z(10.0)),
+    ];
+    let b = loft_with(&sections, None, false, &normal_ends(1.0), "lf").unwrap();
+    let d = (150f64.sqrt() + 112.5f64.sqrt()) / 2.0;
+    // The hole takes a quarter of every slice, with the same z(v) as the outline.
+    let want = 0.75
+        * square_slice_volume(
+            [5.0, 0.0, 15.0, -10.0],
+            height_with_equal_end_slopes(d),
+            1.0,
+        );
+    assert!(
+        rel(volume(&b), want) < tol::ANGULAR,
+        "{} vs {want}",
+        volume(&b)
+    );
+}
+
+#[test]
+fn end_conditions_refuse_ruled_sides_an_apex_end_and_bad_magnitudes() {
+    let sections = [square(10.0, 0.0), square(20.0, 10.0)];
+    let normal = EndCondition::Normal { magnitude: 1.0 };
+    let refused = |apex, ruled, options| {
+        matches!(
+            loft_with(&sections, apex, ruled, &options, "lf"),
+            Err(Error::InvalidInput(_))
+        )
+    };
+    assert!(refused(
+        None,
+        true,
+        LoftOptions::default().start(normal.clone())
+    ));
+    assert!(refused(
+        Some(Vec3::Z * 20.0),
+        false,
+        LoftOptions::default().end(normal)
+    ));
+    for magnitude in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+        assert!(refused(None, false, normal_ends(magnitude)), "{magnitude}");
+    }
+}
+
 #[test]
 fn ruled_rectangles_make_a_planar_frustum() {
     let b = loft(
