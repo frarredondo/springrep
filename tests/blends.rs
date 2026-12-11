@@ -1124,6 +1124,38 @@ fn chamfers_meeting_at_a_corner_close_it_with_the_plane_of_their_contacts() {
 }
 
 #[test]
+fn chamfers_at_one_concave_corner_fill_it_flat() {
+    use springrep::primitive;
+    let pairs = [
+        ("notch.u_min", "notch.v_min"),
+        ("notch.v_min", "notch.start"),
+        ("notch.start", "notch.u_min"),
+    ];
+    for (floor, d) in [(10.0, 1.0f64), (10.0, 2.0), (0.25, 1.0)] {
+        let at = Frame::new(Vec3::new(10.0, 10.0, floor), Vec3::Z, Vec3::X).unwrap();
+        let notch = primitive::block(&at, Vec3::new(10.0, 10.0, 10.0), "notch").unwrap();
+        let stock = block("cube", 20.0, 20.0, floor + 10.0);
+        let body = difference(&stock, &notch).unwrap();
+        let b = chamfer(&body, &pairs, d, "c").unwrap();
+        let d3 = d.powi(3);
+        // Three wedges, less their pairwise overlaps, plus the overlap of all three.
+        let wedges = 3.0 * 10.0 * d * d / 2.0 - 3.0 * d3 / 3.0 + d3 / 4.0;
+        // The plane x + y + z = 2d bounds a tetrahedron. Each wedge occupies 2d³/3 of it,
+        // and the overlaps lie entirely inside it.
+        let fill = (2.0 * d).powi(3) / 6.0 - (3.0 * 2.0 * d3 / 3.0 - d3 + d3 / 4.0);
+        let volume = 20.0 * 20.0 * (floor + 10.0) - 10.0f64.powi(3) + wedges + fill;
+        let actual = measure::volume(&b);
+        assert!(
+            (actual - volume).abs() <= tol::LINEAR,
+            "floor {floor}, d {d}: {actual} vs {volume}"
+        );
+        assert_eq!(names(&b, "c.corner"), 1);
+        let issues = check::check(&b);
+        assert!(issues.is_empty(), "{issues:?}");
+    }
+}
+
+#[test]
 fn fillets_at_a_corner_of_more_planes_or_concave_close_with_their_ball() {
     use springrep::{blend::fillet_edges, primitive, topo::EdgeId};
     // The octahedron |x| + |y| + |z| ≤ 10, every edge rounded 2: four planes meet at each corner,

@@ -1,11 +1,12 @@
-//! Three or more chamfers meeting at a convex corner of planes, every edge there picked: on each
-//! face at the corner the contact lines of its two chamfers cross, and the corner is cut flat by
-//! the plane through those points. The chamfers mitre at the corner as they do one after another
-//! ([`super::corner_trims`]), and the corner plane then takes off what lies past it.
+//! Three or more chamfers meeting at a convex corner of planes, or three at a concave one, every
+//! edge there picked: on each face at the corner the contact lines of its two chamfers cross, and
+//! the corner is closed flat by the plane through those points. The chamfers mitre at the corner
+//! as they do one after another ([`super::corner_trims`]), and the corner plane then takes off what
+//! lies past it, or at a concave corner fills what lies short of it.
 
 use std::collections::BTreeSet;
 
-use super::{Outline, Picked, Section, end_index, faces_at, leaving, run};
+use super::{Outline, Picked, Section, end_index, faces_at, leaving, outward, run};
 use crate::{
     Error, Result, boolean,
     geom::Surface,
@@ -16,7 +17,7 @@ use crate::{
 };
 
 /// The plane that closes a chamfered corner: a point on it, and its normal pointing to the corner.
-#[derive(Clone, Copy, Debug)]
+#[derive(Debug)]
 pub(super) struct Flat {
     centre: Point3,
     normal: Vec3,
@@ -24,10 +25,17 @@ pub(super) struct Flat {
     reach: f64,
     /// How far the corner stands off the plane.
     height: f64,
+    finish: Finish,
 }
 
-/// The flat corner at `v`, where the picked edges `at` meet; an error where the corner is not one
-/// of convex edges between planes, all picked, or their contact lines do not cross in one plane.
+#[derive(Debug)]
+enum Finish {
+    Cut,
+    Fill { corner: Point3, walls: Vec<Vec3> },
+}
+
+/// The flat corner at `v`, where the picked edges `at` meet. Every edge there must be picked and
+/// have the same sense, and the contact lines on the faces must cross in one plane.
 pub(super) fn find(
     body: &Brep,
     picked: &[Picked],
@@ -46,11 +54,20 @@ pub(super) fn find(
         return unsupported("a corner of faces other than planes");
     }
     let mut edges_at = BTreeSet::new();
+    let (mut convex, mut concave) = (false, false);
     for c in body.coedge_ids().filter(|&c| body.coedge_start(c) == v) {
-        if run::convex(body, c) != Some(true) {
-            return unsupported("a corner whose edges are not all convex");
+        match run::convex(body, c) {
+            Some(true) => convex = true,
+            Some(false) => concave = true,
+            None => return unsupported("a corner where faces meet tangentially"),
         }
         edges_at.insert(body.coedge(c).edge);
+    }
+    if convex && concave {
+        return unsupported("a corner whose edges are convex and concave");
+    }
+    if concave && edges_at.len() != 3 {
+        return unsupported("a concave corner of more than three edges");
     }
     let picked_at: BTreeSet<_> = at.iter().map(|&i| picked[i].edge).collect();
     if picked_at != edges_at {
@@ -124,7 +141,8 @@ pub(super) fn find(
     }
     let mut reach = 0.0f64;
     for &e in &edges_at {
-        let d = leaving(body, e, v).expect("an edge with a tangent");
+        let d = leaving(body, e, v)
+            .ok_or_else(|| Error::Numerical("an edge with no tangent".into()))?;
         let along = -height / normal.dot(d);
         let edge = body.edge(e);
         let length = body
@@ -136,23 +154,38 @@ pub(super) fn find(
         }
         reach = reach.max((corner + d * along).dist(centre));
     }
+    let finish = if concave {
+        Finish::Fill {
+            corner,
+            walls: faces.iter().map(|&f| outward(body, f, corner)).collect(),
+        }
+    } else {
+        Finish::Cut
+    };
     Ok(Flat {
         centre,
         normal,
         reach,
         height,
+        finish,
     })
 }
 
-/// `out` less the material past each flat corner's plane, its face there named
-/// `<feature>.corner`.
-pub(super) fn cut(out: Brep, flats: &[Flat], feature: &str) -> Result<Brep> {
+/// Close the mitred chamfers with flat corner faces named `<feature>.corner`.
+pub(super) fn finish(out: Brep, flats: &[Flat], feature: &str) -> Result<Brep> {
     let mut out = out;
     for flat in flats {
         let frame = Frame::new(flat.centre, flat.normal, flat.normal.any_perpendicular())?;
         let side = 2.0 * flat.reach * 1.25;
         let profile = Profile::rect(Vec2::ZERO, side, side);
         let mut tool = sweep::extrude(&profile, &frame, 2.0 * flat.height, feature)?;
+        if let Finish::Fill { corner, walls } = &flat.finish {
+            // The tool overhangs the pocket, through a thin floor or past the stock.
+            for &wall in walls {
+                let inside = boolean::half_space(&tool, *corner, wall)?;
+                tool = boolean::intersection(&tool, &inside)?;
+            }
+        }
         for f in tool.face_ids().collect::<Vec<_>>() {
             let on_plane = match &tool.face(f).surface {
                 Surface::Plane(p) => {
@@ -168,7 +201,126 @@ pub(super) fn cut(out: Brep, flats: &[Flat], feature: &str) -> Result<Brep> {
             };
             tool.set_face_names(f, names);
         }
-        out = boolean::difference(&out, &tool)?;
+        out = match flat.finish {
+            Finish::Cut => boolean::difference(&out, &tool)?,
+            Finish::Fill { .. } => boolean::union(&out, &tool)?,
+        };
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        blend::{Kind, chamfer_edges, outline, section},
+        mesh, primitive,
+    };
+
+    fn refuse_corner(body: &Brep, corner: Point3, why: &str) {
+        let v = body
+            .vertex_ids()
+            .find(|&v| body.vertex(v).point.dist(corner) <= tol::LINEAR)
+            .unwrap();
+        let picked: Vec<_> = body
+            .coedge_ids()
+            .filter(|&c| body.coedge_start(c) == v && run::convex(body, c).is_some())
+            .map(|c| {
+                let edge = body.coedge(c).edge;
+                let &[a, b] = body.edge_uses(edge) else {
+                    panic!("the edge must have two coedges");
+                };
+                Picked {
+                    edge,
+                    pairs: BTreeSet::new(),
+                    faces: [a, b].map(|c| body.coedge_face(c)),
+                    coedges: [a, b],
+                }
+            })
+            .collect();
+        assert!(picked.len() >= 3);
+        let sections: Vec<_> = picked.iter().map(|p| section(body, p).unwrap()).collect();
+        let kind = Kind::Chamfer { setback: [1.0; 2] };
+        let outlines: Vec<_> = sections.iter().map(|s| outline(s, kind).unwrap()).collect();
+        let at: Vec<_> = (0..picked.len()).collect();
+        let error = find(body, &picked, &sections, &outlines, &at, v).unwrap_err();
+        assert!(
+            matches!(error, Error::Unsupported(ref message) if message == why),
+            "{error:?}"
+        );
+        let edges: Vec<_> = picked.iter().map(|p| p.edge).collect();
+        assert!(matches!(
+            chamfer_edges(body, &edges, 1.0, "c"),
+            Err(Error::Unsupported(_))
+        ));
+    }
+
+    #[test]
+    fn flat_corner_refuses_mixed_edges() {
+        let plate = primitive::block(&Frame::WORLD, Vec3::new(20.0, 20.0, 10.0), "plate").unwrap();
+        let corner = Vec3::new(10.0, 10.0, 10.0);
+        let at = Frame::new(corner, Vec3::Z, Vec3::X).unwrap();
+        let boss = primitive::block(&at, Vec3::new(10.0, 10.0, 10.0), "boss").unwrap();
+        let body = boolean::union(&plate, &boss).unwrap();
+        refuse_corner(
+            &body,
+            corner,
+            "chamfers meeting at a corner whose edges are convex and concave",
+        );
+    }
+
+    #[test]
+    fn flat_corner_refuses_tangential_faces() {
+        // The tetrahedron's base is split by a coplanar edge leaving the origin.
+        let points = [
+            Vec3::ZERO,
+            Vec3::X,
+            Vec3::Y,
+            Vec3::Z,
+            (Vec3::X + Vec3::Y) * 0.5,
+        ];
+        let points = points.map(|p| p * 10.0);
+        let triangles = [
+            [0, 4, 1],
+            [0, 2, 4],
+            [0, 1, 3],
+            [0, 3, 2],
+            [1, 4, 3],
+            [4, 2, 3],
+        ];
+        let body = mesh::solid(&points, &triangles).unwrap();
+        refuse_corner(
+            &body,
+            Vec3::ZERO,
+            "chamfers meeting at a corner where faces meet tangentially",
+        );
+    }
+
+    #[test]
+    fn flat_corner_refuses_a_concave_corner_of_four_edges() {
+        // A square pyramid pit: four concave edges meet at its bottom.
+        let block = primitive::block(&Frame::WORLD, Vec3::new(20.0, 20.0, 10.0), "block").unwrap();
+        let points = [
+            Vec3::new(10.0, 10.0, 5.0),
+            Vec3::new(3.0, 3.0, 12.0),
+            Vec3::new(17.0, 3.0, 12.0),
+            Vec3::new(17.0, 17.0, 12.0),
+            Vec3::new(3.0, 17.0, 12.0),
+        ];
+        let triangles = [
+            [1, 2, 3],
+            [1, 3, 4],
+            [0, 2, 1],
+            [0, 3, 2],
+            [0, 4, 3],
+            [0, 1, 4],
+        ];
+        let pyramid = mesh::solid(&points, &triangles).unwrap();
+        let body = boolean::difference(&block, &pyramid).unwrap();
+        refuse_corner(
+            &body,
+            points[0],
+            "chamfers meeting at a concave corner of more than three edges",
+        );
+    }
 }
