@@ -8,9 +8,10 @@
 
 use std::f64::consts::TAU;
 
-use super::{NamedSegment, Profile, ProfileLoop, Segment};
+use super::{NamedSegment, Profile, ProfileLoop, Segment, along};
 use crate::{
     Error, Result,
+    geom::{NurbsCurve, spline_piece},
     math::{Frame, Point3, Vec2},
     tol,
 };
@@ -427,13 +428,7 @@ fn pieces(segment: &Segment, cuts: &[f64]) -> Option<Vec<Segment>> {
         }
         Segment::Spline { curve, reversed } => {
             let (a, b) = curve.domain();
-            let param = |s: f64| {
-                if *reversed {
-                    b + (a - b) * s
-                } else {
-                    a + (b - a) * s
-                }
-            };
+            let param = |s| along((a, b), *reversed, s);
             let mut ts: Vec<f64> = cuts.iter().map(|&s| param(s)).collect();
             ts.sort_by(f64::total_cmp);
             let (open, ends) = match curve.period() {
@@ -461,6 +456,43 @@ fn pieces(segment: &Segment, cuts: &[f64]) -> Option<Vec<Segment>> {
                         curve: c,
                         reversed: *reversed,
                     })
+                })
+                .collect::<Option<Vec<_>>>()?;
+            if *reversed {
+                out.reverse();
+            }
+            out
+        }
+        Segment::Nurbs { curve, reversed } => {
+            let (a, b) = curve.domain();
+            let mut ends: Vec<f64> = cuts.iter().map(|&s| along((a, b), *reversed, s)).collect();
+            ends.sort_by(f64::total_cmp);
+            let (knots, points) = if let Some(period) = curve.period() {
+                ends.push(ends.first()? + period);
+                curve.unrolled()
+            } else {
+                ends.insert(0, a);
+                ends.push(b);
+                (curve.knots().to_vec(), curve.homogeneous())
+            };
+            let p = curve.degree();
+            let mut out = ends
+                .windows(2)
+                .map(|w| {
+                    if w[0] >= w[1] {
+                        return None;
+                    }
+                    let (knots, h) = spline_piece(p, &knots, &points, (w[0], w[1]));
+                    let ctrl = h
+                        .iter()
+                        .map(|q| Point3::new(q[0] / q[3], q[1] / q[3], q[2] / q[3]));
+                    let weights = h.iter().map(|q| q[3]).collect();
+                    NurbsCurve::new(p, knots, ctrl.collect(), Some(weights))
+                        .ok()
+                        .map(|curve| Segment::Nurbs {
+                            curve,
+                            reversed: *reversed,
+                        })
                 })
                 .collect::<Option<Vec<_>>>()?;
             if *reversed {

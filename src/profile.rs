@@ -13,7 +13,7 @@ use std::f64::consts::TAU;
 use crate::{
     Result,
     error::invalid,
-    geom::{BSpline, Circle, Curve, Ellipse, Line, MAX_NURBS_DEGREE},
+    geom::{BSpline, Circle, Curve, Ellipse, Line, MAX_NURBS_DEGREE, NurbsCurve},
     math::{Frame, Vec2, Vec3},
     tol,
 };
@@ -58,6 +58,12 @@ pub enum Segment {
         curve: BSpline,
         reversed: bool,
     },
+    /// A rational or higher-degree B-spline in sketch coordinates (control points with z = 0),
+    /// against its parameter when `reversed`: one edge however many spans it has.
+    Nurbs {
+        curve: NurbsCurve,
+        reversed: bool,
+    },
     /// A rational Bézier from `ctrl[0]` to its last point, with a weight for each control point:
     /// a conic arc at degree 2, and the exact form of any rational polynomial section.
     Bezier {
@@ -100,6 +106,14 @@ fn v3(p: Vec2) -> Vec3 {
 
 fn polar(c: Vec2, r: f64, a: f64) -> Vec2 {
     Vec2::new(c.x + r * a.cos(), c.y + r * a.sin())
+}
+
+fn along((a, b): (f64, f64), reversed: bool, s: f64) -> f64 {
+    if reversed {
+        b + (a - b) * s
+    } else {
+        a + (b - a) * s
+    }
 }
 
 impl Segment {
@@ -192,13 +206,11 @@ impl Segment {
                 *center + m * (major * t.cos()) + n * (minor * t.sin())
             }
             Segment::Spline { curve, reversed } => {
-                let (a, b) = curve.domain();
-                let t = if *reversed {
-                    b + (a - b) * s
-                } else {
-                    a + (b - a) * s
-                };
-                let p = curve.eval(t);
+                let p = curve.eval(along(curve.domain(), *reversed, s));
+                Vec2::new(p.x, p.y)
+            }
+            Segment::Nurbs { curve, reversed } => {
+                let p = curve.eval(along(curve.domain(), *reversed, s));
                 Vec2::new(p.x, p.y)
             }
             Segment::Bezier { ctrl, weights } => {
@@ -233,6 +245,7 @@ impl Segment {
         match self {
             Segment::Circle { .. } => true,
             Segment::Spline { curve, .. } => curve.is_periodic(),
+            Segment::Nurbs { curve, .. } => curve.period().is_some(),
             _ => false,
         }
     }
@@ -245,7 +258,9 @@ impl Segment {
                 *sweep = -*sweep;
             }
             Segment::Circle { ccw, .. } => *ccw = !*ccw,
-            Segment::Spline { reversed, .. } => *reversed = !*reversed,
+            Segment::Spline { reversed, .. } | Segment::Nurbs { reversed, .. } => {
+                *reversed = !*reversed;
+            }
             Segment::Bezier { ctrl, weights } => {
                 ctrl.reverse();
                 weights.reverse();
@@ -259,6 +274,7 @@ impl Segment {
             Segment::Arc { .. } | Segment::Ellipse { .. } => 32,
             Segment::Circle { .. } => 64,
             Segment::Spline { curve, .. } => 8 * (curve.control_points().len() + 4),
+            Segment::Nurbs { curve, .. } => 8 * (curve.control_points().len() + 4),
             Segment::Bezier { ctrl, .. } => 16 * ctrl.len(),
         }
     }
@@ -338,6 +354,11 @@ impl Segment {
             },
             Segment::Spline { curve, reversed } => PlacedSegment {
                 curve: Curve::BSpline(curve.transformed(&frame.to_transform())),
+                range: curve.domain(),
+                forward: !reversed,
+            },
+            Segment::Nurbs { curve, reversed } => PlacedSegment {
+                curve: Curve::Nurbs(Box::new(curve.transformed(&frame.to_transform()))),
                 range: curve.domain(),
                 forward: !reversed,
             },

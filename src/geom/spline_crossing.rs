@@ -5,7 +5,7 @@
 use std::f64::consts::{PI, TAU};
 
 use crate::{
-    geom::{BSpline, spline_piece},
+    geom::{BSpline, NurbsCurve, spline_piece},
     math::{Aabb, Vec2, Vec3},
     tol,
 };
@@ -220,6 +220,28 @@ impl Spline {
             degree: p,
             knots,
             homogeneous: ctrl.iter().map(|q| [q.x, q.y, 0.0, 1.0]).collect(),
+            domain,
+        }
+    }
+
+    pub(crate) fn nurbs(curve: &NurbsCurve, reversed: bool) -> Spline {
+        let (lo, hi) = curve.domain();
+        let mut domain = (lo, hi);
+        let (mut knots, mut homogeneous) = if let Some(period) = curve.period() {
+            domain = (lo + period * SPLIT, hi + period * SPLIT);
+            curve.unrolled()
+        } else {
+            (curve.knots().to_vec(), curve.homogeneous())
+        };
+        if reversed {
+            knots = knots.iter().rev().map(|k| -k).collect();
+            homogeneous.reverse();
+            domain = (-domain.1, -domain.0);
+        }
+        Spline {
+            degree: curve.degree(),
+            knots,
+            homogeneous,
             domain,
         }
     }

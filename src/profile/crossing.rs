@@ -109,6 +109,9 @@ fn segment_box(segment: &Segment) -> Aabb {
         Segment::Spline { curve, .. } => {
             box_of(curve.control_points().iter().map(|q| Vec2::new(q.x, q.y)))
         }
+        Segment::Nurbs { curve, .. } => {
+            box_of(curve.control_points().iter().map(|q| Vec2::new(q.x, q.y)))
+        }
         Segment::Bezier { ctrl, .. } => box_of(ctrl.iter().copied()),
     }
 }
@@ -235,7 +238,7 @@ fn self_crossing(segment: &Segment) -> Option<Vec2> {
         Segment::Arc { sweep, .. } | Segment::Ellipse { sweep, .. } if sweep.abs() >= TAU => {
             Some(segment.start())
         }
-        Segment::Spline { .. } | Segment::Bezier { .. } => {
+        Segment::Spline { .. } | Segment::Nurbs { .. } | Segment::Bezier { .. } => {
             search(vec![Search::Alone(Spline::of(segment).whole())], &|_| true)
         }
         _ => None,
@@ -281,6 +284,10 @@ impl Spline {
                 ref curve,
                 reversed,
             } => Spline::bspline(curve, reversed),
+            Segment::Nurbs {
+                ref curve,
+                reversed,
+            } => Spline::nurbs(curve, reversed),
             Segment::Bezier {
                 ref ctrl,
                 ref weights,
