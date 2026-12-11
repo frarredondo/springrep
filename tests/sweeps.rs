@@ -7,7 +7,7 @@ use std::{
 
 use springrep::{
     Error, check,
-    geom::{Circle, Curve},
+    geom::{Circle, Curve, Surface},
     math::{Frame, Vec2, Vec3},
     measure,
     mesh::{self, MeshOptions},
@@ -473,6 +473,7 @@ fn a_circle_sweep_has_walls_that_thicken() {
     let bent = along_curve(&square, &sketch, &path, range, 0.0, "bend").unwrap();
     // By Pappus the volume is the section area times its centroid's travel.
     let travel = radius * FRAC_PI_2;
+    assert!(check::check(&bent).is_empty());
     assert!((measure::volume(&bent) - side * side * travel).abs() < tol::LINEAR);
 
     let walls: Vec<_> = bent
@@ -488,6 +489,7 @@ fn a_circle_sweep_has_walls_that_thicken() {
     let thick = sheet::thicken(&sheet, thickness, 0.0, Corners::Sharp, "thick").unwrap();
     let outer = side + 2.0 * thickness;
     let wall_area = outer * outer - side * side;
+    assert!(check::check(&thick).is_empty());
     assert!((measure::volume(&thick) - wall_area * travel).abs() < tol::LINEAR);
 
     // A small twist keeps the fitted walls, so their names and ids can be compared.
@@ -509,6 +511,103 @@ fn a_circle_sweep_has_walls_that_thicken() {
             .collect::<Vec<_>>()
     };
     assert_eq!(edge_names(&bent), edge_names(&fitted));
+}
+
+fn turned(profile: &Profile, sketch: &Frame, radius: f64, angle: f64) -> springrep::Result<Brep> {
+    let path = Curve::Circle(Circle {
+        frame: Frame::WORLD,
+        radius,
+    });
+    along_curve(profile, sketch, &path, (0.0, angle), 0.0, "bend")
+}
+
+fn assert_turned(b: &Brep, volume: f64) {
+    let issues = check::check(b);
+    assert!(issues.is_empty(), "{issues:?}");
+    let v = measure::volume(b);
+    assert!(
+        (v - volume).abs() <= 1e-9 * volume,
+        "volume {v} vs {volume}"
+    );
+}
+
+fn caps(b: &Brep) -> usize {
+    b.face_ids()
+        .filter(|&f| {
+            b.face(f)
+                .names
+                .iter()
+                .any(|n| n.face == FaceName::START || n.face == FaceName::END)
+        })
+        .count()
+}
+
+#[test]
+fn a_circle_sweep_takes_a_sketch_facing_back() {
+    let radius = 20.0;
+    let start = Vec3::X * radius;
+    let sketch = Frame::new(start, -Vec3::Y, Vec3::X).unwrap();
+    let bent = turned(
+        &Profile::rect(Vec2::ZERO, 4.0, 4.0),
+        &sketch,
+        radius,
+        FRAC_PI_2,
+    )
+    .unwrap();
+    assert_turned(&bent, 160.0 * PI);
+    let start_cap = bent
+        .face_ids()
+        .find(|&f| bent.face(f).names.iter().any(|n| n.face == FaceName::START))
+        .unwrap();
+    let Surface::Plane(plane) = &bent.face(start_cap).surface else {
+        panic!("the start cap is not a plane");
+    };
+    assert!(plane.frame.origin.y.abs() < tol::LINEAR);
+    assert!(plane.frame.z.cross(Vec3::Y).norm() < tol::ANGULAR);
+    // It turns the same way as the path, through the first quadrant.
+    let bb = measure::bbox(&bent);
+    assert!(bb.min.x > -tol::LINEAR && bb.min.y > -tol::LINEAR, "{bb:?}");
+}
+
+#[test]
+fn a_circle_sweep_matches_pappus() {
+    let (r, big) = (5.0, 20.0);
+    let sketch = Frame::new(Vec3::X * big, Vec3::Y, Vec3::X).unwrap();
+    let disc = Profile::circle(Vec2::ZERO, 2.0 * r);
+    let area = PI * r * r;
+    assert_turned(
+        &turned(&disc, &sketch, big, FRAC_PI_2).unwrap(),
+        area * big * FRAC_PI_2,
+    );
+    let ring = turned(&disc, &sketch, big, TAU).unwrap();
+    assert_turned(&ring, area * big * TAU);
+    assert_eq!(caps(&ring), 0);
+
+    let small = 2.0;
+    let near = Frame::new(Vec3::X * small, Vec3::Y, Vec3::X).unwrap();
+    let on_axis = turned(
+        &Profile::rect(Vec2::ZERO, 4.0, 4.0),
+        &near,
+        small,
+        FRAC_PI_2,
+    )
+    .unwrap();
+    assert_turned(&on_axis, 16.0 * small * FRAC_PI_2);
+    let touching = turned(&Profile::circle(Vec2::ZERO, 4.0), &near, small, TAU).unwrap();
+    assert_turned(&touching, 4.0 * PI * small * TAU);
+
+    let across = Frame::new(Vec3::X, Vec3::Y, Vec3::X).unwrap();
+    let result = turned(
+        &Profile::rect(Vec2::ZERO, 4.0, 4.0),
+        &across,
+        1.0,
+        FRAC_PI_2,
+    );
+    assert!(
+        matches!(result, Err(Error::InvalidInput(_))),
+        "{:?}",
+        result.as_ref().map(measure::volume)
+    );
 }
 
 #[test]
