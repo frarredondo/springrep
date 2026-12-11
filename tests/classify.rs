@@ -2,9 +2,11 @@
 //! rays meet its edges, corners, seams and poles.
 
 use springrep::{
-    boolean::difference,
+    blend::chamfer_edges,
+    boolean::{difference, union},
     edit::{Affine, affine},
     math::{Frame, Vec3},
+    measure::edge_at,
     primitive::{block, cylinder, sphere, torus},
     rays::{Rays, Side},
     topo::Brep,
@@ -99,6 +101,49 @@ fn a_torus_holds_its_tube_and_neither_its_hole_nor_a_void_cut_in_a_block() {
         }
         let in_block = (0..3).all(|k| q[k] > 0.0 && q[k] < 6.0);
         assert_eq!(holds.holds(p), Some(in_block && from_void > 1.5), "{p:?}");
+    }
+}
+
+#[test]
+fn linked_rings_chamfered_where_they_meet_hold_both_tubes() {
+    // Two rings of major radius 10 and minor 3, the first about z at the origin and the second
+    // about y at (16, 0, 0), their tubes crossing about the x axis near x = 8; their union's crease
+    // chamfered 1. The chamfer's face cuts a hole in each ring's face, and on the second ring that
+    // hole lies a period of its tube's angle from the face's outer loop. A chamfer of a concave
+    // edge only adds, within 1 of the crease: a point 0.5 inside either tube is held, and one 1.5
+    // outside both is not.
+    let a = torus(&Frame::WORLD, 10.0, 3.0, "a").unwrap();
+    let b = torus(
+        &Frame::new(Vec3::new(16.0, 0.0, 0.0), Vec3::Y, Vec3::X).unwrap(),
+        10.0,
+        3.0,
+        "b",
+    )
+    .unwrap();
+    let rings = union(&a, &b).unwrap();
+    let (crease, _) = edge_at(
+        &rings,
+        Vec3::new(9.430941676105245, 1.087062975367423, -2.956914214427875),
+    )
+    .unwrap();
+    let chamfered = chamfer_edges(&rings, &[crease], 1.0, "c").unwrap();
+    let holds = Rays::new(&chamfered).unwrap();
+    let from_a = |p: Vec3| (p.x.hypot(p.y) - 10.0).hypot(p.z) - 3.0;
+    let from_b = |p: Vec3| ((p.x - 16.0).hypot(p.z) - 10.0).hypot(p.y) - 3.0;
+    let mut seq = Seq(7);
+    let mut asked = 0;
+    while asked < 4_000 {
+        let p = seq.within([3.0, -6.0, -6.0], [13.0, 6.0, 6.0]);
+        // How far outside the nearer tube: below zero inside it.
+        let off = from_a(p).min(from_b(p));
+        if off < -0.5 {
+            assert_eq!(holds.holds(p), Some(true), "{p:?}");
+        } else if off > 1.5 {
+            assert_eq!(holds.holds(p), Some(false), "{p:?}");
+        } else {
+            continue;
+        }
+        asked += 1;
     }
 }
 

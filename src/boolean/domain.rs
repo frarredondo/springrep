@@ -1165,8 +1165,24 @@ impl<T: Run, C: Cells> DomainOf<T, C> {
     /// The image of `uv`, moved by whole periods, that the loops enclose. A face that winds along
     /// a helix spans more than a period, so a point can have two images in its window, and only one
     /// of them need be inside.
+    ///
+    /// The loops of a face on a periodic surface need not lie in one period: a hole may be drawn a
+    /// period from the loop it is cut from, and it takes that loop's points away all the same.
+    /// The point is the face's where the windings about all its images sum to other than zero.
     pub(crate) fn inside_image(&self, uv: Vec2) -> Option<Vec2> {
-        self.images(uv).into_iter().find(|&c| self.winding(c) != 0)
+        let images = self.images(uv);
+        if let [only] = images[..] {
+            return (self.winding(only) != 0).then_some(only);
+        }
+        let windings: Vec<(Vec2, i64)> = images.into_iter().map(|c| (c, self.winding(c))).collect();
+        let total: i64 = windings.iter().map(|w| w.1).sum();
+        if total == 0 {
+            return None;
+        }
+        windings
+            .into_iter()
+            .find(|&(_, w)| w.signum() == total.signum())
+            .map(|w| w.0)
     }
 
     /// `uv` and its images a whole number of periods away within the domain's parameter window.
