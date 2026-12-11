@@ -172,3 +172,90 @@ pub(super) fn cut(out: Brep, flats: &[Flat], feature: &str) -> Result<Brep> {
     }
     Ok(out)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        blend::{Kind, chamfer_edges, outline, section},
+        mesh, primitive,
+    };
+
+    fn refuse_corner(body: &Brep, corner: Point3, why: &str) {
+        let v = body
+            .vertex_ids()
+            .find(|&v| body.vertex(v).point.dist(corner) <= tol::LINEAR)
+            .unwrap();
+        let picked: Vec<_> = body
+            .coedge_ids()
+            .filter(|&c| body.coedge_start(c) == v && run::convex(body, c).is_some())
+            .map(|c| {
+                let edge = body.coedge(c).edge;
+                let &[a, b] = body.edge_uses(edge) else {
+                    panic!("the edge must have two coedges");
+                };
+                Picked {
+                    edge,
+                    pairs: BTreeSet::new(),
+                    faces: [a, b].map(|c| body.coedge_face(c)),
+                    coedges: [a, b],
+                }
+            })
+            .collect();
+        assert_eq!(picked.len(), 3);
+        let sections: Vec<_> = picked.iter().map(|p| section(body, p).unwrap()).collect();
+        let kind = Kind::Chamfer { setback: [1.0; 2] };
+        let outlines: Vec<_> = sections.iter().map(|s| outline(s, kind).unwrap()).collect();
+        let error = find(body, &picked, &sections, &outlines, &[0, 1, 2], v).unwrap_err();
+        assert!(
+            matches!(error, Error::Unsupported(ref message) if message == why),
+            "{error:?}"
+        );
+        let edges: Vec<_> = picked.iter().map(|p| p.edge).collect();
+        assert!(matches!(
+            chamfer_edges(body, &edges, 1.0, "c"),
+            Err(Error::Unsupported(_))
+        ));
+    }
+
+    #[test]
+    fn flat_corner_refuses_mixed_edges() {
+        let plate = primitive::block(&Frame::WORLD, Vec3::new(20.0, 20.0, 10.0), "plate").unwrap();
+        let corner = Vec3::new(10.0, 10.0, 10.0);
+        let at = Frame::new(corner, Vec3::Z, Vec3::X).unwrap();
+        let boss = primitive::block(&at, Vec3::new(10.0, 10.0, 10.0), "boss").unwrap();
+        let body = boolean::union(&plate, &boss).unwrap();
+        refuse_corner(
+            &body,
+            corner,
+            "chamfers meeting at a corner whose edges are convex and concave",
+        );
+    }
+
+    #[test]
+    fn flat_corner_refuses_tangential_faces() {
+        // The tetrahedron's base is split by a coplanar edge leaving the origin.
+        let points = [
+            Vec3::ZERO,
+            Vec3::X,
+            Vec3::Y,
+            Vec3::Z,
+            (Vec3::X + Vec3::Y) * 0.5,
+        ];
+        let points = points.map(|p| p * 10.0);
+        let triangles = [
+            [0, 4, 1],
+            [0, 2, 4],
+            [0, 1, 3],
+            [0, 3, 2],
+            [1, 4, 3],
+            [4, 2, 3],
+        ];
+        let body = mesh::solid(&points, &triangles).unwrap();
+        refuse_corner(
+            &body,
+            Vec3::ZERO,
+            "chamfers meeting at a corner where faces meet tangentially",
+        );
+    }
+}
