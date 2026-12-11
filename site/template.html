@@ -328,6 +328,10 @@ tr.us .tbar [data-g="1e-7"] { --c: var(--accent); }
   box-shadow: inset 0 0 0 1px var(--fg-3);
 }
 .tbar [data-g="quiet"] { --c: var(--gquiet); }
+.tbar [data-g="refusal"], .legend [data-g="refusal"] {
+  background: repeating-linear-gradient(135deg, var(--g7) 0 2px, transparent 2px 5px);
+  box-shadow: inset 0 0 0 1px var(--g7);
+}
 @media (prefers-reduced-motion: reduce) { .tbar span { transition: opacity var(--dur) linear; } }
 /* A phone stacks each kernel: its name, the whole-width bar, then the three figures, each labelled
    since the table's head is gone. So does a display folded like a book, which sets the kernels in
@@ -1181,18 +1185,21 @@ document.querySelectorAll("[data-copy-from]").forEach((b) => b.addEventListener(
 
 /* The leaderboard, drawn from the results site's leaderboard.json once it has loaded, so it follows
    a new run without a change here. The hero's four rows stand empty until then.
-   n: cases by tightest tolerance passed (1e-7, 1e-6, 1e-5, 1e-3), then fail, unsupported, and
-   refused/timeout/crash. ms: median, first and third quartile per case, failed tests excluded. */
+   n: cases passed at 1e-7, then passed by refusing where refusing is a right answer, then by the
+   tightest looser tolerance (1e-6, 1e-5, 1e-3), then fail, unsupported, and refused/timeout/crash.
+   ms: the kernel's time as the results site gives it (the geometric mean from suite 3.0.0 on), and
+   the first and third quartile per case, failed tests excluded. */
 let BOARD
-const GRADES = ["1e-7", "1e-6", "1e-5", "1e-3", "fail", "unsupported", "quiet"]
+const GRADES = ["1e-7", "refusal", "1e-6", "1e-5", "1e-3", "fail", "unsupported", "quiet"]
 // The bar shows 1e-6 with 1e-5, so neighbouring segments always differ clearly in colour.
 const BANDS = [
   { g: "1e-7", of: [0], name: "1e-7", says: "hold to 1e-7 mm" },
-  { g: "1e-5", of: [1, 2], name: "1e-5", says: "hold to 1e-5 mm, not 1e-7" },
-  { g: "1e-3", of: [3], name: "1e-3", says: "hold only to 1e-3 mm" },
-  { g: "fail", of: [4], name: "fail", says: "wrong answer" },
-  { g: "unsupported", of: [5], name: "unsupported", says: "operation not supported" },
-  { g: "quiet", of: [6], name: "refused / timeout / crash", says: "refused, timed out or crashed" },
+  { g: "refusal", of: [1], name: "refused, as required or allowed", says: "refused where refusing is a right answer, which passes" },
+  { g: "1e-5", of: [2, 3], name: "1e-5", says: "hold to 1e-5 mm, not 1e-7" },
+  { g: "1e-3", of: [4], name: "1e-3", says: "hold only to 1e-3 mm" },
+  { g: "fail", of: [5], name: "fail", says: "wrong answer" },
+  { g: "unsupported", of: [6], name: "unsupported", says: "operation not supported" },
+  { g: "quiet", of: [7], name: "refused / timeout / crash", says: "refused, timed out or crashed" },
 ]
 const bandCount = (k, b) => b.of.reduce((a, i) => a + k.n[i], 0)
 // The run the board shows, in the report's own fields (suite, run.unix, environment, and
@@ -1214,7 +1221,7 @@ function drawBoard() {
     " cases · " + RUN.kernel + " run " + runDate + " · " + RUN.os + " " + RUN.arch + ", " +
     RUN.cores + " cores · " + RUN.tolerance.toExponential() + " mm precision"
   const atOrBetter = (k, i) => k.n.slice(0, i + 1).reduce((a, b) => a + b, 0) / TOTAL * 100
-  BOARD.forEach((k) => { k.rate = atOrBetter(k, 0) })
+  BOARD.forEach((k) => { k.rate = atOrBetter(k, 1) })
   const hbench = document.getElementById("hbench")
   hbench.replaceChildren()
   hbench.removeAttribute("aria-busy")
@@ -1233,8 +1240,9 @@ function drawBoard() {
     row.querySelector(".n").textContent = k.label
     row.querySelector(".lic").textContent = k.license
     row.dataset.tip = k.label + " " + k.ver + " · " + k.license + "|" + k.n[0] + " of " + TOTAL +
-      " cases hold to 1e-7 mm." + (k.ms ? " Median " + k.ms[0] + " ms per case; half take " +
-      k.ms[1] + " to " + k.ms[2] + " ms." : "")
+      " cases hold to 1e-7 mm" + (k.n[1] ? ", and " + k.n[1] + " pass by refusing as they should." : ".") +
+      (k.ms ? " " + k.what + " " + k.ms[0] + " ms per case; half take " + k.ms[1] + " to " +
+      k.ms[2] + " ms." : "")
     hbench.appendChild(row)
   })
   requestAnimationFrame(() => requestAnimationFrame(() => {
@@ -1257,8 +1265,8 @@ function drawBoard() {
     tr.innerHTML =
       '<td class="k"><b></b><small></small></td>' +
       '<td class="bar-cell"><div class="tbar" role="img"></div><div class="ruler"><span>0%</span><span>25%</span><span>50%</span><span>75%</span><span>100%</span></div></td>' +
-      '<td class="p7"><span data-to="' + atOrBetter(k, 0) + '" data-dp="1" data-unit="%"></span></td>' +
-      '<td class="px"><span data-to="' + atOrBetter(k, 2) + '" data-dp="1" data-unit="%"></span></td>' +
+      '<td class="p7"><span data-to="' + atOrBetter(k, 1) + '" data-dp="1" data-unit="%"></span></td>' +
+      '<td class="px"><span data-to="' + atOrBetter(k, 3) + '" data-dp="1" data-unit="%"></span></td>' +
       (k.ms ? '<td class="mt"><b><span data-to="' + k.ms[0] + '" data-dp="' + (k.ms[0] < 100 ? 1 : 0) +
       '"></span><small>ms</small></b></td>' : '<td class="mt"><b class="none">–</b></td>')
     tr.querySelector(".k b").textContent = k.label
@@ -1292,8 +1300,9 @@ function drawBoard() {
     cell.addEventListener("pointerleave", () => bar.classList.remove("picking"))
     // The results site's own speed tooltip, word for word.
     if (k.ms) {
-      const [p50, p25, p75] = k.times.map(tipMs)
-      tr.querySelector(".mt").dataset.tip = "P50 " + p50 + " per case|P25 " + p25 + " · P75 " + p75 + "\n" +
+      const [time, p25, p75, p50] = k.times.map(tipMs)
+      tr.querySelector(".mt").dataset.tip = k.what + " of passing cases: " + time + "|P25 " + p25 +
+        " · P50 " + p50 + " · P75 " + p75 + "\n" +
         (k.step === null ? "" : "STEP round trip P50 " + tipMs(k.step) + ", timed apart\n") +
         "Failed tests excluded"
     }
@@ -1354,14 +1363,19 @@ function fromLive(d) {
   const text = (...v) => v.every((s) => typeof s === "string")
   const above = (v, least) => typeof v === "number" && v >= least
   const BANDED = ["1e-7", "1e-6", "1e-5", "1e-3", "fail", "unsupported"]
+  const REFUSAL = ["refused-as-required", "refused-as-allowed"]
   const QUIET = ["refused", "timeout", "crash"]
   const at = (k, g) => k.counts[d.grades.indexOf(g)] || 0
-  const times = (k) => [k.time?.median, k.time?.q1, k.time?.q3]
+  const sum = (k, gs) => gs.reduce((a, g) => a + at(k, g), 0)
+  // The time the results site headlines (the geometric mean from suite 3.0.0 on, the median before),
+  // then P25 and P75, and P50 for the tooltip.
+  const times = (k) => [k.time?.headline ?? k.time?.median, k.time?.q1, k.time?.q3, k.time?.median]
   const rows = d.kernels.map((k) => ({
     label: k.kernel,
     ver: k.version,
     license: shortLicense(k.license),
-    n: [...BANDED.map((g) => at(k, g)), QUIET.reduce((a, g) => a + at(k, g), 0)],
+    n: [at(k, "1e-7"), sum(k, REFUSAL), ...BANDED.slice(1).map((g) => at(k, g)), sum(k, QUIET)],
+    what: k.time?.stat === "geomean" ? "Geometric mean" : "Median",
     // Null for a kernel without all three times, which is then drawn without a speed.
     ms: times(k).every((v) => above(v, 0)) ? times(k).map(shortMs) : null,
     times: times(k),
