@@ -77,9 +77,9 @@ pub(super) fn nurbs_curve(r: &Rail) -> Result<NurbsCurve> {
     NurbsCurve::new(r.degree, r.knots.clone(), pts, w)
 }
 
-/// An edge along `r` from `a` to `b`: a line when `r` is one straight span.
+/// An edge along `r` from `a` to `b`: a line when `r` runs at constant speed along a line.
 fn edge_of(b: &mut Brep, r: &Rail, straight: bool, a: VertexId, z: VertexId) -> Result<EdgeParam> {
-    if straight || (r.degree == 1 && r.pw.len() == 2) {
+    if straight || (r.degree == 1 && r.pw.len() == 2 && r.pw[0][3] == r.pw[1][3]) {
         let (line, len) = Line::through(r.start(), r.end())
             .ok_or_else(|| Error::InvalidInput("a loft has an edge of zero length".into()))?;
         Ok(EdgeParam {

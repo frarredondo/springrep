@@ -235,9 +235,8 @@ fn self_crossing(segment: &Segment) -> Option<Vec2> {
     let ends_meet = !segment.is_closed() && segment.start().dist(segment.end()) <= tol::LINEAR;
     match segment {
         _ if ends_meet => Some(segment.start()),
-        Segment::Arc { sweep, .. } | Segment::Ellipse { sweep, .. } if sweep.abs() >= TAU => {
-            Some(segment.start())
-        }
+        Segment::Arc { sweep, .. } if sweep.abs() >= TAU => Some(segment.start()),
+        Segment::Ellipse { sweep, .. } if sweep.abs() > TAU => Some(segment.start()),
         Segment::Spline { .. } | Segment::Nurbs { .. } | Segment::Bezier { .. } => {
             search(vec![Search::Alone(Spline::of(segment).whole())], &|_| true)
         }

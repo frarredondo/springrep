@@ -230,6 +230,10 @@ apex, measured on the matched columns before further refinement. With either end
 across the sections is a cubic spline in homogeneous coordinates, knotted at every section even
 for two rows. A free end then takes the natural condition of zero second derivative in the fit.
 
+Connections replace the default matching. They split outlines at given points, reusing the first
+point as the seam of a whole circle or ellipse. They then match edges in order from the first
+connection. Holes and unequal edge counts after splitting are unsupported.
+
 `loft_developable` joins two convex sections on parallel planes by rulings between points where
 their tangents run the same way, and so builds their convex hull: the plane through a ruling and
 the two parallel tangents at its ends touches the side all along the ruling. Each outline is read
