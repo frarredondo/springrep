@@ -4025,6 +4025,11 @@ fn check_width(
                 if answered.contains(&id) && !runs_over {
                     continue;
                 }
+                // Past a smooth edge whose face beyond curves the same way, the strip runs on as
+                // if its face did, and meets that face along a crease ([`run::runs_past`]).
+                if run::runs_past(body, s, c) {
+                    continue;
+                }
                 let spilled = if runs_over {
                     run::across(body, c).and_then(|g| spill(body, g, &crossing, width, o))
                 } else {

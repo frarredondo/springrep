@@ -178,6 +178,53 @@ pub(super) fn convex(body: &Brep, c: CoedgeId) -> Option<bool> {
     (bend.abs() > tol::TANGENT * m.norm()).then_some(bend < 0.0)
 }
 
+/// Whether the face `onto`, across the smooth edge `edge` from a face a blend's contact lies
+/// on, curves the same way as the blend across that edge: toward the ball, as a convex face does
+/// beyond a convex fillet. There the fillet does not roll over onto it but keeps its radius, as if
+/// its own face ran on, and is trimmed against it along a crease, as two fillets of one convexity
+/// are at a vertex. Where it curves the other way, or not at all, the ball rolls over onto it.
+/// Judged at the edge's middle, by the face's normal curvature square to the edge there: the
+/// second derivative by central differences of the exact normal, as [`crate::measure`] takes
+/// curvature.
+pub(super) fn bends_with(body: &Brep, onto: FaceId, edge: EdgeId, convex: bool) -> bool {
+    let x = body.edge(edge);
+    let Some(curve) = x.curve.as_ref() else {
+        return false;
+    };
+    let (p, along) = curve.d1(0.5 * (x.range.0 + x.range.1));
+    let face = body.face(onto);
+    let s = &face.surface;
+    let uv = crate::measure::face_params(body, onto, p);
+    let (_, su, sv) = s.d1(uv.x, uv.y);
+    let n = su.cross(sv);
+    let Some(t) = along.unit() else {
+        return false;
+    };
+    // The direction square to the edge in the face's tangent plane, in the face's parameters.
+    let Some(d) = n.cross(t).unit() else {
+        return false;
+    };
+    let (e, f, g) = (su.dot(su), su.dot(sv), sv.dot(sv));
+    let det = e * g - f * f;
+    if det.abs() <= f64::EPSILON * e * g {
+        return false;
+    }
+    let (du, dv) = (
+        (g * d.dot(su) - f * d.dot(sv)) / det,
+        (e * d.dot(sv) - f * d.dot(su)) / det,
+    );
+    let h = 1e-5 / (su * du + sv * dv).norm().max(f64::MIN_POSITIVE);
+    let normal = |k: f64| {
+        let m = s.normal(uv.x + k * h * du, uv.y + k * h * dv);
+        if face.reversed { -m } else { m }
+    };
+    // κ = dN/ds · d, positive where the face bends away from its outward normal (convex).
+    let ds = (s.eval(uv.x + h * du, uv.y + h * dv) - s.eval(uv.x - h * du, uv.y - h * dv)).norm();
+    let kappa = (normal(1.0) - normal(-1.0)).dot(d) / ds;
+    let flat = 1e-9;
+    if convex { kappa > flat } else { kappa < -flat }
+}
+
 /// Whether the edge of coedge `c` is tangent: its two faces meet along it without a bend, so the
 /// one goes smoothly on into the other.
 pub(super) fn tangent(body: &Brep, c: CoedgeId) -> bool {
@@ -230,6 +277,9 @@ pub(super) fn chain(
         if step > 1 && end.is_some_and(|g| rises_off(body, g, v, curve, (near, far), SAMPLES)) {
             break;
         }
+        if step > 1 && runs_past(body, s, c) {
+            break;
+        }
         out.push(e);
         let crosses = (0..=SAMPLES)
             .map(|i| f(near + (far - near) * i as f64 / SAMPLES as f64))
@@ -250,6 +300,15 @@ fn turns_away(f: impl Fn(f64) -> f64, near: f64, far: f64, samples: usize) -> bo
         || (1..=samples)
             .map(|i| f(near + (far - near) * i as f64 / samples as f64))
             .all(|x| x <= start + tol::LINEAR)
+}
+
+/// Whether the strip runs on past the edge of `c` as if its face ran on: a smooth edge whose
+/// face beyond curves the same way as the blend ([`bends_with`]). The blend keeps its radius
+/// there and meets that face along a crease, so the edge does not bound the strip, a walk past an
+/// end stops short of it, and the face beyond does not trim the piece.
+pub(super) fn runs_past(body: &Brep, s: &Section, c: CoedgeId) -> bool {
+    tangent(body, c)
+        && across(body, c).is_some_and(|f| bends_with(body, f, body.coedge(c).edge, s.convex))
 }
 
 /// Whether a concave strip runs over the edge of `c`, `step` edges past the end, onto the face
@@ -298,6 +357,9 @@ pub(super) fn beyond(
             let e = body.coedge(c).edge;
             if is_picked(e) {
                 return Err("a blend that runs on past a short edge onto another blend".into());
+            }
+            if step > 1 && runs_past(body, s, c) {
+                break;
             }
             let edge = body.edge(e);
             let Some(curve) = edge.curve.as_ref() else {
