@@ -174,6 +174,213 @@ fn end_conditions_refuse_ruled_sides_an_apex_end_and_bad_magnitudes() {
     }
 }
 
+fn connected(connections: &[&[[f64; 3]]]) -> LoftOptions {
+    connections
+        .iter()
+        .fold(LoftOptions::default(), |o, points| {
+            o.connect(points.iter().map(|&[x, y, z]| Vec3::new(x, y, z)).collect())
+        })
+}
+
+// A connection from the middle of the bottom square's +x edge to the middle of the top square's +y
+// edge splits both edges and turns the top a quarter: the corner (5, 5) runs to (−5, 5), and each
+// slice is a square of twice the corner's squared distance from the axis,
+// ∫ 2(25 + (5 − 10t)²) · 10 dt = 20(25 + 25/3).
+#[test]
+fn a_connection_splits_an_edge_and_turns_the_sections() {
+    let sections = [square(10.0, 0.0), square(10.0, 10.0)];
+    let options = connected(&[&[[5.0, 0.0, 0.0], [0.0, 5.0, 10.0]]]);
+    let b = loft_with(&sections, None, true, &options, "lf").unwrap();
+    assert!(check::check(&b).is_empty());
+    assert!(measure::edge_at(&b, Vec3::new(2.5, 2.5, 5.0)).is_some());
+    let names = b.name_counts();
+    assert_eq!(names["lf.side"], 5);
+    assert_eq!(names["lf.u_max"], 2);
+    let want = 20.0 * (25.0 + 25.0 / 3.0);
+    assert!(rel(volume(&b), want) < 1e-9, "{} vs {want}", volume(&b));
+}
+
+#[test]
+fn connections_fit_a_free_smooth_loft_through_three_sections() {
+    let sections = [square(10.0, 0.0), square(10.0, 5.0), square(10.0, 10.0)];
+    let middle = Vec3::new(-5.0, 5.0, 5.0);
+    let options = LoftOptions::default().connect(vec![
+        Vec3::new(5.0, 5.0, 0.0),
+        middle,
+        Vec3::new(-5.0, -5.0, 10.0),
+    ]);
+    let b = loft_with(&sections, None, false, &options, "lf").unwrap();
+    assert!(check::check(&b).is_empty());
+    assert!(measure::edge_at(&b, middle).is_some());
+    // Each slice is a square. Its area is 100[(1 − 2t)² + 16t²(1 − t)²].
+    let want = 1000.0 * (1.0 / 3.0 + 16.0 / 30.0);
+    assert!(rel(volume(&b), want) < 1e-9, "{} vs {want}", volume(&b));
+}
+
+#[test]
+fn a_connection_splits_a_rational_edge() {
+    let mut profile = Profile::rect(Vec2::ZERO, 10.0, 10.0);
+    profile.loops[0].segments[1].segment = crate::profile::Segment::Bezier {
+        ctrl: vec![
+            Vec2::new(5.0, -5.0),
+            Vec2::new(5.0, 0.0),
+            Vec2::new(5.0, 5.0),
+        ],
+        weights: vec![1.0, 0.5, 1.0],
+    };
+    let sections = [sec(profile, at_z(0.0)), square(10.0, 10.0)];
+    let options = connected(&[&[[5.0, 0.0, 0.0], [5.0, 0.0, 10.0]]]);
+    let b = loft_with(&sections, None, true, &options, "lf").unwrap();
+    assert!(check::check(&b).is_empty());
+    assert_eq!(b.name_counts()["lf.side"], 5);
+    // The rational Bézier describes a straight side with nonconstant speed.
+    let want = 10.0 * 10.0 * 10.0;
+    assert!(rel(volume(&b), want) < 1e-9, "{} vs {want}", volume(&b));
+}
+
+// A quarter turn with normal ends: every corner's column is √200 long, so z = 10h + √200(v − 3v² +
+// 2v³) with h = 3v² − 2v³, and the slice 100((1 − h)² + h²) gives 2000/3 + (160/21)√200.
+#[test]
+fn connections_combine_with_end_conditions() {
+    let sections = [square(10.0, 0.0), square(10.0, 10.0)];
+    let options =
+        normal_ends(1.0).connect(vec![Vec3::new(5.0, 5.0, 0.0), Vec3::new(5.0, -5.0, 10.0)]);
+    let b = loft_with(&sections, None, false, &options, "lf").unwrap();
+    assert!(check::check(&b).is_empty());
+    assert!(measure::edge_at(&b, Vec3::new(5.0, 0.0, 5.0)).is_some());
+    let want = 2000.0 / 3.0 + 160.0 / 21.0 * 200f64.sqrt();
+    assert!(rel(volume(&b), want) < 1e-9, "{} vs {want}", volume(&b));
+}
+
+#[test]
+fn a_connection_to_an_apex_takes_no_point_there() {
+    let options = connected(&[&[[5.0, 0.0, 0.0]]]);
+    let apex = Some(Vec3::Z * 10.0);
+    let b = loft_with(&[square(10.0, 0.0)], apex, true, &options, "py").unwrap();
+    assert!(check::check(&b).is_empty());
+    assert_eq!(b.name_counts()["py.side"], 5);
+    assert!(rel(volume(&b), 1000.0 / 3.0) < 1e-12, "{}", volume(&b));
+}
+
+#[test]
+fn connections_reseat_circle_and_ellipse_seams() {
+    use crate::profile::{NamedSegment, Segment};
+
+    let w = std::f64::consts::FRAC_1_SQRT_2;
+    // At physical height 10t the side is (1 − t)P(u) + tC(u), for a straight side P
+    // and a rational quarter circle C. The mixed terms in Green's area integral
+    // reduce by integration by parts to 20 times the mean x of C on the +x side.
+    let mean_x = 5.0 + 5.0 * (PI / 4.0 - w) / (1.0 - w);
+    for scale_x in [1.0, 2.0] {
+        let radius = 5.0 * 2f64.sqrt();
+        let profile = if scale_x == 1.0 {
+            Profile::circle(Vec2::ZERO, 2.0 * radius)
+        } else {
+            Profile::outline(vec![NamedSegment::new(
+                Segment::Ellipse {
+                    center: Vec2::ZERO,
+                    rotation: 0.0,
+                    major: scale_x * radius,
+                    minor: radius,
+                    start: 0.0,
+                    sweep: TAU,
+                },
+                "ellipse",
+            )])
+        };
+        let bottom = Profile::rect(Vec2::ZERO, 10.0 * scale_x, 10.0);
+        let sections = [
+            sec(bottom, at_z(0.0)),
+            sec(
+                profile,
+                Frame::new(Vec3::Z * 10.0, -Vec3::Z, Vec3::X).unwrap(),
+            ),
+        ];
+        let corners = [[5.0, 5.0], [-5.0, 5.0], [-5.0, -5.0], [5.0, -5.0]];
+        let options = corners
+            .into_iter()
+            .fold(LoftOptions::default(), |o, [x, y]| {
+                let p = Vec3::new(scale_x * x, y, 0.0);
+                o.connect(vec![p, p + Vec3::Z * 10.0])
+            });
+        let b = loft_with(&sections, None, true, &options, "lf").unwrap();
+        assert!(check::check(&b).is_empty());
+        assert_eq!(b.name_counts()["lf.side"], 4);
+        let want = scale_x * 10.0 / 3.0 * (100.0 + 50.0 * PI + 20.0 * mean_x);
+        assert!(rel(volume(&b), want) < 1e-9, "{} vs {want}", volume(&b));
+    }
+}
+
+#[test]
+fn a_half_turn_between_circles_is_refused() {
+    let sections = [0.0, 10.0].map(|z| sec(Profile::circle(Vec2::ZERO, 10.0), at_z(z)));
+    let first = vec![Vec3::new(5.0, 0.0, 0.0), Vec3::new(-5.0, 0.0, 10.0)];
+    let other = vec![Vec3::new(-5.0, 0.0, 0.0), Vec3::new(5.0, 0.0, 10.0)];
+    let cases = [
+        (true, LoftOptions::default().connect(first.clone())),
+        (false, normal_ends(1.0).connect(first.clone())),
+        (false, normal_ends(1.0).connect(first).connect(other)),
+    ];
+    for (ruled, options) in cases {
+        let got = loft_with(&sections, None, ruled, &options, "lf");
+        assert!(matches!(got, Err(Error::InvalidInput(_))), "{got:?}");
+    }
+
+    // The two section planes share the x direction. A half turn cancels only that
+    // direction at mid-height, collapsing the section to a line away from the seam.
+    let tilted = Frame::new(
+        Vec3::Z * 10.0,
+        Vec3::new(0.0, 0.5, 3f64.sqrt() / 2.0),
+        Vec3::X,
+    )
+    .unwrap();
+    let a = 5.0 / 2f64.sqrt();
+    let options = LoftOptions::default().connect(vec![Vec3::new(a, a, 0.0), tilted.at(-a, -a)]);
+    let top = sec(Profile::circle(Vec2::ZERO, 10.0), tilted);
+    let got = loft_with(&[sections[0].clone(), top], None, true, &options, "lf");
+    assert!(matches!(got, Err(Error::InvalidInput(_))), "{got:?}");
+}
+
+#[test]
+fn connections_refuse_bad_points_holes_and_unequal_edge_counts() {
+    let squares = [square(10.0, 0.0), square(10.0, 10.0)];
+    let invalid = [
+        connected(&[
+            &[[5.0, 5.0, 0.0], [5.0, 5.0, 10.0]],
+            &[[-5.0, 5.0, 0.0], [-5.0, -5.0, 10.0]],
+            &[[-5.0, -5.0, 0.0], [-5.0, 5.0, 10.0]],
+        ]),
+        connected(&[&[[5.0, 5.0, 0.0], [6.0, 6.0, 10.0]]]),
+        connected(&[&[[5.0, 5.0, 0.0]]]),
+    ];
+    for options in invalid {
+        let got = loft_with(&squares, None, true, &options, "lf");
+        assert!(
+            matches!(got, Err(Error::InvalidInput(_))),
+            "{options:?}: {got:?}"
+        );
+    }
+    let uneven_stretches = connected(&[
+        &[[5.0, 5.0, 0.0], [5.0, 5.0, 10.0]],
+        &[[-5.0, 5.0, 0.0], [5.0, -5.0, 10.0]],
+    ]);
+    let got = loft_with(&squares, None, true, &uneven_stretches, "lf");
+    assert!(matches!(got, Err(Error::Unsupported(_))), "{got:?}");
+    let corner = connected(&[&[[5.0, 5.0, 0.0], [5.0, 5.0, 10.0]]]);
+    let circle = sec(Profile::circle(Vec2::ZERO, 10.0 * 2f64.sqrt()), at_z(10.0));
+    let hollow = sec(hollow_square(10.0, 4.0), at_z(10.0));
+    for sections in [
+        [square(10.0, 0.0), circle],
+        [square(10.0, 0.0), hollow.clone()],
+    ] {
+        let got = loft_with(&sections, None, true, &corner, "lf");
+        assert!(matches!(got, Err(Error::Unsupported(_))), "{got:?}");
+    }
+    let hole_at_apex = connected(&[&[[5.0, 5.0, 10.0]]]);
+    let got = loft_with(&[hollow], Some(Vec3::Z * 20.0), true, &hole_at_apex, "lf");
+    assert!(matches!(got, Err(Error::Unsupported(_))), "{got:?}");
+}
+
 #[test]
 fn ruled_rectangles_make_a_planar_frustum() {
     let b = loft(

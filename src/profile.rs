@@ -244,6 +244,7 @@ impl Segment {
     pub fn is_closed(&self) -> bool {
         match self {
             Segment::Circle { .. } => true,
+            Segment::Ellipse { sweep, .. } => sweep.abs() == TAU,
             Segment::Spline { curve, .. } => curve.is_periodic(),
             Segment::Nurbs { curve, .. } => curve.period().is_some(),
             _ => false,

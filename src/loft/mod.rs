@@ -2,13 +2,14 @@
 //! across them (a plane where a ruled side is flat). Faces are `start` and `end` on the first and
 //! last sections and `side` for the rest.
 //!
-//! Sections are matched by one rule, each loop with the loop at its place in every other section:
+//! By default each loop is matched with the loop at its place in every other section:
 //! loops turned to run the same way about the loft, edge `i` to edge `i` when every section has as
 //! many, otherwise every section split at the polar angles of every other's vertices. Each column
 //! of matched edges is brought to one degree and knot vector, and its control points are carried
 //! across the sections: linearly when ruled or with two sections, otherwise by the lowest-degree
 //! Bézier through the first and last sections that fits the others within the linear tolerance.
 //! With an end condition ([`loft_with`]) they are carried by a cubic spline instead.
+//! [Connections](LoftOptions::connect) replace the default matching.
 
 mod developable;
 mod guide;
@@ -25,9 +26,14 @@ use rail::{Across, Hom, Rail, point};
 use skin::{Band, CapEdge};
 
 use crate::{
-    Error, Result, check,
+    Error, Result,
+    boolean::csi::curve_curve,
+    check,
     error::invalid,
-    geom::{Curve, Line, NurbsSurface, Plane, Surface},
+    geom::{
+        Curve, Line, NurbsSurface, Plane, Surface,
+        bernstein::{bernstein_roots, binomial},
+    },
     math::{Frame, Point3, Vec2, Vec3},
     profile::{Names, Profile, ProfileLoop},
     tol,
@@ -67,7 +73,7 @@ pub enum EndCondition {
     },
 }
 
-/// End conditions for [`loft_with`].
+/// End conditions and connections for [`loft_with`].
 #[derive(Clone, Debug, Default, PartialEq)]
 #[non_exhaustive]
 pub struct LoftOptions {
@@ -75,6 +81,9 @@ pub struct LoftOptions {
     pub start: EndCondition,
     /// How the sides reach the last section. A loft to a point takes none.
     pub end: EndCondition,
+    /// Each connection gives one point on each section's outline in order. The side edges follow
+    /// those points. Omit the apex from the points.
+    pub connections: Vec<Vec<Point3>>,
 }
 
 impl LoftOptions {
@@ -86,6 +95,12 @@ impl LoftOptions {
     /// These options with [`end`](LoftOptions::end) set to `end`.
     pub fn end(self, end: EndCondition) -> LoftOptions {
         LoftOptions { end, ..self }
+    }
+
+    /// These options with `points` added to [`connections`](LoftOptions::connections).
+    pub fn connect(mut self, points: Vec<Point3>) -> LoftOptions {
+        self.connections.push(points);
+        self
     }
 }
 
@@ -124,6 +139,13 @@ impl Piece {
 
     fn at(&self, s: f64) -> Point3 {
         self.curve.eval(self.param(s))
+    }
+
+    fn project(&self, p: Point3) -> Option<f64> {
+        let t = self
+            .curve
+            .project(p, self.t0.min(self.t1), self.t0.max(self.t1));
+        (self.curve.eval(t).dist(p) <= tol::LINEAR).then_some(t)
     }
 
     fn split(&self, s: f64) -> (Piece, Piece) {
@@ -274,6 +296,94 @@ impl Ring {
     fn starts(&self) -> Vec<Point3> {
         self.pieces.iter().map(|p| p.at(0.0)).collect()
     }
+
+    /// Starts a ring of one circle or ellipse at `p`, a point of it, so its seam is no vertex of
+    /// its own.
+    fn seam_at(&mut self, p: Point3) {
+        let [piece] = &mut self.pieces[..] else {
+            return;
+        };
+        if !matches!(piece.curve, Curve::Circle(_) | Curve::Ellipse(_)) {
+            return;
+        }
+        if let Some(t) = piece.project(p) {
+            let turn = piece.t1 - piece.t0;
+            piece.t0 = t;
+            piece.t1 = t + turn;
+        }
+    }
+
+    fn vertex_index(&self, p: Point3) -> Option<usize> {
+        self.pieces
+            .iter()
+            .position(|piece| piece.at(0.0).dist(p) <= tol::LINEAR)
+    }
+
+    fn vertex_at(&mut self, p: Point3) -> Result<()> {
+        if self.vertex_index(p).is_some() {
+            return Ok(());
+        }
+        for (i, piece) in self.pieces.iter().enumerate() {
+            if let Some(t) = piece.project(p) {
+                let (a, b) = piece.split((t - piece.t0) / (piece.t1 - piece.t0));
+                self.pieces.splice(i..=i, [a, b]);
+                return Ok(());
+            }
+        }
+        invalid("a loft connection's point is off its section")
+    }
+}
+
+/// Match from the first connection. Every later connection must then name the same column.
+fn connect_rings(rings: &mut [Ring], connections: &[Vec<Point3>]) -> Result<Vec<usize>> {
+    let mut first_indices = Vec::new();
+    let mut first_count = 0;
+    let mut unequal = false;
+    let mut uneven_stretches = false;
+    let mut crossed = false;
+    for (s, ring) in rings.iter_mut().enumerate() {
+        ring.seam_at(connections[0][s]);
+        for points in connections {
+            ring.vertex_at(points[s])?;
+        }
+        let index = |ring: &Ring, p| {
+            ring.vertex_index(p).ok_or_else(|| {
+                Error::InvalidInput("a loft connection's point is off its section".into())
+            })
+        };
+        let first = index(ring, connections[0][s])?;
+        ring.pieces.rotate_left(first);
+        let indices: Vec<_> = connections
+            .iter()
+            .map(|points| index(ring, points[s]))
+            .collect::<Result<_>>()?;
+        if s == 0 {
+            first_indices = indices;
+            first_count = ring.pieces.len();
+        } else {
+            unequal |= ring.pieces.len() != first_count;
+            if indices != first_indices {
+                uneven_stretches = true;
+                for (i, (&a, &b)) in first_indices.iter().zip(&indices).enumerate() {
+                    crossed |= first_indices[..i]
+                        .iter()
+                        .zip(&indices[..i])
+                        .any(|(c, d)| a.cmp(c) != b.cmp(d));
+                }
+            }
+        }
+    }
+    if crossed && !unequal {
+        return invalid("a loft's connections cross between sections");
+    }
+    if unequal || uneven_stretches {
+        return Err(Error::Unsupported(
+            "a loft with connections between stretches of different edge counts".into(),
+        ));
+    }
+    first_indices.sort_unstable();
+    first_indices.dedup();
+    Ok(first_indices)
 }
 
 /// Matches every ring's pieces one to one, in order.
@@ -426,15 +536,17 @@ pub fn loft_to_point(
     )
 }
 
-/// [`loft`], or [`loft_to_point`] with an `apex`, with optional end conditions.
+/// [`loft`], or [`loft_to_point`] with an `apex`, with optional end conditions and connections.
 ///
 /// With a [`Normal`](EndCondition::Normal) end, the loft is smooth even through two sections.
 /// Each control column is fitted in homogeneous coordinates by a cubic spline through all
 /// sections, with a knot at each section and a natural end at any free end. The derivative scale
 /// is measured before the fit or further refinement of the matched columns.
 ///
-/// Returns [`Error::InvalidInput`] for a condition on a ruled loft or at the apex, or if the
-/// magnitude is not finite and positive.
+/// Returns [`Error::InvalidInput`] for a condition on a ruled loft or at the apex, if the
+/// magnitude is not finite and positive, or for a connection that does not take one point on each
+/// section's outline or that crosses another between sections. Returns [`Error::Unsupported`]
+/// for connections between sections with holes or stretches with unequal edge counts.
 pub fn loft_with(
     sections: &[Section],
     apex: Option<Point3>,
@@ -455,6 +567,18 @@ pub fn loft_with(
         {
             return invalid("an end condition's magnitude must be finite and positive");
         }
+    }
+    if options
+        .connections
+        .iter()
+        .any(|points| points.len() != sections.len())
+    {
+        return invalid("a loft connection takes one point on each section");
+    }
+    if !options.connections.is_empty() && sections.iter().any(|s| s.profile.loops.len() > 1) {
+        return Err(Error::Unsupported(
+            "a loft with connections between sections with holes".into(),
+        ));
     }
     lofted(sections, apex, ruled, options, feature)
 }
@@ -767,6 +891,7 @@ fn lofted(
     feature: &str,
 ) -> Result<Brep> {
     let (profiles, along) = prepare(sections, apex)?;
+    let connected = !options.connections.is_empty();
     let ends = [&options.start, &options.end];
     let conditioned = ends.iter().any(|&e| *e != EndCondition::Free);
     let (mut length, mut points) = (0.0, 0);
@@ -778,7 +903,12 @@ fn lofted(
             .zip(&profiles)
             .map(|(s, p)| ring(s, &p.loops[li], along))
             .collect::<Result<_>>()?;
-        match_rings(&mut rings)?;
+        let connections = if connected {
+            connect_rings(&mut rings, &options.connections)?
+        } else {
+            match_rings(&mut rings)?;
+            Vec::new()
+        };
         if frames.is_none() {
             frames = Some([rings[0].frame, rings[rings.len() - 1].frame]);
         }
@@ -793,7 +923,7 @@ fn lofted(
             points += columns.iter().map(|col| col[0].pw.len()).sum::<usize>();
             params
         });
-        matched.push((pieces, columns, params));
+        matched.push((pieces, columns, params, connections));
     }
     let frames =
         frames.ok_or_else(|| Error::InvalidInput("a loft section has no outline".into()))?;
@@ -806,7 +936,7 @@ fn lofted(
     let mut b = Brep::new();
     let mut faces = Vec::new();
     let (mut first, mut last) = (Vec::new(), Vec::new());
-    for (pieces, columns, params) in matched {
+    for (pieces, columns, params, connections) in matched {
         let rows = pieces.len();
         let bands = if let Some(params) = params {
             vec![smooth_band(
@@ -820,12 +950,112 @@ fn lofted(
             vec![smooth_band(&columns, rows, &across(&columns, rows)?)?]
         };
         let names: Vec<Names> = pieces[0].iter().map(|p| p.names.clone()).collect();
+        if !connections.is_empty() {
+            let whole_conics = columns.len() == 1
+                && pieces.iter().all(|row| {
+                    row[0].point || matches!(row[0].curve, Curve::Circle(_) | Curve::Ellipse(_))
+                });
+            for band in &bands {
+                let band_apex = apex.filter(|_| band.hi == sections.len());
+                check_connections(band, &connections, band_apex)?;
+                if whole_conics && let [Some(Surface::Nurbs(surface))] = band.surfaces.as_slice() {
+                    check_conic_band(surface, band_apex)?;
+                }
+            }
+        }
         let s = skin::add_sides(&mut b, &pieces, &columns, &bands, &names, feature)?;
         faces.extend(s.faces);
         first.push(s.first);
         last.push(s.last);
     }
     close(b, faces, frames, &first, &last, feature)
+}
+
+/// Check the actual side curves, since equal connection indices can still make them cross.
+fn check_connections(band: &Band, connections: &[usize], apex: Option<Point3>) -> Result<()> {
+    if connections.len() < 2 {
+        return Ok(());
+    }
+    let mut rails = Vec::with_capacity(connections.len());
+    for &column in connections {
+        let rail = &band.sides[column];
+        let (curve, end) = if rail.degree == 1 && rail.pw.len() == 2 {
+            let (line, len) = Line::through(rail.start(), rail.end())
+                .ok_or_else(|| Error::InvalidInput("a loft has an edge of zero length".into()))?;
+            (Curve::Line(line), len)
+        } else {
+            (Curve::Nurbs(Box::new(skin::nurbs_curve(rail)?)), 1.0)
+        };
+        rails.push((curve, end));
+    }
+    for (i, (a, end_a)) in rails.iter().enumerate() {
+        for (b, end_b) in &rails[..i] {
+            if curve_curve(a, (0.0, *end_a), b, (0.0, *end_b))
+                .iter()
+                .any(|p| apex.is_none_or(|a| a.dist(*p) > tol::LINEAR))
+            {
+                return invalid("a loft's connections make its sides cross between sections");
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A whole conic loses its interior where the two conjugate diameters become collinear.
+fn check_conic_band(surface: &NurbsSurface, apex: Option<Point3>) -> Result<()> {
+    let diameters = |v| {
+        let at = |u| surface.eval(u, v);
+        [at(0.0) - at(0.5), at(0.25) - at(0.75)]
+    };
+    let rails: Vec<_> = [0.0, 0.25, 0.5, 0.75]
+        .into_iter()
+        .map(|u| {
+            let curve = Curve::Nurbs(Box::new(surface.iso_curve(true, u)));
+            let rail = Rail::of_curve(&curve, 0.0, 1.0)?;
+            Ok(rail.refined(&rail.breaks()))
+        })
+        .collect::<Result<_>>()?;
+    let n = rails[0].degree;
+    let mut knots = vec![0.0];
+    knots.extend(rails[0].breaks());
+    knots.push(1.0);
+    let xyz = |r: usize, i: usize| {
+        let [x, y, z, _] = rails[r].pw[i];
+        Vec3::new(x, y, z)
+    };
+    for (span, w) in knots.windows(2).enumerate() {
+        let [a, b] = diameters(w[0]);
+        let normal = a.cross(b);
+        // The four quarter points have equal positive weights. The cross product of the
+        // homogeneous diameter numerators therefore has the same zeros as the true one.
+        let mut area = vec![0.0; 2 * n + 1];
+        let offset = span * n;
+        for i in 0..=n {
+            let a = xyz(0, offset + i) - xyz(2, offset + i);
+            for j in 0..=n {
+                let b = xyz(1, offset + j) - xyz(3, offset + j);
+                area[i + j] += a.cross(b).dot(normal) * binomial(n, i) * binomial(n, j)
+                    / binomial(2 * n, i + j);
+            }
+        }
+        let derivative: Vec<_> = area.windows(2).map(|c| c[1] - c[0]).collect();
+        let mut candidates = vec![w[0], w[1]];
+        // The extrema include tangent roots, which do not change the sign of the area.
+        bernstein_roots(&area, w[0], w[1], 32, &mut candidates);
+        bernstein_roots(&derivative, w[0], w[1], 32, &mut candidates);
+        for v in candidates {
+            let [a, b] = diameters(v);
+            let width = a.norm().max(b.norm()).max(tol::LINEAR);
+            if v > 0.0
+                && v < 1.0
+                && a.cross(b).norm() <= tol::LINEAR * width
+                && apex.is_none_or(|p| surface.eval(0.0, v).dist(p) > tol::LINEAR)
+            {
+                return invalid("a loft's connections collapse a conic between sections");
+            }
+        }
+    }
+    Ok(())
 }
 
 fn split_hom(pw: &[Hom]) -> (Vec<Point3>, Option<Vec<f64>>) {
