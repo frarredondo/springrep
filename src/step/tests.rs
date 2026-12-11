@@ -637,7 +637,7 @@ fn assemblies_place_each_instance_in_file_units() {
         let body = &imp.bodies[i];
         assert_eq!(body.step_id, solid);
         assert_eq!(body.representation, Some(holder));
-        assert_eq!(body.path, [used]);
+        assert_eq!(body.path, [9012, used, holder]);
         assert_eq!(body.placement, Affine { m, t });
         let (copy, ids) = imp.body(i);
         assert_eq!(copy.solid_ids().count(), 1);
@@ -2961,10 +2961,12 @@ fn a_part_placed_by_a_map_is_read_once_where_the_map_puts_it() {
     );
     let used_shape =
         shared_shape.replace("#9015=SHAPE_DEFINITION_REPRESENTATION(#9013,#9014);", "");
+    let file = super::part21::parse(text.as_bytes()).unwrap();
+    let holder = step_ids(&file, "ADVANCED_BREP_SHAPE_REPRESENTATION")[0];
     for (input, path) in [
-        (parent_shape, &[9016][..]),
-        (shared_shape, &[9016][..]),
-        (used_shape, &[9100, 9016][..]),
+        (parent_shape, &[9012, 9014, 9016, holder][..]),
+        (shared_shape, &[9012, 9014, 9016, holder][..]),
+        (used_shape, &[9012, 9100, 9014, 9016, holder][..]),
     ] {
         let imp = read(input.as_bytes(), "imp").unwrap();
         assert!(imp.rejected.is_empty(), "{:?}", imp.rejected);
@@ -3096,8 +3098,8 @@ fn nested_reflections_compose_around_a_rotated_mapping_origin() {
     let own = &imp.bodies[0];
     let mapped = &imp.bodies[1];
     assert_eq!(mapped.representation, Some(holder));
-    assert!(own.path.is_empty());
-    assert_eq!(mapped.path, [9016, 9044]);
+    assert_eq!(own.path, [step_ids(&file, "PRODUCT_DEFINITION")[0], holder]);
+    assert_eq!(mapped.path, [9012, 9014, 9016, 9042, 9044, holder]);
     assert_eq!(
         own.placement,
         Affine {
@@ -3130,6 +3132,78 @@ fn nested_reflections_compose_around_a_rotated_mapping_origin() {
         1.0,
     );
     assert!(check::check(&b).is_empty());
+}
+
+#[test]
+fn paths_tell_apart_each_route_to_a_solid() {
+    let part = block("b", [0.0; 3], [1.0, 2.0, 3.0]);
+    let text = mapped_part(
+        &part,
+        9020,
+        "#9016=MAPPED_ITEM('',#9096,#9020);
+         #9030=SHAPE_REPRESENTATION('',(#9016),#9099);
+         #9032=SHAPE_DEFINITION_REPRESENTATION(#9013,#9030);
+",
+    );
+    let file = super::part21::parse(text.as_bytes()).unwrap();
+    let part_definition = step_ids(&file, "PRODUCT_DEFINITION")[0];
+    let part_shape = step_ids(&file, "PRODUCT_DEFINITION_SHAPE")[0];
+    let holder = step_ids(&file, "ADVANCED_BREP_SHAPE_REPRESENTATION")[0];
+    // The two products share both the direct representation and the first mapped representation.
+    let shared = format!(
+        "#9200=SHAPE_DEFINITION_REPRESENTATION(#{part_shape},#9014);\n\
+         #9201=SHAPE_DEFINITION_REPRESENTATION(#9013,#{holder});\n"
+    );
+    let shared = text.replace("ENDSEC;\nEND-ISO", &format!("{shared}ENDSEC;\nEND-ISO"));
+    // The map is reached again through a linked representation, then through two
+    // representations of one assembly use.
+    let bound = "#9032=SHAPE_DEFINITION_REPRESENTATION(#9013,#9030);";
+    let linked = text.replace(
+        bound,
+        "#9032=SHAPE_REPRESENTATION_RELATIONSHIP('','',#9014,#9030);",
+    );
+    let occurrence = format!(
+        "#9100=NEXT_ASSEMBLY_USAGE_OCCURRENCE('1','','',#9012,#{part_definition},$);
+         #9101=PRODUCT_DEFINITION_SHAPE('','',#9100);
+         #9102=SHAPE_DEFINITION_REPRESENTATION(#9101,#9014);
+         #9103=SHAPE_DEFINITION_REPRESENTATION(#9101,#9030);"
+    );
+    let used = text.replace(bound, "").replace(
+        "#9015=SHAPE_DEFINITION_REPRESENTATION(#9013,#9014);",
+        &occurrence,
+    );
+    for (input, expected) in [
+        (
+            shared,
+            &[
+                &[part_definition, holder][..],
+                &[part_definition, 9014, 9016, holder],
+                &[9012, 9014, 9016, holder],
+                &[9012, 9030, 9016, holder],
+                &[9012, holder],
+            ][..],
+        ),
+        (
+            linked,
+            &[
+                &[part_definition, holder][..],
+                &[9012, 9014, 9016, holder],
+                &[9012, 9014, 9030, 9016, holder],
+            ],
+        ),
+        (
+            used,
+            &[
+                &[9012, 9100, 9014, 9016, holder][..],
+                &[9012, 9100, 9030, 9016, holder],
+            ],
+        ),
+    ] {
+        let imp = read(input.as_bytes(), "imp").unwrap();
+        assert!(imp.rejected.is_empty(), "{:?}", imp.rejected);
+        let paths: Vec<&[u64]> = imp.bodies.iter().map(|b| &b.path[..]).collect();
+        assert_eq!(paths, expected);
+    }
 }
 
 #[test]

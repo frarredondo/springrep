@@ -129,8 +129,12 @@ pub struct Body {
     /// The STEP representation that holds the solid, where one does. Without product
     /// structure this is the first holder with a context, or the first holder if none has one.
     pub representation: Option<u64>,
-    /// The STEP ids of the assembly uses followed by those of the mapped items, from the root
-    /// down.
+    /// The STEP ids of the route the reader took to the solid, outermost first: the root
+    /// `PRODUCT_DEFINITION`, then each assembly use, shape representation and mapped item on the
+    /// way. A representation linked without a transformation follows the one the reader entered,
+    /// and the last id is the representation holding the solid. Distinct placements have distinct
+    /// paths unless one item list repeats a reference. Empty for solids read without a product
+    /// placement.
     pub path: Vec<u64>,
     /// The map from the solid's representation coordinates in millimetres to its imported
     /// position, including any relative scale and reflection.
@@ -267,7 +271,7 @@ struct Placement {
     product: Option<u64>,
     /// The assembly uses that place it, root first.
     uses: Vec<u64>,
-    /// The use owning this shape, if any, followed by the mapped items, outermost first.
+    /// The route for `Body::path`, prepended as the traversals unwind.
     path: Vec<u64>,
 }
 
@@ -433,6 +437,7 @@ impl<'a> Assembly<'a> {
             let Some((items, context)) = representation(self.file, r) else {
                 continue;
             };
+            let first = out.solids.len();
             for it in items {
                 let Some(e) = self.file.get(it) else { continue };
                 if SOLIDS.contains(&e.kind()) {
@@ -460,6 +465,12 @@ impl<'a> Assembly<'a> {
                         Err(e) => out.rejected.push(format!("#{it}: {e}")),
                     }
                 }
+            }
+            for placed in &mut out.solids[first..] {
+                if r != rep {
+                    placed.path.insert(0, r);
+                }
+                placed.path.insert(0, rep);
             }
         }
         Ok(())
@@ -747,12 +758,12 @@ impl<'a> Assembly<'a> {
         }
         path.push(pd);
         if let Some(at) = at {
-            let own = out.solids.len();
             for &rep in self.reps.get(&pd).into_iter().flatten() {
+                let first = out.solids.len();
                 self.rep_solids(geo, rep, at, &mut Vec::new(), out)?;
-            }
-            for p in &mut out.solids[own..] {
-                p.product = Some(pd);
+                for p in &mut out.solids[first..] {
+                    p.product = Some(pd);
+                }
             }
             self.place_uses_without_relationship(geo, pd, at, out)?;
         }
@@ -777,6 +788,7 @@ impl<'a> Assembly<'a> {
             self.walk(geo, child, child_at.as_ref(), path, seen, out)?;
             for p in &mut out.solids[below..] {
                 p.uses.insert(0, used);
+                p.path.insert(0, used);
             }
         }
         path.pop();
@@ -796,6 +808,7 @@ impl<'a> Assembly<'a> {
         roots.dedup();
         let mut seen = HashSet::default();
         for pd in roots {
+            let first = out.solids.len();
             self.walk(
                 geo,
                 pd,
@@ -804,6 +817,9 @@ impl<'a> Assembly<'a> {
                 &mut seen,
                 &mut out,
             )?;
+            for p in &mut out.solids[first..] {
+                p.path.insert(0, pd);
+            }
         }
         // A product no root reaches sits on a cycle of assembly uses.
         let mut unreached: Vec<u64> = self
@@ -1045,7 +1061,7 @@ pub(super) fn read_in(
                     solid,
                     step_id: pl.solid,
                     representation: pl.representation,
-                    path: pl.uses.iter().chain(&pl.path).copied().collect(),
+                    path: pl.path.clone(),
                     placement: pl.at.affine(),
                     name: pl.product.and_then(|pd| product_name(&file, pd)),
                     instance: pl.uses.iter().map(|&u| use_name(&file, u)).collect(),
