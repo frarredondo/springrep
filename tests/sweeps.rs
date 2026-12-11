@@ -1213,3 +1213,31 @@ fn curved_segments_crossing_each_other_are_refused() {
         |m: &str| m.starts_with("profile segments p and q meet") && !m.contains("(0.000000, 4.0");
     assert!(matches!(&r, Err(Error::InvalidInput(m)) if far(m)), "{r:?}");
 }
+
+#[test]
+fn a_full_ellipse_is_a_closed_loop_either_way_round() {
+    let (a, b, h, r) = (3.0, 2.0, 4.0, 6.0);
+    for sweep in [TAU, -TAU] {
+        let ellipse = Segment::Ellipse {
+            center: Vec2::new(r, 0.0),
+            rotation: 0.0,
+            major: a,
+            minor: b,
+            start: 0.0,
+            sweep,
+        };
+        let profile = Profile::outline(vec![NamedSegment::new(ellipse, "rim")]);
+        let prism = extrude(&profile, &Frame::WORLD, h, "prism").unwrap();
+        let turned = revolve(&profile, &Frame::WORLD, Vec3::ZERO, Vec3::Y, TAU, "ring").unwrap();
+        // Pappus: the area πab carried round the circle of its centroid, radius r.
+        for (solid, want) in [(prism, PI * a * b * h), (turned, TAU * r * PI * a * b)] {
+            let issues = check::check(&solid);
+            assert!(issues.is_empty(), "sweep {sweep}: {issues:?}");
+            let got = measure::volume(&solid);
+            assert!(
+                (got - want).abs() <= 1e-9 * want,
+                "sweep {sweep}: {got} vs {want}"
+            );
+        }
+    }
+}
