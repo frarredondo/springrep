@@ -57,8 +57,8 @@ use crate::{
     mesh::bvh::Bvh,
     tol,
     topo::{
-        Brep, CoedgeId, CoedgeSpec, EdgeId, FaceId, FaceName, Facts, OnFace, PCurve, SolidId,
-        VertexId,
+        Brep, CoedgeId, CoedgeSpec, EdgeId, FaceId, FaceName, Facts, OnFace, PCurve, ShellId,
+        SolidId, VertexId,
     },
 };
 
@@ -416,17 +416,58 @@ pub fn solids_of(x: &Brep, solids: &[SolidId]) -> Brep {
     copy_solids(x, solids).0
 }
 
+/// One arena for each outer shell of solid `s` of `x`, in the solid's order, holding that shell
+/// and its voids. Entry `i` of the accompanying map is the face of `x` that the part's face `i`
+/// copies. A solid of one outer shell gives one copy.
+///
+/// Returns [`Error::Numerical`] if no face point of a void places it inside an outer shell
+/// when there are several outer shells.
+pub fn outer_parts(x: &Brep, s: SolidId) -> Result<Vec<(Brep, Vec<FaceId>)>> {
+    let solid = x.solid(s);
+    let (outer, voids) = solid.shells.split_at(solid.outer);
+    let hosts = if outer.len() > 1 && !voids.is_empty() {
+        crate::check::settled_void_hosts(x, outer, voids)?
+    } else {
+        vec![0; voids.len()]
+    };
+    Ok(outer
+        .iter()
+        .enumerate()
+        .map(|(i, &sh)| {
+            let inside = voids
+                .iter()
+                .zip(&hosts)
+                .filter_map(|(&v, &h)| (h == i).then_some(v));
+            let shells: Vec<_> = std::iter::once(sh).chain(inside).collect();
+            let (part, _, copies) = copy_shells(x, [(&shells[..], 1)]);
+            let mut faces: Vec<_> = copies.into_iter().collect();
+            faces.sort_unstable_by_key(|&(_, to)| to);
+            (part, faces.into_iter().map(|(from, _)| from).collect())
+        })
+        .collect())
+}
+
 type Copied = (Brep, HashMap<EdgeId, EdgeId>, HashMap<FaceId, FaceId>);
 
 /// [`solids_of`], with the copy's id of each edge and face copied.
 fn copy_solids(x: &Brep, solids: &[SolidId]) -> Copied {
+    copy_shells(
+        x,
+        solids.iter().map(|&s| {
+            let solid = x.solid(s);
+            (solid.shells.as_slice(), solid.outer)
+        }),
+    )
+}
+
+fn copy_shells<'a>(x: &Brep, groups: impl IntoIterator<Item = (&'a [ShellId], usize)>) -> Copied {
     let mut out = Brep::new();
     let mut verts: HashMap<VertexId, VertexId> = HashMap::default();
     let mut edges: HashMap<EdgeId, EdgeId> = HashMap::default();
     let mut face_ids: HashMap<FaceId, FaceId> = HashMap::default();
-    for &s in solids {
+    for (group, outer) in groups {
         let mut shells = Vec::new();
-        for &sh in &x.solid(s).shells {
+        for &sh in group {
             let mut faces = Vec::new();
             for &f in &x.shell(sh).faces {
                 let face = x.face(f);
@@ -470,7 +511,7 @@ fn copy_solids(x: &Brep, solids: &[SolidId]) -> Copied {
             }
             shells.push(out.add_shell(faces));
         }
-        out.add_solid_of(shells, x.solid(s).outer);
+        out.add_solid_of(shells, outer);
     }
     out.pair_radial();
     (out, edges, face_ids)
