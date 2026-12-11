@@ -1,4 +1,4 @@
-use std::f64::consts::{FRAC_1_SQRT_2, PI};
+use std::f64::consts::{FRAC_1_SQRT_2, PI, TAU};
 
 use super::*;
 use crate::{
@@ -970,5 +970,81 @@ fn half_a_band_of_a_hyperboloid_turned_from_a_skew_line_thickens_to_half_its_rin
             "{corners:?}: {v} against {want}, {:.1e}",
             (v - want).abs() / want
         );
+    }
+}
+
+/// The points within `t` of the front of a convex sheet of planar faces, by Steiner's formula for
+/// a one sided offset: `A·t + ½t²·Σ θL + ⅓t³·Σ Ω`, with `A` the faces' area, `θ` each inner
+/// crease's turn and `L` its length, and `Ω` each inner corner's angle defect, the area of its
+/// normals' spherical polygon. `faces` are each a polygon of indices into `points`, turning
+/// counterclockwise seen from the front; `inner` are the corners off the sheet's boundary.
+fn steiner(points: &[Vec3], faces: &[Vec<usize>], inner: &[usize], t: f64) -> f64 {
+    let normal = |f: &[usize]| {
+        let mut n = Vec3::ZERO;
+        for k in 0..f.len() {
+            n += points[f[k]].cross(points[f[(k + 1) % f.len()]]);
+        }
+        n
+    };
+    let area: f64 = faces.iter().map(|f| 0.5 * normal(f).norm()).sum();
+    let mut creases = 0.0;
+    for (i, f) in faces.iter().enumerate() {
+        for g in &faces[i + 1..] {
+            for k in 0..f.len() {
+                let (a, b) = (f[k], f[(k + 1) % f.len()]);
+                let shared = (0..g.len()).any(|j| g[j] == b && g[(j + 1) % g.len()] == a);
+                if shared {
+                    let (n, m) = (normal(f).unit().unwrap(), normal(g).unit().unwrap());
+                    let turn = n.cross(m).norm().atan2(n.dot(m));
+                    creases += turn * points[a].dist(points[b]);
+                }
+            }
+        }
+    }
+    let mut corners = 0.0;
+    for &v in inner {
+        let mut angles = 0.0;
+        for f in faces {
+            if let Some(k) = f.iter().position(|&x| x == v) {
+                let (a, b) = (f[(k + f.len() - 1) % f.len()], f[(k + 1) % f.len()]);
+                let (u, w) = (points[a] - points[v], points[b] - points[v]);
+                angles += u.cross(w).norm().atan2(u.dot(w));
+            }
+        }
+        corners += TAU - angles;
+    }
+    area * t + 0.5 * t * t * creases + t * t * t * corners / 3.0
+}
+
+#[test]
+fn a_rounded_thicken_across_creases_that_turn_by_less_than_the_tangent_tolerance_answers() {
+    // An open box whose walls bulge out by `bulge` at half height: each wall is two trapezoids
+    // meeting at a crease that turns by about 2e-7 rad. The round there is a fraction of a micron
+    // wide, and the union of the pieces lost its arc edge, whose ends came to one vertex, and
+    // panicked. It answers now: a result where it builds, right by Steiner's formula, or an error.
+    for bulge in [1e-6, 7e-7, 8e-7, 1.5e-6, 2e-6, 1e-5] {
+        let sections = [(10.0, 0.0), (10.0 + bulge, 5.0), (10.0, 10.0)]
+            .map(|(w, z)| Section::new(Profile::rect(Vec2::ZERO, w, w), at(0.0, 0.0, z)));
+        let b = loft(&sections, true, "box").unwrap();
+        let bottom = faces_named(&b, "box.start");
+        let faces: Vec<_> = b.face_ids().filter(|f| !bottom.contains(f)).collect();
+        let open = from_faces(&b, &faces).unwrap();
+        let Ok(out) = thicken(&open, 1.0, 0.0, Corners::Rounded, "t") else {
+            continue;
+        };
+        assert!(check::check(&out).is_empty());
+        // Corners counterclockwise from (+, +): the top's, the bulge's and the bottom's.
+        let h = 5.0 + 0.5 * bulge;
+        let ring =
+            |r: f64, z: f64| [(r, r), (-r, r), (-r, -r), (r, -r)].map(|(x, y)| Vec3::new(x, y, z));
+        let points: Vec<Vec3> = [ring(5.0, 10.0), ring(h, 5.0), ring(5.0, 0.0)].concat();
+        let mut sheet = vec![vec![0, 1, 2, 3]];
+        for k in 0..4 {
+            let n = (k + 1) % 4;
+            sheet.push(vec![4 + k, 4 + n, n, k]);
+            sheet.push(vec![8 + k, 8 + n, 4 + n, 4 + k]);
+        }
+        let inner: Vec<usize> = (0..8).collect();
+        close(measure::volume(&out), steiner(&points, &sheet, &inner, 1.0));
     }
 }

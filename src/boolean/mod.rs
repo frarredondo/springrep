@@ -3011,6 +3011,11 @@ impl<'a> Work<'a> {
                 let co = b.coedge(c);
                 let bi = self.edge_base[face.side][co.edge.index()];
                 let mut ps = self.base_pieces[bi].clone();
+                // An edge whose ends came to one vertex keeps no piece: it bounds nothing, and the
+                // loop runs on from that vertex.
+                if ps.is_empty() {
+                    continue;
+                }
                 if co.reversed {
                     ps.reverse();
                 }
