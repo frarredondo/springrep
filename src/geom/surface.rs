@@ -63,6 +63,44 @@ pub struct Revolution {
     pub axis: Vec3,
 }
 
+impl Revolution {
+    /// A unit radial in the meridian plane, toward the farthest point that spans the curve.
+    /// A curve off every plane through the axis has no such radial.
+    pub(crate) fn meridian_radial(&self) -> Option<Vec3> {
+        let axis = self.axis.unit()?;
+        let points: Vec<Point3> = match &self.curve {
+            Curve::Line(l) => vec![l.origin, l.origin + l.dir],
+            Curve::Circle(c) => vec![
+                c.frame.origin,
+                c.frame.origin + c.frame.x,
+                c.frame.origin + c.frame.y,
+            ],
+            Curve::Ellipse(e) => vec![
+                e.frame.origin,
+                e.frame.origin + e.frame.x,
+                e.frame.origin + e.frame.y,
+            ],
+            Curve::BSpline(b) => b.control_points().to_vec(),
+            Curve::Nurbs(n) => n.control_points().to_vec(),
+            Curve::Intersection(_) => return None,
+        };
+        let radial = |p: Point3| {
+            let q = p - self.origin;
+            q - axis * q.dot(axis)
+        };
+        let far = points
+            .iter()
+            .map(|&p| radial(p))
+            .max_by(|a, b| a.norm().total_cmp(&b.norm()))?;
+        let across = axis.cross(far).unit()?;
+        let radial_axis = far.unit()?;
+        points
+            .iter()
+            .all(|&p| radial(p).dot(across).abs() <= tol::LINEAR)
+            .then_some(radial_axis)
+    }
+}
+
 /// `(1 − v)·a(u) + v·b(u)`, each curve's range mapped onto `u ∈ [0, 1]`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Ruled {

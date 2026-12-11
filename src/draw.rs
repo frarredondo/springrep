@@ -15,10 +15,10 @@ use crate::{
     ctx::Ctx,
     error::{Error, Result},
     geom::{
-        Circle, Curve, Extrusion, Line, Surface, Torus,
+        Circle, Curve, Extrusion, Line, Revolution, Surface, Torus,
         bernstein::{bernstein_roots, binomial},
     },
-    math::{Frame, Point3, Vec2, Vec3},
+    math::{Frame, Point3, Transform, Vec2, Vec3},
     measure::{bbox, in_face, uv_bounds, uv_polygons},
     numeric::solve_dense,
     rays::Rays,
@@ -472,7 +472,8 @@ fn strokes(ctx: &Ctx, b: &Brep, d: Vec3, tolerance: f64, all_smooth: bool) -> Re
         for (curve, t0, t1) in outlines(b, f, &polys, d) {
             let on = |t: f64| {
                 let (p, along) = curve.d1(t);
-                in_face(s, &polys, s.project(p)).is_some() && !runs_along(p, along, &face_edges)
+                (matches!(s, Surface::Revolution(_)) || in_face(s, &polys, s.project(p)).is_some())
+                    && !runs_along(p, along, &face_edges)
             };
             let mut ts = Vec::new();
             sample(&|t| curve.eval(t), t0, t1, tolerance, 0, &mut ts);
@@ -601,8 +602,9 @@ fn grazing_angles(view: Vec3, half_angle: f64) -> Option<[f64; 2]> {
 /// The curves on face `f`'s surface where the line of sight along `d` grazes it, each over a
 /// parameter range that covers the face: generators of a cylinder, cone or extrusion cut where
 /// the face's loops cross them, the great circle of a ball, circles of a ring torus seen along or
-/// square to its axis within `tol::ANGULAR`, and its two branches from any other view. Spindle and
-/// horn tori and other surfaces have none drawn.
+/// square to its axis within `tol::ANGULAR` and its two branches from any other view, and
+/// parallels and meridians of a revolution seen along or square to its axis. Spindle and horn tori
+/// and other surfaces have none drawn.
 fn outlines(b: &Brep, f: FaceId, polys: &[Vec<Vec2>], d: Vec3) -> Vec<(StrokeCurve, f64, f64)> {
     let s = &b.face(f).surface;
     let us = match s {
@@ -623,6 +625,7 @@ fn outlines(b: &Brep, f: FaceId, polys: &[Vec<Vec2>], d: Vec3) -> Vec<(StrokeCur
             return vec![(StrokeCurve::Kernel(Curve::Circle(circle)), 0.0, TAU)];
         }
         Surface::Torus(t) if t.major > t.minor => return torus_outlines(t, d),
+        Surface::Revolution(r) => return revolution_outlines(s, r, polys, d),
         _ => return Vec::new(),
     };
     us.into_iter()
@@ -634,33 +637,53 @@ fn outlines(b: &Brep, f: FaceId, polys: &[Vec<Vec2>], d: Vec3) -> Vec<(StrokeCur
 /// The stretches of the generator at `u` that lie on the face bounded by `polys`, cut where the
 /// loops cross it so a hole shorter than a sampling step is not bridged.
 fn generator_on_face(s: &Surface, polys: &[Vec<Vec2>], u: f64) -> Vec<(StrokeCurve, f64, f64)> {
+    parameter_line_on_face(s, polys, u, true)
+        .into_iter()
+        .filter_map(|(v0, v1)| {
+            let (line, len) = Line::through(s.eval(u, v0), s.eval(u, v1))?;
+            Some((StrokeCurve::Kernel(Curve::Line(line)), 0.0, len))
+        })
+        .collect()
+}
+
+/// The ranges on a face where `fixed` is its constant u or v parameter.
+fn parameter_line_on_face(
+    s: &Surface,
+    polys: &[Vec<Vec2>],
+    fixed: f64,
+    fixed_u: bool,
+) -> Vec<(f64, f64)> {
+    let coordinates = |uv: Vec2| if fixed_u { uv } else { Vec2::new(uv.y, uv.x) };
     let (lo, hi) = uv_bounds(polys);
-    let us: Vec<f64> = match s.u_period() {
+    let (lo, hi) = (coordinates(lo), coordinates(hi));
+    let period = if fixed_u { s.u_period() } else { s.v_period() };
+    let positions: Vec<f64> = match period {
         Some(period) => {
-            let k0 = ((lo.x - u) / period).floor() as i64;
-            let k1 = ((hi.x - u) / period).ceil() as i64;
-            (k0..=k1).map(|k| u + k as f64 * period).collect()
+            let k0 = ((lo.x - fixed) / period).floor() as i64;
+            let k1 = ((hi.x - fixed) / period).ceil() as i64;
+            (k0..=k1).map(|k| fixed + k as f64 * period).collect()
         }
-        None => vec![u],
+        None => vec![fixed],
     };
-    let mut vs = vec![lo.y, hi.y];
+    let mut cuts = vec![lo.y, hi.y];
     for poly in polys {
-        for (a, b) in poly.iter().zip(poly.iter().cycle().skip(1)) {
-            for &x in &us {
+        for (&a, &b) in poly.iter().zip(poly.iter().cycle().skip(1)) {
+            let (a, b) = (coordinates(a), coordinates(b));
+            for &x in &positions {
                 if (a.x <= x) != (b.x <= x) {
-                    vs.push(a.y + (b.y - a.y) * (x - a.x) / (b.x - a.x));
+                    cuts.push(a.y + (b.y - a.y) * (x - a.x) / (b.x - a.x));
                 }
             }
         }
     }
-    vs.sort_by(f64::total_cmp);
-    let on_face_or_boundary = |v: f64| {
-        [u, u - tol::ANGULAR, u + tol::ANGULAR]
+    cuts.sort_by(f64::total_cmp);
+    let on_face_or_boundary = |t: f64| {
+        [fixed, fixed - tol::ANGULAR, fixed + tol::ANGULAR]
             .iter()
-            .any(|&x| in_face(s, polys, Vec2::new(x, v)).is_some())
+            .any(|&x| in_face(s, polys, coordinates(Vec2::new(x, t))).is_some())
     };
     let mut runs: Vec<(f64, f64)> = Vec::new();
-    for w in vs
+    for w in cuts
         .windows(2)
         .filter(|w| w[1] > w[0] && on_face_or_boundary(0.5 * (w[0] + w[1])))
     {
@@ -669,12 +692,7 @@ fn generator_on_face(s: &Surface, polys: &[Vec<Vec2>], u: f64) -> Vec<(StrokeCur
             _ => runs.push((w[0], w[1])),
         }
     }
-    runs.into_iter()
-        .filter_map(|(v0, v1)| {
-            let (line, len) = Line::through(s.eval(u, v0), s.eval(u, v1))?;
-            Some((StrokeCurve::Kernel(Curve::Line(line)), 0.0, len))
-        })
-        .collect()
+    runs
 }
 
 fn extrusion_grazing(e: &Extrusion, d: Vec3, u0: f64, u1: f64) -> Vec<f64> {
@@ -684,25 +702,27 @@ fn extrusion_grazing(e: &Extrusion, d: Vec3, u0: f64, u1: f64) -> Vec<f64> {
     if magnitude <= tol::ANGULAR || u1 <= u0 {
         return Vec::new();
     }
-    let across = across / magnitude;
-    let full_period = e
-        .curve
-        .period()
-        .filter(|&p| u1 - u0 >= p * (1.0 - tol::ANGULAR));
+    turning_points(&e.curve, across / magnitude, u0, u1)
+}
+
+/// The parameters of `c` in `[u0, u1]` where its slope along the unit vector `across` changes
+/// sign, a closed curve searched over one period from `u0`.
+fn turning_points(c: &Curve, across: Vec3, u0: f64, u1: f64) -> Vec<f64> {
+    let full_period = c.period().filter(|&p| u1 - u0 >= p * (1.0 - tol::ANGULAR));
     let u1 = full_period.map_or(u1, |p| u0 + p);
 
     let mut ends = vec![u0];
-    ends.extend(e.curve.breakpoints(u0, u1));
+    ends.extend(c.breakpoints(u0, u1));
     ends.push(u1);
     let mut cuts = vec![u0];
     for span in ends.windows(2) {
-        cuts.extend(slope_roots(&e.curve, across, span[0], span[1]));
+        cuts.extend(slope_roots(c, across, span[0], span[1]));
         cuts.push(span[1]);
     }
     cuts.sort_by(f64::total_cmp);
     cuts.dedup();
     let side = |u| {
-        let tangent = e.curve.d1(u).1;
+        let tangent = c.d1(u).1;
         let slope = tangent.dot(across) / tangent.norm();
         if slope.abs() > tol::ANGULAR {
             slope.signum()
@@ -783,6 +803,99 @@ fn slope_roots(curve: &Curve, across: Vec3, a: f64, b: f64) -> Vec<f64> {
         bernstein_roots(&coefficients, a, b, 32, &mut roots);
     }
     roots
+}
+
+fn revolution_outlines(
+    s: &Surface,
+    r: &Revolution,
+    polys: &[Vec<Vec2>],
+    d: Vec3,
+) -> Vec<(StrokeCurve, f64, f64)> {
+    let a = r.axis;
+    let axial = a.cross(d).norm() <= tol::ANGULAR;
+    if !axial && a.dot(d).abs() > tol::ANGULAR {
+        return Vec::new();
+    }
+    let (lo, hi) = uv_bounds(polys);
+    if lo.y >= hi.y {
+        return Vec::new();
+    }
+    let Some(mut radial) = r.meridian_radial() else {
+        return Vec::new();
+    };
+    let off_axis = |p: Point3| {
+        let q = p - r.origin;
+        q - a * q.dot(a)
+    };
+    let signed_radius = |p| off_axis(p).dot(radial);
+    match &r.curve {
+        Curve::BSpline(b)
+            if b.control_points()
+                .iter()
+                .any(|&p| signed_radius(p) < -tol::LINEAR) =>
+        {
+            return Vec::new();
+        }
+        Curve::Nurbs(n)
+            if n.control_points()
+                .iter()
+                .any(|&p| signed_radius(p) < -tol::LINEAR) =>
+        {
+            return Vec::new();
+        }
+        Curve::BSpline(_) | Curve::Nurbs(_) => (),
+        _ => {
+            let (min, max) = [lo.y, hi.y]
+                .into_iter()
+                .chain(r.curve.extremes(radial, lo.y, hi.y))
+                .map(|v| signed_radius(r.curve.eval(v)))
+                .fold((0.0_f64, 0.0_f64), |(min, max), x| (min.min(x), max.max(x)));
+            if min < -tol::LINEAR {
+                if max > tol::LINEAR {
+                    return Vec::new();
+                }
+                radial = -radial;
+            }
+        }
+    }
+    let azimuth = a.cross(radial);
+    let levels = turning_points(&r.curve, if axial { radial } else { a }, lo.y, hi.y);
+    let mut out = Vec::new();
+    for &v in &levels {
+        let p = r.curve.eval(v);
+        let off = off_axis(p);
+        let radius = off.norm();
+        if radius > tol::LINEAR {
+            let x = off / radius;
+            let frame = Frame {
+                origin: p - off,
+                x,
+                y: a.cross(x),
+                z: a,
+            };
+            let circle = StrokeCurve::Kernel(Curve::Circle(Circle { frame, radius }));
+            for (start, end) in parameter_line_on_face(s, polys, v, false) {
+                out.push((circle.clone(), start, end));
+            }
+        }
+    }
+    if !axial {
+        let facing = (-radial.dot(d)).atan2(azimuth.dot(d));
+        for u in [facing, facing + PI] {
+            let turned =
+                StrokeCurve::Kernel(r.curve.transformed(&Transform::rotation(r.origin, a, u)));
+            for (start, end) in parameter_line_on_face(s, polys, u, true) {
+                let mut from = start;
+                // The parallels touch the meridians in projection without crossing.
+                for cut in levels.iter().copied().filter(|&v| v > start && v < end) {
+                    out.push((turned.clone(), from, cut));
+                    from = cut;
+                }
+                out.push((turned.clone(), from, end));
+            }
+        }
+    }
+    out
 }
 
 fn torus_outlines(t: &Torus, d: Vec3) -> Vec<(StrokeCurve, f64, f64)> {
