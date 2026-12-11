@@ -12,6 +12,7 @@
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
 use crate::{
+    ctx::Ctx,
     error::{Error, Result},
     geom::{
         Circle, Curve, Extrusion, Line, Surface, Torus,
@@ -22,7 +23,7 @@ use crate::{
     numeric::solve_dense,
     rays::Rays,
     tol,
-    topo::{Brep, FaceId},
+    topo::{Brep, EdgeId, FaceId},
 };
 
 /// A drawing's polylines, in space: the stretches seen and the stretches hidden.
@@ -33,6 +34,43 @@ pub struct Drawing {
     pub hidden: Vec<Vec<Point3>>,
 }
 
+/// What a piece of a scene's drawing comes from, in its body.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Source {
+    Edge(EdgeId),
+    /// The curved face whose outline it is.
+    Outline(FaceId),
+}
+
+/// The role a stroke plays in the drawing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Kind {
+    /// An edge between faces that meet at an angle, or on a sheet's boundary.
+    Sharp,
+    /// An edge between faces that meet smoothly.
+    Smooth,
+    /// A face outline or a smooth edge grazed along its whole length.
+    Outline,
+}
+
+/// A stretch of one stroke of [`scene`], seen or hidden throughout. Its points are always given,
+/// and its curve wherever a kernel curve represents the stroke.
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub struct Piece {
+    /// The index of its body in the bodies passed in; `source` names an entity of that body.
+    pub body: usize,
+    pub source: Source,
+    pub kind: Kind,
+    pub visible: bool,
+    pub points: Vec<Point3>,
+    /// The kernel curve and the parameters the stroke runs between: every edge's, and every
+    /// outline's but a torus's seen off its axis and off square to it.
+    pub curve: Option<(Curve, f64, f64)>,
+}
+
 /// One curve of the drawing over `[t0, t1]`, and the faces it lies on: an edge's two, or the one
 /// an outline grazes.
 struct Stroke {
@@ -40,6 +78,8 @@ struct Stroke {
     t0: f64,
     t1: f64,
     faces: Vec<FaceId>,
+    source: Source,
+    kind: Kind,
 }
 
 #[derive(Clone, Debug)]
@@ -112,38 +152,159 @@ pub fn hidden_lines(b: &Brep, direction: Vec3, tolerance: f64) -> Result<Drawing
     if b.solid_ids().next().is_none() {
         return Ok(out);
     }
+    draw(
+        &Ctx::NONE,
+        b,
+        d,
+        tolerance,
+        None,
+        |_, visible, _, _, points| {
+            if visible {
+                out.visible.push(points);
+            } else {
+                out.hidden.push(points);
+            }
+        },
+    )?;
+    Ok(out)
+}
+
+/// The drawing of `bodies` together looking along `direction`, each solid or sheet hiding what
+/// lies behind it in any of them, as pieces that name the edge or face of their own body they
+/// come from. With `smooth`, smooth edges that are not outlines are drawn too.
+/// The bodies may touch but must not intersect: union intersecting bodies first.
+pub fn scene(
+    bodies: &[&Brep],
+    direction: Vec3,
+    tolerance: f64,
+    smooth: bool,
+) -> Result<Vec<Piece>> {
+    scene_in(&Ctx::NONE, bodies, direction, tolerance, smooth)
+}
+
+pub(crate) fn scene_in(
+    ctx: &Ctx,
+    bodies: &[&Brep],
+    direction: Vec3,
+    tolerance: f64,
+    smooth: bool,
+) -> Result<Vec<Piece>> {
+    let d = direction
+        .unit()
+        .ok_or_else(|| Error::InvalidInput("a view needs a direction".into()))?;
+    if !(tolerance.is_finite() && tolerance > 0.0) {
+        return Err(Error::InvalidInput(
+            "a drawing's tolerance must be finite and above 0".into(),
+        ));
+    }
+    let mut all = Brep::new();
+    let mut scene = Scene {
+        edges: Vec::new(),
+        faces: Vec::new(),
+        scales: Vec::new(),
+        smooth,
+    };
+    for (i, b) in bodies.iter().enumerate() {
+        ctx.poll()?;
+        all.append(b);
+        scene.edges.extend(b.edge_ids().map(|e| (i, e)));
+        scene.faces.extend(b.face_ids().map(|f| (i, f)));
+        scene.scales.push(bbox(b).diagonal().max(1.0));
+    }
+    let mut out = Vec::new();
+    draw(
+        ctx,
+        &all,
+        d,
+        tolerance,
+        Some(&scene),
+        |s, visible, a, z, points| {
+            let (body, source) = scene.source(s.source);
+            out.push(Piece {
+                body,
+                source,
+                kind: s.kind,
+                visible,
+                points,
+                curve: match &s.curve {
+                    StrokeCurve::Kernel(c) => Some((c.clone(), a, z)),
+                    StrokeCurve::TorusOutline(_) => None,
+                },
+            });
+        },
+    )?;
+    Ok(out)
+}
+
+struct Scene {
+    edges: Vec<(usize, EdgeId)>,
+    faces: Vec<(usize, FaceId)>,
+    scales: Vec<f64>,
+    smooth: bool,
+}
+
+impl Scene {
+    fn source(&self, source: Source) -> (usize, Source) {
+        match source {
+            Source::Edge(edge) => {
+                let (body, edge) = self.edges[edge.index()];
+                (body, Source::Edge(edge))
+            }
+            Source::Outline(face) => {
+                let (body, face) = self.faces[face.index()];
+                (body, Source::Outline(face))
+            }
+        }
+    }
+}
+
+fn draw(
+    ctx: &Ctx,
+    b: &Brep,
+    d: Vec3,
+    tolerance: f64,
+    scene: Option<&Scene>,
+    mut emit: impl FnMut(&Stroke, bool, f64, f64, Vec<Point3>),
+) -> Result<()> {
+    if b.face_count() == 0 {
+        return Ok(());
+    }
     let scale = bbox(b).diagonal().max(1.0);
     let view = Frame::new(Point3::ZERO, d, d.any_perpendicular())?;
     let flat = |p: Point3| {
         let l = view.to_local(p);
         Vec2::new(l.x, l.y)
     };
-    let strokes = strokes(b, d, tolerance);
+    let strokes = strokes(
+        ctx,
+        b,
+        d,
+        tolerance,
+        scene.is_some_and(|scene| scene.smooth),
+    )?;
 
     // Each stroke's samples, close enough for the tolerance, and their projections.
-    let samples: Vec<Vec<f64>> = strokes
-        .iter()
-        .map(|s| {
-            let mut ts = Vec::new();
-            sample(&|t| s.curve.eval(t), s.t0, s.t1, tolerance, 0, &mut ts);
-            ts.push(s.t1);
-            ts
-        })
-        .collect();
-    let flats: Vec<Vec<Vec2>> = strokes
-        .iter()
-        .zip(&samples)
-        .map(|(s, ts)| ts.iter().map(|&t| flat(s.curve.eval(t))).collect())
-        .collect();
+    let mut samples = Vec::with_capacity(strokes.len());
+    let mut flats: Vec<Vec<Vec2>> = Vec::with_capacity(strokes.len());
+    for s in &strokes {
+        ctx.poll()?;
+        let mut ts = Vec::new();
+        sample(&|t| s.curve.eval(t), s.t0, s.t1, tolerance, 0, &mut ts);
+        ts.push(s.t1);
+        flats.push(ts.iter().map(|&t| flat(s.curve.eval(t))).collect());
+        samples.push(ts);
+    }
 
     // Where each stroke is cut: crossings with the others' projections, and their ends on it.
     let mut cuts: Vec<Vec<f64>> = vec![Vec::new(); strokes.len()];
     let near = 1e-9 * scale;
     for i in 0..strokes.len() {
+        ctx.poll()?;
         for j in 0..strokes.len() {
             if i == j {
                 continue;
             }
+            ctx.poll()?;
             let (a, b) = (&strokes[i], &strokes[j]);
             if let Some(crossings) = circle_line_crossings(a, b, &view) {
                 for (circle, line) in crossings {
@@ -154,6 +315,7 @@ pub fn hidden_lines(b: &Brep, direction: Vec3, tolerance: f64) -> Result<Drawing
                 cuts[i].extend(crossings);
             }
             for (k, w) in flats[i].windows(2).enumerate() {
+                ctx.poll()?;
                 for (l, x) in flats[j].windows(2).enumerate() {
                     if let Some((sa, _)) = chords_cross(w[0], w[1], x[0], x[1]) {
                         let ta = samples[i][k] + (samples[i][k + 1] - samples[i][k]) * sa;
@@ -176,22 +338,51 @@ pub fn hidden_lines(b: &Brep, direction: Vec3, tolerance: f64) -> Result<Drawing
     }
 
     let rays = Rays::new(b)?;
-    let eps = 1e-9 * scale;
-    // Hidden where the ray toward the viewer leaves the solid. It starts a hair off the faces the
-    // point lies on, out of the solid, so it runs beside them rather than along them.
+    let far = 1e3 * scale;
+    let on_sheet = |f: FaceId| b.face(f).shell.is_none_or(|sh| b.shell(sh).solid.is_none());
     let hidden = |s: &Stroke, p: Point3| {
+        let body = scene.map_or(0, |scene| scene.source(s.source).0);
+        let eps = 1e-9 * scene.map_or(scale, |scene| scene.scales[body]);
+        let advance = 100.0 * eps;
         let off = s
             .faces
             .iter()
+            .filter(|&&f| scene.is_none() || !on_sheet(f))
             .map(|&f| outward(b, f, p))
             .fold(Vec3::ZERO, |a, n| a + n)
-            .unit()
-            .unwrap_or(Vec3::ZERO);
-        rays.cast(p + (off - d) * (100.0 * eps), -d, (0.0, 1e3 * scale))
-            .is_ok_and(|hits| hits.iter().any(|h| h.normal.dot(-d) > 1e-9))
+            .unit_or_zero();
+        let origin = p + (off - d) * advance;
+        let Some(scene) = scene else {
+            return Some(
+                rays.cast(origin, -d, (0.0, far))
+                    .is_ok_and(|hits| hits.iter().any(|h| h.normal.dot(-d) > 1e-9)),
+            );
+        };
+
+        let own_body = |f: FaceId| scene.faces[f.index()].0 == body;
+        // Solid exits are found beside the stroke. Sheets and other bodies use its sightline.
+        let own_exit = rays
+            .crossings(origin, -d, (0.0, far))
+            .into_iter()
+            .any(|h| own_body(h.face) && !on_sheet(h.face) && h.normal.dot(-d) > 1e-9);
+        if own_exit {
+            return Some(true);
+        }
+        let mut grazes = false;
+        for h in rays.crossings(p, -d, (tol::LINEAR, far)) {
+            if own_body(h.face) && (!on_sheet(h.face) || h.t < advance) {
+                continue;
+            }
+            if h.normal.dot(d).abs() > tol::TANGENT {
+                return Some(true);
+            }
+            grazes = true;
+        }
+        (!grazes).then_some(false)
     };
 
     for (i, s) in strokes.iter().enumerate() {
+        ctx.poll()?;
         let span = s.t1 - s.t0;
         let mut ts: Vec<f64> = cuts[i]
             .iter()
@@ -206,14 +397,22 @@ pub fn hidden_lines(b: &Brep, direction: Vec3, tolerance: f64) -> Result<Drawing
         // Consecutive pieces of one visibility join.
         let mut runs: Vec<(bool, f64, f64)> = Vec::new();
         for w in ts.windows(2) {
+            ctx.poll()?;
             let mid = s.curve.eval(0.5 * (w[0] + w[1]));
-            let h = hidden(s, mid);
+            // A ray through an isolated projected touch does not hide the span around it.
+            let h = hidden(s, mid).unwrap_or_else(|| {
+                [0.25, 0.75].into_iter().all(|u| {
+                    let p = s.curve.eval(w[0] + u * (w[1] - w[0]));
+                    hidden(s, p).unwrap_or(true)
+                })
+            });
             match runs.last_mut() {
                 Some(last) if last.0 == h => last.2 = w[1],
                 _ => runs.push((h, w[0], w[1])),
             }
         }
         for (h, a, z) in runs {
+            ctx.poll()?;
             let mut pts: Vec<f64> = samples[i]
                 .iter()
                 .copied()
@@ -221,23 +420,18 @@ pub fn hidden_lines(b: &Brep, direction: Vec3, tolerance: f64) -> Result<Drawing
                 .collect();
             pts.insert(0, a);
             pts.push(z);
-            let line: Vec<Point3> = pts.iter().map(|&t| s.curve.eval(t)).collect();
-            if h {
-                out.hidden.push(line);
-            } else {
-                out.visible.push(line);
-            }
+            emit(s, !h, a, z, pts.iter().map(|&t| s.curve.eval(t)).collect());
         }
     }
-    Ok(out)
+    Ok(())
 }
 
-/// The drawing's strokes: every edge but a seam or one between faces that meet smoothly where the
-/// line of sight does not graze them all along it, and each outline trimmed to the stretches of it
-/// that lie on its face and not along an edge drawn there.
-fn strokes(b: &Brep, d: Vec3, tolerance: f64) -> Vec<Stroke> {
+/// Edges other than seams and unrequested smooth edges, and the outlines that lie on each face
+/// between the edges already drawn there.
+fn strokes(ctx: &Ctx, b: &Brep, d: Vec3, tolerance: f64, all_smooth: bool) -> Result<Vec<Stroke>> {
     let mut edges = Vec::new();
     for e in b.edge_ids() {
+        ctx.poll()?;
         let edge = b.edge(e);
         let Some(c) = &edge.curve else { continue };
         let faces: Vec<FaceId> = b
@@ -250,10 +444,10 @@ fn strokes(b: &Brep, d: Vec3, tolerance: f64) -> Vec<Stroke> {
         }
         let (t0, t1) = edge.range;
         let mid = c.eval(0.5 * (t0 + t1));
-        if faces.len() == 2
-            && smooth(b, faces[0], faces[1], mid)
-            && !grazed_all_along(b, [faces[0], faces[1]], c, t0, t1, d, tolerance)
-        {
+        let is_smooth = faces.len() == 2 && smooth(b, faces[0], faces[1], mid);
+        let grazed =
+            is_smooth && grazed_all_along(b, [faces[0], faces[1]], c, t0, t1, d, tolerance);
+        if is_smooth && !grazed && !all_smooth {
             continue;
         }
         edges.push(Stroke {
@@ -261,10 +455,17 @@ fn strokes(b: &Brep, d: Vec3, tolerance: f64) -> Vec<Stroke> {
             t0,
             t1,
             faces,
+            source: Source::Edge(e),
+            kind: match (is_smooth, grazed) {
+                (false, _) => Kind::Sharp,
+                (true, true) => Kind::Outline,
+                (true, false) => Kind::Smooth,
+            },
         });
     }
     let mut out = Vec::new();
     for f in b.face_ids() {
+        ctx.poll()?;
         let s = &b.face(f).surface;
         let polys = uv_polygons(b, f);
         let face_edges: Vec<&Stroke> = edges.iter().filter(|e| e.faces.contains(&f)).collect();
@@ -299,6 +500,8 @@ fn strokes(b: &Brep, d: Vec3, tolerance: f64) -> Vec<Stroke> {
                             t0: a,
                             t1: t,
                             faces: vec![f],
+                            source: Source::Outline(f),
+                            kind: Kind::Outline,
                         }),
                         None => start = Some(t),
                     }
@@ -310,13 +513,15 @@ fn strokes(b: &Brep, d: Vec3, tolerance: f64) -> Vec<Stroke> {
                     t0: a,
                     t1: ts[ts.len() - 1],
                     faces: vec![f],
+                    source: Source::Outline(f),
+                    kind: Kind::Outline,
                 });
             }
         }
     }
     edges.extend(out);
     edges.retain(|s| (s.t1 - s.t0).abs() > 0.0);
-    edges
+    Ok(edges)
 }
 
 /// Whether the line of sight along `d` grazes both faces at every sample of `c` over `[t0, t1]`.
@@ -984,6 +1189,19 @@ mod tests {
         let body = primitive::cone(&Frame::WORLD, 2.0, 4.0, 2.0, "cone").unwrap();
         let direction = body.face(lateral_face(&body)).surface.d1(0.0, 0.0).2;
         assert!(lateral_outlines(&body, direction).is_empty());
+    }
+
+    #[test]
+    fn a_scene_canceled_at_its_second_poll_is_canceled() {
+        let cube = primitive::block(&Frame::WORLD, Vec3::new(10.0, 10.0, 10.0), "cube").unwrap();
+        let drawn = crate::ctx::draw::scene(
+            &crate::ctx::Ctx::canceling_at(2),
+            &[&cube],
+            -Vec3::Z,
+            0.01,
+            false,
+        );
+        assert!(matches!(drawn, Err(Error::Canceled)));
     }
 
     #[test]

@@ -3,16 +3,20 @@
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
 use springrep::{
-    blend::fillet,
+    Error,
+    blend::{EdgeName, fillet},
     boolean::{difference, union},
-    draw::{Drawing, hidden_lines},
+    check::{check, check_sheet},
+    draw::{Drawing, Kind, Piece, Source, hidden_lines, scene},
     geom::{BSpline, Surface},
     math::{Frame, Point3, Vec2, Vec3},
-    primitive::{block, cone, cylinder, torus},
+    pick::{edges_named, faces_named},
+    primitive::{block, cone, cylinder, sphere, torus},
     profile::{NamedSegment, Profile, Segment},
+    sheet::{flipped, from_faces},
     sweep::extrude,
     tol,
-    topo::Brep,
+    topo::{Brep, EdgeId},
 };
 
 #[test]
@@ -647,6 +651,25 @@ fn a_ring_torus_seen_obliquely_draws_both_branches_of_its_outline() {
         let [_, inner] = grazing_points(&Frame::WORLD, major, minor, d, u);
         assert!(ends_at(&lines, inner), "{inner:?} is not a stroke's end");
     }
+
+    let ring = torus(&Frame::WORLD, major, minor, "ring").unwrap();
+    assert!(check(&ring).is_empty());
+    let pieces = scene(&[&ring], d, CHORD, false).unwrap();
+    assert!(!pieces.is_empty());
+    assert!(pieces.iter().all(|p| matches!(p.source, Source::Outline(_))
+        && p.kind == Kind::Outline
+        && p.points.len() >= 2
+        && p.curve.is_none()));
+    let (seen, hidden): (Vec<_>, Vec<_>) = pieces.into_iter().partition(|p| p.visible);
+    let legacy = hidden_lines(&ring, d, CHORD).unwrap();
+    assert_eq!(
+        seen.into_iter().map(|p| p.points).collect::<Vec<_>>(),
+        legacy.visible
+    );
+    assert_eq!(
+        hidden.into_iter().map(|p| p.points).collect::<Vec<_>>(),
+        legacy.hidden
+    );
 }
 
 #[test]
@@ -863,5 +886,221 @@ fn a_smooth_edge_seen_end_on_is_not_drawn() {
             .map(|p| (p.x - a.x).hypot(p.y - a.y))
             .fold(0.0, f64::max);
         assert!(reach > CHORD, "{line:?}");
+    }
+}
+
+fn sheet_of(body: &Brep, name: &str) -> Brep {
+    let faces: Vec<_> = faces_named(body, name).into_iter().collect();
+    let sheet = from_faces(body, &faces).unwrap();
+    assert!(check_sheet(&sheet).is_empty());
+    sheet
+}
+
+fn checked_block(at: Point3, size: Vec3, name: &str) -> Brep {
+    let block = block(&Frame::WORLD.translated(at), size, name).unwrap();
+    assert!(check(&block).is_empty());
+    block
+}
+
+fn named_edge(body: &Brep, a: &str, b: &str) -> EdgeId {
+    let edges = edges_named(body, &EdgeName { a, b, exact: true }).unwrap();
+    assert_eq!(edges.len(), 1);
+    edges[0]
+}
+
+fn assert_spans(
+    pieces: &[Piece],
+    bodies: &[&Brep],
+    body: usize,
+    edge: EdgeId,
+    expected: &[(bool, f64, f64)],
+) {
+    let original = bodies[body].edge(edge).curve.as_ref().unwrap();
+    let mut spans: Vec<_> = pieces
+        .iter()
+        .filter(|p| p.body == body && p.source == Source::Edge(edge))
+        .map(|p| {
+            let (curve, a, z) = p.curve.as_ref().unwrap();
+            assert_eq!(p.kind, Kind::Sharp);
+            let (lo, hi) = (p.points[0], p.points[p.points.len() - 1]);
+            for (t, point) in [(*a, lo), (*z, hi)] {
+                assert!(point.dist(curve.eval(t)) <= tol::LINEAR);
+                assert!(point.dist(original.eval(t)) <= tol::LINEAR);
+            }
+            (p.visible, lo.y.min(hi.y), lo.y.max(hi.y))
+        })
+        .collect();
+    spans.sort_by(|a, b| a.1.total_cmp(&b.1));
+    assert_eq!(spans.len(), expected.len(), "{spans:?}");
+    for (&(visible, a, z), &(want, lo, hi)) in spans.iter().zip(expected) {
+        assert_eq!(visible, want, "{spans:?}");
+        assert!(
+            (a - lo).abs() <= tol::LINEAR && (z - hi).abs() <= tol::LINEAR,
+            "{spans:?}"
+        );
+    }
+}
+
+#[test]
+fn a_scene_hides_an_edge_behind_a_block_or_a_sheet() {
+    let side = 10.0;
+    let cube = checked_block(Point3::ZERO, Vec3::new(side, side, side), "cube");
+    let front = checked_block(
+        Point3::new(-2.0, 4.0, 20.0),
+        Vec3::new(4.0, 2.0, 4.0),
+        "front",
+    );
+    let resting = checked_block(
+        Point3::new(-2.0, 4.0, side),
+        Vec3::new(4.0, 2.0, 4.0),
+        "resting",
+    );
+    let downward = sheet_of(&front, "front.start");
+    let upward = sheet_of(&front, "front.end");
+    let edge = named_edge(&cube, "cube.end", "cube.u_min");
+    let shadow = [(true, 0.0, 4.0), (false, 4.0, 6.0), (true, 6.0, side)];
+    for near in [&front, &resting, &downward, &upward] {
+        let bodies = [near, &cube];
+        let pieces = scene(&bodies, -Vec3::Z, CHORD, false).unwrap();
+        assert_spans(&pieces, &bodies, 1, edge, &shadow);
+    }
+
+    let contact = sheet_of(&resting, "resting.start");
+    let bottom = named_edge(&cube, "cube.start", "cube.u_min");
+    for (bodies, i) in [([&cube, &contact], 0), ([&contact, &cube], 1)] {
+        let pieces = scene(&bodies, -Vec3::Z, CHORD, false).unwrap();
+        assert_spans(&pieces, &bodies, i, bottom, &shadow);
+    }
+
+    let side = 100.0;
+    let large = checked_block(Point3::ZERO, Vec3::new(side, side, side), "large");
+    let narrow = checked_block(
+        Point3::new(-0.000005, 4.0, side + 0.000005),
+        Vec3::new(0.004, 2.0, 1.0),
+        "narrow",
+    );
+    let close = sheet_of(&narrow, "narrow.start");
+    let edge = named_edge(&large, "large.end", "large.u_min");
+    let shadow = [(true, 0.0, 4.0), (false, 4.0, 6.0), (true, 6.0, side)];
+    for near in [&narrow, &close] {
+        let bodies = [near, &large];
+        let pieces = scene(&bodies, -Vec3::Z, CHORD, false).unwrap();
+        assert_spans(&pieces, &bodies, 1, edge, &shadow);
+    }
+
+    let mut arena = cube;
+    arena.append(&downward);
+    let drawing = hidden_lines(&arena, -Vec3::Z, CHORD).unwrap();
+    assert!(drawing.visible.iter().any(|line| {
+        line.iter()
+            .all(|p| p.x.abs() <= tol::LINEAR && (p.z - 10.0).abs() <= tol::LINEAR)
+            && (line[0].y - line[line.len() - 1].y).abs() >= 10.0 - tol::LINEAR
+    }));
+}
+
+#[test]
+fn touching_a_balls_projected_outline_does_not_hide_an_edge() {
+    let along = Vec3::new(3.0, 4.0, 0.0) / 5.0;
+    let frame = Frame::new(-5.0 * along, Vec3::Z, along).unwrap();
+    let block = block(&frame, Vec3::new(10.0, 2.0, 10.0), "block").unwrap();
+    let offset = Vec3::new(along.y, -along.x, 0.0);
+    let ball = sphere(
+        &Frame::WORLD.translated(5.0 * offset + 20.0 * Vec3::Z),
+        5.0,
+        "ball",
+    )
+    .unwrap();
+    assert!(check(&block).is_empty() && check(&ball).is_empty());
+    let pieces = scene(&[&block, &ball], -Vec3::Z, CHORD, false).unwrap();
+    let edge = named_edge(&block, "block.end", "block.v_min");
+    let matching: Vec<_> = pieces
+        .iter()
+        .filter(|p| p.body == 0 && p.source == Source::Edge(edge))
+        .collect();
+    assert_eq!(matching.len(), 1);
+    assert!(matching[0].visible);
+}
+
+#[test]
+fn a_scene_draws_a_sheet_with_its_back_rims_hidden() {
+    let can = cylinder(&Frame::WORLD, 10.0, 10.0, "can").unwrap();
+    assert!(check(&can).is_empty());
+    let sheet = sheet_of(&can, "can.side");
+    let reversed = flipped(&sheet).unwrap();
+    assert!(check_sheet(&reversed).is_empty());
+    for body in [&sheet, &reversed] {
+        let face = body.face_ids().next().unwrap();
+        let pieces = scene(&[body], Vec3::Y, CHORD, false).unwrap();
+        // Seen along Y, the view grazes the wall at x = ±10, where each rim passes behind it.
+        let (rims, outlines): (Vec<&Piece>, Vec<&Piece>) = pieces
+            .iter()
+            .partition(|p| matches!(p.source, Source::Edge(_)));
+        assert_eq!(rims.len(), 4, "{rims:?}");
+        for rim in rims {
+            let (a, z) = (rim.points[0], rim.points[rim.points.len() - 1]);
+            assert!([a, z].iter().all(|p| p.y.abs() <= tol::LINEAR));
+            assert!((a.x * z.x + 100.0).abs() <= tol::LINEAR);
+            assert_eq!(rim.kind, Kind::Sharp);
+            assert_eq!(rim.visible, rim.points[rim.points.len() / 2].y < 0.0);
+        }
+        assert_eq!(outlines.len(), 2, "{outlines:?}");
+        for x in [-10.0, 10.0] {
+            assert!(outlines.iter().any(|p| {
+                let (a, z) = (p.points[0], p.points[p.points.len() - 1]);
+                p.source == Source::Outline(face)
+                    && p.kind == Kind::Outline
+                    && p.visible
+                    && [a, z]
+                        .iter()
+                        .all(|q| (q.x - x).abs() <= tol::LINEAR && q.y.abs() <= tol::LINEAR)
+                    && a.z.min(z.z).abs() <= tol::LINEAR
+                    && (a.z.max(z.z) - 10.0).abs() <= tol::LINEAR
+            }));
+        }
+    }
+}
+
+#[test]
+fn a_scene_draws_a_grazed_smooth_edge_as_an_outline_and_the_others_only_when_asked() {
+    let can = filleted_can();
+    assert!(check(&can).is_empty());
+    for smooth in [false, true] {
+        let pieces = scene(&[&can], -Vec3::Z, CHORD, smooth).unwrap();
+        let circle = |z: f64, radius: f64| -> Vec<&Piece> {
+            pieces
+                .iter()
+                .filter(|p| {
+                    p.points.iter().all(|q| {
+                        (q.z - z).abs() <= tol::LINEAR
+                            && (q.x.hypot(q.y) - radius).abs() <= tol::LINEAR
+                    })
+                })
+                .collect()
+        };
+        // The round meets the side along the circle of radius 10 at z = 10 − 2, where the view
+        // grazes both, and the top along the circle of radius 10 − 2 at z = 10.
+        let rim = circle(8.0, 10.0);
+        assert_eq!(rim.len(), 1, "{rim:?}");
+        assert!(matches!(rim[0].source, Source::Edge(_)));
+        assert_eq!((rim[0].kind, rim[0].visible), (Kind::Outline, true));
+        let top = circle(10.0, 8.0);
+        assert_eq!(top.len(), usize::from(smooth), "{top:?}");
+        assert!(top.iter().all(|p| p.kind == Kind::Smooth && p.visible));
+    }
+}
+
+#[test]
+fn a_scene_refuses_a_zero_direction_and_a_tolerance_not_finite_and_above_zero() {
+    let cube = block(&Frame::WORLD, Vec3::new(10.0, 10.0, 10.0), "cube").unwrap();
+    let refused =
+        |d: Vec3, t: f64| matches!(scene(&[&cube], d, t, false), Err(Error::InvalidInput(_)));
+    assert!(check(&cube).is_empty());
+    let sheet = sheet_of(&cube, "cube.start");
+    assert!(matches!(
+        scene(&[&sheet], Vec3::ZERO, CHORD, false),
+        Err(Error::InvalidInput(_))
+    ));
+    for t in [0.0, -1.0, f64::INFINITY, f64::NAN] {
+        assert!(refused(-Vec3::Z, t), "{t}");
     }
 }

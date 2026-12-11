@@ -622,13 +622,13 @@ impl<'a> Rays<'a> {
         Ok(hits)
     }
 
-    /// Every crossing of the ray, nearest first, a crossing on an edge once for each face.
+    /// Every crossing along the unit ray, nearest first, once for each face it crosses.
     ///
     /// The cells say where to look, and no more: each face is searched over the stretches of the
     /// ray that pass one of its cells, and what is found there is every meeting of the line with
     /// the face's exact surface, by the intersection the booleans use. A chord across a curved
     /// face shallower than the mesh resolves is two crossings, as any other chord is.
-    fn crossings(&self, o: Point3, d: Vec3, range: (f64, f64)) -> Vec<Hit> {
+    pub(crate) fn crossings(&self, o: Point3, d: Vec3, range: (f64, f64)) -> Vec<Hit> {
         let near = self.cells_along(o, d, range);
         self.crossings_among(o, d, range, &near)
     }
