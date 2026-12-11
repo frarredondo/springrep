@@ -14,7 +14,7 @@ use crate::{
     ctx::Ctx,
     geom::Surface,
     math::{Point3, Vec3},
-    topo::{Brep, SolidId},
+    topo::{Brep, FaceId, SolidId},
 };
 
 /// [`crate::boolean::apart_groups`], under `ctx`.
@@ -27,6 +27,12 @@ pub fn apart_groups(ctx: &Ctx, parts: &[&Brep]) -> Result<Vec<Vec<usize>>> {
 pub fn solids_of(ctx: &Ctx, x: &Brep, solids: &[SolidId]) -> Result<Brep> {
     ctx.poll()?;
     ctx.finish(Ok(crate::boolean::solids_of(x, solids)))
+}
+
+/// [`crate::boolean::outer_parts`], under `ctx`.
+pub fn outer_parts(ctx: &Ctx, x: &Brep, s: SolidId) -> Result<Vec<(Brep, Vec<FaceId>)>> {
+    ctx.poll()?;
+    ctx.finish(crate::boolean::outer_parts(x, s))
 }
 
 /// [`crate::boolean::half_space`], under `ctx`.

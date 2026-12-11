@@ -2,11 +2,11 @@ use std::f64::consts::{PI, TAU};
 
 use super::{domain::continue_image, *};
 use crate::{
-    geom::Cylinder,
+    geom::{Cylinder, Line, Plane},
     math::{Frame, Transform},
     profile::{NamedSegment, Profile, ProfileLoop, Segment},
     sweep::{extrude, revolve},
-    topo::pcurve::azimuth_lift,
+    topo::{ShellId, pcurve::azimuth_lift},
 };
 
 fn block(lo: [f64; 3], hi: [f64; 3]) -> Brep {
@@ -14,6 +14,205 @@ fn block(lo: [f64; 3], hi: [f64; 3]) -> Brep {
     let frame = Frame::new(Vec3::new(0.0, 0.0, lo[2]), Vec3::Z, Vec3::X).unwrap();
     let p = Profile::rect(c, hi[0] - lo[0], hi[1] - lo[1]);
     extrude(&p, &frame, hi[2] - lo[2], "k").unwrap()
+}
+
+fn assert_valid_parts(parts: &[(Brep, Vec<FaceId>)], volumes: &[f64]) {
+    assert_eq!(parts.len(), volumes.len());
+    for ((part, _), &want) in parts.iter().zip(volumes) {
+        assert!(crate::check::check(part).is_empty());
+        let got = measure::volume(part);
+        assert!((got - want).abs() <= tol::LINEAR, "{got} != {want}");
+    }
+}
+
+#[test]
+fn outer_parts_at_an_edge_keep_the_void_and_map_faces() {
+    let first = block([0.0; 3], [10.0; 3]);
+    let second = block([10.0, 10.0, 0.0], [20.0, 20.0, 10.0]);
+    let cavity = block([13.0, 13.0, 3.0], [17.0, 17.0, 7.0]);
+    let joined = union(&first, &difference(&second, &cavity).unwrap()).unwrap();
+    let parts = outer_parts(&joined, joined.solid_ids().next().unwrap()).unwrap();
+    assert_valid_parts(
+        &parts,
+        &[10.0_f64.powi(3), 10.0_f64.powi(3) - 4.0_f64.powi(3)],
+    );
+    for ((part, sources), count) in parts.iter().zip([6, 12]) {
+        assert_eq!(part.face_count(), count);
+        assert_eq!(sources.len(), count);
+        for (face, &source) in part.face_ids().zip(sources) {
+            assert_eq!(part.face(face).surface, joined.face(source).surface);
+            assert_eq!(part.face(face).names, joined.face(source).names);
+            let area = measure::face_area(part, face);
+            assert!((area - measure::face_area(&joined, source)).abs() <= tol::LINEAR);
+        }
+    }
+}
+
+#[test]
+fn outer_parts_at_a_vertex_come_apart() {
+    let joined = union(&block([0.0; 3], [10.0; 3]), &block([10.0; 3], [15.0; 3])).unwrap();
+    let parts = outer_parts(&joined, joined.solid_ids().next().unwrap()).unwrap();
+    assert_valid_parts(&parts, &[10.0_f64.powi(3), 5.0_f64.powi(3)]);
+}
+
+#[test]
+fn outer_parts_of_one_block_gives_one_copy() {
+    let cube = block([0.0; 3], [10.0; 3]);
+    let parts = outer_parts(&cube, cube.solid_ids().next().unwrap()).unwrap();
+    assert_valid_parts(&parts, &[10.0_f64.powi(3)]);
+    assert_eq!(parts[0].0.face_count(), 6);
+}
+
+#[derive(Default)]
+struct Cubes {
+    brep: Brep,
+    edges: HashMap<[VertexId; 2], EdgeId>,
+}
+
+impl Cubes {
+    fn vertex(&mut self, point: Point3) -> VertexId {
+        let existing = self
+            .brep
+            .vertex_ids()
+            .find(|&v| self.brep.vertex(v).point.dist(point) <= tol::LINEAR);
+        existing.unwrap_or_else(|| self.brep.add_vertex(point))
+    }
+
+    fn shell(&mut self, center: Point3, half: f64, void: bool, hits: &[Point3]) -> ShellId {
+        let mut faces = Vec::new();
+        for axis in [Vec3::X, -Vec3::X, Vec3::Y, -Vec3::Y, Vec3::Z, -Vec3::Z] {
+            let normal = if void { -axis } else { axis };
+            let frame = Frame::from_axis(center + axis * half, normal).unwrap();
+            let [a, b, c, d] = [(-half, -half), (half, -half), (half, half), (-half, half)]
+                .map(|(u, v)| frame.to_world(Vec3::new(u, v, 0.0)));
+            let mut polygons = if hits.is_empty() {
+                vec![vec![a, b, c, d]]
+            } else {
+                vec![vec![a, b, c], vec![a, c, d]]
+            };
+            for &hit in hits
+                .iter()
+                .filter(|&&p| (p - frame.origin).dot(normal).abs() <= tol::LINEAR)
+            {
+                let within = |poly: &[Point3]| {
+                    (0..3).all(|i| {
+                        (poly[(i + 1) % 3] - poly[i])
+                            .cross(hit - poly[i])
+                            .dot(normal)
+                            > 0.0
+                    })
+                };
+                let tri = polygons.swap_remove(polygons.iter().position(|p| within(p)).unwrap());
+                polygons.extend((0..3).map(|i| vec![tri[i], tri[(i + 1) % 3], hit]));
+            }
+            for poly in polygons {
+                let face = self
+                    .brep
+                    .add_face(Surface::Plane(Plane { frame }), false, []);
+                let coedges: Vec<_> = (0..poly.len())
+                    .map(|i| {
+                        let (a, b) = (poly[i], poly[(i + 1) % poly.len()]);
+                        let (v, w) = (self.vertex(a), self.vertex(b));
+                        let e = *self.edges.entry([v.min(w), v.max(w)]).or_insert_with(|| {
+                            let (line, len) = Line::through(a, b).unwrap();
+                            self.brep.add_edge(Curve::Line(line), (0.0, len), v, w)
+                        });
+                        let seed = frame.to_local(a);
+                        CoedgeSpec {
+                            edge: e,
+                            reversed: self.brep.edge(e).start != v,
+                            pcurve: PCurve::Projected {
+                                seed: Vec2::new(seed.x, seed.y),
+                            },
+                        }
+                    })
+                    .collect();
+                self.brep.add_loop(face, coedges);
+                faces.push(face);
+            }
+        }
+        self.brep.add_shell(faces)
+    }
+}
+
+fn cube_with_ambiguous_void_probes(count: usize) -> (Brep, SolidId) {
+    let mut cubes = Cubes::default();
+    let cavity = cubes.shell(Vec3::from_array([5.0; 3]), 2.0, true, &[]);
+    let probes: Vec<_> = cubes
+        .brep
+        .shell(cavity)
+        .faces
+        .iter()
+        .map(|&f| {
+            let d = face_domain(&cubes.brep, f);
+            let uv = d.interior_point().unwrap();
+            d.surface.eval(uv.x, uv.y)
+        })
+        .collect();
+    // Put a vertex where each classifier ray from these face points exits the host.
+    let hits: Vec<_> = probes
+        .iter()
+        .take(count)
+        .flat_map(|&p| {
+            classify::DIRECTIONS.map(|d| {
+                let wall = |i: usize| if d[i] > 0.0 { 10.0 } else { 0.0 };
+                let time = |i: usize| (wall(i) - p[i]) / d[i];
+                let i = (0..3).min_by(|&i, &j| time(i).total_cmp(&time(j))).unwrap();
+                let hit = p + Vec3::from_array(d) * time(i);
+                let mut xyz = [hit.x, hit.y, hit.z];
+                xyz[i] = wall(i);
+                Vec3::from_array(xyz)
+            })
+        })
+        .collect();
+    let first = cubes.shell(Vec3::from_array([-5.0; 3]), 5.0, false, &[]);
+    let host = cubes.shell(Vec3::from_array([5.0; 3]), 5.0, false, &hits);
+    let mut b = cubes.brep;
+    let domains: Vec<_> = b
+        .shell(host)
+        .faces
+        .iter()
+        .map(|&f| face_domain(&b, f))
+        .collect();
+    let faces: Vec<_> = domains.iter().map(|d| (d, face_bbox(d))).collect();
+    for (i, p) in probes.into_iter().enumerate() {
+        assert_eq!(classify::contains(&faces, p), (i >= count).then_some(true));
+    }
+    let solid = b.add_solid_of(vec![first, host, cavity], 2);
+    b.pair_radial();
+    let issues = crate::check::check(&b);
+    assert!(issues.is_empty(), "{issues:?}");
+    (b, solid)
+}
+
+#[test]
+fn outer_parts_try_another_face_when_the_first_probe_is_ambiguous() {
+    let (b, solid) = cube_with_ambiguous_void_probes(1);
+    let parts = outer_parts(&b, solid).unwrap();
+    assert_valid_parts(
+        &parts,
+        &[10.0_f64.powi(3), 10.0_f64.powi(3) - 4.0_f64.powi(3)],
+    );
+}
+
+#[test]
+fn outer_parts_refuse_a_void_when_all_face_probes_are_ambiguous() {
+    let (b, solid) = cube_with_ambiguous_void_probes(6);
+    assert!(matches!(outer_parts(&b, solid), Err(Error::Numerical(_))));
+}
+
+#[test]
+fn outer_parts_refuse_a_void_outside_both_shells() {
+    let mut cubes = Cubes::default();
+    let first = cubes.shell(Vec3::from_array([-5.0; 3]), 5.0, false, &[]);
+    let second = cubes.shell(Vec3::from_array([5.0; 3]), 5.0, false, &[]);
+    let stray = cubes.shell(Vec3::from_array([25.0; 3]), 2.0, true, &[]);
+    let solid = cubes.brep.add_solid_of(vec![first, second, stray], 2);
+    cubes.brep.pair_radial();
+    assert!(matches!(
+        outer_parts(&cubes.brep, solid),
+        Err(Error::Numerical(_))
+    ));
 }
 
 fn rod(base: [f64; 3], axis: [f64; 3], r: f64, len: f64) -> Brep {

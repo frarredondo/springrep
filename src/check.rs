@@ -9,7 +9,7 @@ use std::fmt;
 mod boundary;
 
 use crate::{
-    Result,
+    Error, Result,
     boolean::{
         classify,
         csi::{
@@ -2256,12 +2256,8 @@ fn side_seen_along(
     }
 }
 
-/// For each void shell of solid `s`, the outer sheet it lies inside, as an index into its outer
-/// shells: found by a point inside one of its faces, the first sheet where that is not found.
-pub(crate) fn void_hosts(b: &Brep, s: SolidId) -> Vec<usize> {
-    let shells = &b.solid(s).shells;
-    let n_outer = b.solid(s).outer;
-    let sheets: Vec<Vec<(Domain, Aabb)>> = shells[..n_outer]
+fn shell_domains(b: &Brep, shells: &[ShellId]) -> Vec<Vec<(Domain, Aabb)>> {
+    shells
         .iter()
         .map(|&sh| {
             b.shell(sh)
@@ -2270,20 +2266,65 @@ pub(crate) fn void_hosts(b: &Brep, s: SolidId) -> Vec<usize> {
                 .map(|&f| (face_domain(b, f), padded_box(measure::face_box(b, f))))
                 .collect()
         })
-        .collect();
-    shells[n_outer..]
+        .collect()
+}
+
+fn face_point(b: &Brep, f: FaceId) -> Option<Point3> {
+    let d = face_domain(b, f);
+    d.interior_point().map(|uv| d.surface.eval(uv.x, uv.y))
+}
+
+/// For each void shell of solid `s`, the outer sheet it lies inside, as an index into its outer
+/// shells: found by a point inside one of its faces, the first sheet where that is not found.
+pub(crate) fn void_hosts(b: &Brep, s: SolidId) -> Vec<usize> {
+    let solid = b.solid(s);
+    let (outer, voids) = solid.shells.split_at(solid.outer);
+    let sheets = shell_domains(b, outer);
+    voids
         .iter()
         .map(|&sh| {
-            let probe = b.shell(sh).faces.iter().find_map(|&f| {
-                let d = face_domain(b, f);
-                d.interior_point().map(|uv| d.surface.eval(uv.x, uv.y))
-            });
+            let probe = b.shell(sh).faces.iter().find_map(|&f| face_point(b, f));
             let inside = |k: &usize| {
                 let faces: Vec<(&Domain, Aabb)> =
                     sheets[*k].iter().map(|(d, bb)| (d, *bb)).collect();
                 probe.is_some_and(|p| classify::contains(&faces, p) == Some(true))
             };
-            (0..n_outer).find(inside).unwrap_or(0)
+            (0..outer.len()).find(inside).unwrap_or(0)
+        })
+        .collect()
+}
+
+/// For each of `voids`, the shell of `outer` it lies inside, as an index into `outer`: found by a
+/// point inside each of its faces in turn, until one lies surely inside an outer shell. An error
+/// for a void that no face point places.
+pub(crate) fn settled_void_hosts(
+    b: &Brep,
+    outer: &[ShellId],
+    voids: &[ShellId],
+) -> Result<Vec<usize>> {
+    let domains = shell_domains(b, outer);
+    let sheets: Vec<Vec<_>> = domains
+        .iter()
+        .map(|sheet| sheet.iter().map(|(d, bb)| (d, *bb)).collect())
+        .collect();
+    voids
+        .iter()
+        .map(|&sh| {
+            b.shell(sh)
+                .faces
+                .iter()
+                .filter_map(|&f| face_point(b, f))
+                .find_map(|p| {
+                    sheets
+                        .iter()
+                        .position(|sheet| classify::contains(sheet, p) == Some(true))
+                })
+                .ok_or_else(|| {
+                    Error::Numerical(format!(
+                        "could not tell which outer shell holds void shell {}",
+                        sh.index()
+                    ))
+                })
         })
         .collect()
 }
