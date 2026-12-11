@@ -1312,11 +1312,13 @@ its own edge does not meet, is refused: the face's boundary would cross itself.
   the other's. The tools cut it.
 
 - **At a flat corner** ([`blend/flat_corner.rs`](../src/blend/flat_corner.rs)). Three or more
-  chamfers on every edge of a convex corner of planes mitre there, each trimmed by the corner's
-  other planes as above, and the corner is then cut by the plane through the points where the two
-  contact lines on each face cross: the plane a chamfer's own construction gives a vertex, its
-  bevel lines' ends. Three points always span it; four or more must lie in it (an octahedron's
-  apex), and a corner whose crossings do not (a pyramid's apex on a rectangle) is refused.
+  chamfers on every edge of a convex corner of planes, or the three at a concave one, mitre there,
+  each trimmed by the corner's other planes as above, and the corner is then closed by the plane
+  through the points where the two contact lines on each face cross: the plane a chamfer's own
+  construction gives a vertex, its bevel lines' ends. It cuts a convex corner, and fills a concave
+  one with a tool trimmed to the pocket's planes. Three points always span it; four or more must
+  lie in it (an octahedron's apex), and a corner whose crossings do not (a pyramid's apex on a
+  rectangle) is refused.
 
 - **Over a smaller round** ([`blend/corner.rs`](../src/blend/corner.rs)). A fillet larger than a
   round it runs over, bent the same way (a plate's rim over its rounded corner, a pocket's floor

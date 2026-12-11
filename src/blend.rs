@@ -1581,7 +1581,7 @@ fn blend_settled(
                     saddles.push(s);
                     continue;
                 }
-                // Chamfers mitre at the corner, and the plane of their contact points cuts it.
+                // Chamfers mitre at the corner, then the plane of their contact points closes it.
                 let Kind::Fillet { radius } = kind else {
                     let flat = flat_corner::find(body, &picked, &sections, &outlines, at, v)?;
                     for &i in at {
@@ -1911,7 +1911,7 @@ fn blend_settled(
         for s in &saddles {
             out = saddle::close(&out, s, s.edges.map(|i| &names[i]))?;
         }
-        flat_corner::cut(out, &flats, feature)
+        flat_corner::finish(out, &flats, feature)
     };
     let sewing = sewing_start.map_or(std::time::Duration::ZERO, |t| t.elapsed());
     #[cfg(test)]

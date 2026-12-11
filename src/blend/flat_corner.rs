@@ -1,11 +1,12 @@
-//! Three or more chamfers meeting at a convex corner of planes, every edge there picked: on each
-//! face at the corner the contact lines of its two chamfers cross, and the corner is cut flat by
-//! the plane through those points. The chamfers mitre at the corner as they do one after another
-//! ([`super::corner_trims`]), and the corner plane then takes off what lies past it.
+//! Three or more chamfers meeting at a convex corner of planes, or three at a concave one, every
+//! edge there picked: on each face at the corner the contact lines of its two chamfers cross, and
+//! the corner is closed flat by the plane through those points. The chamfers mitre at the corner
+//! as they do one after another ([`super::corner_trims`]), and the corner plane then takes off what
+//! lies past it, or at a concave corner fills what lies short of it.
 
 use std::collections::BTreeSet;
 
-use super::{Outline, Picked, Section, end_index, faces_at, leaving, run};
+use super::{Outline, Picked, Section, end_index, faces_at, leaving, outward, run};
 use crate::{
     Error, Result, boolean,
     geom::Surface,
@@ -16,7 +17,7 @@ use crate::{
 };
 
 /// The plane that closes a chamfered corner: a point on it, and its normal pointing to the corner.
-#[derive(Clone, Copy, Debug)]
+#[derive(Debug)]
 pub(super) struct Flat {
     centre: Point3,
     normal: Vec3,
@@ -24,10 +25,17 @@ pub(super) struct Flat {
     reach: f64,
     /// How far the corner stands off the plane.
     height: f64,
+    finish: Finish,
 }
 
-/// The flat corner at `v`, where the picked edges `at` meet; an error where the corner is not one
-/// of convex edges between planes, all picked, or their contact lines do not cross in one plane.
+#[derive(Debug)]
+enum Finish {
+    Cut,
+    Fill { corner: Point3, walls: Vec<Vec3> },
+}
+
+/// The flat corner at `v`, where the picked edges `at` meet. Every edge there must be picked and
+/// have the same sense, and the contact lines on the faces must cross in one plane.
 pub(super) fn find(
     body: &Brep,
     picked: &[Picked],
@@ -46,11 +54,17 @@ pub(super) fn find(
         return unsupported("a corner of faces other than planes");
     }
     let mut edges_at = BTreeSet::new();
+    let (mut convex, mut concave) = (false, false);
     for c in body.coedge_ids().filter(|&c| body.coedge_start(c) == v) {
-        if run::convex(body, c) != Some(true) {
-            return unsupported("a corner whose edges are not all convex");
+        match run::convex(body, c) {
+            Some(true) => convex = true,
+            Some(false) => concave = true,
+            None => return unsupported("a corner where faces meet tangentially"),
         }
         edges_at.insert(body.coedge(c).edge);
+    }
+    if convex && concave {
+        return unsupported("a corner whose edges are convex and concave");
     }
     let picked_at: BTreeSet<_> = at.iter().map(|&i| picked[i].edge).collect();
     if picked_at != edges_at {
@@ -124,7 +138,8 @@ pub(super) fn find(
     }
     let mut reach = 0.0f64;
     for &e in &edges_at {
-        let d = leaving(body, e, v).expect("an edge with a tangent");
+        let d = leaving(body, e, v)
+            .ok_or_else(|| Error::Numerical("an edge with no tangent".into()))?;
         let along = -height / normal.dot(d);
         let edge = body.edge(e);
         let length = body
@@ -136,23 +151,38 @@ pub(super) fn find(
         }
         reach = reach.max((corner + d * along).dist(centre));
     }
+    let finish = if concave {
+        Finish::Fill {
+            corner,
+            walls: faces.iter().map(|&f| outward(body, f, corner)).collect(),
+        }
+    } else {
+        Finish::Cut
+    };
     Ok(Flat {
         centre,
         normal,
         reach,
         height,
+        finish,
     })
 }
 
-/// `out` less the material past each flat corner's plane, its face there named
-/// `<feature>.corner`.
-pub(super) fn cut(out: Brep, flats: &[Flat], feature: &str) -> Result<Brep> {
+/// Close the mitred chamfers with flat corner faces named `<feature>.corner`.
+pub(super) fn finish(out: Brep, flats: &[Flat], feature: &str) -> Result<Brep> {
     let mut out = out;
     for flat in flats {
         let frame = Frame::new(flat.centre, flat.normal, flat.normal.any_perpendicular())?;
         let side = 2.0 * flat.reach * 1.25;
         let profile = Profile::rect(Vec2::ZERO, side, side);
         let mut tool = sweep::extrude(&profile, &frame, 2.0 * flat.height, feature)?;
+        if let Finish::Fill { corner, walls } = &flat.finish {
+            // The tool overhangs the pocket, through a thin floor or past the stock.
+            for &wall in walls {
+                let inside = boolean::half_space(&tool, *corner, wall)?;
+                tool = boolean::intersection(&tool, &inside)?;
+            }
+        }
         for f in tool.face_ids().collect::<Vec<_>>() {
             let on_plane = match &tool.face(f).surface {
                 Surface::Plane(p) => {
@@ -168,7 +198,10 @@ pub(super) fn cut(out: Brep, flats: &[Flat], feature: &str) -> Result<Brep> {
             };
             tool.set_face_names(f, names);
         }
-        out = boolean::difference(&out, &tool)?;
+        out = match flat.finish {
+            Finish::Cut => boolean::difference(&out, &tool)?,
+            Finish::Fill { .. } => boolean::union(&out, &tool)?,
+        };
     }
     Ok(out)
 }
