@@ -218,6 +218,13 @@ row whose every piece is the one point: each column's rail there has all its con
 apex, so a ruled side between two straight edges and the apex is a flat triangle, and any other side
 is a surface with a pole along its top, which its face meets in a degenerate edge of its own.
 
+`loft_with` can make the sides leave or reach a section along its plane normal, oriented along
+the loft. The derivative per unit of normalized chord length is the given magnitude times the
+mean length of the control points' polylines across the sections, including the holes and any
+apex, measured on the matched columns before further refinement. With either end set, the fit
+across the sections is a cubic spline in homogeneous coordinates, knotted at every section even
+for two rows. A free end then takes the natural condition of zero second derivative in the fit.
+
 `loft_developable` joins two convex sections on parallel planes by rulings between points where
 their tangents run the same way, and so builds their convex hull: the plane through a ruling and
 the two parallel tangents at its ends touches the side all along the ruling. Each outline is read

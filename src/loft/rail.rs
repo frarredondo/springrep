@@ -6,7 +6,7 @@ use std::f64::consts::FRAC_PI_2;
 
 use crate::{
     Error, Result,
-    geom::Curve,
+    geom::{Curve, basis_derivatives},
     math::{Frame, Point3, Vec3},
     numeric::{BandLu, SparseRow, solve_dense},
 };
@@ -420,6 +420,10 @@ enum Map {
         n: usize,
     },
     Band(BandLu),
+    Clamped {
+        lu: BandLu,
+        ends: [Option<Vec3>; 2],
+    },
     /// Consecutive pieces of `per + 1` data points each, sharing their end points.
     Pieces {
         per: usize,
@@ -448,6 +452,20 @@ impl Across {
                 .collect(),
             Map::Band(lu) => {
                 let mut x = data.to_vec();
+                lu.solve(&mut x);
+                x
+            }
+            Map::Clamped { lu, ends } => {
+                // Hold the weight's derivative at zero where the derivative in space is given.
+                let row = |end: Option<Vec3>, weight: f64| {
+                    end.map_or([0.0; 4], |d| {
+                        [d.x * weight, d.y * weight, d.z * weight, 0.0]
+                    })
+                };
+                let mut x = Vec::with_capacity(data.len() + 2);
+                x.push(row(ends[0], data[0][3]));
+                x.extend_from_slice(data);
+                x.push(row(ends[1], data[data.len() - 1][3]));
                 lu.solve(&mut x);
                 x
             }
@@ -602,6 +620,48 @@ pub(crate) fn interpolation_pieces(params: &[f64], per: usize) -> Result<Across>
         degree,
         knots,
         map: Map::Pieces { per, pieces },
+    })
+}
+
+/// The cubic through every data point at `params`, knotted there, with the given derivative
+/// at each end or a zero second derivative in homogeneous coordinates at a free end.
+pub(crate) fn clamped(params: &[f64], ends: [Option<Vec3>; 2]) -> Result<Across> {
+    if params.len() < 2
+        || !params.windows(2).all(|w| w[1] > w[0])
+        || ends.iter().flatten().any(|d| !d.is_finite())
+    {
+        return Err(Error::Numerical(
+            "cannot fit a cubic across the loft sections".into(),
+        ));
+    }
+    const P: usize = 3;
+    let n = params.len();
+    let (first, last) = (params[0], params[n - 1]);
+    let mut knots = vec![first; P + 1];
+    knots.extend_from_slice(&params[1..n - 1]);
+    knots.extend(std::iter::repeat_n(last, P + 1));
+    let row = |span, t, order| -> SparseRow {
+        let ders = basis_derivatives::<{ P + 1 }>(P, &knots, span, t, order);
+        (span - P, ders[order].to_vec())
+    };
+    let order = |end: Option<Vec3>| if end.is_some() { 1 } else { 2 };
+    let last_span = n + 1;
+    let mut rows = Vec::with_capacity(n + 2);
+    rows.push(row(P, first, order(ends[0])));
+    rows.extend(
+        params
+            .iter()
+            .enumerate()
+            .map(|(i, &t)| row((P + i).min(last_span), t, 0)),
+    );
+    rows.push(row(last_span, last, order(ends[1])));
+    Ok(Across {
+        degree: P,
+        map: Map::Clamped {
+            lu: BandLu::factor(&rows)?,
+            ends,
+        },
+        knots,
     })
 }
 

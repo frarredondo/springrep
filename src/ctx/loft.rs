@@ -4,7 +4,7 @@
 use crate::{
     Result,
     ctx::Ctx,
-    loft::{Guide, Section},
+    loft::{Guide, LoftOptions, Section},
     math::Point3,
     topo::Brep,
 };
@@ -43,4 +43,19 @@ pub fn loft_to_point(
 ) -> Result<Brep> {
     ctx.poll()?;
     ctx.finish(crate::loft::loft_to_point(sections, apex, ruled, feature))
+}
+
+/// [`crate::loft::loft_with`], under `ctx`.
+pub fn loft_with(
+    ctx: &Ctx,
+    sections: &[Section],
+    apex: Option<Point3>,
+    ruled: bool,
+    options: &LoftOptions,
+    feature: &str,
+) -> Result<Brep> {
+    ctx.poll()?;
+    ctx.finish(crate::loft::loft_with(
+        sections, apex, ruled, options, feature,
+    ))
 }
