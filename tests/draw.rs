@@ -14,7 +14,7 @@ use springrep::{
     primitive::{block, cone, cylinder, sphere, torus},
     profile::{NamedSegment, Profile, Segment},
     sheet::{flipped, from_faces},
-    sweep::extrude,
+    sweep::{extrude, revolve},
     tol,
     topo::{Brep, EdgeId},
 };
@@ -886,6 +886,213 @@ fn a_smooth_edge_seen_end_on_is_not_drawn() {
             .map(|p| (p.x - a.x).hypot(p.y - a.y))
             .fold(0.0, f64::max);
         assert!(reach > CHORD, "{line:?}");
+    }
+}
+
+fn revolved(segments: Vec<NamedSegment>) -> Brep {
+    let sketch = Frame::new(Point3::ZERO, -Vec3::Y, Vec3::X).unwrap();
+    let profile = Profile::outline(segments);
+    let body = revolve(&profile, &sketch, Point3::ZERO, Vec3::Z, TAU, "part").unwrap();
+    assert!(check(&body).is_empty());
+    body
+}
+
+fn assert_only_two_edges(body: &Brep, direction: Vec3) {
+    let mut edges: Vec<_> = scene(&[body], direction, CHORD, false)
+        .unwrap()
+        .into_iter()
+        .map(|piece| match piece.source {
+            Source::Edge(edge) => edge,
+            source => panic!("unexpected {source:?}"),
+        })
+        .collect();
+    edges.sort_unstable();
+    edges.dedup();
+    assert_eq!(edges.len(), 2);
+}
+
+#[test]
+fn a_revolved_barrel_draws_outlines_only_near_its_aligned_views() {
+    let [a, b, c, d] =
+        [(0.0, 0.0), (3.0, 0.0), (3.0, 6.0), (0.0, 6.0)].map(|(x, y)| Vec2::new(x, y));
+    let body = revolved(vec![
+        NamedSegment::line(a, b, "bottom"),
+        NamedSegment::new(
+            bezier(vec![b, Vec2::new(6.0, 3.0), c], vec![1.0; 3]),
+            "wall",
+        ),
+        NamedSegment::line(c, d, "top"),
+        NamedSegment::line(d, a, "axis"),
+    ]);
+    let meridians = |view, radial| {
+        let drawing = hidden_lines(&body, view, CHORD).unwrap();
+        for side in [-1.0, 1.0] {
+            for k in 0..=12 {
+                let z = 0.5 * f64::from(k);
+                let p = radial * (side * (3.0 + z - z * z / 6.0)) + Vec3::Z * z;
+                assert!(distance(&drawing.visible, p) <= CHORD, "{p:?} is not drawn");
+            }
+        }
+    };
+    // r = 3 + 6t − 6t² turns at t = 1/2, where z = 6t = 3.
+    let widest = Arc::circle(Vec3::Z * 3.0, Vec3::X, Vec3::Y, 4.5);
+    for k in [0.0, 0.5, 1.0] {
+        let (sin, cos) = (k * tol::ANGULAR).sin_cos();
+        let axial = hidden_lines(&body, Vec3::new(sin, 0.0, -cos), CHORD).unwrap();
+        assert_covered(&axial.visible, std::slice::from_ref(&widest));
+        meridians(Vec3::new(0.0, cos, sin), Vec3::X);
+    }
+    meridians(Vec3::X + Vec3::Y, (Vec3::X - Vec3::Y) / 2.0_f64.sqrt());
+
+    let (sin, cos) = (2.0 * tol::ANGULAR).sin_cos();
+    for direction in [
+        Vec3::new(sin, 0.0, -cos),
+        Vec3::new(0.0, cos, sin),
+        Vec3::new(-1.0, 1.0, -1.0),
+    ] {
+        assert_only_two_edges(&body, direction);
+    }
+
+    let slot = checked_block(
+        Vec3::new(3.3, -0.2, 0.85),
+        Vec3::new(2.0, 0.4, 0.05),
+        "slot",
+    );
+    let cut = difference(&body, &slot).unwrap();
+    assert!(check(&cut).is_empty());
+    let mut spans: Vec<_> = scene(&[&cut], Vec3::Y, CHORD, false)
+        .unwrap()
+        .into_iter()
+        .filter(|p| matches!(p.source, Source::Outline(_)) && p.points[0].x > 0.0)
+        .map(|p| {
+            assert!(p.visible);
+            let (a, b) = (p.points[0].z, p.points.last().unwrap().z);
+            (a.min(b), a.max(b))
+        })
+        .collect();
+    spans.sort_by(|a, b| a.0.total_cmp(&b.0));
+    assert_eq!(spans.len(), 2, "{spans:?}");
+    for ((a, b), (lo, hi)) in spans.into_iter().zip([(0.0, 0.85), (0.9, 6.0)]) {
+        assert!(
+            (a - lo).abs() <= tol::LINEAR && (b - hi).abs() <= tol::LINEAR,
+            "{a} to {b}"
+        );
+    }
+}
+
+#[test]
+fn a_revolved_ring_draws_its_top_edge_on_and_hides_its_inner_meridians() {
+    let (outer, inner) = (Vec2::new(5.0, 0.0), Vec2::new(3.0, 0.0));
+    let ring = revolved(vec![
+        NamedSegment::new(
+            bezier(vec![outer, Vec2::new(4.0, 4.0), inner], vec![1.0; 3]),
+            "bump",
+        ),
+        NamedSegment::line(inner, outer, "base"),
+    ]);
+    // r = 5 − 2t and z = 8t(1 − t), which turns at t = 1/2, where r = 4.
+    let drawing = hidden_lines(&ring, Vec3::Y, CHORD).unwrap();
+    let top = Arc::circle(Point3::new(0.0, 0.0, 2.0), Vec3::X, Vec3::Y, 4.0);
+    assert_covered(&drawing.visible, &[top]);
+    for k in 0..=8 {
+        let t = f64::from(k) / 8.0;
+        let lines = if t <= 0.5 {
+            &drawing.visible
+        } else {
+            &drawing.hidden
+        };
+        for side in [-1.0, 1.0] {
+            let p = Point3::new(side * (5.0 - 2.0 * t), 0.0, 8.0 * t * (1.0 - t));
+            assert!(distance(lines, p) <= CHORD, "{p:?} is not drawn");
+        }
+    }
+    assert_only_two_edges(&ring, -Vec3::Z);
+}
+
+#[test]
+fn an_elliptic_ring_draws_its_inner_and_outer_parallels_with_either_parameter_axes() {
+    // The same ellipse about (0.5, 0) in two halves, its parameter axes as drawn or turned by π.
+    for turn in [0.0, PI] {
+        let half = |start: f64| {
+            let segment = Segment::Ellipse {
+                center: Vec2::new(0.5, 0.0),
+                rotation: turn,
+                major: 0.2,
+                minor: 0.1,
+                start: start - turn,
+                sweep: PI,
+            };
+            NamedSegment::new(segment, format!("half{start}"))
+        };
+        let ring = revolved(vec![half(PI / 4.0), half(5.0 * PI / 4.0)]);
+        let drawing = hidden_lines(&ring, -Vec3::Z, CHORD).unwrap();
+        let circle = |radius| Arc::circle(Point3::ZERO, Vec3::X, Vec3::Y, radius);
+        assert_covered(&drawing.visible, &[circle(0.3), circle(0.7)]);
+    }
+}
+
+#[test]
+fn a_spheroid_draws_its_whole_equator_and_both_meridians() {
+    let (a, c) = (3.0, 2.0);
+    let skin = Segment::Ellipse {
+        center: Vec2::ZERO,
+        rotation: 0.0,
+        major: a,
+        minor: c,
+        start: -FRAC_PI_2,
+        sweep: PI,
+    };
+    let spheroid = revolved(vec![
+        NamedSegment::new(skin, "skin"),
+        NamedSegment::line(Vec2::new(0.0, c), Vec2::new(0.0, -c), "axis"),
+    ]);
+    let axial = hidden_lines(&spheroid, -Vec3::Z, CHORD).unwrap();
+    assert_drawn(
+        &axial.visible,
+        &[Arc::circle(Point3::ZERO, Vec3::X, Vec3::Y, a)],
+    );
+    assert!(axial.hidden.is_empty());
+
+    let side = hidden_lines(&spheroid, Vec3::Y, CHORD).unwrap();
+    assert!(side.hidden.is_empty());
+    for k in 0..64 {
+        let (sin, cos) = (TAU * f64::from(k) / 64.0).sin_cos();
+        let p = Point3::new(a * cos, 0.0, c * sin);
+        assert!(distance(&side.visible, p) <= CHORD, "{p:?} is not drawn");
+    }
+}
+
+#[test]
+fn a_meridian_tangent_to_the_axis_at_its_midpoint_is_drawn() {
+    let origin = Point3::new(8.0, 0.0, 0.0);
+    let sketch = Frame::new(origin, -Vec3::Y, Vec3::X).unwrap();
+    let half = |start| {
+        NamedSegment::new(
+            Segment::Ellipse {
+                center: Vec2::new(2.0, 0.0),
+                rotation: 0.0,
+                major: 2.0,
+                minor: 1.0,
+                start,
+                sweep: PI,
+            },
+            "skin",
+        )
+    };
+    let profile = Profile::outline(vec![half(3.0 * FRAC_PI_2), half(5.0 * FRAC_PI_2)]);
+    let ring = revolve(&profile, &sketch, origin, Vec3::Z, TAU, "ring").unwrap();
+    assert!(check(&ring).is_empty());
+
+    let sketch = hidden_lines(&ring, Vec3::Y, CHORD).unwrap();
+    // At z = 1/2 the inner and outer radii are 2 ∓ √3.
+    for side in [-1.0, 1.0] {
+        for (r, lines) in [
+            (2.0 - 3.0_f64.sqrt(), &sketch.hidden),
+            (2.0 + 3.0_f64.sqrt(), &sketch.visible),
+        ] {
+            let p = origin + Vec3::new(side * r, 0.0, 0.5);
+            assert!(distance(lines, p) <= CHORD, "{p:?} is not drawn");
+        }
     }
 }
 

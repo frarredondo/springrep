@@ -779,42 +779,7 @@ fn folds(s: &Surface, d: f64, (u, v): ((f64, f64), (f64, f64))) -> bool {
 /// every such plane, as the skew line turned to a hyperboloid, has the surface's normal leave the
 /// plane the curve is moved in.
 pub(crate) fn in_meridian_plane(r: &Revolution) -> bool {
-    let Some(axis) = r.axis.unit() else {
-        return false;
-    };
-    let points: Vec<Point3> = match &r.curve {
-        Curve::Line(l) => vec![l.origin, l.origin + l.dir],
-        Curve::Circle(c) => vec![
-            c.frame.origin,
-            c.frame.origin + c.frame.x,
-            c.frame.origin + c.frame.y,
-        ],
-        Curve::Ellipse(e) => vec![
-            e.frame.origin,
-            e.frame.origin + e.frame.x,
-            e.frame.origin + e.frame.y,
-        ],
-        Curve::BSpline(b) => b.control_points().to_vec(),
-        Curve::Nurbs(n) => n.control_points().to_vec(),
-        Curve::Intersection(_) => return false,
-    };
-    let radial = |p: Point3| {
-        let q = p - r.origin;
-        q - axis * q.dot(axis)
-    };
-    let Some(far) = points
-        .iter()
-        .map(|&p| radial(p))
-        .max_by(|a, b| a.norm().total_cmp(&b.norm()))
-    else {
-        return false;
-    };
-    let Some(across) = axis.cross(far).unit() else {
-        return false;
-    };
-    points
-        .iter()
-        .all(|&p| radial(p).dot(across).abs() <= tol::LINEAR)
+    r.meridian_radial().is_some()
 }
 
 /// The offset of a surface with no exact offset of its own kind, `d` along its natural normal,
