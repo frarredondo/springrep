@@ -13,9 +13,13 @@ use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
 use crate::{
     error::{Error, Result},
-    geom::{Circle, Curve, Line, Surface, Torus},
+    geom::{
+        Circle, Curve, Extrusion, Line, Surface, Torus,
+        bernstein::{bernstein_roots, binomial},
+    },
     math::{Frame, Point3, Vec2, Vec3},
     measure::{bbox, in_face, uv_bounds, uv_polygons},
+    numeric::solve_dense,
     rays::Rays,
     tol,
     topo::{Brep, FaceId},
@@ -390,15 +394,19 @@ fn grazing_angles(view: Vec3, half_angle: f64) -> Option<[f64; 2]> {
 }
 
 /// The curves on face `f`'s surface where the line of sight along `d` grazes it, each over a
-/// parameter range that covers the face: generators of a cylinder or cone cut where the face's
-/// loops `polys` cross them, the great circle of a ball, circles of a ring torus seen along or
+/// parameter range that covers the face: generators of a cylinder, cone or extrusion cut where
+/// the face's loops cross them, the great circle of a ball, circles of a ring torus seen along or
 /// square to its axis within `tol::ANGULAR`, and its two branches from any other view. Spindle and
 /// horn tori and other surfaces have none drawn.
 fn outlines(b: &Brep, f: FaceId, polys: &[Vec<Vec2>], d: Vec3) -> Vec<(StrokeCurve, f64, f64)> {
     let s = &b.face(f).surface;
-    let angles = match s {
-        Surface::Cylinder(c) => grazing_angles(c.frame.dir_to_local(d), 0.0),
-        Surface::Cone(c) => grazing_angles(c.frame.dir_to_local(d), c.half_angle),
+    let us = match s {
+        Surface::Cylinder(c) => grazing_angles(c.frame.dir_to_local(d), 0.0).map(Vec::from),
+        Surface::Cone(c) => grazing_angles(c.frame.dir_to_local(d), c.half_angle).map(Vec::from),
+        Surface::Extrusion(e) => {
+            let (lo, hi) = uv_bounds(polys);
+            Some(extrusion_grazing(e, d, lo.x, hi.x))
+        }
         Surface::Sphere(sp) => {
             let Ok(frame) = Frame::new(sp.frame.origin, d, d.any_perpendicular()) else {
                 return Vec::new();
@@ -412,8 +420,7 @@ fn outlines(b: &Brep, f: FaceId, polys: &[Vec<Vec2>], d: Vec3) -> Vec<(StrokeCur
         Surface::Torus(t) if t.major > t.minor => return torus_outlines(t, d),
         _ => return Vec::new(),
     };
-    angles
-        .into_iter()
+    us.into_iter()
         .flatten()
         .flat_map(|u| generator_on_face(s, polys, u))
         .collect()
@@ -463,6 +470,114 @@ fn generator_on_face(s: &Surface, polys: &[Vec<Vec2>], u: f64) -> Vec<(StrokeCur
             Some((StrokeCurve::Kernel(Curve::Line(line)), 0.0, len))
         })
         .collect()
+}
+
+fn extrusion_grazing(e: &Extrusion, d: Vec3, u0: f64, u1: f64) -> Vec<f64> {
+    // (c′ × dir) · d = c′ · (dir × d).
+    let across = e.dir.cross(d);
+    let magnitude = across.norm();
+    if magnitude <= tol::ANGULAR || u1 <= u0 {
+        return Vec::new();
+    }
+    let across = across / magnitude;
+    let full_period = e
+        .curve
+        .period()
+        .filter(|&p| u1 - u0 >= p * (1.0 - tol::ANGULAR));
+    let u1 = full_period.map_or(u1, |p| u0 + p);
+
+    let mut ends = vec![u0];
+    ends.extend(e.curve.breakpoints(u0, u1));
+    ends.push(u1);
+    let mut cuts = vec![u0];
+    for span in ends.windows(2) {
+        cuts.extend(slope_roots(&e.curve, across, span[0], span[1]));
+        cuts.push(span[1]);
+    }
+    cuts.sort_by(f64::total_cmp);
+    cuts.dedup();
+    let side = |u| {
+        let tangent = e.curve.d1(u).1;
+        let slope = tangent.dot(across) / tangent.norm();
+        if slope.abs() > tol::ANGULAR {
+            slope.signum()
+        } else {
+            0.0
+        }
+    };
+    let sides: Vec<_> = cuts
+        .windows(2)
+        .map(|w| {
+            let mid = w[0].midpoint(w[1]);
+            // The middle can itself be a stationary inflection.
+            match side(mid) {
+                0.0 => match side(w[0].midpoint(mid)) {
+                    0.0 => side(mid.midpoint(w[1])),
+                    sign => sign,
+                },
+                sign => sign,
+            }
+        })
+        .collect();
+    // A root rounded beside a knot leaves a stretch too short to have a side between them.
+    let signed: Vec<_> = sides
+        .iter()
+        .zip(&cuts)
+        .filter(|(s, _)| **s != 0.0)
+        .collect();
+    let mut roots: Vec<_> = signed
+        .windows(2)
+        .filter_map(|w| (w[0].0 * w[1].0 < 0.0).then_some(*w[1].1))
+        .collect();
+    if full_period.is_some()
+        && signed
+            .first()
+            .zip(signed.last())
+            .is_some_and(|((a, _), (b, _))| *a * *b < 0.0)
+    {
+        roots.push(u0);
+    }
+    roots
+}
+
+fn slope_roots(curve: &Curve, across: Vec3, a: f64, b: f64) -> Vec<f64> {
+    let (degree, rational) = match curve {
+        Curve::BSpline(s) => (s.degree() - 1, None),
+        Curve::Nurbs(r) if r.weights().is_some() => (2 * r.degree() - 2, Some(r)),
+        Curve::Nurbs(r) => (r.degree() - 1, None),
+        _ => return curve.extremes(across, a, b),
+    };
+    // The slope times the squared denominator has degree at most 2p − 2. Sampling inside
+    // the span avoids taking the derivative of the adjoining span at a knot.
+    let count = degree + 1;
+    let nodes: Vec<_> = (0..count)
+        .map(|j| (j as f64 + 0.5) / count as f64)
+        .collect();
+    let parameters: Vec<_> = nodes.iter().map(|&s| a + (b - a) * s).collect();
+    let weights: Vec<_> = parameters
+        .iter()
+        .map(|&t| rational.map_or(1.0, |r| r.weight(t)))
+        .collect();
+    // The common scale keeps the squares finite without changing the roots.
+    let scale = weights.iter().copied().fold(0.0_f64, f64::max);
+    let values: Vec<_> = parameters
+        .iter()
+        .zip(&weights)
+        .map(|(&t, &w)| curve.d1(t).1.dot(across) * (w / scale).powi(2))
+        .collect();
+    let basis = nodes
+        .iter()
+        .flat_map(|&s| {
+            (0..count).map(move |k| {
+                binomial(degree, k) * s.powi(k as i32) * (1.0 - s).powi((degree - k) as i32)
+            })
+        })
+        .collect();
+    let mut roots = Vec::new();
+    if let Ok(coefficients) = solve_dense(basis, values, count, 1) {
+        bernstein_roots(&coefficients, a, b, 32, &mut roots);
+    }
+    roots
 }
 
 fn torus_outlines(t: &Torus, d: Vec3) -> Vec<(StrokeCurve, f64, f64)> {
@@ -760,6 +875,37 @@ fn sample(
 mod tests {
     use super::*;
     use crate::primitive;
+
+    #[test]
+    fn each_closed_extrusion_outline_is_drawn_once_from_the_face_start() {
+        let curve = crate::geom::NurbsCurve::new(
+            1,
+            vec![0.0, 0.0, 1.0, 2.0, 3.0, 4.0, 4.0],
+            vec![Vec3::X, Vec3::Y, -Vec3::X, -Vec3::Y, Vec3::X],
+            None,
+        )
+        .unwrap();
+        let mut body = Brep::default();
+        let face = body.add_face(
+            Surface::Extrusion(Box::new(crate::geom::Extrusion {
+                curve: Curve::Nurbs(Box::new(curve)),
+                dir: Vec3::Z,
+            })),
+            false,
+            [],
+        );
+        // The diamond's y extrema are its two tips. Start the face at the positive tip.
+        for end in [5.0, 7.0] {
+            let polys = [vec![
+                Vec2::new(1.0, 0.0),
+                Vec2::new(end, 0.0),
+                Vec2::new(end, 2.0),
+                Vec2::new(1.0, 2.0),
+            ]];
+            let strokes = outlines(&body, face, &polys, Vec3::X);
+            assert_generators(&strokes, [FRAC_PI_2, -FRAC_PI_2], 1.0, 1.0);
+        }
+    }
 
     fn lateral_face(body: &Brep) -> FaceId {
         body.face_ids()
