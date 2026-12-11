@@ -3057,6 +3057,21 @@ fn circle_meridian(s: &Surface, origin: Point3, axis: Vec3) -> Option<(f64, Poin
     }
 }
 
+/// Whether faces that meet at `p` without a bend, their directions away from the edge `m` and
+/// outward normals `n`, close on one another there as a 0° edge does, the solid between them: a
+/// knife. They leave the edge the same way, facing apart, and the solid lies between where the
+/// trace of face 1 bends in from the line both touch, toward the solid, more than face 0's does:
+/// each trace lies off that line by half its curvature times the square of the distance along it.
+/// Faces that run on into each other, leaving the edge opposite ways, are no knife.
+fn knife(p: Vec2, m: [Vec2; 2], n: [Vec2; 2], trace: &[Trace; 2]) -> bool {
+    let inward = -n[0];
+    let bends = |t: &Trace| match *t {
+        Trace::Line => 0.0,
+        Trace::Circle { centre, radius } => (centre - p).dot(inward) / (radius * radius),
+    };
+    m[0].dot(m[1]) > 0.0 && n[0].dot(n[1]) < 0.0 && bends(&trace[1]) - bends(&trace[0]) > 0.0
+}
+
 fn section(body: &Brep, pk: &Picked) -> Result<Section> {
     let e = body.edge(pk.edge);
     let curve = e
@@ -3153,9 +3168,13 @@ fn section(body: &Brep, pk: &Picked) -> Result<Section> {
         }
     }
     let bend = m[0].dot(n[1]);
-    if bend.abs() <= tol::TANGENT {
+    let convex = if bend.abs() > tol::TANGENT {
+        bend < 0.0
+    } else if knife(p, m, n, &trace) {
+        true
+    } else {
         return invalid("a blend on an edge whose faces meet tangentially");
-    }
+    };
     Ok(Section {
         path,
         p,
@@ -3163,7 +3182,7 @@ fn section(body: &Brep, pk: &Picked) -> Result<Section> {
         n,
         trace,
         onto: [None, None],
-        convex: bend < 0.0,
+        convex,
     })
 }
 
@@ -3507,10 +3526,20 @@ fn fillet_centre(s: &Section, radius: f64, sign: f64) -> Result<Vec2> {
             }
         }
     };
+    // The nearest centre that lies ahead of the edge, the way both faces leave it: at a 0° edge
+    // the two candidates lie as near as each other, one either side of the edge along the line
+    // both faces touch, and only the one ahead touches the faces' traces where they bound the
+    // solid.
+    let ahead = s.m[0] + s.m[1];
     cands
         .into_iter()
         .filter(|c| c.x.is_finite() && c.y.is_finite())
-        .min_by(|a, b| a.dist(s.p).total_cmp(&b.dist(s.p)))
+        .min_by(|a, b| {
+            let behind = |c: &Vec2| (*c - s.p).dot(ahead) <= 0.0;
+            behind(a)
+                .cmp(&behind(b))
+                .then(a.dist(s.p).total_cmp(&b.dist(s.p)))
+        })
         .ok_or_else(|| Error::InvalidInput("a fillet that touches neither face".into()))
 }
 

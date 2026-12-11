@@ -3188,3 +3188,79 @@ fn a_convex_fillet_taller_than_its_wall_rides_the_wall_s_foot() {
     assert_eq!(names(&b, "step.u_max"), 0);
     assert_eq!(names(&b, "f.round_0"), 1);
 }
+
+/// A block `2R` wide and `h` tall grooved along its top by a cylinder of radius `R` about the
+/// top's centre line, extruded `depth`: each side wall meets the groove tangentially at its top,
+/// an edge at 0°.
+fn grooved(big: f64, h: f64, depth: f64, at: &Frame) -> Brep {
+    let line = |a: (f64, f64), b: (f64, f64), name: &str| {
+        let (a, b) = (Vec2::new(a.0, a.1), Vec2::new(b.0, b.1));
+        seg(Segment::Line { a, b }, name)
+    };
+    let segments = vec![
+        line((0.0, 0.0), (2.0 * big, 0.0), "floor"),
+        line((2.0 * big, 0.0), (2.0 * big, h), "right"),
+        seg(
+            Segment::Arc {
+                center: Vec2::new(big, h),
+                radius: big,
+                start: 0.0,
+                sweep: -PI,
+            },
+            "groove",
+        ),
+        line((0.0, h), (0.0, 0.0), "left"),
+    ];
+    let profile = Profile {
+        loops: vec![ProfileLoop { segments }],
+    };
+    extrude(&profile, at, depth, "g").unwrap()
+}
+
+#[test]
+fn a_fillet_rounds_a_knife_edge_where_a_wall_meets_a_groove_at_zero_degrees() {
+    // The wall x = 0 meets the groove of radius R = 10 about (10, 15) along their tangent line at
+    // its top, the solid between them a knife. A ball of r = 1 inside it touches the wall, its
+    // centre at x = r, and the groove from outside, R + r from the groove's axis: its centre lies
+    // 2√(Rr) down the wall. The round takes the trapezoid between the wall's foot point, the
+    // groove's and the two centres, (R + r)√(Rr), less the groove's sector ½R²α and the ball's
+    // ½r²(π − α), α = acos((R − r)/(R + r)) the turn about the groove's axis.
+    // The same in place and turned and moved off the axes, where the two centres tangent to both
+    // traces lie as near the edge as each other to rounding.
+    let (big, h, depth, r) = (10.0, 15.0, 10.0, 1.0);
+    let tilted = Frame::new(
+        Vec3::new(3.0, -2.0, 7.0),
+        Vec3::new(0.3, -0.5, 0.8).unit().unwrap(),
+        Vec3::new(0.6, 0.7, 0.2).unit().unwrap(),
+    )
+    .unwrap();
+    for at in [at_z(0.0), tilted] {
+        let body = grooved(big, h, depth, &at);
+        let b = fillet(&body, &[("g.left", "g.groove")], r, "f").unwrap();
+        assert!(check::check(&b).is_empty(), "{:?}", check::check(&b));
+        let alpha = ((big - r) / (big + r)).acos();
+        let taken =
+            (big + r) * (big * r).sqrt() - 0.5 * big * big * alpha - 0.5 * r * r * (PI - alpha);
+        let volume = (2.0 * big * h - 0.5 * PI * big * big - taken) * depth;
+        let v = measure::volume(&b);
+        assert!(
+            (v - volume).abs() <= 1e-9 * volume,
+            "volume {v} vs {volume}"
+        );
+        assert_eq!(names(&b, "f.round_0"), 1);
+        // A chamfer of 1.5 cuts from the point 1.5 down the wall to the groove's point 1.5 straight
+        // from the edge, x = d²/2R in: the triangle ½·d·x less the groove's segment between the
+        // chord from the edge and its arc, ½R²(φ − sin φ) with φ = 2·asin(d/2R).
+        let d = 1.5;
+        let c = chamfer(&body, &[("g.left", "g.groove")], d, "c").unwrap();
+        assert!(check::check(&c).is_empty(), "{:?}", check::check(&c));
+        let phi = 2.0 * (d / (2.0 * big)).asin();
+        let taken = 0.5 * d * d * d / (2.0 * big) - 0.5 * big * big * (phi - phi.sin());
+        let volume = (2.0 * big * h - 0.5 * PI * big * big - taken) * depth;
+        let v = measure::volume(&c);
+        assert!(
+            (v - volume).abs() <= 1e-9 * volume,
+            "volume {v} vs {volume}"
+        );
+    }
+}
