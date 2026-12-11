@@ -277,6 +277,14 @@ fn bernstein_roots(b: &[f64], lo: f64, hi: f64, depth: u32, out: &mut Vec<f64>) 
     bernstein_roots(&r, mid, hi, depth - 1, out);
 }
 
+#[test]
+fn both_roots_on_halving_cuts_are_kept_once() {
+    // 21(2u − 1)(4u − 3) in Bernstein form.
+    let mut roots = Vec::new();
+    bernstein_roots(&[63.0, -42.0, 21.0], 0.0, 1.0, 32, &mut roots);
+    assert_eq!(roots, vec![0.5, 0.75]);
+}
+
 /// `seg` from fraction `s0` to `s1` of it.
 fn part(seg: &Segment, s0: f64, s1: f64) -> Segment {
     match seg {

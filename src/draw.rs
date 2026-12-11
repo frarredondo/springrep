@@ -761,6 +761,37 @@ mod tests {
     use super::*;
     use crate::primitive;
 
+    #[test]
+    fn each_closed_extrusion_outline_is_drawn_once_from_the_face_start() {
+        let curve = crate::geom::NurbsCurve::new(
+            1,
+            vec![0.0, 0.0, 1.0, 2.0, 3.0, 4.0, 4.0],
+            vec![Vec3::X, Vec3::Y, -Vec3::X, -Vec3::Y, Vec3::X],
+            None,
+        )
+        .unwrap();
+        let mut body = Brep::default();
+        let face = body.add_face(
+            Surface::Extrusion(Box::new(crate::geom::Extrusion {
+                curve: Curve::Nurbs(Box::new(curve)),
+                dir: Vec3::Z,
+            })),
+            false,
+            [],
+        );
+        // The diamond's y extrema are its two tips. Start the face at the positive tip.
+        for end in [5.0, 7.0] {
+            let polys = [vec![
+                Vec2::new(1.0, 0.0),
+                Vec2::new(end, 0.0),
+                Vec2::new(end, 2.0),
+                Vec2::new(1.0, 2.0),
+            ]];
+            let strokes = outlines(&body, face, &polys, Vec3::X);
+            assert_generators(&strokes, [FRAC_PI_2, -FRAC_PI_2], 1.0, 1.0);
+        }
+    }
+
     fn lateral_face(body: &Brep) -> FaceId {
         body.face_ids()
             .find(|&f| {

@@ -6,9 +6,11 @@ use springrep::{
     blend::fillet,
     boolean::{difference, union},
     draw::{Drawing, hidden_lines},
-    geom::Surface,
-    math::{Frame, Point3, Vec3},
+    geom::{BSpline, Surface},
+    math::{Frame, Point3, Vec2, Vec3},
     primitive::{block, cone, cylinder, torus},
+    profile::{NamedSegment, Profile, Segment},
+    sweep::extrude,
     tol,
     topo::Brep,
 };
@@ -80,6 +82,259 @@ fn a_cylinder_generator_stops_at_a_short_slot() {
 fn a_frustum_generator_stops_at_a_short_slot() {
     let body = cone(&Frame::WORLD, 4.0, 3.0, 5.0, "cone").unwrap();
     assert_generator_stops_at_slot(&body, 3.0);
+}
+
+fn elliptic_boss() -> Brep {
+    let halves = [PI / 4.0, 5.0 * PI / 4.0].map(|start| {
+        NamedSegment::new(
+            Segment::Ellipse {
+                center: Vec2::ZERO,
+                rotation: 0.0,
+                major: 4.0,
+                minor: 2.0,
+                start,
+                sweep: PI,
+            },
+            "wall",
+        )
+    });
+    extrude(&Profile::outline(halves.into()), &Frame::WORLD, 5.0, "boss").unwrap()
+}
+
+fn assert_generator(lines: &[Vec<Point3>], foot: Point3, height: f64) {
+    let tip = foot + Vec3::Z * height;
+    let count = lines
+        .iter()
+        .filter(|line| {
+            let (a, b) = (line[0], line[line.len() - 1]);
+            let matches =
+                |a: Point3, b: Point3| a.dist(foot) <= tol::LINEAR && b.dist(tip) <= tol::LINEAR;
+            matches(a, b) || matches(b, a)
+        })
+        .count();
+    assert_eq!(count, 1, "generator from {foot:?} to {tip:?}");
+}
+
+#[test]
+fn an_elliptic_extrusion_draws_its_generators_across_the_axis() {
+    let body = elliptic_boss();
+    let axial = hidden_lines(&body, Vec3::Z, CHORD).unwrap();
+    assert!(axial.visible.iter().chain(&axial.hidden).all(|line| {
+        let z = line[0].z;
+        line.iter().all(|p| (p.z - z).abs() <= tol::LINEAR)
+    }));
+
+    // For the diagonal view, d(4 cos t − 2 sin t)/dt = 0 gives tan t = −1/2.
+    for (view, foot) in [
+        (Vec3::Y, Point3::new(4.0, 0.0, 0.0)),
+        (
+            Vec3::new(1.0, 1.0, 0.0),
+            Point3::new(8.0, -2.0, 0.0) / 5.0_f64.sqrt(),
+        ),
+    ] {
+        let drawing = hidden_lines(&body, view, CHORD).unwrap();
+        for p in [foot, -foot] {
+            assert_generator(&drawing.visible, p, 5.0);
+        }
+    }
+}
+
+#[test]
+fn an_elliptic_generator_stops_at_a_short_slot() {
+    assert_generator_stops_at_slot(&elliptic_boss(), 4.0);
+}
+
+fn bezier(ctrl: Vec<Vec2>, weights: Vec<f64>) -> Segment {
+    Segment::Bezier { ctrl, weights }
+}
+
+fn spline(degree: usize, knots: Vec<f64>, ctrl: &[Vec2]) -> Segment {
+    Segment::Spline {
+        curve: BSpline::new(
+            degree,
+            knots,
+            ctrl.iter().map(|p| Point3::new(p.x, p.y, 0.0)).collect(),
+        )
+        .unwrap(),
+        reversed: false,
+    }
+}
+
+fn extruded_profile(side: Segment, via: &[Vec2], height: f64) -> Brep {
+    let (start, end) = (side.start(), side.end());
+    let mut segments = vec![NamedSegment::new(side, "wall")];
+    segments.extend(
+        std::iter::once(end)
+            .chain(via.iter().copied())
+            .zip(via.iter().copied().chain(std::iter::once(start)))
+            .enumerate()
+            .map(|(i, (a, b))| NamedSegment::line(a, b, &format!("edge{i}"))),
+    );
+    extrude(&Profile::outline(segments), &Frame::WORLD, height, "part").unwrap()
+}
+
+fn arch(weights: Vec<f64>) -> Brep {
+    let ctrl = vec![
+        Vec2::new(1.0, 0.0),
+        Vec2::new(0.0, 2.0),
+        Vec2::new(-1.0, 0.0),
+    ];
+    extruded_profile(bezier(ctrl, weights), &[], 3.0)
+}
+
+#[test]
+fn a_parabolic_extrusion_draws_its_grazing_generator() {
+    let drawing = hidden_lines(&arch(vec![1.0; 3]), Vec3::new(1.0, -1.0, 0.0), CHORD).unwrap();
+    // x + y = x + 1 − x² has its maximum at x = 1/2.
+    assert_generator(&drawing.visible, Point3::new(0.5, 0.75, 0.0), 3.0);
+}
+
+#[test]
+fn a_parabolic_generator_divides_the_visible_and_hidden_rim() {
+    let drawing = hidden_lines(&arch(vec![1.0; 3]), Vec3::new(1.0, -1.0, -1.0), CHORD).unwrap();
+    let foot = Point3::new(0.5, 1.0 - 0.5_f64.powi(2), 0.0);
+    let ends = |line: &Vec<Point3>, at: Point3| {
+        let (a, b) = (line[0], line[line.len() - 1]);
+        (a.dist(foot) <= tol::LINEAR && b.dist(at) <= tol::LINEAR)
+            || (b.dist(foot) <= tol::LINEAR && a.dist(at) <= tol::LINEAR)
+    };
+    assert!(
+        drawing.hidden.iter().any(|line| ends(line, Vec3::X)),
+        "the lower rim should be hidden from the generator to (1, 0, 0)"
+    );
+    assert!(drawing.visible.iter().any(|line| ends(line, -Vec3::X)));
+}
+
+#[test]
+fn an_extrusion_draws_both_folds_inside_one_spline_span() {
+    let (a, b) = (0.51, 0.58);
+    let (c1, c2, c3) = (300.0 * a * b, -150.0 * (a + b), 100.0);
+    let ctrl: Vec<_> = [0.0, c1 / 3.0, (2.0 * c1 + c2) / 3.0, c1 + c2 + c3]
+        .into_iter()
+        .enumerate()
+        .map(|(i, x)| Vec2::new(x, i as f64))
+        .collect();
+    let via = [Vec2::new(-5.0, 3.0), Vec2::new(-5.0, 0.0)];
+    for side in [
+        bezier(ctrl.clone(), vec![1.0; 4]),
+        spline(3, [vec![0.0; 4], vec![1.0; 4]].concat(), &ctrl),
+    ] {
+        let drawing = hidden_lines(&extruded_profile(side, &via, 2.0), Vec3::Y, CHORD).unwrap();
+        // Integrate x′(u) = 300(u − a)(u − b), with x(0) = 0.
+        let foot = |u| Point3::new(u * (c1 + u * (c2 + u * c3)), 3.0 * u, 0.0);
+        assert_generator(&drawing.visible, foot(a), 2.0);
+        assert_generator(&drawing.hidden, foot(b), 2.0);
+    }
+}
+
+#[test]
+fn an_extrusion_draws_folds_on_both_halving_cuts() {
+    let ctrl = [0.0, 21.0, 7.0, 14.0]
+        .into_iter()
+        .enumerate()
+        .map(|(i, x)| Vec2::new(x, i as f64))
+        .collect();
+    let side = bezier(ctrl, vec![1.0; 4]);
+    let via = [Vec2::new(-5.0, 3.0), Vec2::new(-5.0, 0.0)];
+    let drawing = hidden_lines(&extruded_profile(side, &via, 2.0), Vec3::Y, CHORD).unwrap();
+    // x′(u) = 21(2u − 1)(4u − 3), so x = 56u³ − 105u² + 63u.
+    let foot = |u| Point3::new(u * (63.0 + u * (-105.0 + u * 56.0)), 3.0 * u, 0.0);
+    assert_generator(&drawing.visible, foot(0.5), 2.0);
+    assert_generator(&drawing.hidden, foot(0.75), 2.0);
+}
+
+#[test]
+fn the_outline_of_a_rational_extrusion_is_independent_of_weight_scale() {
+    // At u = 1/2 the weighted basis is (1/4, 1, 1/4).
+    let foot = Point3::new(0.0, 2.0 / (0.25 + 1.0 + 0.25), 0.0);
+    for scale in [1.0, 1e155, 1e-170] {
+        let body = arch(vec![scale, 2.0 * scale, scale]);
+        let drawing = hidden_lines(&body, Vec3::X, CHORD).unwrap();
+        assert_generator(&drawing.visible, foot, 3.0);
+    }
+}
+
+#[test]
+fn an_extrusion_draws_its_outline_at_a_spline_knot() {
+    // A linear spline's corner, and a quadratic's top at its knot a on the level middle leg.
+    let a = 0.3;
+    for (side, top) in [
+        (
+            spline(
+                1,
+                vec![0.0, 0.0, 0.5, 1.0, 1.0],
+                &[
+                    Vec2::new(1.0, 0.0),
+                    Vec2::new(0.0, 1.0),
+                    Vec2::new(-1.0, 0.0),
+                ],
+            ),
+            Vec3::Y,
+        ),
+        (
+            spline(
+                2,
+                vec![0.0, 0.0, 0.0, a, 1.0, 1.0, 1.0],
+                &[
+                    Vec2::new(2.0, 0.0),
+                    Vec2::new(1.0, 2.0),
+                    Vec2::new(-1.0, 2.0),
+                    Vec2::new(-2.0, 0.0),
+                ],
+            ),
+            Point3::new(1.0 - 2.0 * a, 2.0, 0.0),
+        ),
+    ] {
+        let drawing = hidden_lines(&extruded_profile(side, &[], 2.0), Vec3::X, CHORD).unwrap();
+        assert_generator(&drawing.visible, top, 2.0);
+    }
+}
+
+#[test]
+fn an_extrusion_draws_a_quadratic_spline_corner_and_the_fold_beside_it() {
+    let side = spline(
+        2,
+        vec![0.0, 0.0, 0.0, 0.5, 0.5, 1.0, 1.0, 1.0],
+        &[
+            Vec2::ZERO,
+            Vec2::new(0.5, 1.0),
+            Vec2::new(-1.0, 2.0),
+            Vec2::new(-0.5, 3.0),
+            Vec2::new(0.0, 4.0),
+        ],
+    );
+    let via = [Vec2::new(-5.0, 4.0), Vec2::new(-5.0, 0.0)];
+    let drawing = hidden_lines(&extruded_profile(side, &via, 2.0), Vec3::Y, CHORD).unwrap();
+    // The first span has x = s − 2s² and y = 2s, with its fold at s = 1/4.
+    let s = 0.25;
+    assert_generator(
+        &drawing.visible,
+        Point3::new(s - 2.0 * s * s, 2.0 * s, 0.0),
+        2.0,
+    );
+    assert_generator(&drawing.hidden, Point3::new(-1.0, 2.0, 0.0), 2.0);
+}
+
+#[test]
+fn a_stationary_inflection_and_an_edge_on_wall_draw_no_outlines() {
+    // x = (2u − 1)³ and x = 0, respectively, with y = 3u on both.
+    for xs in [[-1.0, 1.0, -1.0, 1.0], [0.0; 4]] {
+        let ctrl = xs
+            .into_iter()
+            .enumerate()
+            .map(|(i, x)| Vec2::new(x, i as f64))
+            .collect();
+        let via = [Vec2::new(-4.0, 3.0), Vec2::new(-4.0, 0.0)];
+        let side = bezier(ctrl, vec![1.0; 4]);
+        let drawing = hidden_lines(&extruded_profile(side, &via, 2.0), Vec3::Y, CHORD).unwrap();
+        assert!(drawing.visible.iter().chain(&drawing.hidden).all(|line| {
+            let mid = line[line.len() / 2];
+            !(mid.y > tol::LINEAR
+                && mid.y < 3.0 - tol::LINEAR
+                && mid.z > tol::LINEAR
+                && mid.z < 2.0 - tol::LINEAR)
+        }));
+    }
 }
 
 #[test]
