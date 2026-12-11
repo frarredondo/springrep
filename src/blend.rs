@@ -961,13 +961,41 @@ fn blend_with(
             .filter(|(_, c)| **c == Some(false))
             .map(|(pk, _)| pk.clone())
             .collect();
-        let out = blend_picked(
+        let made = blend_picked(
             ctx, body, pairs, skip, concave, kind, feature, swing, spines,
-        )?;
-        let again = pick(&out, pairs, skip, false)?;
-        return blend_picked(ctx, &out, pairs, skip, again, kind, feature, swing, spines);
+        )
+        .and_then(|out| {
+            let again = pick(&out, pairs, skip, false)?;
+            blend_picked(ctx, &out, pairs, skip, again, kind, feature, swing, spines)
+        });
+        return made.map_err(|e| too_big(body, &picked, kind, e));
     }
-    blend_picked(ctx, body, pairs, skip, picked, kind, feature, swing, spines)
+    blend_picked(
+        ctx,
+        body,
+        pairs,
+        skip,
+        picked.clone(),
+        kind,
+        feature,
+        swing,
+        spines,
+    )
+    .map_err(|e| too_big(body, &picked, kind, e))
+}
+
+/// A fillet's refusal `e` as what it is where the ball is too big for a face it must roll on
+/// ([`too_tight`]): no way of making it is missing, the input asks for what no ball can do.
+fn too_big(body: &Brep, picked: &[Picked], kind: Kind, e: Error) -> Error {
+    match (e, kind) {
+        (Error::Unsupported(why), Kind::Fillet { radius }) => {
+            match (0..picked.len()).find_map(|i| too_tight(body, picked, i, radius)) {
+                Some(tight) => Error::InvalidInput(format!("{tight}: {why}")),
+                None => Error::Unsupported(why),
+            }
+        }
+        (e, _) => e,
+    }
 }
 
 /// [`blend`] of the edges `picked` from `pairs`; where `swing`, a fillet's ball swings round each
@@ -3016,6 +3044,80 @@ fn picked_at_vertices(body: &Brep, picked: &[Picked]) -> HashMap<VertexId, Vec<u
         out.entry(e.end).or_default().push(i);
     }
     out
+}
+
+/// Why a ball of `radius` cannot roll along the picked edge `pk`, or on along the edge it runs on
+/// into at either end where it meets no picked edge: where exactly one other edge leaves that end
+/// straight on, the chain goes on along it, and so does the ball.
+///
+/// The ball cannot roll along an edge both of whose faces curve toward it everywhere, each round a
+/// line or a point, at radii less than the ball's: cylinders, spheres or tori's tubes whose inside
+/// the ball stands in, as it does in the solid at a convex edge and outside it at a concave one.
+/// Neither face holds a ball that large from that side anywhere, so the ball touches neither.
+/// Where only one does, the ball may still pivot round the edge touching the other, as it does
+/// over an earlier round smaller than it, so that is no reason.
+fn too_tight(body: &Brep, picked: &[Picked], i: usize, radius: f64) -> Option<String> {
+    let pk = &picked[i];
+    let e = body.edge(pk.edge);
+    let on = [e.start, e.end].into_iter().filter_map(|v| {
+        if picked.iter().any(|o| {
+            o.edge != pk.edge && [body.edge(o.edge).start, body.edge(o.edge).end].contains(&v)
+        }) {
+            return None;
+        }
+        let back = leaving(body, pk.edge, v)?;
+        let mut on: Vec<EdgeId> = body
+            .coedge_ids()
+            .filter(|&c| body.coedge_start(c) == v || body.coedge_end(c) == v)
+            .map(|c| body.coedge(c).edge)
+            .filter(|&o| o != pk.edge)
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .filter(|&o| leaving(body, o, v).is_some_and(|d| tangent(d, -back)))
+            .collect();
+        (on.len() == 1).then(|| on.remove(0))
+    });
+    std::iter::once(pk.edge)
+        .chain(on)
+        .find_map(|edge| edge_too_tight(body, edge, radius))
+}
+
+/// [`too_tight`] for the edge `edge` alone.
+fn edge_too_tight(body: &Brep, edge: EdgeId, radius: f64) -> Option<String> {
+    let &[c, o] = body.edge_uses(edge) else {
+        return None;
+    };
+    let convex = run::convex(body, c)?;
+    let e = body.edge(edge);
+    let p = e.curve.as_ref()?.eval(0.5 * (e.range.0 + e.range.1));
+    // How tightly face `f` curves toward the ball, where it does so everywhere round a line or a
+    // point more tightly than the ball.
+    let tight = |f: FaceId| -> Option<f64> {
+        let (centre, bend) = match &body.face(f).surface {
+            Surface::Cylinder(c) => {
+                let z = c.frame.z;
+                (c.frame.origin + z * (p - c.frame.origin).dot(z), c.radius)
+            }
+            Surface::Sphere(s) => (s.frame.origin, s.radius),
+            Surface::Torus(t) => {
+                let (o, z) = (t.frame.origin, t.frame.z);
+                let flat = (p - o) - z * (p - o).dot(z);
+                (o + flat.unit()? * t.major, t.minor.abs())
+            }
+            _ => return None,
+        };
+        let n = outward(body, f, p);
+        let ball = if convex { -n } else { n };
+        (radius > bend + tol::LINEAR && (centre - p).dot(ball) > 0.0).then_some(bend)
+    };
+    let (fa, fb) = (body.coedge_face(c), body.coedge_face(o));
+    let (ba, bb) = (tight(fa)?, tight(fb)?);
+    Some(format!(
+        "a fillet of radius {radius} too large for faces {} and {}, which curve toward its ball \
+         at radii {ba} and {bb}",
+        face_label(body, fa),
+        face_label(body, fb)
+    ))
 }
 
 /// A face's outward normal at a point on it.
