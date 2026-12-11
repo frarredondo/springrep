@@ -67,6 +67,105 @@ fn conic_clear_of(ctrl: &[Vec2], weights: &[f64], c: Vec2, r: f64, side: f64) ->
     at.into_iter().all(|t| q(t) > margin)
 }
 
+/// Points whose hull holds the section loop `segments`, in its half plane: a line's ends, an arc's
+/// ends and the meeting of its end tangents, a conic's control points.
+fn hull(segments: &[Segment]) -> Option<Vec<Vec2>> {
+    let mut out = Vec::new();
+    for g in segments {
+        match g {
+            Segment::Line { a, b } => out.extend([*a, *b]),
+            Segment::Arc {
+                center,
+                radius,
+                start,
+                sweep,
+            } if sweep.abs() < PI - 1e-6 => {
+                let at = |a: f64| *center + Vec2::new(a.cos(), a.sin()) * *radius;
+                let mid = start + 0.5 * sweep;
+                out.extend([at(*start), at(start + sweep)]);
+                out.push(
+                    *center + Vec2::new(mid.cos(), mid.sin()) * (radius / (0.5 * sweep).cos()),
+                );
+            }
+            Segment::Bezier { ctrl, weights } if weights.iter().all(|&w| w > 0.0) => {
+                out.extend(ctrl.iter().copied());
+            }
+            _ => return None,
+        }
+    }
+    Some(out)
+}
+
+/// The angles about `circle` a ring tool turns through, `(from, turn)`, for a run from angle `a`
+/// on to angle `a + span` that ends on the planes `ends`, each a point and its normal toward the
+/// run, neither through the axis: the run, and past each end on to where the whole section, of
+/// hull `hull` in its half plane, lies outside that end's plane. Turned once round, a ring tool
+/// cut back to the planes keeps any other stretch of its ring that runs between them, as a ring
+/// about a hole's rim in a ball does on the ball's far side. `None` where no turn short of a
+/// whole one clears both planes.
+fn sector(
+    circle: &crate::math::Frame,
+    hull: &[Vec2],
+    a: f64,
+    span: f64,
+    ends: [(Point3, Vec3); 2],
+) -> Option<(f64, f64)> {
+    let margin = tol::LINEAR;
+    // How far past the end at angle `at`, the way `way` round, until every point of the section
+    // lies outside the plane through `q` with normal `n`.
+    let past = |at: f64, way: f64, (q, n): (Point3, Vec3)| -> Option<f64> {
+        let (a1, a2, a3) = (n.dot(circle.x), n.dot(circle.y), n.dot(circle.z));
+        let c = n.dot(circle.origin - q);
+        let beta = a2.atan2(a1);
+        let reach = a1.hypot(a2);
+        // At angle φ the point (ρ, h) lies ρ·reach·cos(φ − β) + h·a3 + c from the plane.
+        let gap = |phi: f64, h: Vec2| h.x * reach * (phi - beta).cos() + h.y * a3 + c;
+        let mut most = 0.0f64;
+        for &h in hull {
+            if h.x * reach <= tol::LINEAR {
+                if h.y * a3 + c > -margin {
+                    return None;
+                }
+                continue;
+            }
+            let k = (-margin - h.y * a3 - c) / (h.x * reach);
+            if k >= 1.0 {
+                continue;
+            }
+            if k < -1.0 {
+                return None;
+            }
+            // Outside where φ − β lies in [α, 2π − α].
+            let alpha = k.acos();
+            let psi = (at - beta).rem_euclid(TAU);
+            let delta = if psi >= alpha && psi <= TAU - alpha {
+                0.0
+            } else if way > 0.0 {
+                if psi < alpha {
+                    alpha - psi
+                } else {
+                    TAU - psi + alpha
+                }
+            } else if psi > TAU - alpha {
+                psi - (TAU - alpha)
+            } else {
+                psi + alpha
+            };
+            most = most.max(delta);
+        }
+        // A point can pass outside and come back in before another passes outside: all must be
+        // outside where the turn ends.
+        let end = at + way * most;
+        hull.iter()
+            .all(|&h| gap(end, h) <= -0.5 * margin)
+            .then_some(most)
+    };
+    let before = past(a, -1.0, ends[0])?;
+    let after = past(a + span, 1.0, ends[1])?;
+    let turn = span + before + after;
+    (turn < TAU - tol::ANGULAR).then_some((a - before, turn))
+}
+
 /// The tool [`super::section_tool`] cuts at the ring edge `e`: setbacks `back(α)` along each face,
 /// `α` the angle between the faces at the edge, the section `blend(a, apex, b)` between them.
 pub(super) fn tool(
@@ -291,14 +390,41 @@ pub(super) fn tool(
         .iter()
         .all(|&(q, n)| n.dot(axis).abs() <= tol::ANGULAR && (q - o).dot(n).abs() <= tol::LINEAR);
     let (mut from, mut turn) = (t0, TAU);
+    let angle = |q: Point3| {
+        let l = circle.to_local(q);
+        l.y.atan2(l.x)
+    };
     if radial && ends.len() == 2 {
-        let angle = |q: Point3| {
-            let l = circle.to_local(q);
-            l.y.atan2(l.x)
-        };
         let sweep = (angle(ends[1].0) - angle(ends[0].0)).rem_euclid(TAU);
         if sweep > tol::ANGULAR {
             (from, turn) = (angle(ends[0].0), sweep);
+        }
+    } else if ends.len() == 2 {
+        // The run lies on the turn from one end to the other that passes the edge's middle.
+        let edge = s.edge(e);
+        let middle = edge
+            .curve
+            .as_ref()
+            .map(|c| angle(c.eval(0.5 * (edge.range.0 + edge.range.1))));
+        let (a, b) = (angle(ends[0].0), angle(ends[1].0));
+        let ordered = middle.map(|m| {
+            if (m - a).rem_euclid(TAU) < (b - a).rem_euclid(TAU) {
+                [ends[0], ends[1]]
+            } else {
+                [ends[1], ends[0]]
+            }
+        });
+        let shape = hull(
+            &lp.segments
+                .iter()
+                .map(|g| g.segment.clone())
+                .collect::<Vec<_>>(),
+        );
+        if let (Some(ends), Some(shape)) = (ordered, shape) {
+            let (a, b) = (angle(ends[0].0), angle(ends[1].0));
+            if let Some(sector) = sector(&circle, &shape, a, (b - a).rem_euclid(TAU), ends) {
+                (from, turn) = sector;
+            }
         }
     }
     if !radial {

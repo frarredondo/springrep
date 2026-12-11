@@ -323,6 +323,106 @@ fn a_ball_s_rim_takes_a_conic_on_its_sphere() {
     near("area", measure::area(&out), area, 1e-12);
 }
 
+/// `∫ f` over [a, b] by Gauss–Legendre's five points on each of `n` equal spans (M. Abramowitz and
+/// I. A. Stegun, *Handbook of Mathematical Functions*, 1964, 25.4.29).
+fn gauss(f: &dyn Fn(f64) -> f64, a: f64, b: f64, n: usize) -> f64 {
+    let x = [
+        0.0,
+        0.538_469_310_105_683_1,
+        -0.538_469_310_105_683_1,
+        0.906_179_845_938_664,
+        -0.906_179_845_938_664,
+    ];
+    let w = [
+        0.568_888_888_888_888_9,
+        0.478_628_670_499_366_5,
+        0.478_628_670_499_366_5,
+        0.236_926_885_056_189_1,
+        0.236_926_885_056_189_1,
+    ];
+    let h = (b - a) / n as f64;
+    (0..n)
+        .map(|i| {
+            let m = a + h * (i as f64 + 0.5);
+            (0..5).map(|k| w[k] * f(m + 0.5 * h * x[k])).sum::<f64>() * 0.5 * h
+        })
+        .sum()
+}
+
+#[test]
+fn a_hole_s_rim_in_a_ball_takes_only_its_own_arc_of_the_ring() {
+    // A ball of radius 10 with a square hole down from its top, x from −2 to 2 and y from −3 to 1,
+    // its rim on the wall x = −2 blended by the conic of rho 0.3 set back 1. The rim is an arc of
+    // the circle the wall's plane cuts from the ball, ending on the walls y = −3 and y = 1; the
+    // circle's far side, under the ball, runs between those walls too but is no edge of it, and
+    // the blend takes nothing there.
+    let ball = sphere(&Frame::WORLD, 10.0, "s").unwrap();
+    let hole = block(
+        &Frame::new(Point3::new(-2.0, -3.0, 4.0), Vec3::Z, Vec3::X).unwrap(),
+        Vec3::new(4.0, 4.0, 8.0),
+        "h",
+    )
+    .unwrap();
+    let holed = difference(&ball, &hole).unwrap();
+    let rim = edge(&holed, Point3::new(-2.0, -1.0, 95f64.sqrt()));
+    let (rho, d) = (0.3, 1.0);
+    let out = fillet_conic(&holed, &[rim], d, rho, "k").unwrap();
+    valid(&out);
+    let blends = out
+        .face_ids()
+        .filter(|&f| out.face(f).names.iter().any(|n| n.feature == "k"))
+        .count();
+    assert_eq!(blends, 1);
+    // The section in the half plane about the x axis, (ρ, h) its distance from the axis and its
+    // x: the corner on the rim, the contact 1 from it along the wall h = −2, the contact a chord 1
+    // from it down the sphere, the conic between over the meeting of the faces' tangents there.
+    let corner = Vec2::new(96f64.sqrt(), -2.0);
+    let on_wall = corner - Vec2::new(d, 0.0);
+    let a = corner.y.atan2(corner.x);
+    let b = a - 2.0 * (d / 20.0).asin();
+    let on_ball = Vec2::new(b.cos(), b.sin()) * 10.0;
+    let tangent = Vec2::new(-b.sin(), b.cos());
+    let apex = on_ball + tangent * ((-2.0 - on_ball.y) / tangent.y);
+    let w = rho / (1.0 - rho);
+    // The section turned about the axis between the planes y = −3 and y = 1, on the ball's top:
+    // at ρ from the axis through Θ(ρ) = acos(−3/ρ) − acos(1/ρ), whatever the height. What it takes
+    // is ∬ ρ·Θ(ρ) dA, by Green's theorem ∮ G(ρ) dh round the section with
+    // G(ρ) = ½ρ²·Θ(ρ) − ½(−3·√(ρ² − 9) − √(ρ² − 1)), ∂G/∂ρ = ρ·Θ(ρ). Along the wall h is fixed.
+    let g = |r: f64| {
+        0.5 * r * r * ((-3.0 / r).acos() - (1.0 / r).acos())
+            - 0.5 * (-3.0 * (r * r - 9.0).sqrt() - (r * r - 1.0).sqrt())
+    };
+    let conic = |u: f64| {
+        let (b0, b1, b2) = ((1.0 - u) * (1.0 - u), 2.0 * u * (1.0 - u), u * u);
+        let (d0, d1, d2) = (-2.0 * (1.0 - u), 2.0 - 4.0 * u, 2.0 * u);
+        let num = on_wall * b0 + apex * (w * b1) + on_ball * b2;
+        let den = b0 + w * b1 + b2;
+        let dnum = on_wall * d0 + apex * (w * d1) + on_ball * d2;
+        let dden = d0 + w * d1 + d2;
+        (
+            num * (1.0 / den),
+            (dnum * den - num * dden) * (1.0 / (den * den)),
+        )
+    };
+    let along_conic = gauss(
+        &|u| {
+            let (q, dq) = conic(u);
+            g(q.x) * dq.y
+        },
+        0.0,
+        1.0,
+        64,
+    );
+    let along_ball = gauss(&|t| g(10.0 * t.cos()) * 10.0 * t.cos(), b, a, 64);
+    let taken = (along_conic + along_ball).abs();
+    near(
+        "volume",
+        measure::volume(&out),
+        measure::volume(&holed) - taken,
+        1e-10,
+    );
+}
+
 #[test]
 fn a_torus_s_rim_takes_a_conic_on_its_tube() {
     // The torus about z, its tube of radius 3 round the circle of radius 10, below z = 1: the
