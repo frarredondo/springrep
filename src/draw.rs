@@ -1112,6 +1112,45 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_meridian_across_the_axis_or_off_its_plane_draws_no_outline() {
+        let ellipse = crate::geom::Ellipse {
+            frame: Frame::new(Point3::new(2.0, 0.0, 0.0), Vec3::Y, Vec3::X).unwrap(),
+            major: 4.0,
+            minor: 1.0,
+        };
+        // Every sample at a multiple of 1/8 is in the XZ plane, the middle control point is not.
+        let ctrl = [
+            (3.0, 0.0, 0.0),
+            (3.0, 0.0, 0.25),
+            (3.0, 0.5, 0.3125),
+            (3.0, 0.0, 0.375),
+            (3.0, 0.0, 1.0),
+        ]
+        .map(|(x, y, z)| Point3::new(x, y, z));
+        let knots = vec![0.0, 0.0, 0.25, 0.3125, 0.375, 1.0, 1.0];
+        let spline = crate::geom::BSpline::new(1, knots, ctrl.to_vec()).unwrap();
+        for (curve, top, d) in [
+            (Curve::Ellipse(ellipse), TAU, -Vec3::Z),
+            (Curve::BSpline(spline), 1.0, Vec3::Y),
+        ] {
+            let mut body = Brep::default();
+            let surface = crate::geom::Revolution {
+                curve,
+                origin: Point3::ZERO,
+                axis: Vec3::Z,
+            };
+            let face = body.add_face(Surface::Revolution(Box::new(surface)), false, []);
+            let polys = [vec![
+                Vec2::new(0.0, 0.0),
+                Vec2::new(TAU, 0.0),
+                Vec2::new(TAU, top),
+                Vec2::new(0.0, top),
+            ]];
+            assert!(outlines(&body, face, &polys, d).is_empty());
+        }
+    }
+
     fn lateral_face(body: &Brep) -> FaceId {
         body.face_ids()
             .find(|&f| {
