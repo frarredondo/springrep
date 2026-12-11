@@ -214,11 +214,20 @@ pub(super) fn sharp(body: &Brep, picked: &[Picked], radius: f64) -> Result<Vec<S
             continue;
         };
         let p = body.vertex(v).point;
-        let (Some(n), Some(o1), Some(o2)) = (
-            flat_normal(plate, p),
-            flat_normal(w1, p),
-            flat_normal(w2, p),
-        ) else {
+        let Some(n) = flat_normal(plate, p) else {
+            continue;
+        };
+        // A wall is a plane, or a cylinder about an axis square to the plate, as an arc of the
+        // plate's outline makes: either way its section through the concave edge is that edge, so
+        // the pieces' sections there, and the swing between them, are the same as between planes.
+        let wall_normal = |f: FaceId| match &body.face(f).surface {
+            Surface::Plane(_) => Some(outward(body, f, p)),
+            Surface::Cylinder(c) if c.frame.z.cross(n).norm() <= tol::ANGULAR => {
+                Some(outward(body, f, p))
+            }
+            _ => None,
+        };
+        let (Some(o1), Some(o2)) = (wall_normal(w1), wall_normal(w2)) else {
             continue;
         };
         let Some(Curve::Line(line)) = &body.edge(c).curve else {

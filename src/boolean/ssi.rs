@@ -1,5 +1,6 @@
 //! Surface–surface intersection. Planes against the analytic surfaces, coaxial surfaces of
-//! revolution, parallel cylinders, equal crossing cylinders and sheets swept by one steady motion
+//! revolution, parallel cylinders, equal crossing cylinders, tori of one tube on parallel axes in one plane
+//! (`tori`) and sheets swept by one steady motion
 //! have closed forms; so does a cone meeting a sphere or another cone at its apex alone, which has
 //! nothing to trace. Every other pair is traced by [`super::march`].
 //!
@@ -19,6 +20,7 @@ pub(crate) use kept::{Faces, Meetings};
 pub(crate) use kept::{forget, kept};
 mod orbits;
 mod sweep;
+mod tori;
 use crate::{
     Result,
     ctx::Ctx,
@@ -1224,6 +1226,11 @@ fn closed_form(a: &Surface, b: &Surface, region: &Aabb, fitted: bool) -> Option<
         }
         (Surface::Cylinder(x), Surface::Cylinder(y)) => {
             return cylinder_cylinder(x, y, region).or_else(|| sweep(a, b));
+        }
+        (Surface::Torus(_), Surface::Torus(_)) => {
+            if let Some(r) = tori::intersect(a, b) {
+                return Some(r);
+            }
         }
         _ => {}
     }

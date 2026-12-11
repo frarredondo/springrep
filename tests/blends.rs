@@ -438,9 +438,10 @@ fn assert_dies_into(body: &Brep, side: f64, r: f64, from: f64, x1: f64, w0: impl
 #[test]
 fn a_fillet_ending_on_a_hub_it_meets_at_a_glancing_angle_dies_into_it() {
     // A hub of radius 25 and a bar out to x = 60, both 4 thick, the bar's side on the line y = −d
-    // with d = √624: the side leaves the hub at x = 1, at 1/25 of a right angle from its tangent.
-    // A fillet of 2 on the side's top edge ends on the hub, and leaves the hub's own edge sharp.
-    let d = 624f64.sqrt();
+    // with d = √616: the side leaves the hub at x = 3, asin(3/25) ≈ 6.9° from its tangent, past the
+    // 5° within which the hub's rim would run on in the chain. A fillet of 2 on the side's top edge
+    // ends on the hub, and leaves the hub's own edge sharp.
+    let d = 616f64.sqrt();
     let bar = extrude(
         &Profile::rect(Vec2::new(30.0, 0.0), 60.0, 2.0 * d),
         &at_z(0.0),
@@ -450,16 +451,18 @@ fn a_fillet_ending_on_a_hub_it_meets_at_a_glancing_angle_dies_into_it() {
     .unwrap();
     let body = union(&disc("hub", 0.0, 50.0, 4.0), &bar).unwrap();
     let x1 = (625.0 - (d - 2.0) * (d - 2.0)).sqrt();
-    assert_dies_into(&body, -d, 2.0, 1.0, x1, |x| d - (625.0 - x * x).sqrt());
+    assert_dies_into(&body, -d, 2.0, 3.0, x1, |x| d - (625.0 - x * x).sqrt());
 }
 
 #[test]
-fn a_fillet_end_whose_rim_bows_out_behind_its_edge_runs_no_further() {
+fn a_fillet_runs_on_round_a_rim_that_bows_out_behind_its_edge_within_the_chain_angle() {
     // A plate 4 thick whose side y = 0 runs from x = 0 to 60. At x = 0 its rim turns onto an arc
-    // about (−1, 50) through the origin, which bows out below y = 0 and comes back to it short of
-    // x = −2, ending 5e-8 above it, within the tolerance of the line, in a reflex corner. The
-    // fillet of 2 on the side's top edge meets the arc at a glancing angle and dies into it; the
-    // rim past the arc never reaches into the fillet's strip.
+    // about (−1, 50) through the origin, atan(1/50) ≈ 1.1° from the side, which bows out below
+    // y = 0 and comes back to it short of x = −2, ending 5e-8 above it, in a reflex corner with
+    // the toe, which leaves the arc some 20° from it. The kink at the origin lies within the
+    // chain's 5°, both edges convex, so a fillet of 2 on the side's top edge runs on round the arc
+    // and ends at the toe, a real corner: the same round, to the bit, as the one the side and the
+    // arc named make.
     let (c, radius, lift) = (Vec2::new(-1.0, 50.0), 2501f64.sqrt(), 5e-8);
     let end = Vec2::new(c.x - (radius * radius - (c.y - lift).powi(2)).sqrt(), lift);
     let at = |p: Vec2| (p.y - c.y).atan2(p.x - c.x);
@@ -469,7 +472,7 @@ fn a_fillet_end_whose_rim_bows_out_behind_its_edge_runs_no_further() {
         Vec2::new(60.0, 0.0),
         Vec2::new(60.0, 20.0),
         Vec2::new(-10.0, 20.0),
-        Vec2::new(-10.0, -0.5),
+        Vec2::new(-10.0, -3.0),
     ];
     let mut segments = vec![seg(
         Segment::Arc {
@@ -488,10 +491,19 @@ fn a_fillet_end_whose_rim_bows_out_behind_its_edge_runs_no_further() {
         loops: vec![ProfileLoop { segments }],
     };
     let body = extrude(&profile, &at_z(0.0), 4.0, "p").unwrap();
-    let x1 = (2501.0f64 - 48.0 * 48.0).sqrt() - 1.0;
-    assert_dies_into(&body, 0.0, 2.0, 0.0, x1, |x| {
-        50.0 - (2501.0 - (x + 1.0) * (x + 1.0)).sqrt()
-    });
+    use springrep::{blend::fillet_edges, measure::edge_at};
+    let at_top = |x: f64, y: f64| edge_at(&body, Vec3::new(x, y, 4.0)).unwrap().0;
+    let side = at_top(30.0, 0.0);
+    let half = 0.5 * (at(end) + at(corners[0]));
+    let mid = c + Vec2::new(half.cos(), half.sin()) * radius;
+    let chain = [side, at_top(mid.x, mid.y)];
+    let one = fillet_edges(&body, &[side], 2.0, "f").unwrap();
+    let all = fillet_edges(&body, &chain, 2.0, "f").unwrap();
+    let issues = check::check(&one);
+    assert!(issues.is_empty(), "{issues:?}");
+    assert_eq!(measure::volume(&one), measure::volume(&all));
+    assert_eq!(measure::area(&one), measure::area(&all));
+    assert_eq!(one.face_count(), all.face_count());
 }
 
 #[test]

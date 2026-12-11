@@ -3,6 +3,11 @@
 //! can also pick only where the faces carrying the names meet; the `_edges` forms take the edges
 //! themselves. The shaped blends (`shaped`) take edges or faces.
 //!
+//! Every form runs on from each edge it is given into every edge that continues it within 5° (the
+//! chain angle), over a face the two share and with the same convexity, and so round the whole
+//! chain: tangent, or kinked that slightly. At such a kink the two pieces meet as at the corner of
+//! two edges named together.
+//!
 //! A blend's material is the region between the edge and the blend face: a prism along a straight
 //! edge, or a ring (whole or a sector) about a circular one, of the cross-section that the two
 //! faces and the chamfer line or fillet arc bound, swept into a tool solid whose sides lie on the
@@ -979,9 +984,56 @@ fn blend_picked(
     swing: bool,
     spines: &[Spine],
 ) -> Result<Brep> {
+    let kink = kinked_corner(body, &picked);
     blend_settled(
         ctx, body, pairs, skip, picked, kind, feature, swing, false, spines,
     )
+    .map_err(|e| {
+        // Where two rounds kinked toward their material by little more than the tangency
+        // tolerance cross, their surfaces all but coincide and the curve they cross on is all
+        // but undetermined: a failure to find it says what is not yet built, not that the input
+        // is wrong.
+        let why = match (&e, kink) {
+            (Error::Numerical(why), Some(_)) => why.clone(),
+            (Error::InvalidResult(issues), Some(_)) => issues.join("; "),
+            _ => return e,
+        };
+        let p = kink.unwrap_or(Point3::ZERO);
+        Error::Unsupported(format!(
+            "rounds that cross at a slight kink toward their material, at ({:.3}, {:.3}, {:.3}): \
+             {why}",
+            p.x, p.y, p.z
+        ))
+    })
+}
+
+/// A vertex where two of the `picked` convex edges meet at a kink toward their material, between
+/// walls that are not tangent there, the rounds sharing one face: as [`kinked_into_air`] finds.
+fn kinked_corner(body: &Brep, picked: &[Picked]) -> Option<Point3> {
+    for i in 0..picked.len() {
+        for j in i + 1..picked.len() {
+            let (a, b) = (body.edge(picked[i].edge), body.edge(picked[j].edge));
+            for v in [a.start, a.end] {
+                if (v != b.start && v != b.end) || faces_at(body, v).len() != 3 {
+                    continue;
+                }
+                let convex = |pk: &Picked| run::convex(body, pk.coedges[0]) == Some(true);
+                let shared = picked[i]
+                    .faces
+                    .iter()
+                    .filter(|f| picked[j].faces.contains(f))
+                    .count();
+                if convex(&picked[i])
+                    && convex(&picked[j])
+                    && shared == 1
+                    && bend_between(body, picked, (i, j), v) == Some(true)
+                {
+                    return Some(body.vertex(v).point);
+                }
+            }
+        }
+    }
+    None
 }
 
 /// [`blend_picked`]; `settled` once a fillet's radius has been moved, within the tolerance, to the
@@ -1519,13 +1571,31 @@ fn blend_settled(
                 }
                 // At a convex corner each edge runs on past the vertex into air, so each piece runs
                 // on through the other's wall.
-                if leaves_into_air(body, &picked, &sections, (*i, *j), v) {
-                    ends[*i][ei] = through(body, &picked[*i], &outlines[*i], v)?;
-                    ends[*j][ej] = through(body, &picked[*j], &outlines[*j], v)?;
+                let into_air = leaves_into_air(body, &picked, &sections, (*i, *j), v);
+                if into_air
+                    && let (Ok(ti), Ok(tj)) = (
+                        through(body, &picked[*i], &outlines[*i], v),
+                        through(body, &picked[*j], &outlines[*j], v),
+                    )
+                {
+                    ends[*i][ei] = ti;
+                    ends[*j][ej] = tj;
                     creases.push([(*i, ei), (*j, ej)]);
                     // Between plane walls the two blend faces can be built outright as well.
                     closes[*i][ei] = cross(0, None);
                     closes[*j][ej] = cross(1, None);
+                    continue;
+                }
+                // Convex pieces over a convex edge between their walls, at a kink too slight for
+                // either to run on through the other's wall by a measure its tangent plane gives:
+                // each runs to its own edge's end, on the plane through the vertex square to its
+                // edge, its section's own plane there. Past the kink the two half-spaces overlap,
+                // and the pieces cut one after the other take the deeper of the two there, which
+                // is the two trimmed against each other; what either would take past its own end
+                // lies in the air beyond the other's wall.
+                if kinked_into_air(body, &picked, &sections, (*i, *j), v) {
+                    ends[*i][ei] = End::Trim(own_end(body, &picked[*i], v)?);
+                    ends[*j][ej] = End::Trim(own_end(body, &picked[*j], v)?);
                     continue;
                 }
                 // Across a sharp edge between two plane walls, no plane mirroring one piece onto
@@ -2591,9 +2661,10 @@ pub(crate) fn picked_edges(body: &Brep, pair: &EdgeName) -> Result<Vec<EdgeId>> 
         .collect())
 }
 
-/// Every edge each pair names, in edge order, then every edge a picked one runs on into
-/// tangentially: a blend runs round the whole tangent chain of each edge it names. An edge two pairs pick is blended once and carries both
-/// pairs' names.
+/// Every edge each pair names, in edge order, then every edge a picked one runs on into within
+/// [`CHAIN_ANGLE`], over a face the two share and with the same convexity: a blend runs round the
+/// whole chain of each edge it names, tangent or kinked that slightly. An edge two pairs pick is
+/// blended once and carries both pairs' names.
 fn pick(body: &Brep, pairs: &[EdgeName], skip: &[Point3], strict: bool) -> Result<Vec<Picked>> {
     let skipped = |e: EdgeId| {
         let edge = body.edge(e);
@@ -2712,6 +2783,10 @@ fn pick(body: &Brep, pairs: &[EdgeName], skip: &[Point3], strict: bool) -> Resul
                 continue;
             };
             let p = body.vertex(v).point;
+            let convex = run::convex(body, pk.coedges[0]);
+            // The edge that runs on here: one that leaves within `CHAIN_ANGLE` of the way the
+            // picked edge arrives, the nearest where several do.
+            let mut next: Option<(f64, Picked)> = None;
             for &e in at_vertex.get(&v).into_iter().flatten() {
                 if index.contains_key(&e) {
                     continue;
@@ -2722,12 +2797,16 @@ fn pick(body: &Brep, pairs: &[EdgeName], skip: &[Point3], strict: bool) -> Resul
                 let Some(d2) = leaving(body, e, v) else {
                     continue;
                 };
-                if !tangent(d, -d2) {
+                let turn = d.dot(-d2).clamp(-1.0, 1.0).acos();
+                if turn > CHAIN_ANGLE {
                     continue;
                 }
-                // The face it shares keeps its place; the other must meet the picked edge's other
-                // face tangentially, so the two sections are one. An edge between the same two
-                // faces that `skip` kept from the names' pick runs on here all the same.
+                // The face it shares keeps its place. Where it runs straight on, the other must
+                // meet the picked edge's other face tangentially, so the two sections are one;
+                // at a kink, where those faces meet along a crease, it must be of the same
+                // convexity, and the corner there is the one the two edges make named. An edge
+                // between the same two faces that `skip` kept from the names' pick runs on here
+                // all the same.
                 let Some((s, o)) = (0..2)
                     .flat_map(|s| (0..2).map(move |o| (s, o)))
                     .find(|&(s, o)| fs[o] == pk.faces[s])
@@ -2735,22 +2814,40 @@ fn pick(body: &Brep, pairs: &[EdgeName], skip: &[Point3], strict: bool) -> Resul
                     continue;
                 };
                 let (here, there) = (pk.faces[1 - s], fs[1 - o]);
-                if !tangent(outward(body, here, p), outward(body, there, p)) {
+                let order = if s == 0 { [o, 1 - o] } else { [1 - o, o] };
+                if tangent(d, -d2) {
+                    if !tangent(outward(body, here, p), outward(body, there, p)) {
+                        continue;
+                    }
+                } else if convex.is_none() || run::convex(body, cs[order[0]]) != convex {
                     continue;
                 }
-                let order = if s == 0 { [o, 1 - o] } else { [1 - o, o] };
-                index.insert(e, out.len());
-                out.push(Picked {
-                    edge: e,
-                    pairs: pk.pairs.clone(),
-                    faces: order.map(|i| fs[i]),
-                    coedges: order.map(|i| cs[i]),
-                });
+                if next.as_ref().is_some_and(|(t, _)| *t <= turn) {
+                    continue;
+                }
+                next = Some((
+                    turn,
+                    Picked {
+                        edge: e,
+                        pairs: pk.pairs.clone(),
+                        faces: order.map(|i| fs[i]),
+                        coedges: order.map(|i| cs[i]),
+                    },
+                ));
+            }
+            if let Some((_, picked)) = next {
+                index.insert(picked.edge, out.len());
+                out.push(picked);
             }
         }
     }
     Ok(out)
 }
+
+/// The most an edge may turn from the way the last edge of a blend's chain arrives and still run
+/// on in the chain, 5° (π/36). An edge that turns by more ends the chain there; one that turns by
+/// less but not at all meets the last at a kink, where the corner is the one the two make named.
+pub(crate) const CHAIN_ANGLE: f64 = std::f64::consts::PI / 36.0;
 
 /// Whether two unit directions agree within the tangency tolerance.
 fn tangent(a: Vec3, b: Vec3) -> bool {
@@ -4339,6 +4436,39 @@ fn leaves_into_air(
     shared == 1
         && da.dot(outward(body, wb, at)) > tol::TANGENT
         && db.dot(outward(body, wa, at)) > tol::TANGENT
+}
+
+/// Whether convex blends `i` and `j`, sharing one face at a vertex of exactly three faces, meet
+/// over a convex edge between their walls, so that each, run on past `v`, would leave the solid
+/// through the other's wall: the corner a convex chain makes where it kinks toward its material.
+fn kinked_into_air(
+    body: &Brep,
+    picked: &[Picked],
+    sections: &[Section],
+    (i, j): (usize, usize),
+    v: VertexId,
+) -> bool {
+    sections[i].convex
+        && sections[j].convex
+        && faces_at(body, v).len() == 3
+        && picked[i]
+            .faces
+            .iter()
+            .filter(|f| picked[j].faces.contains(f))
+            .count()
+            == 1
+        && bend_between(body, picked, (i, j), v) == Some(true)
+}
+
+/// The end of `pk` at its edge's end `v`: the plane through `v` square to the edge there, keeping
+/// the side the edge runs to. A piece's section lies in that plane, so the piece ends on it exactly.
+fn own_end(body: &Brep, pk: &Picked, v: VertexId) -> Result<Clip> {
+    let keep = leaving(body, pk.edge, v)
+        .ok_or_else(|| Error::Numerical("an edge with no tangent".into()))?;
+    Ok(Clip::Plane {
+        origin: body.vertex(v).point,
+        keep,
+    })
 }
 
 /// How far a piece must run past its end for its whole section to clear `clip`, with as much again

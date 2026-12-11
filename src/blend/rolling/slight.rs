@@ -4,7 +4,8 @@
 //! the tangency tolerance. Each round is forced to roll, though a torus sweeps it, and comes out
 //! that torus where the rolling ball builds it outright, its section the same all along, and
 //! fitted elsewhere. Its volume is held to one worked from its sections and every point of it to
-//! its ball's.
+//! its ball's. A round named on one arc that runs on round the next at a kink within the chain
+//! angle is built as it comes, two tori ending at the kink.
 
 use std::f64::consts::PI;
 
@@ -125,9 +126,10 @@ fn section() -> (f64, f64) {
 
 #[test]
 fn a_rolled_round_ending_where_the_next_arc_runs_on_all_but_tangentially_is_trimmed_by_it() {
-    // The big arc's wall runs on into the small one's at a kink of 5e-4, too much for the round
-    // to run on round it and too little for the small wall's surface to cut the contact on the
-    // big one where the two all but touch. The round rolls on past the end, a torus about the
+    // The big arc's wall runs on into the small one's at a kink of 0.1 (5.7°), past the 5° within
+    // which the small arc's edge would run on in the round's chain, and little enough for the
+    // small wall's surface to cut the contact on the big one at a glancing angle. The round rolls
+    // on past the end, a torus about the
     // origin, and the small wall's cylinder trims it: in each half plane about the origin, a
     // point of the section at depth u into the big wall, ρ = r1 − u from the origin, is taken
     // from the front's plane at `start` round to where the circle ρ about the origin leaves the
@@ -139,7 +141,7 @@ fn a_rolled_round_ending_where_the_next_arc_runs_on_all_but_tangentially_is_trim
     // fast: φ moves as √(θ² + 2κu), θ the kink and κ the arcs' curvatures' difference.
     let (r1, r2) = (30.0, 6.0);
     let (start, turn) = (-PI / 6.0, PI / 6.0);
-    let (body, c2) = bent_plate(r1, r2, start, turn, 5e-4, PI / 3.0);
+    let (body, c2) = bent_plate(r1, r2, start, turn, 0.1, PI / 3.0);
     let out = rounded(&body);
     sound(&out);
     assert!(off_balls(&out, &[(Vec2::ZERO, r1 - R)]) < 1e-6);
@@ -211,4 +213,91 @@ fn a_rolled_round_through_a_vertex_kinked_within_the_tolerance_fits_either_side(
     let expected = area * ((r1 - depth) * -start + (r2 - depth) * sweep);
     let taken = measure::volume(&body) - measure::volume(&out);
     assert!((taken - expected).abs() < 1e-6, "{taken} {expected}");
+}
+
+#[test]
+fn a_round_named_on_one_arc_runs_on_round_the_next_at_a_kink_within_the_chain_angle() {
+    // The big arc runs on into the small one at a kink inward, within the chain's 5°, so a round
+    // named on the big arc alone runs round both, each to its own edge's end at the kink, the
+    // plane there through the arc's centre. Past the kink the two runs overlap in the wedge
+    // between those planes, and the solid loses the larger of the two cuts there: each arc's
+    // section turned about its centre (Pappus) less the overlap. At depth y into a wall a run
+    // takes the height w(y) = R − √(2Ry − y²), so in the wedge the two runs' sum counts
+    // w(max(y₁, y₂)) twice, y₁ and y₂ the depths into the two circles. The overlap is that over
+    // the wedge, integrated along rays from the kink turned φ from the big arc's inward normal
+    // toward the small one's, ρ = t² taking out the square root at the kink, by Gauss–Legendre
+    // quadrature (Davis and Rabinowitz, Methods of Numerical Integration, 1984) on panels split
+    // where the deeper circle changes and where the greater depth reaches R. The front and back
+    // are half planes through the arcs' centres, so the runs end flush.
+    //
+    // The two tori cross on a curve held within half the linear tolerance of its closed form
+    // however slight the kink, from 1e-4 up, where the tori all but coincide, to 1e-2. Each face
+    // meets it on its own surface, so the shell closes to that and no nearer, and the volume,
+    // taken about a point some fifteen from the crease, reads it to a few parts in 1e7.
+    let (r1, r2) = (30.0, 6.0);
+    let (start, turn, sweep) = (-PI / 6.0, PI / 6.0, PI / 3.0);
+    for kink in [1e-4, 5e-4, 1e-2] {
+        let (body, c2) = bent_plate(r1, r2, start, turn, kink, sweep);
+        let out = fillet(&body, &[("p.end", "p.big")], R, "g").unwrap();
+        sound(&out);
+        assert!(off_balls(&out, &[(Vec2::ZERO, r1 - R), (c2, r2 - R)]) < 1e-6);
+        let (area, depth) = section();
+        let runs = area * ((r1 - depth) * (turn - start) + (r2 - depth) * sweep);
+        let v = Vec2::new(turn.cos(), turn.sin()) * r1;
+        let w = |y: f64| R - (2.0 * R * y - y * y).max(0.0).sqrt();
+        let overlap_along = |phi: f64, nodes: usize| {
+            let a = turn + PI + phi;
+            let u = Vec2::new(a.cos(), a.sin());
+            let depths = |rho: f64| {
+                let p = v + u * rho;
+                (r1 - p.norm(), r2 - (p - c2).norm())
+            };
+            let deeper = |rho: f64| {
+                let (a, b) = depths(rho);
+                a.max(b)
+            };
+            // Where a monotone `f` of ρ reaches `at`, between 0 and 4R.
+            let reach = |f: &dyn Fn(f64) -> f64, at: f64| {
+                let (mut lo, mut hi) = (0.0, 4.0 * R);
+                for _ in 0..200 {
+                    let m = 0.5 * (lo + hi);
+                    if f(m) < at { lo = m } else { hi = m }
+                }
+                0.5 * (lo + hi)
+            };
+            let far = reach(&deeper, R);
+            let swap = reach(
+                &|rho: f64| {
+                    let (a, b) = depths(rho);
+                    a - b
+                },
+                0.0,
+            );
+            let mut knots = vec![0.0, far];
+            if swap > 0.0 && swap < far {
+                knots.push(swap);
+            }
+            knots.sort_by(f64::total_cmp);
+            let mut f = |t: f64| {
+                let rho = t * t;
+                w(deeper(rho)) * rho * 2.0 * t
+            };
+            knots
+                .windows(2)
+                .map(|k| gauss_fixed(&mut f, k[0].sqrt(), k[1].sqrt(), nodes))
+                .sum::<f64>()
+        };
+        let overlap = |nodes: usize| {
+            let mut g = |phi: f64| overlap_along(phi, nodes);
+            gauss_fixed(&mut g, 0.0, kink, 8)
+        };
+        let (fine, coarse) = (overlap(32), overlap(24));
+        assert!((fine - coarse).abs() < 1e-12, "{fine} {coarse}");
+        let expected = runs - fine;
+        let taken = measure::volume(&body) - measure::volume(&out);
+        assert!(
+            (taken - expected).abs() < 1e-6,
+            "{kink}: {taken} {expected}"
+        );
+    }
 }

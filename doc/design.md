@@ -1092,7 +1092,13 @@ pair `[A, B]` takes every edge where a face standing for A meets one standing fo
 go in one operation. A name stands for the faces that carry it and every face on the same surface as
 one of them: an edge is defined by the surfaces its faces lie on. Each picked edge then takes every
 edge that continues it tangentially between faces that continue its own, so a fillet takes the whole
-tangent chain; such an edge's blend face carries the names of the pair that reached it. An edge two
+tangent chain, and every edge it runs on into at a kink of at most 5° (the chain angle) over a face
+the two share, both convex or both concave; such an edge's blend face carries the names of the pair
+that reached it. At a kink the two pieces meet as at any corner of two named edges: kinked away
+from their material over a concave upright, the ball swings round the upright, whether the walls
+are planes or cylinders square to the shared face; kinked toward it, each piece ends on its own
+section at the vertex and the two cut one after the other, so the solid loses the larger cut where
+they overlap. An edge two
 pairs pick is blended once, its face named for both. An exact pair takes only the edges where faces
 carrying the two names themselves meet, not every face on their surfaces: where a boss's underside
 lies on the block's top plane, the pair of the boss's side and the underside picks the convex edge
