@@ -7,6 +7,9 @@
 //! The tub is the room turned inside out: a block less the room, its foot along the wall a concave
 //! edge whose round adds material, the ball rolling in the room outside the solid and riding the
 //! bore's rim from that side. Its round fills just what the room's takes away.
+//!
+//! Each is built on a gently curved wall and on a plane one, whose foot is a straight edge between
+//! planes that a round of one fixed section would otherwise take.
 
 use springrep::{
     blend::fillet_edges,
@@ -23,51 +26,73 @@ use springrep::{
 const R: f64 = 1.0;
 const BORE: f64 = 2.0;
 
-/// The wall's x at `y`: a cubic bulging 0.45 out of the plane x = 10 between y = 0 and y = 10.
-fn wall(y: f64) -> f64 {
-    let s = y / 10.0;
-    10.0 + 1.8 * s * (1.0 - s)
+/// The wall the bore runs through.
+#[derive(Clone, Copy)]
+enum Wall {
+    /// A cubic bulging 0.45 out of the plane x = 10 between y = 0 and y = 10.
+    Cubic,
+    /// The plane x = 10.
+    Plane,
 }
 
-/// A point of the bore's axis on the wall, at the middle of its bulge.
-fn at() -> Vec3 {
-    Vec3::new(wall(5.0), 5.0, 2.5)
+impl Wall {
+    /// The wall's x at `y`.
+    fn x(self, y: f64) -> f64 {
+        match self {
+            Wall::Cubic => {
+                let s = y / 10.0;
+                10.0 + 1.8 * s * (1.0 - s)
+            }
+            Wall::Plane => 10.0,
+        }
+    }
+
+    /// A point of the bore's axis on the wall, at the middle of its bulge.
+    fn at(self) -> Vec3 {
+        Vec3::new(self.x(5.0), 5.0, 2.5)
+    }
 }
 
-/// A room 8 high on the floor z = 0, its wall toward x the cubic [`wall`] stood upright, with a
-/// bore of radius 2 out through that wall along `axis`: where the bore stands square to the wall
-/// its lowest point there is half the ball's radius above the floor.
-fn room(axis: Vec3) -> Brep {
+/// A room 8 high on the floor z = 0, its wall toward x the [`Wall`] stood upright, with a bore of
+/// radius 2 out through that wall along `axis`: where the bore stands square to the wall its
+/// lowest point there is half the ball's radius above the floor.
+fn room(w: Wall, axis: Vec3) -> Brep {
     let axis = axis.unit().unwrap();
     let q = Vec2::new;
-    let bulge = Segment::Bezier {
-        ctrl: vec![
-            q(10.0, 0.0),
-            q(10.6, 10.0 / 3.0),
-            q(10.6, 20.0 / 3.0),
-            q(10.0, 10.0),
-        ],
-        weights: vec![1.0; 4],
+    let side = match w {
+        Wall::Cubic => NamedSegment::new(
+            Segment::Bezier {
+                ctrl: vec![
+                    q(10.0, 0.0),
+                    q(10.6, 10.0 / 3.0),
+                    q(10.6, 20.0 / 3.0),
+                    q(10.0, 10.0),
+                ],
+                weights: vec![1.0; 4],
+            },
+            "wall",
+        ),
+        Wall::Plane => NamedSegment::line(q(10.0, 0.0), q(10.0, 10.0), "wall"),
     };
     let plan = Profile::outline(vec![
         NamedSegment::line(q(0.0, 0.0), q(10.0, 0.0), "front"),
-        NamedSegment::new(bulge, "wall"),
+        side,
         NamedSegment::line(q(10.0, 10.0), q(0.0, 10.0), "back"),
         NamedSegment::line(q(0.0, 10.0), q(0.0, 0.0), "left"),
     ]);
     let frame = Frame::new(Vec3::new(0.0, 0.0, 0.0), Vec3::Z, Vec3::X).unwrap();
     let room = extrude(&plan, &frame, 8.0, "room").unwrap();
-    let from = Frame::from_axis(at() - axis * 3.0, axis).unwrap();
+    let from = Frame::from_axis(w.at() - axis * 3.0, axis).unwrap();
     union(&room, &cylinder(&from, BORE, 7.0, "bore").unwrap()).unwrap()
 }
 
 /// The block (−2, −2, −3) to (14, 12, 8) less [`room`]: open at the room's top, the bore running
 /// out through its side x = 14, and 2 thick behind the room's front and back, less than the round
 /// runs on past the wall's ends.
-fn tub(axis: Vec3) -> Brep {
+fn tub(w: Wall, axis: Vec3) -> Brep {
     let corner = Frame::new(Vec3::new(-2.0, -2.0, -3.0), Vec3::Z, Vec3::X).unwrap();
     let outer = block(&corner, Vec3::new(16.0, 14.0, 11.0), "tub").unwrap();
-    difference(&outer, &room(axis)).unwrap()
+    difference(&outer, &room(w, axis)).unwrap()
 }
 
 fn faces(b: &Brep, k: EdgeId) -> Vec<FaceId> {
@@ -88,13 +113,13 @@ fn along(b: &Brep, k: EdgeId) -> Vec<Vec3> {
 }
 
 /// The room's edge along the foot of its wall.
-fn foot(b: &Brep) -> EdgeId {
+fn foot(w: Wall, b: &Brep) -> EdgeId {
     b.edge_ids()
         .find(|&k| {
             b.edge(k).curve.is_some()
                 && along(b, k)
                     .iter()
-                    .all(|p| p.z.abs() < 1e-9 && (p.x - wall(p.y)).abs() < 1e-9)
+                    .all(|p| p.z.abs() < 1e-9 && (p.x - w.x(p.y)).abs() < 1e-9)
         })
         .expect("the wall's foot")
 }
@@ -102,16 +127,16 @@ fn foot(b: &Brep) -> EdgeId {
 /// How far `c` lies from the bore's rim, the curve where the bore's cylinder about `axis` meets
 /// the wall: the least over the rim's points, each a point of the cylinder at an angle about the
 /// axis, carried along the axis onto the wall.
-fn from_rim(c: Vec3, axis: Vec3) -> f64 {
+fn from_rim(w: Wall, c: Vec3, axis: Vec3) -> f64 {
     let axis = axis.unit().unwrap();
     let u = axis.any_perpendicular().unit().unwrap();
     let v = axis.cross(u);
     let on = |t: f64| {
-        let p = at() + (u * t.cos() + v * t.sin()) * BORE;
+        let p = w.at() + (u * t.cos() + v * t.sin()) * BORE;
         // Along the axis to the wall, by the secant rule.
         let off = |l: f64| {
-            let w = p + axis * l;
-            w.x - wall(w.y)
+            let q = p + axis * l;
+            q.x - w.x(q.y)
         };
         let (mut a, mut b) = (0.0, 0.1);
         for _ in 0..40 {
@@ -146,15 +171,14 @@ fn from_rim(c: Vec3, axis: Vec3) -> f64 {
 /// The round along the wall's foot of a room bored along `axis`. It checks; it meets the bore
 /// along edges that lie on the bore and on the wall; and every point of a face of it that does
 /// is a point of a ball of the round's radius that touches the floor and the rim.
-fn rides(axis: Vec3) -> Brep {
-    rides_in(&room(axis), axis, -1.0)
+fn rides(w: Wall, axis: Vec3) -> Brep {
+    rides_in(w, &room(w, axis), axis, -1.0)
 }
 
 /// [`rides`] on `body`, the ball's centre lying `side` times the radius along each face's outward
 /// normal: in from the face where the ball rolls inside the solid, out where it rolls outside.
-fn rides_in(body: &Brep, axis: Vec3, side: f64) -> Brep {
-    let body = body.clone();
-    let out = fillet_edges(&body, &[foot(&body)], R, "r").unwrap();
+fn rides_in(w: Wall, body: &Brep, axis: Vec3, side: f64) -> Brep {
+    let out = fillet_edges(body, &[foot(w, body)], R, "r").unwrap();
     assert!(
         check::check(&out).is_empty(),
         "{:?}",
@@ -174,13 +198,13 @@ fn rides_in(body: &Brep, axis: Vec3, side: f64) -> Brep {
     let mut riding: Vec<FaceId> = Vec::new();
     for &k in &rim {
         for p in along(&out, k) {
-            let w = p - at();
-            let off = (w - unit * w.dot(unit)).norm();
+            let q = p - w.at();
+            let off = (q - unit * q.dot(unit)).norm();
             assert!((off - BORE).abs() <= 1e-6, "{off} from the bore's axis");
             assert!(
-                (p.x - wall(p.y)).abs() <= 1e-6,
+                (p.x - w.x(p.y)).abs() <= 1e-6,
                 "{} off the wall",
-                p.x - wall(p.y)
+                p.x - w.x(p.y)
             );
         }
         for f in faces(&out, k) {
@@ -195,25 +219,24 @@ fn rides_in(body: &Brep, axis: Vec3, side: f64) -> Brep {
         for (p, n) in measure::face_samples(&out, f, 12) {
             let c = p + n * (side * R);
             assert!((c.z - R).abs() <= 1e-6, "centre {} above the floor", c.z);
-            let d = from_rim(c, axis);
+            let d = from_rim(w, c, axis);
             assert!((d - R).abs() <= 1e-6, "centre {d} from the rim");
         }
     }
     out
 }
 
-#[test]
-fn a_floor_round_rides_the_rim_of_a_bore_square_to_its_wall() {
-    let out = rides(Vec3::X);
-    // Under the bore's lowest point, half the radius above the floor, the ball leans in until
-    // its centre stands √(1 − ¼) from the wall: the round begins that far out on the floor.
-    let lean = wall(5.0) - (R * R - 0.25 * R * R).sqrt();
+/// Under the bore's lowest point, half the radius above the floor, the ball leans in until its
+/// centre stands √(1 − ¼) from the wall: the round of a bore square to the wall begins that far
+/// out on the floor.
+fn leans_in(w: Wall, out: &Brep) {
+    let lean = w.x(5.0) - (R * R - 0.25 * R * R).sqrt();
     let nearest = out
         .edge_ids()
         .filter(|&k| {
-            out.edge(k).curve.is_some() && faces(&out, k).iter().any(|&f| named(&out, f, "r"))
+            out.edge(k).curve.is_some() && faces(out, k).iter().any(|&f| named(out, f, "r"))
         })
-        .flat_map(|k| along(&out, k))
+        .flat_map(|k| along(out, k))
         .filter(|p| p.z.abs() < 1e-9)
         .min_by(|a, b| (a.y - 5.0).abs().total_cmp(&(b.y - 5.0).abs()))
         .expect("the round's edge on the floor");
@@ -226,33 +249,59 @@ fn a_floor_round_rides_the_rim_of_a_bore_square_to_its_wall() {
     );
 }
 
-#[test]
-fn a_floor_round_rides_the_rim_of_a_bore_that_leans_through_its_wall() {
-    rides(Vec3::new(0.8, 0.5, -0.15));
-}
-
 /// The tub's round along the foot of its wall rides the bore's rim from outside the solid, and
 /// adds to the tub what the room's round takes from the room: as much volume, and the same change
 /// in area, the round's own face less the strips of the floor and the wall it covers.
-fn tub_rides(axis: Vec3) {
-    let body = tub(axis);
-    let out = rides_in(&body, axis, 1.0);
-    let room = room(axis);
-    let rounded = fillet_edges(&room, &[foot(&room)], R, "r").unwrap();
+fn tub_rides(w: Wall, axis: Vec3) -> Brep {
+    let body = tub(w, axis);
+    let out = rides_in(w, &body, axis, 1.0);
+    let room = room(w, axis);
+    let rounded = fillet_edges(&room, &[foot(w, &room)], R, "r").unwrap();
     let added = measure::volume(&out) - measure::volume(&body);
     let taken = measure::volume(&room) - measure::volume(&rounded);
     assert!((added - taken).abs() <= 1e-6, "{added} against {taken}");
     let grown = measure::area(&out) - measure::area(&body);
     let lost = measure::area(&rounded) - measure::area(&room);
     assert!((grown - lost).abs() <= 1e-6, "{grown} against {lost}");
+    out
+}
+
+#[test]
+fn a_floor_round_rides_the_rim_of_a_bore_square_to_its_wall() {
+    leans_in(Wall::Cubic, &rides(Wall::Cubic, Vec3::X));
+}
+
+#[test]
+fn a_floor_round_rides_the_rim_of_a_bore_that_leans_through_its_wall() {
+    rides(Wall::Cubic, Vec3::new(0.8, 0.5, -0.15));
 }
 
 #[test]
 fn a_tub_s_floor_round_rides_the_rim_of_a_bore_square_to_its_wall() {
-    tub_rides(Vec3::X);
+    leans_in(Wall::Cubic, &tub_rides(Wall::Cubic, Vec3::X));
 }
 
 #[test]
 fn a_tub_s_floor_round_rides_the_rim_of_a_bore_that_leans_through_its_wall() {
-    tub_rides(Vec3::new(0.8, 0.5, -0.15));
+    tub_rides(Wall::Cubic, Vec3::new(0.8, 0.5, -0.15));
+}
+
+#[test]
+fn a_floor_round_rides_the_rim_of_a_bore_square_to_a_plane_wall() {
+    leans_in(Wall::Plane, &rides(Wall::Plane, Vec3::X));
+}
+
+#[test]
+fn a_floor_round_rides_the_rim_of_a_bore_that_leans_through_a_plane_wall() {
+    rides(Wall::Plane, Vec3::new(0.8, 0.5, -0.15));
+}
+
+#[test]
+fn a_tub_s_floor_round_rides_the_rim_of_a_bore_square_to_a_plane_wall() {
+    leans_in(Wall::Plane, &tub_rides(Wall::Plane, Vec3::X));
+}
+
+#[test]
+fn a_tub_s_floor_round_rides_the_rim_of_a_bore_that_leans_through_a_plane_wall() {
+    tub_rides(Wall::Plane, Vec3::new(0.8, 0.5, -0.15));
 }

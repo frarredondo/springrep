@@ -506,24 +506,33 @@ fn a_fillet_runs_on_round_a_rim_that_bows_out_behind_its_edge_within_the_chain_a
     assert_eq!(one.face_count(), all.face_count());
 }
 
+/// The section a fillet of 3 fills at the foot of a wall standing on a ledge 2 wide, whose ball,
+/// outside the solid, rides the ledge's rim: its centre 3 from the wall and 3 from the rim, `h` =
+/// √8 above the ledge. With `w` out from the wall the section runs up to h − √(9 − (3 − w)²) for
+/// w up to 2, so it holds S = 2h + √2 + 4.5·asin(1/3) − 9π/4 and its moment about the wall is
+/// ∫₀² w·(h − √(9 − (3 − w)²)) dw = 3S − 4h + 16√2/3. Also h.
+fn ridden_ledge() -> (f64, f64, f64) {
+    let h = 8f64.sqrt();
+    let s = 2.0 * h + 2f64.sqrt() + 4.5 * (1.0f64 / 3.0).asin() - 9.0 * PI / 4.0;
+    (s, 3.0 * s - 4.0 * h + 16.0 * 2f64.sqrt() / 3.0, h)
+}
+
 #[test]
-fn a_boss_fillet_wider_than_its_ledge_ends_on_the_ledge_side() {
+fn a_boss_fillet_wider_than_its_ledge_rides_the_ledge_s_rim() {
     // A disc of radius 10 and height 4 with a boss of radius 8 and height 6 on it: the ledge is 2
-    // wide and a fillet of 3 at the boss's foot runs over its rim, ending on the disc's side.
+    // wide and the ball of a fillet of 3 at the boss's foot, outside the solid, leans over until
+    // it touches the ledge's rim, which it rides all round. The ledge goes.
     let body = union(&disc("base", 0.0, 20.0, 4.0), &disc("boss", 4.0, 16.0, 6.0)).unwrap();
     let b = fillet(&body, &[("base.end", "boss.side")], 3.0, "f").unwrap();
-    // In the section, s out from the boss and h up from the ledge, the arc's centre is (3, 3):
-    // h = 3 − √(9 − w²), w = 3 − s, kept for s ≤ 2 (w ≥ 1). With J = ∫₁³ √(9 − w²) dw
-    // = 9π/4 − √2 − 4.5·asin(1/3), the spandrel kept is 6 − J and its moment about the boss's
-    // side ∫₁³ (3 − w)(3 − √(9 − w²)) dw = 6 − 3J + 16√2/3. The arc meets the disc's side at
-    // h = 3 − √8 after turning acos(1/3), its moment about the boss 9·acos(1/3) − 6√2.
-    let j = 9.0 * PI / 4.0 - 2f64.sqrt() - 4.5 * (1.0f64 / 3.0).asin();
-    let (kept, moment) = (6.0 - j, 6.0 - 3.0 * j + 16.0 * 2f64.sqrt() / 3.0);
+    // By Pappus about the axis, the section's moment taken from the boss's side at 8. The arc
+    // turns acos(1/3) from the boss down to the rim about its centre 11 out, its moment about
+    // the axis 3·(11·acos(1/3) − √8).
+    let (kept, moment, h) = ridden_ledge();
     let turn = (1.0f64 / 3.0).acos();
     let volume = 784.0 * PI + 2.0 * PI * (8.0 * kept + moment);
-    let area = (376.0 - 36.0 - 48.0) * PI
-        + 20.0 * PI * (3.0 - 8f64.sqrt())
-        + 2.0 * PI * (33.0 * turn - 6.0 * 2f64.sqrt());
+    let area = (100.0 + 80.0 + 64.0) * PI
+        + 16.0 * PI * (6.0 - h)
+        + 2.0 * PI * 3.0 * (11.0 * turn - 8f64.sqrt());
     assert_solid(&b, volume, area);
     assert_eq!(b.face_count(), 5);
     assert_eq!(kinds(&b, "torus"), 1);
@@ -532,11 +541,11 @@ fn a_boss_fillet_wider_than_its_ledge_ends_on_the_ledge_side() {
 }
 
 #[test]
-fn a_concave_fillet_wider_than_its_ledge_ends_on_the_ledge_face() {
+fn a_concave_fillet_wider_than_its_ledge_rides_the_ledge_s_rim() {
     // A ledge 10 deep (u), 4 high (v) and 30 long (z), and on it a wall 4 thick and 6 high standing
-    // 2 back from the ledge's front (u = 0), running 20 of its length. A fillet of 3 where the
-    // ledge's top meets the wall needs 3 of ledge and finds 2: it runs over the ledge's front edge
-    // and ends on the front face, which is carried up to meet it.
+    // 2 back from the ledge's front (u = 0), running 20 of its length from the ledge's end. A
+    // fillet of 3 where the ledge's top meets the wall needs 3 of ledge and finds 2: its ball,
+    // outside the solid, leans over until it touches the ledge's front edge, which it rides.
     let ledge = extrude(
         &Profile::rect(Vec2::new(5.0, 2.0), 10.0, 4.0),
         &at_z(0.0),
@@ -553,12 +562,11 @@ fn a_concave_fillet_wider_than_its_ledge_ends_on_the_ledge_face() {
     .unwrap();
     let body = union(&ledge, &wall).unwrap();
     let b = fillet(&body, &[("ledge.v_max", "wall.u_min")], 3.0, "f").unwrap();
-    // The arc's centre is at (−1, 7). The full spandrel is 9 − 9π/4; past u = 0 it would hold
-    // ∫₀¹ (3 − √(9 − s²)) ds = 3 − √2 − 4.5·asin(1/3). The arc meets u = 0 at v = 7 − √8, having
-    // turned acos(1/3) from the wall. The body's area is 1208.
-    let kept = 6.0 - 9.0 * PI / 4.0 + 2f64.sqrt() + 4.5 * (1.0f64 / 3.0).asin();
-    let rise = 3.0 - 8f64.sqrt();
-    let area = 1208.0 + 2.0 * kept + 20.0 * rise - 40.0 - 60.0 + 60.0 * (1.0f64 / 3.0).acos();
+    // The arc's centre is at (−1, 4 + √8): it turns acos(1/3) from the wall down to the rim. The
+    // round takes the 2 of ledge and √8 of the wall, and each end shows the section. The body's
+    // area is 1208.
+    let (kept, _, h) = ridden_ledge();
+    let area = 1208.0 + 2.0 * kept - 40.0 - 20.0 * h + 60.0 * (1.0f64 / 3.0).acos();
     assert_solid(&b, 1680.0 + 20.0 * kept, area);
     assert_eq!(b.face_count(), 11);
     assert_eq!(names(&b, "f.round_0"), 1);
@@ -3148,4 +3156,35 @@ fn a_variable_fillet_on_a_closed_edge_is_the_fillet_or_refused() {
         Err(Error::InvalidInput(m)) => assert!(m.contains("closed edge"), "{m}"),
         other => panic!("radii that change round a closed edge: {:?}", other.err()),
     }
+}
+
+#[test]
+fn a_convex_fillet_taller_than_its_wall_rides_the_wall_s_foot() {
+    // A slab 12 × 30 × 6 and on it a block 8 × 20 × 1.5, flush with the slab's back (u = 0)
+    // and 5 in from its ends. A fillet of 3 on the block's top front edge, the ball inside the
+    // solid, finds a front face only 1.5 tall: it leans down until it touches the concave edge
+    // where that face meets the slab, which it rides, the front face gone. Its centre is 3 under
+    // the top and h = √(9 − 1.5²) = 1.5√3 back from the front. Of the corner h along the top and
+    // 1.5 down the front, the ball's disc holds ∫₀ʰ (√(9 − u²) − 1.5) du, so the round takes
+    // S = 2.25h − 4.5·asin(h/3) = 3.375√3 − 1.5π along the block's 20.
+    let slab = block("slab", 12.0, 30.0, 6.0);
+    let step = extrude(
+        &Profile::rect(Vec2::new(4.0, 15.0), 8.0, 20.0),
+        &at_z(6.0),
+        1.5,
+        "step",
+    )
+    .unwrap();
+    let body = union(&slab, &step).unwrap();
+    let b = fillet(&body, &[("step.end", "step.u_max")], 3.0, "f").unwrap();
+    assert!(check::check(&b).is_empty(), "{:?}", check::check(&b));
+    let s = 3.375 * 3f64.sqrt() - 1.5 * PI;
+    let volume = 2160.0 + 160.0 * 1.5 - 20.0 * s;
+    let v = measure::volume(&b);
+    assert!(
+        (v - volume).abs() <= 1e-9 * volume,
+        "volume {v} vs {volume}"
+    );
+    assert_eq!(names(&b, "step.u_max"), 0);
+    assert_eq!(names(&b, "f.round_0"), 1);
 }
