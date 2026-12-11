@@ -239,3 +239,81 @@ pub(crate) fn newton(gu: &Net, gv: &Net, d: &[Net; 4]) -> Option<Vec2> {
     }
     None
 }
+
+/// De Casteljau's split of the Bézier of control values `h` at `s`: the parts before and after.
+pub(crate) fn halves<T: Copy + std::ops::Mul<f64, Output = T> + std::ops::Add<Output = T>>(
+    h: &[T],
+    s: f64,
+) -> [Vec<T>; 2] {
+    let k = h.len();
+    let (mut left, mut right) = (Vec::with_capacity(k), Vec::with_capacity(k));
+    let mut row = h.to_vec();
+    for m in (0..k).rev() {
+        left.push(row[0]);
+        right.push(row[m]);
+        for i in 0..m {
+            row[i] = row[i] * (1.0 - s) + row[i + 1] * s;
+        }
+    }
+    right.reverse();
+    [left, right]
+}
+
+/// The parameters inside (lo, hi) where the polynomial with Bernstein coefficients `b` changes
+/// sign: an interval whose coefficients change sign once holds one root, found by halving; one
+/// where they change more often is halved itself (R. T. Farouki and V. T. Rajan, "Algorithms for
+/// polynomials in Bernstein form", CAGD 5, 1988).
+pub(crate) fn bernstein_roots(b: &[f64], lo: f64, hi: f64, depth: u32, out: &mut Vec<f64>) {
+    let changes = b
+        .iter()
+        .filter(|v| **v != 0.0)
+        .collect::<Vec<_>>()
+        .windows(2)
+        .filter(|w| (*w[0] > 0.0) != (*w[1] > 0.0))
+        .count();
+    if changes == 0 {
+        return;
+    }
+    if changes == 1 {
+        let (first, last) = (b[0], b[b.len() - 1]);
+        if first != 0.0 && last != 0.0 && (first > 0.0) != (last > 0.0) {
+            let (mut a, mut z) = (0.0, 1.0);
+            for _ in 0..64 {
+                let m = 0.5 * (a + z);
+                if (scalar_casteljau(b, m) > 0.0) == (first > 0.0) {
+                    a = m;
+                } else {
+                    z = m;
+                }
+            }
+            out.push(lo + (hi - lo) * 0.5 * (a + z));
+            return;
+        }
+    }
+    if depth == 0 {
+        return;
+    }
+    let [l, r] = halves(b, 0.5);
+    let mid = 0.5 * (lo + hi);
+    bernstein_roots(&l, lo, mid, depth - 1, out);
+    // A root on the cut is an end of both halves, which neither reports.
+    if l.last() == Some(&0.0) {
+        let before = l.iter().rev().find(|v| **v != 0.0);
+        let after = r.iter().find(|v| **v != 0.0);
+        if before
+            .zip(after)
+            .is_some_and(|(a, b)| (*a > 0.0) != (*b > 0.0))
+        {
+            out.push(mid);
+        }
+    }
+    bernstein_roots(&r, mid, hi, depth - 1, out);
+}
+
+#[test]
+fn both_roots_on_halving_cuts_are_kept_once() {
+    // 21(2u − 1)(4u − 3) in Bernstein form.
+    let mut roots = Vec::new();
+    bernstein_roots(&[63.0, -42.0, 21.0], 0.0, 1.0, 32, &mut roots);
+    assert_eq!(roots, vec![0.5, 0.75]);
+}
