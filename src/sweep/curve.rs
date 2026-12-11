@@ -16,7 +16,6 @@ use crate::{
     loft::rail::{Across, Hom, Rail, hom, interpolation_pieces, point},
     math::{Frame, Point3, Vec3},
     profile::Profile,
-    sew::{Span, simplest},
     sweep::{extrude, revolve},
     tol,
 };
@@ -142,8 +141,7 @@ fn straight(path: &Curve, u0: f64, u1: f64) -> Option<f64> {
 
 /// Sweeps `profile`, drawn on `sketch`'s xy plane, along `path` over `range`, turning it through
 /// `twist` radians by the end. The sketch lies at the path's start square to it. An untwisted
-/// circular path, including a whole quadratic B-spline recognized as a circle, gives [`revolve`]'s
-/// solid, and more than a turn is invalid input.
+/// circular path gives [`revolve`]'s solid, and more than a turn is invalid input.
 pub fn along_curve(
     profile: &Profile,
     sketch: &Frame,
@@ -183,18 +181,14 @@ pub fn along_curve(
         return helix(profile, &placed, &motion, twist.abs(), feature);
     }
     if twist.abs() <= tol::ANGULAR
-        && let Span {
-            curve: Curve::Circle(circle),
-            t0: a,
-            t1: b,
-        } = simplest(Span::new(path.clone(), u0, u1))
+        && let Curve::Circle(circle) = path
     {
         return revolve(
             profile,
             sketch,
             circle.frame.origin,
             circle.frame.z,
-            b - a,
+            u1 - u0,
             feature,
         );
     }

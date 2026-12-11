@@ -2,12 +2,12 @@
 
 use std::{
     collections::BTreeSet,
-    f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2, PI, TAU},
+    f64::consts::{FRAC_PI_2, PI, TAU},
 };
 
 use springrep::{
     Error, check,
-    geom::{Circle, Curve, NurbsCurve, Surface},
+    geom::{Circle, Curve},
     math::{Frame, Vec2, Vec3},
     measure,
     mesh::{self, MeshOptions},
@@ -509,36 +509,6 @@ fn a_circle_sweep_has_walls_that_thicken() {
             .collect::<Vec<_>>()
     };
     assert_eq!(edge_names(&bent), edge_names(&fitted));
-}
-
-#[test]
-fn a_circle_sweep_uses_the_circle_angle_of_a_quadratic_spline() {
-    let (side, radius) = (4.0, 20.0);
-    let (start, end) = (Vec3::X * radius, Vec3::Y * radius);
-    let arc = NurbsCurve::new(
-        2,
-        vec![2.0, 2.0, 2.0, 3.0, 3.0, 3.0],
-        vec![start, start + end, end],
-        Some(vec![1.0, FRAC_1_SQRT_2, 1.0]),
-    )
-    .unwrap();
-    let sketch = Frame::new(start, Vec3::Y, Vec3::X).unwrap();
-    let square = Profile::rect(Vec2::ZERO, side, side);
-    let bent = along_curve(
-        &square,
-        &sketch,
-        &Curve::Nurbs(Box::new(arc)),
-        (2.0, 3.0),
-        0.0,
-        "bend",
-    )
-    .unwrap();
-    let volume = side * side * radius * FRAC_PI_2;
-    assert!((measure::volume(&bent) - volume).abs() < tol::LINEAR);
-    assert!(bent.face_ids().all(|f| matches!(
-        bent.face(f).surface,
-        Surface::Plane(_) | Surface::Cylinder(_)
-    )));
 }
 
 #[test]
