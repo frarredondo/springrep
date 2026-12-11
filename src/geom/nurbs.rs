@@ -856,6 +856,29 @@ impl NurbsCurve {
         self.period
     }
 
+    pub(crate) fn homogeneous(&self) -> Vec<[f64; 4]> {
+        self.ctrl
+            .iter()
+            .enumerate()
+            .map(|(i, &p)| {
+                let w = self.weights.as_ref().map_or(1.0, |ws| ws[i]);
+                [p.x * w, p.y * w, p.z * w, w]
+            })
+            .collect()
+    }
+
+    /// Two copies over consecutive periods. Keep both control points at the seam so each copy
+    /// keeps its own end weight.
+    pub(crate) fn unrolled(&self) -> (Vec<f64>, Vec<[f64; 4]>) {
+        let (lo, hi) = self.domain();
+        let p = self.degree();
+        let (mut knots, mut points) = piece(p, self.knots(), &self.homogeneous(), (lo, hi));
+        let later: Vec<f64> = knots[p + 1..].iter().map(|&k| hi + (k - lo)).collect();
+        knots.extend(later);
+        points.extend_from_within(..);
+        (knots, points)
+    }
+
     pub fn breakpoints(&self, t0: f64, t1: f64) -> Vec<f64> {
         self.basis.breakpoints(t0, t1, self.period)
     }

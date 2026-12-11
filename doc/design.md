@@ -146,12 +146,12 @@ on it, turns. Whether it crosses is decided from each segment's exact extremes a
 not from points along it, between which a crossing could pass unseen: a line's ends; an arc's, a
 circle's or an ellipse's ends and the stationary point of `A cos t + B sin t` within its sweep; a
 spline's ends and stationary points, solved exactly on each piece of degree at most three; and a
-rational Bézier from its control values, between which it lies, halved by de Casteljau only where
-they straddle the line and its ends do not. Where a profile touches the axis inside a segment,
-as a circle tangent to the axis does, a partial turn first cuts the segment there, so that the
-caps and the side meet at a vertex, as at a cone's apex: in closed form for an arc, a circle or
-an ellipse, and for a rational Bézier where the numerator of its derivative changes sign; a
-spline that touches is cut as its Bézier spans.
+rational spline's Bézier pieces from their control values, between which they lie, halved by de
+Casteljau only where they straddle the line and their ends do not. Where a profile touches the
+axis inside a segment, as a circle tangent to the axis does, a partial turn first cuts the segment
+there, so that the caps and the side meet at a vertex, as at a cone's apex: in closed form for an
+arc, a circle or an ellipse, and for a rational Bézier where the numerator of its derivative
+changes sign; a spline of either kind that touches is cut at every Bézier span.
 
 A profile's loops may touch at isolated points without crossing (`Profile::normalized`): a hole
 that touches the outline, holes that touch each other, an outline that passes through one corner
@@ -179,6 +179,11 @@ both ends) or from a control polygon alone (`BSpline::periodic_uniform`, one uni
 point). A periodic quadratic on a square is four parabolic arcs, each from one side's middle to the
 next; as a profile segment it is a closed loop on its own, and extruded or turned it gives a side
 closed round on itself, which a seam cuts as on any periodic surface.
+
+A rational or higher degree spline in sketch coordinates (`Segment::Nurbs`) places one
+`Curve::Nurbs` in the sketch plane. It gives one edge across its knot spans and one side face in
+a sweep. When its ends meet, it can form a loop on its own. The crossing search bounds it by
+its control points and searches a closed curve over one period starting past the seam.
 
 A path of legs (`sweep::along`) is laid out frame by frame first. A mitered corner (`Leg::Miter`)
 turns the heading on the spot like a sharp turn, but fills nothing: each straight leg beside it is

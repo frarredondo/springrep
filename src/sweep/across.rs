@@ -8,8 +8,9 @@ use crate::{
     Result,
     error::invalid,
     geom::{
-        BSpline,
+        BSpline, NurbsCurve,
         bernstein::{bernstein_roots, binomial, halves},
+        spline_piece,
     },
     math::{Vec2, Vec3},
     profile::{NamedSegment, Profile, Segment},
@@ -20,7 +21,8 @@ use crate::{
 /// exact extremes of that linear function: a line's ends; an arc's, a circle's or an ellipse's
 /// ends and the stationary point of `A cos t + B sin t` in its sweep; a spline's ends and the
 /// stationary points of its pieces, of degree at most three, solved exactly; and a rational
-/// Bézier from its control values, between which it lies, halved where they alone cannot tell.
+/// spline from its Bézier pieces, each decided from its control values, between which it lies,
+/// halved where they alone cannot tell.
 fn beyond(seg: &Segment, n: Vec2, c: f64) -> Result<bool> {
     let g = |p: Vec2| n.dot(p) + c;
     let past = |v: f64| v > tol::LINEAR;
@@ -55,6 +57,14 @@ fn beyond(seg: &Segment, n: Vec2, c: f64) -> Result<bool> {
                         let p = curve.eval(t);
                         past(g(Vec2::new(p.x, p.y)))
                     })
+            }
+            Segment::Nurbs { curve, reversed } => {
+                for piece in nurbs_pieces(curve, *reversed) {
+                    if beyond(&piece, n, c)? {
+                        return Ok(true);
+                    }
+                }
+                false
             }
             Segment::Bezier { ctrl, weights } => {
                 check_weights(ctrl, weights)?;
@@ -218,6 +228,37 @@ fn bezier_pieces(curve: &BSpline, reversed: bool) -> Vec<Segment> {
     out
 }
 
+fn nurbs_pieces(curve: &NurbsCurve, reversed: bool) -> Vec<Segment> {
+    let p = curve.degree();
+    let weighted = curve.homogeneous();
+    let knots = curve.knots();
+    let mut out: Vec<Segment> = (p..weighted.len())
+        .filter(|&i| knots[i] < knots[i + 1])
+        .map(|i| {
+            let (_, mut h) = spline_piece(
+                p,
+                &knots[i - p..=i + p + 1],
+                &weighted[i - p..=i],
+                (knots[i], knots[i + 1]),
+            );
+            if reversed {
+                h.reverse();
+            }
+            Segment::Bezier {
+                ctrl: h
+                    .iter()
+                    .map(|h| Vec2::new(h[0] / h[3], h[1] / h[3]))
+                    .collect(),
+                weights: h.iter().map(|h| h[3]).collect(),
+            }
+        })
+        .collect();
+    if reversed {
+        out.reverse();
+    }
+    out
+}
+
 /// `seg` from fraction `s0` to `s1` of it.
 fn part(seg: &Segment, s0: f64, s1: f64) -> Segment {
     match seg {
@@ -265,7 +306,9 @@ fn part(seg: &Segment, s0: f64, s1: f64) -> Segment {
             sweep: sweep * (s1 - s0),
         },
         Segment::Bezier { ctrl, weights } => bezier_part(ctrl, weights, s0, s1),
-        Segment::Spline { .. } => unreachable!("a spline that touches is cut as its Bézier pieces"),
+        Segment::Spline { .. } | Segment::Nurbs { .. } => {
+            unreachable!("a spline that touches is cut as its Bézier pieces")
+        }
     }
 }
 
@@ -284,7 +327,7 @@ fn touches(seg: &Segment, n: Vec2, c: f64) -> Vec<f64> {
             .collect()
     };
     let at = match seg {
-        Segment::Line { .. } | Segment::Spline { .. } => Vec::new(),
+        Segment::Line { .. } | Segment::Spline { .. } | Segment::Nurbs { .. } => Vec::new(),
         Segment::Arc {
             center,
             radius,
@@ -377,6 +420,17 @@ pub(super) fn split_at_touches(profile: &Profile, n: Vec2, c: f64) -> Result<Pro
                         });
                     if touching {
                         bezier_pieces(curve, *reversed)
+                    } else {
+                        vec![s.segment.clone()]
+                    }
+                }
+                Segment::Nurbs { curve, reversed } => {
+                    let pieces = nurbs_pieces(curve, *reversed);
+                    let on_line = |p: Vec2| (n.dot(p) + c).abs() <= tol::LINEAR;
+                    let touching = pieces.iter().any(|piece| !touches(piece, n, c).is_empty())
+                        || pieces.iter().skip(1).any(|piece| on_line(piece.start()));
+                    if touching {
+                        pieces
                     } else {
                         vec![s.segment.clone()]
                     }
