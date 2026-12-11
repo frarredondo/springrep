@@ -2558,7 +2558,8 @@ solid never pinches.
   file's solid it came from, the name of the product whose shape holds it, the uses that place it
   from the root down, and its surface colour where a presentation style names the solid. A face
   styled on its own is in `face_colours`. Only a surface style counts: a curve's colour is not a
-  body's.
+  body's. Each entry in `uses` is the STEP id of the assembly use at the same position in
+  `instance`.
   Each body also gives the representation that holds its solid and the `placement` from
   representation coordinates in millimetres to the import, including scale and reflection.
   The `path` is the route the reader took to the solid, outermost first: the root

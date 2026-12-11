@@ -144,6 +144,9 @@ pub struct Body {
     /// The uses that place it, from the root assembly down: each use's name, or its id where it
     /// has none. Empty for a solid of a root product.
     pub instance: Vec<String>,
+    /// The STEP ids of those uses, one for each `instance` entry: their names may be blank or
+    /// repeat, the ids tell them apart.
+    pub uses: Vec<u64>,
     /// The body's surface colour, red, green and blue in 0 to 1, where the file gives one.
     pub colour: Option<[f64; 3]>,
 }
@@ -1065,6 +1068,7 @@ pub(super) fn read_in(
                     placement: pl.at.affine(),
                     name: pl.product.and_then(|pd| product_name(&file, pd)),
                     instance: pl.uses.iter().map(|&u| use_name(&file, u)).collect(),
+                    uses: pl.uses.clone(),
                     colour: colours.get(&pl.solid).copied(),
                 }));
                 for &(k, bounds) in turned {
