@@ -1,13 +1,14 @@
 //! A planar profile swept along a space curve, with its axes fixed or carried by the curve's
-//! rotation-minimizing frame (`N′ = −(T′·N) T`, no turn about `T`). Twist and scale vary evenly
-//! with arc length.
+//! rotation-minimizing frame (`N′ = −(T′·N) T`, no turn about `T`) or Frenet frame. Twist and
+//! scale vary evenly with arc length.
 //!
-//! The frame is carried along by double reflection (W. Wang, B. Jüttler, D. Zheng and Y. Liu,
+//! Minimal uses double reflection (W. Wang, B. Jüttler, D. Zheng and Y. Liu,
 //! "Computation of rotation minimizing frames", ACM Transactions on Graphics 27(1), 2008) in
 //! steps fine enough to be exact to rounding. Each fitted side face is a rational B-spline whose
 //! columns are cubics through each profile control point's track at stations along the path; the
 //! stations double until every column stays within a tenth of the tolerance of its track between them.
 
+use super::frenet;
 use super::helix::{Helix, Motion, Seg, assemble, helix};
 use crate::{
     Error, Result,
@@ -90,15 +91,14 @@ fn arc(c: &Curve, a: f64, b: f64) -> f64 {
         .sum()
 }
 
-/// The frames at `us`, carried from `r0` at the path's start, the twist reaching `twist` at the
-/// path's `length`.
+/// The frames at `us`, with the full twist at the path's `length`.
 pub(crate) fn stations(
     path: &Curve,
     us: &[f64],
     r0: Vec3,
-    twist: f64,
+    options: &SweepOptions,
     length: f64,
-) -> Vec<Station> {
+) -> Result<Vec<Station>> {
     let tangent = |u: f64| path.d1(u).1.unit().unwrap_or(Vec3::Z);
     let (mut x, mut t) = (path.eval(us[0]), tangent(us[0]));
     let mut r = (r0 - t * r0.dot(t)).unit().unwrap_or(r0);
@@ -112,15 +112,20 @@ pub(crate) fn stations(
             if b == a {
                 continue;
             }
-            let (x1, t1) = (path.eval(b), tangent(b));
-            r = reflect(x, t, r, x1, t1).unit().unwrap_or(r);
+            if options.frame != FrameMode::Frenet {
+                let (x1, t1) = (path.eval(b), tangent(b));
+                r = reflect(x, t, r, x1, t1).unit().unwrap_or(r);
+                (x, t) = (x1, t1);
+            }
             s += arc(path, a, b);
-            (x, t) = (x1, t1);
         }
         last = u;
+        if options.frame == FrameMode::Frenet {
+            (x, t, r) = frenet::frame(path, u, length)?;
+        }
         let n2 = t.cross(r);
         let phi = if length > 0.0 {
-            twist * s / length
+            options.twist * s / length
         } else {
             0.0
         };
@@ -133,7 +138,7 @@ pub(crate) fn stations(
             along: s,
         });
     }
-    out
+    Ok(out)
 }
 
 /// The length of `path` over `[u0, u1]` where it runs straight: a line, or a spline whose control
@@ -161,6 +166,10 @@ pub enum FrameMode {
     Minimal,
     /// Keep the axes fixed as the profile translates and scales. A twist is invalid.
     Fixed,
+    /// Follow the principal normal and binormal at the sketch's starting angle to them.
+    /// Returns [`Error::InvalidInput`] if curvature times path length is at or below
+    /// [`tol::ANGULAR`] anywhere on the range.
+    Frenet,
 }
 
 /// How [`along_curve_with`] carries the profile. The default is [`FrameMode::Minimal`] with
@@ -237,8 +246,8 @@ pub fn along_curve(
 
 /// Sweeps `profile` on `sketch` along `path` over `range`. The sketch keeps its placement in the
 /// starting frame and may lie anywhere unless its plane contains the start tangent's direction.
-/// An untwisted circular path at unit scale in [`FrameMode::Minimal`] whose axis lies in the
-/// sketch's plane gives [`revolve`]'s solid.
+/// An untwisted circular path at unit scale in [`FrameMode::Minimal`] or [`FrameMode::Frenet`] whose
+/// axis lies in the sketch's plane gives [`revolve`]'s solid.
 pub fn along_curve_with(
     profile: &Profile,
     sketch: &Frame,
@@ -266,7 +275,8 @@ pub fn along_curve_with(
     let square = sketch.z.cross(t0).norm() <= tol::ANGULAR;
     // A sketch at the start, square to the path, is placed on the path's own frame.
     let on_start = mode == FrameMode::Minimal && square && start.dist(sketch.origin) <= tol::LINEAR;
-    if scale == 1.0
+    if mode != FrameMode::Frenet
+        && scale == 1.0
         && sketch.z.dot(t0) > 0.0
         && square
         && let Some(length) = straight(path, u0, u1)
@@ -284,7 +294,7 @@ pub fn along_curve_with(
         };
         return helix(profile, &placed, &motion, twist.abs(), feature);
     }
-    if mode == FrameMode::Minimal
+    if mode != FrameMode::Fixed
         && scale == 1.0
         && twist.abs() <= tol::ANGULAR
         && let Curve::Circle(circle) = path
@@ -301,6 +311,12 @@ pub fn along_curve_with(
         );
     }
     let length = arc_length(path, u0, u1);
+    let mut breaks = vec![u0];
+    breaks.extend(path.breakpoints(u0, u1));
+    breaks.push(u1);
+    if mode == FrameMode::Frenet {
+        frenet::check(path, &breaks, length)?;
+    }
     let mut profile = profile.normalized_apart()?;
     // Loops run counter-clockwise about the motion, and the start cap's frame faces along it.
     let frame = if sketch.z.dot(t0) < 0.0 {
@@ -333,13 +349,13 @@ pub fn along_curve_with(
         })
         .collect::<Result<_>>()?;
     let axes = |s: &Station| match mode {
-        FrameMode::Minimal => s.frame(),
+        FrameMode::Minimal | FrameMode::Frenet => s.frame(),
         FrameMode::Fixed => Frame {
             origin: s.at,
             ..Frame::WORLD
         },
     };
-    let first = axes(&stations(path, &[u0], sketch.x, twist, length)[0]);
+    let first = axes(&stations(path, &[u0], sketch.x, options, length)?[0]);
     let local = |p| {
         let l = first.to_local(p);
         if on_start { Vec3 { z: 0.0, ..l } } else { l }
@@ -352,9 +368,6 @@ pub fn along_curve_with(
     // Stations double until every control point's column follows its track between them. Each
     // path span has its own run of them: the frame's second derivative jumps where the path's
     // third does, which one cubic across a breakpoint follows only at second order.
-    let mut breaks = vec![u0];
-    breaks.extend(path.breakpoints(u0, u1));
-    breaks.push(u1);
     let spans = breaks.len() - 1;
     let place = |s: &Station, p: Vec3| {
         let k = 1.0 + (scale - 1.0) * (s.along / length);
@@ -370,7 +383,7 @@ pub fn along_curve_with(
             })
             .collect();
         fine.push(u1);
-        let all = stations(path, &fine, sketch.x, twist, length);
+        let all = stations(path, &fine, sketch.x, options, length)?;
         let us: Vec<f64> = fine.iter().step_by(2).copied().collect();
         let frames: Vec<Station> = all.iter().step_by(2).copied().collect();
         let across = interpolation_pieces(&us, per)?;

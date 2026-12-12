@@ -13,7 +13,7 @@ use crate::{
     geom::{Curve, plane_crossings},
     math::{Aabb, Frame, Vec3},
     profile::Profile,
-    sweep::{Station, column_at, stations},
+    sweep::{Station, SweepOptions, column_at, stations},
     tol,
     topo::Brep,
 };
@@ -82,7 +82,8 @@ pub(super) fn lofted(
             })
             .collect();
         us.push(u1);
-        let st = stations(path, &us, sections[0].frame.x, 0.0, 1.0);
+        let options = SweepOptions::default();
+        let st = stations(path, &us, sections[0].frame.x, &options, 1.0)?;
         let indices: Vec<_> = at.iter().map(|&b| 2 * per * b).collect();
         let frames: Vec<Frame> = indices.iter().map(|&i| st[i].frame()).collect();
         if sections

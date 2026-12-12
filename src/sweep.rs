@@ -5,6 +5,7 @@
 
 mod across;
 mod curve;
+mod frenet;
 mod helix;
 mod miter;
 mod solid;
