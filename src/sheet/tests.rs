@@ -4,7 +4,7 @@ use super::*;
 use crate::{
     check,
     error::Error,
-    geom::{Curve, Surface},
+    geom::{BSpline, Curve, Surface},
     loft::{Section, loft},
     math::{Frame, Vec2, Vec3},
     measure,
@@ -319,6 +319,49 @@ fn a_cylinder_and_a_half_one_thickened_are_tubes() {
     let skin = from_faces(&half, &named(&half, &["pipe.skin"])).unwrap();
     let pipe = thicken(&skin, 0.0, 2.0, Corners::Sharp, "t").unwrap();
     close(measure::volume(&pipe), PI * 10.0 * (25.0 - 9.0) / 2.0);
+}
+
+// The natural cubic through four points at chord lengths. By symmetry its two inner second
+// derivatives are opposites, so the first is 6 times the change of chord slope over the length.
+#[test]
+fn a_tube_swept_along_a_spline_thickens_either_way() {
+    let p = Vec3::new(5., 0., 10.);
+    let q = Vec3::new(15., 0., 20.);
+    let end = p + q;
+    let (a, b) = (p.norm(), p.dist(q));
+    let l = 2.0 * a + b;
+    let tangent = p / a - ((q - p) / b - p / a) * (a / l);
+    let (x, y) = (tangent * (a / 3.0), tangent * (l / 3.0));
+    let knots = vec![0., 0., 0., 0., a, a + b, l, l, l, l];
+    let ctrl = vec![Vec3::ZERO, x, y, end - y, end - x, end];
+    let path = Curve::BSpline(BSpline::new(3, knots, ctrl).unwrap());
+    let sketch = Frame::from_axis(Vec3::ZERO, path.d1(0.0).1).unwrap();
+    let disc = Profile::circle(Vec2::ZERO, 10.0);
+    let tube = crate::sweep::along_curve(&disc, &sketch, &path, (0.0, l), 0.0, "tube").unwrap();
+    let wall = from_faces(&tube, &named(&tube, &["tube.side"])).unwrap();
+    let length = crate::numeric::integrate(
+        &mut |t| {
+            let (_, v, a) = path.d2(t);
+            assert!(v.norm().powi(3) > 11.0 * v.cross(a).norm());
+            v.norm()
+        },
+        0.0,
+        l,
+        1e-11,
+    );
+    // With no crease, sharp corners take the rounded construction.
+    for d in [1.0f64, -1.0, 6.0] {
+        let solid = thicken(&wall, d.max(0.), (-d).max(0.), Corners::Sharp, "t").unwrap();
+        assert!(check::check(&solid).is_empty());
+        let want = PI * ((5.0 + d).powi(2) - 25.0).abs() * length;
+        let got = measure::volume(&solid);
+        assert!((got - want).abs() <= 1e-8 * want, "{got} against {want}");
+    }
+    let shrunk = crate::edit::offset(&tube, -1.0, "o");
+    assert!(
+        matches!(&shrunk, Err(Error::Unsupported(why)) if why.contains("not a circle")),
+        "{shrunk:?}"
+    );
 }
 
 #[test]
