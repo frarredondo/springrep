@@ -1051,6 +1051,88 @@ fn mirrored_guides(ctrl: [[f64; 3]; 4]) -> Vec<Guide> {
         .collect()
 }
 
+fn quadratic_guide(ctrl: [[f64; 3]; 3]) -> Guide {
+    let pts = ctrl
+        .into_iter()
+        .map(|[x, y, z]| Vec3::new(x, y, z))
+        .collect();
+    let knots = vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+    Guide {
+        curve: Curve::Nurbs(Box::new(NurbsCurve::new(2, knots, pts, None).unwrap())),
+        range: (0.0, 1.0),
+    }
+}
+
+fn bowed(x: f64, y: f64) -> Guide {
+    quadratic_guide([[x, y, 0.0], [1.6 * x, 1.6 * y, 5.0], [x, y, 10.0]])
+}
+
+// At height 10t each guided coordinate of ±5 moves out by b = 6t(1 − t).
+// The slice gains 10b per corner or a triangle of area 5b at the edge middle. ∫ b dt = 1.
+// A connection through the guided corner changes nothing, and a hole of 5 takes off 250.
+#[test]
+fn a_guide_can_move_one_corner_or_split_an_edge() {
+    let sections = [square(10.0, 0.0), square(10.0, 10.0)];
+    let b = loft_guided(&sections, &[bowed(5.0, 5.0)], None, "lf").unwrap();
+    assert!(rel(volume(&b), 1100.0) < tol::ANGULAR);
+    let b = loft_guided(&sections, &[bowed(5.0, 0.0)], None, "lf").unwrap();
+    assert_eq!(b.name_counts()["lf.side"], 5);
+    assert!(rel(volume(&b), 1050.0) < tol::ANGULAR);
+    let connected = connected(&[&[[5.0, 5.0, 0.0], [5.0, 5.0, 10.0]]]).guide(bowed(5.0, 5.0));
+    let b = loft_with(&sections, None, false, &connected, "lf").unwrap();
+    assert!(rel(volume(&b), 1100.0) < tol::ANGULAR);
+    let hollow = [0.0, 10.0].map(|z| sec(hollow_square(10.0, 5.0), at_z(z)));
+    let b = loft_guided(&hollow, &[bowed(5.0, 5.0)], None, "lf").unwrap();
+    assert!(rel(volume(&b), 1100.0 - 250.0) < tol::ANGULAR);
+}
+
+#[test]
+fn a_guide_keeps_its_tangent_at_a_normal_end() {
+    let sections = [
+        square(10.0, 0.0),
+        sec(Profile::rect(Vec2::new(10.0, 0.0), 10.0, 10.0), at_z(10.0)),
+    ];
+    let g = quadratic_guide([[5.0, 5.0, 0.0], [5.0, 5.0, 5.0], [15.0, 5.0, 10.0]]);
+    let normal = EndCondition::Normal {
+        magnitude: 1.0 / 2f64.sqrt(),
+    };
+    let options = LoftOptions::default().guide(g);
+    // At z = 10t the guide shifts by 10t², the other corners by 15t² − 5t³.
+    // The slice loses 25t²(1 − t), so the volume loses 250/12.
+    let b = loft_with(
+        &sections,
+        None,
+        false,
+        &options.clone().start(normal.clone()),
+        "lf",
+    )
+    .unwrap();
+    assert!(rel(volume(&b), 1000.0 - 250.0 / 12.0) < tol::ANGULAR);
+    assert!(matches!(
+        loft_with(&sections, None, false, &options.end(normal), "lf"),
+        Err(Error::InvalidInput(_))
+    ));
+}
+
+#[test]
+fn guides_refuse_ruled_lofts_missed_sections_and_rational_edges() {
+    let sections = [square(10.0, 0.0), square(10.0, 10.0)];
+    let options = LoftOptions::default().guide(bowed(5.0, 5.0));
+    assert!(matches!(
+        loft_with(&sections, None, true, &options, "lf"),
+        Err(Error::InvalidInput(_))
+    ));
+    assert!(matches!(
+        loft_guided(&sections, &[bowed(6.0, 6.0)], None, "lf"),
+        Err(Error::InvalidInput(_))
+    ));
+    let circles = [0.0, 10.0].map(|z| sec(Profile::circle(Vec2::ZERO, 10.0), at_z(z)));
+    assert!(matches!(
+        loft_guided(&circles, &[bowed(5.0, 0.0)], None, "lf"),
+        Err(Error::Unsupported(_))
+    ));
+}
+
 // Rectangles centred on z, their corners on four mirrored cubic guides (p, q, z)(t): the volume is
 // ∫ 4pq dz over t, a polynomial, 426312/175; each wall is the guide's plane curve carried across,
 // its area ∫ 2q·|(p′, z′)| dt, and these guides are Pythagorean-hodograph cubics,
