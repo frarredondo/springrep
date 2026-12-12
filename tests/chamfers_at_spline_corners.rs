@@ -2,12 +2,14 @@ use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2, PI};
 
 use springrep::{
     Error,
-    blend::{chamfer, fillet},
+    blend::{chamfer, chamfer_edges, chamfer_two_edges, fillet},
+    boolean::{difference, intersection, union},
     check,
     geom::{BSpline, Surface},
     loft::{Section, loft},
     math::{Frame, Vec2, Vec3},
     measure,
+    primitive::block,
     profile::{NamedSegment, Profile, Segment},
     sweep::extrude,
     topo::Brep,
@@ -340,4 +342,99 @@ fn chamfers_follow_the_whole_top_rim_of_natural_cubic_prisms() {
         let body = chamfer(&prism, &rim, d, "bevel").unwrap_or_else(|e| panic!("{case}: {e:?}"));
         assert_volume(&body, want, 1e-7, &case);
     }
+}
+
+fn lens(z: f64) -> (Brep, Brep, BSpline) {
+    // Start the periodic cubic away from the arc the lens keeps.
+    let poles: Vec<_> = (4..14)
+        .map(|k| {
+            let t = PI * f64::from(k % 10) / 5.0;
+            Vec3::new(14.0 * t.cos(), 8.0 * t.sin() + 5.0 * (2.0 * t).cos(), 0.0)
+        })
+        .collect();
+    let curve = BSpline::periodic_uniform(3, &poles).unwrap();
+    let profile = Profile::outline(vec![NamedSegment::new(
+        Segment::Spline {
+            curve: curve.clone(),
+            reversed: false,
+        },
+        "wall",
+    )]);
+    let frame = |x, y, z, axis| Frame::new(Vec3::new(x, y, z), Vec3::Z, axis).unwrap();
+    let a = extrude(&profile, &frame(0.0, 0.0, z, Vec3::X), 4.0, "a").unwrap();
+    let b = extrude(&profile, &frame(10.0, 0.0, z, -Vec3::X), 4.0, "b").unwrap();
+    let base = block(
+        &frame(-8.0, -10.0, -8.0, Vec3::X),
+        Vec3::new(26.0, 20.0, 8.0),
+        "base",
+    )
+    .unwrap();
+    (base, intersection(&a, &b).unwrap(), curve)
+}
+
+// Green's theorem along the two arcs offset inward by a and b. The second arc is
+// the first turned half a turn about (5, 0), which we use as the origin.
+fn lens_area(curve: &BSpline, a: f64, b: f64) -> f64 {
+    let offset = |t, s: f64| {
+        let [p, v, acc] = curve.eval_ders(t, 2);
+        let normal = Vec3::Z.cross(v) / v.norm();
+        let curvature = normal.dot(acc) / v.dot(v);
+        (p - Vec3::X * 5.0 + normal * s, v * (1.0 - s * curvature))
+    };
+    // Newton steps for the two tip parameters where the offsets sum to zero.
+    let tip = |mut u, mut v| {
+        for _ in 0..8 {
+            let (p, du) = offset(u, a);
+            let (q, dv) = offset(v, b);
+            let det = du.cross(dv).z;
+            u -= (p + q).cross(dv).z / det;
+            v -= du.cross(p + q).z / det;
+        }
+        (u, v)
+    };
+    let (a0, b1) = tip(4.0, 7.5);
+    let (a1, b0) = tip(7.5, 4.0);
+    let arc = |lo, hi, s| {
+        let mut t = lo;
+        let mut area = 0.0;
+        for end in curve.breakpoints(lo, hi).into_iter().chain([hi]) {
+            area += integral(t, end, |u| {
+                let (p, v) = offset(u, s);
+                p.cross(v).z / 2.0
+            });
+            t = end;
+        }
+        area
+    };
+    arc(a0, a1, a) + arc(b0, b1, b)
+}
+
+#[test]
+fn lens_boss_chamfers_meet_at_both_tips() {
+    let (base, prism, curve) = lens(0.0);
+    let boss = union(&base, &prism).unwrap();
+    let p = curve.eval(6.0);
+    let edges =
+        [p, Vec3::X * 10.0 - p].map(|q| measure::edge_at(&boss, q + Vec3::Z * 4.0).unwrap().0);
+    let out = chamfer_edges(&boss, &edges, 1.0, "bevel").unwrap();
+    let want = 26.0 * 20.0 * 8.0
+        + 3.0 * lens_area(&curve, 0.0, 0.0)
+        + integral(0.0, 1.0, |s| lens_area(&curve, s, s));
+    assert_volume(&out, want, 1e-7, "boss");
+    assert_eq!(out.face_count(), 11);
+}
+
+#[test]
+fn lens_pocket_chamfer_ends_on_the_other_wall_continued() {
+    let (base, prism, curve) = lens(-4.0);
+    let pocket = difference(&base, &prism).unwrap();
+    let p = curve.eval(6.0);
+    let edge = measure::edge_at(&pocket, p).unwrap().0;
+    let wall = measure::face_at(&pocket, p - Vec3::Z).unwrap().0;
+    let out = chamfer_two_edges(&pocket, edge, wall, 1.0, 0.5, "bevel").unwrap();
+    let want = 26.0 * 20.0 * 8.0
+        - 3.0 * lens_area(&curve, 0.0, 0.0)
+        - integral(0.0, 1.0, |s| lens_area(&curve, -0.5 * s, 0.0));
+    assert_volume(&out, want, 1e-7, "pocket");
+    assert_eq!(out.face_count(), 10);
 }
