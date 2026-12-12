@@ -112,6 +112,12 @@ fn from_faces_of_joins_a_disc_and_a_cylinder_into_a_cup() {
         measure::volume(&solid),
         PI * (5.0 * 5.0 * 10.0 - 4.0 * 4.0 * 9.0),
     );
+
+    let frame = Frame::new(Vec3::Z * 10.0, Vec3::Z, Vec3::Y).unwrap();
+    let turned = cylinder(&frame, 5.0, 10.0, "b").unwrap();
+    let side = named(&turned, &["b.side"])[0];
+    let apart = from_faces_of(&[faces[0], (&turned, side)], None).unwrap();
+    assert_eq!(apart.shell_ids().count(), 2);
 }
 
 #[test]
@@ -139,6 +145,8 @@ fn from_faces_of_joins_tops_within_tolerance() {
     for v in [joined.edge(e).start, joined.edge(e).end] {
         assert_eq!(joined.vertex_tolerance(v), x - 10.0);
     }
+    let err = thicken(&joined, 1.0, 0.0, Corners::Sharp, "t").unwrap_err();
+    assert!(matches!(err, Error::Unsupported(_)), "{err}");
 }
 
 #[test]
