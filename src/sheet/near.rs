@@ -4,7 +4,8 @@
 //! its two faces' normals, and the part of the ball about each corner where such creases meet that
 //! lies within the cone of its faces' normals. Where the front turns concave the slabs overlap, cut
 //! at the plane bisecting the crease where it closes to an acute wedge, and where two faces meet
-//! tangentially their slabs share a side.
+//! tangentially their slabs share a side. A convex crease whose round is within tolerance of
+//! a mitre also takes a shared side, with its neighboring pieces cut to meet it.
 
 use crate::hash::HashMap;
 use std::collections::BTreeSet;
@@ -14,14 +15,17 @@ use super::slab::{coedge_normal, offset_curve, offset_wall, sewn_slab};
 use crate::{
     boolean,
     ctx::Ctx,
-    edit::near::{ball, group_slab_of, slab_groups, slab_of},
+    edit::{
+        near::{ball, group_slab_of, slab_groups, slab_of},
+        tweak::planes_or_faces,
+    },
     error::{Error, Result},
     geom::{Circle, Curve, Line, NurbsSurface, Surface},
     loft::rail::{Hom, hom, interpolation_pieces, point},
     math::{Frame, Point3, Vec2, Vec3},
     pick::{concave_edges, convex_edges},
     profile::{NamedSegment, Profile},
-    sew::{Piece, Span, sew, simplest},
+    sew::{Piece, Span, join_caps, sew, simplest},
     sweep::{extrude, revolve},
     tol,
     topo::{Brep, CoedgeId, EdgeId, FaceId, FaceName, VertexId},
@@ -54,6 +58,25 @@ fn outward(s: &Brep, f: FaceId, p: Point3) -> Vec3 {
 /// `<feature>.side` and the rest `<feature>.round`.
 pub(super) fn front(sheet: &Brep, d: f64, feature: &str) -> Result<Brep> {
     let concave = concave_edges(sheet)?;
+    let convex = convex_edges(sheet)?;
+    let cuts = Mitres::new(sheet, d);
+    let result = assembled(sheet, d, feature, &concave, &convex, &cuts);
+    if result.is_err() && !cuts.edges.is_empty() {
+        // A neighboring trim may end before reaching the mitre. Keep the exact round available.
+        return assembled(sheet, d, feature, &concave, &convex, &Mitres::default()).or(result);
+    }
+    result
+}
+
+/// Union the same slabs, sectors and corner balls with either mitred or exact crease cuts.
+fn assembled(
+    sheet: &Brep,
+    d: f64,
+    feature: &str,
+    concave: &[EdgeId],
+    convex: &[EdgeId],
+    cuts: &Mitres,
+) -> Result<Brep> {
     let mut parts = Vec::new();
     // Faces on one closed extrusion that run round its whole curve between them take one slab,
     // trimmed as a whole past the curve's radius of curvature, as a solid's do: a part of the
@@ -77,26 +100,207 @@ pub(super) fn front(sheet: &Brep, d: f64, feature: &str) -> Result<Brep> {
         };
         for (of, mut slab) in slabs {
             for f in of {
-                slab = mitred(sheet, f, slab, &concave, d, feature)?;
+                slab = cuts.slab(sheet, f, slab)?;
+                slab = mitred(sheet, f, slab, concave, d, feature)?;
             }
             parts.push(slab);
         }
     }
-    let convex = convex_edges(sheet)?;
+    let convex: Vec<_> = convex
+        .iter()
+        .copied()
+        .filter(|e| !cuts.edges.contains_key(e))
+        .collect();
     let mut fitted_ends = BTreeSet::new();
     for &e in &convex {
-        let (part, fitted) = sector(sheet, e, d, feature)?;
+        let (part, fitted) = sector(sheet, e, d, feature, cuts)?;
         parts.push(part);
         if fitted {
             let edge = sheet.edge(e);
             fitted_ends.extend([edge.start, edge.end]);
         }
     }
-    for v in corners(sheet, &convex)? {
-        parts.push(corner(sheet, v, d, feature, fitted_ends.contains(&v))?);
+    for v in corners(sheet, &convex, cuts)? {
+        parts.push(corner(
+            sheet,
+            v,
+            d,
+            feature,
+            fitted_ends.contains(&v),
+            cuts,
+        )?);
     }
-    let refs: Vec<&Brep> = parts.iter().collect();
-    boolean::union_all(&refs)
+    let union = |cells: &[Brep]| boolean::union_all(&cells.iter().collect::<Vec<_>>());
+    let joined = || match join_caps(&parts) {
+        Ok(Some(groups)) => union(&groups).ok(),
+        _ => None,
+    };
+    if !cuts.edges.is_empty() {
+        return joined().map_or_else(|| union(&parts), Ok);
+    }
+    match union(&parts) {
+        Err(e) if cuts.near_round => joined().ok_or(e),
+        result => result,
+    }
+}
+
+/// The plane of each mitre and the rays where its two offset faces meet. At a vertex, the
+/// two rays of a remaining sector span its end plane, also a cutting plane of the corner ball.
+#[derive(Default)]
+struct Mitres {
+    edges: HashMap<EdgeId, Vec3>,
+    rays: HashMap<(VertexId, FaceId), Vec3>,
+    near_round: bool,
+}
+
+impl Mitres {
+    /// The extra reach of the mitre is d(sec α − 1), α half the turn. Use
+    /// sin² α / (cos α (1 + cos α)) so the comparison doesn't lose the small difference.
+    fn new(sheet: &Brep, d: f64) -> Self {
+        let mut cuts = Self::default();
+        for e in sheet.edge_ids() {
+            let &[cf, cg] = sheet.edge_uses(e) else {
+                continue;
+            };
+            let x = sheet.edge(e);
+            let Some(source) = &x.curve else { continue };
+            let Span {
+                curve: Curve::Line(l),
+                t0,
+                t1,
+            } = simplest(Span::new(source.clone(), x.range.0, x.range.1))
+            else {
+                continue;
+            };
+            let Some((a, b)) = line_normals(
+                sheet,
+                &l,
+                (t0, t1),
+                sheet.coedge_face(cf),
+                sheet.coedge_face(cg),
+            ) else {
+                continue;
+            };
+            // Even below the angle used to pick sharp edges, a thick slab can leave a gap.
+            let along = if sheet.coedge(cf).reversed {
+                -l.dir
+            } else {
+                l.dir
+            };
+            let cos = (a + b).norm() * 0.5;
+            if a.cross(b).dot(along) <= tol::ANGULAR {
+                continue;
+            }
+            let excess = d * (a - b).norm2() * 0.25 / (cos * (1.0 + cos));
+            if excess > tol::LINEAR {
+                // Keep the exact round. Limit the cap-joining retry to the band where a point
+                // can still be within LINEAR of both the round and the tip of the mitre.
+                cuts.near_round |= excess <= 2.0 * tol::LINEAR;
+                continue;
+            }
+            let Some(n) = along.cross(a + b).unit() else {
+                continue;
+            };
+            cuts.edges.insert(e, n);
+        }
+        // The end of a mitre can slide along the crease when the next wall is oblique. Its
+        // ray is the intersection of the two actual wall planes there, not in general a+b.
+        for lp in sheet.loop_ids() {
+            let ring = &sheet.lp(lp).coedges;
+            for (i, &c) in ring.iter().enumerate() {
+                let prev = ring[(i + ring.len() - 1) % ring.len()];
+                let edges = [prev, c].map(|co| sheet.coedge(co).edge);
+                if !edges.iter().any(|e| cuts.edges.contains_key(e)) {
+                    continue;
+                }
+                let f = sheet.coedge_face(c);
+                let v = sheet.coedge_start(c);
+                let normal = outward(sheet, f, sheet.vertex(v).point);
+                let [a, b] = edges.map(|e| {
+                    cuts.edges.get(&e).copied().unwrap_or_else(|| {
+                        let edge = sheet.edge(e);
+                        let t = if edge.start == v {
+                            edge.range.0
+                        } else {
+                            edge.range.1
+                        };
+                        edge.curve
+                            .as_ref()
+                            .map_or(Vec3::ZERO, |curve| normal.cross(curve.d1(t).1))
+                    })
+                });
+                if let Some(ray) = a.cross(b).unit() {
+                    cuts.rays
+                        .insert((v, f), if ray.dot(normal) > 0.0 { ray } else { -ray });
+                }
+            }
+        }
+        cuts
+    }
+
+    /// Direction from a corner to the far side of `f`, shared by the sector and ball cuts.
+    fn ray(&self, sheet: &Brep, v: VertexId, f: FaceId) -> Vec3 {
+        self.rays
+            .get(&(v, f))
+            .copied()
+            .unwrap_or_else(|| outward(sheet, f, sheet.vertex(v).point))
+    }
+
+    /// A cap rotates only if the mitre replaced one of its bounding rays.
+    fn cap(&self, sheet: &Brep, v: VertexId, f: FaceId, g: FaceId) -> Option<Vec3> {
+        if !self.rays.contains_key(&(v, f)) && !self.rays.contains_key(&(v, g)) {
+            return None;
+        }
+        self.ray(sheet, v, f).cross(self.ray(sheet, v, g)).unit()
+    }
+
+    /// Turn each wall swept by a mitred crease about its edge onto the shared plane.
+    /// Moving the existing wall intersects it with its neighbors and preserves the slab's names.
+    fn slab(&self, sheet: &Brep, f: FaceId, slab: Brep) -> Result<Brep> {
+        if self.edges.is_empty() {
+            return Ok(slab);
+        }
+        let mut moved = HashMap::default();
+        for &lp in &sheet.face(f).loops {
+            for &c in &sheet.lp(lp).coedges {
+                let e = sheet.coedge(c).edge;
+                let Some(&n) = self.edges.get(&e) else {
+                    continue;
+                };
+                let x = sheet.edge(e);
+                let p = sheet.vertex(x.start).point;
+                let q = sheet.vertex(x.end).point;
+                let normal = outward(sheet, f, p);
+                let wall = slab.face_ids().find_map(|g| {
+                    let Surface::Plane(pl) = &slab.face(g).surface else {
+                        return None;
+                    };
+                    let z = pl.frame.z;
+                    (z.dot(normal).abs() <= tol::ANGULAR
+                        && [p, q]
+                            .iter()
+                            .all(|&r| (r - pl.frame.origin).dot(z).abs() <= tol::LINEAR)
+                        && !matches!(
+                            boolean::face_domain(&slab, g).locate(p.lerp(q, 0.5)),
+                            boolean::domain::Where::Outside
+                        ))
+                    .then_some((g, z))
+                });
+                let Some((g, z)) = wall else {
+                    return unsupported("a crease without a planar slab wall");
+                };
+                moved.insert(
+                    g,
+                    Frame::new(p, if z.dot(n) > 0.0 { n } else { -n }, q - p)?,
+                );
+            }
+        }
+        if moved.is_empty() {
+            Ok(slab)
+        } else {
+            planes_or_faces(&slab, &moved)
+        }
+    }
 }
 
 /// The slab sheet face `f` sweeps moving `d` along its normal, its faces named as [`front`] says:
@@ -382,7 +586,7 @@ fn rounded(mut b: Brep, feature: &str) -> Brep {
 /// crease's whose normals keep their directions along it, extruded, and a circle's whose normals
 /// turn with it about its axis, turned. Any other curve takes a fitted sector, which the returned
 /// flag marks.
-fn sector(sheet: &Brep, e: EdgeId, d: f64, feature: &str) -> Result<(Brep, bool)> {
+fn sector(sheet: &Brep, e: EdgeId, d: f64, feature: &str, cuts: &Mitres) -> Result<(Brep, bool)> {
     let &[cf, cg] = sheet.edge_uses(e) else {
         return unsupported("a crease of a sheet used by other than two faces");
     };
@@ -406,7 +610,31 @@ fn sector(sheet: &Brep, e: EdgeId, d: f64, feature: &str) -> Result<(Brep, bool)
                 Vec2::new(l.x, l.y)
             };
             let profile = sector_profile(Vec2::ZERO, flat(nf), flat(ng), d, feature);
-            extrude(&profile, &fr, t1 - t0, feature)?
+            let ends = [(x.start, t0, l.dir), (x.end, t1, -l.dir)];
+            let mut extension = [0.0; 2];
+            for (i, (v, _, into)) in ends.iter().enumerate() {
+                if let Some(n) = cuts.cap(sheet, *v, f, g) {
+                    if n.dot(*into).abs() <= tol::ANGULAR {
+                        return unsupported("a sector along a mitre plane");
+                    }
+                    extension[i] = d * (1.0 + n.cross(*into).norm() / n.dot(*into).abs());
+                }
+            }
+            let start = fr.translated(-l.dir * extension[0]);
+            let mut solid = extrude(
+                &profile,
+                &start,
+                t1 - t0 + extension[0] + extension[1],
+                feature,
+            )?;
+            for (v, t, into) in ends {
+                if let Some(n) = cuts.cap(sheet, v, f, g) {
+                    let keep = if n.dot(into) > 0.0 { n } else { -n };
+                    let half = boolean::half_space(&solid, l.origin + l.dir * t, keep)?;
+                    solid = boolean::intersection(&solid, &half)?;
+                }
+            }
+            solid
         }
         Curve::Circle(c) => {
             let axis = c.frame.z;
@@ -601,9 +829,11 @@ fn fitted_sector(
 }
 
 /// The vertices of `sheet` where two or more creases in `convex` meet other than running on into
-/// each other tangentially: the corners whose ball pieces the sectors leave uncovered. An error
-/// where such a vertex is on the sheet's boundary or on a crease turned the other way.
-fn corners(sheet: &Brep, convex: &[EdgeId]) -> Result<Vec<VertexId>> {
+/// each other tangentially: the corners whose ball pieces the sectors leave uncovered. When a
+/// mitre leaves only two sectors, their end rays span the same cap from opposite sides; there
+/// is no solid angle left between them for a ball piece. A corner needing a ball is refused
+/// on the sheet's boundary or beside a crease turned the other way.
+fn corners(sheet: &Brep, convex: &[EdgeId], cuts: &Mitres) -> Result<Vec<VertexId>> {
     let mut leaving: HashMap<VertexId, Vec<Vec3>> = HashMap::default();
     for &e in convex {
         let x = sheet.edge(e);
@@ -621,7 +851,8 @@ fn corners(sheet: &Brep, convex: &[EdgeId]) -> Result<Vec<VertexId>> {
                 .unit()
                 .zip(dirs[1].unit())
                 .is_some_and(|(a, b)| a.dot(b) <= -1.0 + tol::ANGULAR);
-        if dirs.len() < 2 || smooth {
+        if dirs.len() < 2 || smooth || (dirs.len() == 2 && cuts.rays.keys().any(|&(at, _)| at == v))
+        {
             continue;
         }
         let touches = |e: EdgeId| {
@@ -645,7 +876,14 @@ fn corners(sheet: &Brep, convex: &[EdgeId]) -> Result<Vec<VertexId>> {
 /// The part of the ball of radius `d` about corner `v` within the cone its faces' normals span:
 /// the ball cut by each plane through `v` that two of the normals span and the rest lie on one side
 /// of.
-fn corner(sheet: &Brep, v: VertexId, d: f64, feature: &str, fitted: bool) -> Result<Brep> {
+fn corner(
+    sheet: &Brep,
+    v: VertexId,
+    d: f64,
+    feature: &str,
+    fitted: bool,
+    cuts: &Mitres,
+) -> Result<Brep> {
     let p = sheet.vertex(v).point;
     let mut normals: Vec<Vec3> = Vec::new();
     for c in sheet.coedge_ids() {
@@ -653,7 +891,7 @@ fn corner(sheet: &Brep, v: VertexId, d: f64, feature: &str, fitted: bool) -> Res
         if x.start != v && x.end != v {
             continue;
         }
-        let n = outward(sheet, sheet.coedge_face(c), p);
+        let n = cuts.ray(sheet, v, sheet.coedge_face(c));
         if !normals
             .iter()
             .any(|m| m.cross(n).norm() <= tol::ANGULAR && m.dot(n) > 0.0)

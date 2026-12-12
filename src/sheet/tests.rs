@@ -1118,27 +1118,45 @@ fn steiner(points: &[Vec3], faces: &[Vec<usize>], inner: &[usize], t: f64) -> f6
 }
 
 #[test]
-fn a_rounded_thicken_across_creases_that_turn_by_less_than_the_tangent_tolerance_answers() {
+fn a_rounded_thicken_mitres_near_flat_creases() {
     // An open box whose walls bulge out by `bulge` at half height: each wall is two trapezoids
     // meeting at a crease that turns by about 2e-7 rad. The round there is a fraction of a micron
-    // wide, and the union of the pieces lost its arc edge, whose ends came to one vertex, and
-    // panicked. It answers now: a result where it builds, right by Steiner's formula, or an error.
-    for bulge in [1e-6, 7e-7, 8e-7, 1.5e-6, 2e-6, 1e-5] {
-        let sections = [(10.0, 0.0), (10.0 + bulge, 5.0), (10.0, 10.0)]
+    // wide. The offset walls meet at a mitre and the upright rounds meet across the same plane.
+    for (bulge, t, z, mitred) in [
+        (1e-6, 1.0, 5.0, true),
+        (2e-7, 1.0, 5.0, true),
+        (7e-7, 1.0, 5.0, true),
+        (8e-7, 1.0, 5.0, true),
+        (1.5e-6, 1.0, 5.0, true),
+        (2e-6, 1.0, 5.0, true),
+        (1e-5, 1.0, 5.0, true),
+        // Unequal slopes: the upright edges no longer reflect in the wall bisectors.
+        (1e-5, 1.0, 3.0, true),
+        // With this bulge the mitre exceeds the round by about 1.25e-7 mm per mm of thickness.
+        (0.005, 0.5, 5.0, true),
+        (0.005, 1.0, 5.0, false),
+        (0.05, 1.0, 5.0, false),
+    ] {
+        let sections = [(10.0, 0.0), (10.0 + bulge, z), (10.0, 10.0)]
             .map(|(w, z)| Section::new(Profile::rect(Vec2::ZERO, w, w), at(0.0, 0.0, z)));
         let b = loft(&sections, true, "box").unwrap();
         let bottom = faces_named(&b, "box.start");
         let faces: Vec<_> = b.face_ids().filter(|f| !bottom.contains(f)).collect();
         let open = from_faces(&b, &faces).unwrap();
-        let Ok(out) = thicken(&open, 1.0, 0.0, Corners::Rounded, "t") else {
-            continue;
-        };
+        let out = thicken(&open, t, 0.0, Corners::Rounded, "t")
+            .unwrap_or_else(|e| panic!("bulge {bulge:e}, thickness {t}: {e}"));
         assert!(check::check(&out).is_empty());
+        let middle_round = out.face_ids().any(|f| {
+            matches!(&out.face(f).surface, Surface::Cylinder(c)
+                if (c.frame.origin.z - z).abs() < crate::tol::LINEAR
+                    && c.frame.z.z.abs() < crate::tol::ANGULAR)
+        });
+        assert_eq!(middle_round, !mitred, "bulge {bulge:e}, thickness {t}");
         // Corners counterclockwise from (+, +): the top's, the bulge's and the bottom's.
         let h = 5.0 + 0.5 * bulge;
         let ring =
             |r: f64, z: f64| [(r, r), (-r, r), (-r, -r), (r, -r)].map(|(x, y)| Vec3::new(x, y, z));
-        let points: Vec<Vec3> = [ring(5.0, 10.0), ring(h, 5.0), ring(5.0, 0.0)].concat();
+        let points: Vec<Vec3> = [ring(5.0, 10.0), ring(h, z), ring(5.0, 0.0)].concat();
         let mut sheet = vec![vec![0, 1, 2, 3]];
         for k in 0..4 {
             let n = (k + 1) % 4;
@@ -1146,6 +1164,101 @@ fn a_rounded_thicken_across_creases_that_turn_by_less_than_the_tangent_tolerance
             sheet.push(vec![8 + k, 8 + n, 4 + n, 4 + k]);
         }
         let inner: Vec<usize> = (0..8).collect();
-        close(measure::volume(&out), steiner(&points, &sheet, &inner, 1.0));
+        close(measure::volume(&out), steiner(&points, &sheet, &inner, t));
     }
+}
+
+#[test]
+fn a_mitre_is_local_to_the_crease() {
+    // Two unequal arms with a shallow convex turn, a right-angled concave fold and an
+    // independent cylindrical sheet. The concave fold removes one square from the section.
+    let p = Vec2::new;
+    let slope = 2e-4_f64;
+    let pts = [
+        p(0.0, 0.0),
+        p(4.0, 0.0),
+        p(10.0, 6.0 * slope),
+        p(10.0, 6.0),
+        p(-2.0, 6.0),
+        p(-2.0, -3.0),
+        p(0.0, -3.0),
+    ];
+    let mut b = extrude(
+        &Profile::polygon(&pts, &["a", "b", "c", "d", "e", "f", "g"]),
+        &Frame::WORLD,
+        4.0,
+        "p",
+    )
+    .unwrap();
+    let tube = cylinder(&at(25.0, 0.0, 0.0), 2.0, 4.0, "tube").unwrap();
+    b.append(&tube);
+    let open = from_faces(&b, &named(&b, &["p.g", "p.a", "p.b", "tube.side"])).unwrap();
+    let out = thicken(&open, 1.0, 0.0, Corners::Rounded, "t").unwrap();
+    assert!(check::check(&out).is_empty());
+    let area = 3.0 + 4.0 + 6.0 * slope.hypot(1.0) - 1.0 + (slope.atan() / 2.0).tan();
+    close(measure::volume(&out), 4.0 * (area + 5.0 * PI));
+    assert!(faces_named(&out, "t.round").is_empty());
+    assert_eq!(faces_named(&out, "p.a").len(), 2);
+}
+
+#[test]
+fn a_mitre_between_a_flat_wall_and_a_cylinder() {
+    // The circular arc turns a quarter turn after a small kink at the end of the straight arm.
+    // The extra section area at the kink is half the turn times the squared thickness.
+    let turn = 2e-5_f64;
+    let r = 3.0;
+    let p = Vec2::new;
+    let center = p(-r * turn.sin(), r * turn.cos());
+    let end = center + p(r * turn.cos(), r * turn.sin());
+    let profile = Profile::outline(vec![
+        NamedSegment::line(p(-4.0, 0.0), Vec2::ZERO, "flat"),
+        NamedSegment::arc(center, r, turn - PI / 2.0, PI / 2.0, "arc"),
+        NamedSegment::line(end, p(-4.0, end.y), "top"),
+        NamedSegment::line(p(-4.0, end.y), p(-4.0, 0.0), "left"),
+    ]);
+    let b = extrude(&profile, &Frame::WORLD, 5.0, "p").unwrap();
+    let open = from_faces(&b, &named(&b, &["p.flat", "p.arc"])).unwrap();
+    let out = thicken(&open, 1.0, 0.0, Corners::Rounded, "t").unwrap();
+    assert!(check::check(&out).is_empty());
+    close(
+        measure::volume(&out),
+        5.0 * (4.0 + 7.0 * PI / 4.0 + turn / 2.0),
+    );
+    assert!(faces_named(&out, "t.round").is_empty());
+}
+
+#[test]
+fn a_mitre_ending_at_a_ball_corner() {
+    // A pyramid with one almost flat fold. Its apex still needs a spherical patch after the
+    // two front normals collapse to one; the two neighboring sectors must share its cuts.
+    use crate::sew::{Piece, Span, sew};
+    let p = Vec3::new;
+    let points = [
+        p(-4.0, -3.0, 0.0),
+        p(0.0, -3.0000004, 0.0),
+        p(4.0, -3.0, 0.0),
+        p(4.0, 3.0, 0.0),
+        p(-4.0, 3.0, 0.0),
+        p(0.0, 0.0, 5.0),
+    ];
+    let flat = |ids: &[usize], name| {
+        let spans = (0..ids.len())
+            .map(|i| Span::line(points[ids[i]], points[ids[(i + 1) % ids.len()]]).unwrap())
+            .collect();
+        Piece::planar(vec![spans], name).unwrap()
+    };
+    let walls: Vec<_> = (0..5).map(|i| vec![i, (i + 1) % 5, 5]).collect();
+    let mut pieces: Vec<_> = walls.iter().map(|w| flat(w, "wall")).collect();
+    pieces.push(flat(&[4, 3, 2, 1, 0], "base"));
+    let solid = sew(&pieces, crate::tol::LINEAR, "p").unwrap();
+    let open = from_faces(&solid, &named(&solid, &["p.wall"])).unwrap();
+    let out = thicken(&open, 1.0, 0.0, Corners::Rounded, "t").unwrap();
+    assert!(check::check(&out).is_empty());
+    close(measure::volume(&out), steiner(&points, &walls, &[5], 1.0));
+    assert_eq!(
+        out.face_ids()
+            .filter(|&f| matches!(out.face(f).surface, Surface::Cylinder(_)))
+            .count(),
+        4
+    );
 }

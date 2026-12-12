@@ -17,6 +17,8 @@ use crate::{
 
 mod coons;
 pub use coons::coons;
+mod caps;
+pub(crate) use caps::join_caps;
 
 /// A stretch of a curve, from parameter `t0` to `t1` in either order: a loop runs along the curve
 /// where `t0 < t1` and against it otherwise.
@@ -316,11 +318,18 @@ pub(crate) mod twins {
     /// together, and once per round of healing them.
     pub fn sew(ctx: &Ctx, pieces: &[Piece], tolerance: f64, feature: &str) -> Result<Brep> {
         ctx.poll()?;
-        ctx.finish(super::sew_in(ctx, pieces, tolerance, feature))
+        ctx.finish(super::sew_in(ctx, pieces, tolerance, |i| {
+            [super::FaceName::new(feature, pieces[i].name.clone())].into()
+        }))
     }
 }
 
-fn sew_in(ctx: &Ctx, pieces: &[Piece], tolerance: f64, feature: &str) -> Result<Brep> {
+fn sew_in(
+    ctx: &Ctx,
+    pieces: &[Piece],
+    tolerance: f64,
+    names: impl Fn(usize) -> std::collections::BTreeSet<FaceName>,
+) -> Result<Brep> {
     if !(tolerance.is_finite() && tolerance >= 0.0) {
         return invalid("a sewing tolerance that is not a finite length");
     }
@@ -374,7 +383,7 @@ fn sew_in(ctx: &Ctx, pieces: &[Piece], tolerance: f64, feature: &str) -> Result<
             surface: piece.surface.clone(),
             reversed,
             loops,
-            names: [FaceName::new(feature, piece.name.clone())].into(),
+            names: names(k),
             shell: 0,
         });
     }

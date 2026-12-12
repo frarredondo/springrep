@@ -22,6 +22,53 @@ fn v3(x: f64, y: f64, z: f64) -> Point3 {
     Vec3::new(x, y, z)
 }
 
+#[test]
+fn a_matching_cap_does_not_excuse_an_overlap_elsewhere() {
+    use crate::{math::Vec2, primitive::block, profile::Profile, sweep::extrude};
+    let cube = block(&Frame::WORLD, v3(1.0, 1.0, 1.0), "cube").unwrap();
+    // The hook shares the cube's whole right face but reaches over it from above.
+    // With the tip lowered inside the cube the cap still matches, but sewing must fail.
+    let hook = |tip| {
+        let p = Vec2::new;
+        let outline = [
+            p(1.0, 1.0),
+            p(1.0, 0.0),
+            p(2.0, 0.0),
+            p(2.0, 2.0),
+            p(0.2, 2.0),
+            p(0.2, tip),
+            p(0.6, tip),
+            p(0.6, 1.5),
+            p(1.5, 1.5),
+            p(1.5, 1.0),
+        ];
+        extrude(
+            &Profile::polygon(&outline, &["wall"; 10]),
+            &Frame::WORLD,
+            1.0,
+            "hook",
+        )
+        .unwrap()
+    };
+    let clear = hook(1.25);
+    let groups = join_caps(&[cube.clone(), clear.clone()]).unwrap().unwrap();
+    assert_eq!(groups.len(), 1);
+    close(
+        measure::volume(&groups[0]),
+        1.0 + measure::volume(&clear),
+        1e-10,
+    );
+    let Err(Error::InvalidResult(issues)) = join_caps(&[cube, hook(0.5)]) else {
+        panic!("sewing the overlapping hook should report a self-intersection");
+    };
+    assert!(
+        issues
+            .iter()
+            .any(|s| s.contains("the solid passes through itself")),
+        "{issues:?}"
+    );
+}
+
 /// The biquadratic 9 × 5 rational sphere of radius `r`, its rows `j = 0` and `4` its poles.
 fn nurbs_sphere(r: f64) -> NurbsSurface {
     let meridian = [(0., -r), (r, -r), (r, 0.), (r, r), (0., r)];
