@@ -13,7 +13,7 @@ use crate::{
     pick::faces_named,
     primitive::{block, cylinder, sphere, spindle_torus, torus},
     profile::{NamedSegment, Profile, Segment},
-    sweep::extrude,
+    sweep::{extrude, revolve},
     topo::{Brep, FaceId, FaceName},
 };
 
@@ -403,6 +403,40 @@ fn a_trimmed_torus_thickens_over_all_three_quadrants() {
         let out = thicken(&sheet, front, back, Corners::Sharp, "t").unwrap();
         close(measure::volume(&out), 0.75 * shell);
     }
+}
+
+#[test]
+fn a_torus_thickened_past_its_axis_keeps_the_reflected_sweep() {
+    let (major, inner, outer) = (2.1, 2.0, 2.5);
+    let ring = torus(&Frame::WORLD, major, inner, "ring").unwrap();
+    let sheet = from_faces(&ring, &named(&ring, &["ring.tube"])).unwrap();
+    let out = thicken(&sheet, outer - inner, 0.0, Corners::Sharp, "t").unwrap();
+
+    // Volume swept by the part of the disc centred at c to the right of x:
+    // 4π ∫ from x to c + r of ρ √(r² − (ρ − c)²) dρ.
+    let cap = |c: f64, r: f64, x: f64| {
+        let u = x - c;
+        let h = (r * r - u * u).sqrt();
+        4.0 * PI * (c * (r * r * (u / r).acos() - u * h) / 2.0 + h.powi(3) / 3.0)
+    };
+    // The inner circle meets the reflected outer circle at x. Only the part of the
+    // inner disc to the right of x and outside the reflected disc stays empty.
+    let x = (outer * outer - inner * inner) / (4.0 * major);
+    let want = cap(major, outer, 0.0) - cap(major, inner, x) + cap(-major, outer, x);
+    close(measure::volume(&out), want);
+
+    // The tube's inner half alone misses the reflected sweep, so it is refused.
+    let c = Vec2::new(major, 0.0);
+    let up = Vec2::new(0.0, inner);
+    let half = Profile::outline(vec![
+        NamedSegment::arc(c, inner, PI / 2.0, PI, "band"),
+        NamedSegment::line(c - up, c + up, "chord"),
+    ]);
+    let plane = Frame::new(Vec3::ZERO, -Vec3::Y, Vec3::X).unwrap();
+    let solid = revolve(&half, &plane, Vec3::ZERO, Vec3::Z, TAU, "half").unwrap();
+    let band = from_faces(&solid, &named(&solid, &["half.band"])).unwrap();
+    let refused = thicken(&band, outer - inner, 0.0, Corners::Sharp, "t");
+    assert!(matches!(refused, Err(Error::Unsupported(_))), "{refused:?}");
 }
 
 #[test]
