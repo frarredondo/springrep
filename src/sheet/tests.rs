@@ -11,7 +11,7 @@ use crate::{
     math::{Frame, Vec2, Vec3},
     measure,
     pick::faces_named,
-    primitive::{block, cylinder, sphere},
+    primitive::{block, cylinder, sphere, spindle_torus, torus},
     profile::{NamedSegment, Profile, Segment},
     sweep::extrude,
     topo::{Brep, FaceId, FaceName},
@@ -372,6 +372,37 @@ fn a_sphere_thickened_both_ways_is_a_shell() {
     let skin = from_faces(&ball, &named(&ball, &["ball.skin"])).unwrap();
     let out = thicken(&skin, 1.0, 1.0, Corners::Sharp, "t").unwrap();
     close(measure::volume(&out), 4.0 * PI / 3.0 * (216.0 - 64.0));
+}
+
+#[test]
+fn a_trimmed_torus_thickens_over_all_three_quadrants() {
+    let frame = Frame::new(Vec3::ZERO, Vec3::Z, -Vec3::Y).unwrap();
+    let cut = block(&at(-20.0, 0.0, 0.0), Vec3::new(40.0, 20.0, 30.0), "cut").unwrap();
+    // The spindle's tube ends at the dimples, where its meridian circle meets the axis.
+    let dimple = (-0.75f64).acos();
+    let spindle = 2.0
+        * PI
+        * (3.0 * dimple * (16.0 - 3.8f64.powi(2))
+            + 2.0 * dimple.sin() * (64.0 - 3.8f64.powi(3)) / 3.0);
+    for (whole, front, back, shell) in [
+        (
+            torus(&frame, 8.0, 2.0, "ring").unwrap(),
+            0.2,
+            0.0,
+            2.0 * PI * PI * 8.0 * (2.2f64.powi(2) - 4.0),
+        ),
+        (
+            spindle_torus(&frame, 3.0, 4.0, "ring").unwrap(),
+            0.0,
+            0.2,
+            spindle,
+        ),
+    ] {
+        let part = crate::boolean::difference(&whole, &cut).unwrap();
+        let sheet = from_faces(&part, &named(&part, &["ring.tube"])).unwrap();
+        let out = thicken(&sheet, front, back, Corners::Sharp, "t").unwrap();
+        close(measure::volume(&out), 0.75 * shell);
+    }
 }
 
 #[test]
