@@ -6,10 +6,12 @@ mod copy;
 mod fill;
 mod near;
 mod slab;
+mod swept;
 mod thicken;
 
 pub use copy::{flipped, from_faces};
 pub use fill::fill;
+pub use swept::{extrude, revolve};
 pub(crate) use thicken::twins;
 pub use thicken::{Corners, thicken};
 

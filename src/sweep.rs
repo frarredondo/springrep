@@ -31,7 +31,7 @@ use crate::{
     },
     math::{Frame, Point3, Transform, Vec2, Vec3},
     profile::{
-        PlacedSegment, Profile,
+        NamedSegment, PlacedSegment, Profile,
         region::{Op, Region},
     },
     tol,
@@ -742,6 +742,23 @@ struct PlacedLoop {
     segs: Vec<(PlacedSegment, crate::profile::Names)>,
 }
 
+impl PlacedLoop {
+    // An open run has one more point id than segments, for the end of the last.
+    fn points(&self, count: usize) -> Vec<Point3> {
+        let mut points: Vec<_> = self
+            .segs
+            .iter()
+            .map(|(s, _)| s.curve.eval(traversal(s).0))
+            .collect();
+        if count > self.segs.len()
+            && let Some((s, _)) = self.segs.last()
+        {
+            points.push(s.curve.eval(traversal(s).1));
+        }
+        points
+    }
+}
+
 fn place(profile: &Profile, frame: &Frame) -> Vec<PlacedLoop> {
     profile
         .loops
@@ -762,6 +779,20 @@ pub fn extrude(profile: &Profile, frame: &Frame, distance: f64, feature: &str) -
     finish(extrude_unchecked(profile, frame, distance, feature)?)
 }
 
+fn extrusion_base(frame: &Frame, distance: f64) -> Result<Frame> {
+    if !distance.is_finite() {
+        return invalid("extrusion distance must be finite");
+    }
+    if distance.abs() <= tol::LINEAR {
+        return invalid("extrusion distance must be nonzero");
+    }
+    Ok(if distance > 0.0 {
+        *frame
+    } else {
+        frame.translated(frame.z * distance)
+    })
+}
+
 /// [`extrude`] without the check of its result, for a caller that keeps only some of its faces
 /// and checks the solid it builds them into.
 pub(crate) fn extrude_unchecked(
@@ -770,23 +801,12 @@ pub(crate) fn extrude_unchecked(
     distance: f64,
     feature: &str,
 ) -> Result<Brep> {
-    if !distance.is_finite() {
-        return invalid("extrusion distance must be finite");
-    }
-    if distance.abs() <= tol::LINEAR {
-        return invalid("extrusion distance must be nonzero");
-    }
+    let base = extrusion_base(frame, distance)?;
     let touching = profile.touching()?;
-    let n = frame.z;
-    let (base, h, swap) = if distance > 0.0 {
-        (*frame, distance, false)
-    } else {
-        (frame.translated(n * distance), -distance, true)
-    };
-    let up = n * h;
-    let lift = Transform::translation(up);
-    let top = base.translated(up);
-    let (lo_name, hi_name) = if swap {
+    let mut extrusion = ExtrusionBuilder::new(frame.z, distance.abs(), touching.touch.len());
+    let lift = extrusion.lift;
+    let top = base.translated(lift.t);
+    let (lo_name, hi_name) = if distance < 0.0 {
         (FaceName::END, FaceName::START)
     } else {
         (FaceName::START, FaceName::END)
@@ -808,15 +828,6 @@ pub(crate) fn extrude_unchecked(
         ));
     }
     let placed = place(&touching.profile, &base);
-    let points = touching.touch.len();
-    let mut extrusion = ExtrusionBuilder {
-        n,
-        h,
-        lift,
-        bottom_v: vec![None; points],
-        top_v: vec![None; points],
-        vertical_e: vec![None; points],
-    };
     let mut bottom_e: Vec<Vec<EdgeId>> = Vec::with_capacity(placed.len());
     let mut top_e: Vec<Vec<EdgeId>> = Vec::with_capacity(placed.len());
     let mut side: Vec<Vec<(FaceId, CoedgeId, CoedgeId)>> = Vec::with_capacity(placed.len());
@@ -881,6 +892,24 @@ pub(crate) fn extrude_unchecked(
     Ok(b)
 }
 
+pub(crate) fn extrude_run(
+    b: &mut Brep,
+    run: &[NamedSegment],
+    frame: &Frame,
+    distance: f64,
+    feature: &str,
+) -> Result<Vec<FaceId>> {
+    let base = extrusion_base(frame, distance)?;
+    let (profile, closed) = Profile::run(run)?;
+    let points = run.len() + usize::from(!closed);
+    let ids: Vec<_> = (0..points).collect();
+    let mut extrusion = ExtrusionBuilder::new(frame.z, distance.abs(), points);
+    let mut faces = Vec::new();
+    let placed = place(&profile, &base);
+    extrusion.extruded_walls(b, &placed[0], &ids, feature, &mut faces);
+    Ok(faces)
+}
+
 struct ExtrusionBuilder {
     n: Vec3,
     h: f64,
@@ -898,6 +927,17 @@ struct Extruded {
 }
 
 impl ExtrusionBuilder {
+    fn new(n: Vec3, h: f64, points: usize) -> Self {
+        Self {
+            n,
+            h,
+            lift: Transform::translation(n * h),
+            bottom_v: vec![None; points],
+            top_v: vec![None; points],
+            vertical_e: vec![None; points],
+        }
+    }
+
     fn extruded_walls(
         &mut self,
         b: &mut Brep,
@@ -908,12 +948,8 @@ impl ExtrusionBuilder {
     ) -> Extruded {
         let (n, h, lift) = (self.n, self.h, self.lift);
         let up = lift.t;
-        let k = lp.segs.len();
-        let start_pts: Vec<Point3> = lp
-            .segs
-            .iter()
-            .map(|(s, _)| s.curve.eval(traversal(s).0))
-            .collect();
+        let k = ids.len();
+        let start_pts = lp.points(k);
         for (i, &p) in start_pts.iter().enumerate() {
             if self.bottom_v[ids[i]].is_none() {
                 self.bottom_v[ids[i]] = Some(b.add_vertex(p));
@@ -1042,7 +1078,7 @@ fn winding(ring: &[Vec2], p: Vec2) -> i32 {
 
 /// `faces` grouped into sheets: faces joined through an edge two of them use, or through coedges
 /// paired across the material where more use it; each sheet in the order of `faces`.
-fn sheets(b: &Brep, faces: &[FaceId]) -> Vec<Vec<FaceId>> {
+pub(crate) fn sheets(b: &Brep, faces: &[FaceId]) -> Vec<Vec<FaceId>> {
     let at: std::collections::BTreeMap<FaceId, usize> =
         faces.iter().enumerate().map(|(k, &f)| (f, k)).collect();
     let mut root: Vec<usize> = (0..faces.len()).collect();
@@ -1208,15 +1244,7 @@ pub fn revolve(
     )?)
 }
 
-/// [`revolve`] without the check of its result, as [`extrude_unchecked`].
-pub(crate) fn revolve_unchecked(
-    profile: &Profile,
-    frame: &Frame,
-    origin: Point3,
-    dir: Vec3,
-    angle: f64,
-    feature: &str,
-) -> Result<Brep> {
+fn revolve_motion(frame: &Frame, origin: Point3, dir: Vec3, angle: f64) -> Result<(Vec3, f64)> {
     let Some(mut a) = dir.unit() else {
         return invalid("revolve axis has no direction");
     };
@@ -1233,24 +1261,32 @@ pub(crate) fn revolve_unchecked(
     if !(angle > tol::ANGULAR && angle <= TAU + tol::ANGULAR) {
         return invalid("revolve angle must be in (0, 360°]");
     }
-    let full = angle >= TAU - tol::ANGULAR;
-    if full {
+    if angle >= TAU - tol::ANGULAR {
         angle = TAU;
     }
-    let (mut profile, touches) = profile.normalized_touches()?;
+    Ok((a, angle))
+}
 
+fn turning(
+    profile: &mut Profile,
+    frame: &Frame,
+    origin: Point3,
+    a: Vec3,
+    full: bool,
+    touches: &[Vec2],
+) -> Result<Axis> {
     let mut e_rho = frame.z.cross(a);
     // The signed distance from the axis line, in sketch coordinates: n·p + c.
     let n = Vec2::new(frame.x.dot(e_rho), frame.y.dot(e_rho));
     let c = (frame.origin - origin).dot(e_rho);
-    let (above, below) = across::sides(&profile, n, c)?;
+    let (above, below) = across::sides(profile, n, c)?;
     if above && below {
         return invalid("revolve axis crosses the profile");
     }
     if !full {
         // Where the profile touches the axis inside a segment, the caps and the side meet in that
         // one point, which only a vertex there lets them share.
-        profile = across::split_at_touches(&profile, n, c)?;
+        *profile = across::split_at_touches(profile, n, c)?;
     }
     if !above {
         e_rho = -e_rho;
@@ -1264,7 +1300,6 @@ pub(crate) fn revolve_unchecked(
             z: a,
         },
     };
-    let e_theta = axis.frame.y;
     if let Some(p) = touches
         .iter()
         .find(|p| (n.dot(**p) + c).abs() <= tol::LINEAR)
@@ -1274,6 +1309,23 @@ pub(crate) fn revolve_unchecked(
             p.x, p.y
         )));
     }
+    Ok(axis)
+}
+
+/// [`revolve`] without the check of its result, as [`extrude_unchecked`].
+pub(crate) fn revolve_unchecked(
+    profile: &Profile,
+    frame: &Frame,
+    origin: Point3,
+    dir: Vec3,
+    angle: f64,
+    feature: &str,
+) -> Result<Brep> {
+    let (a, angle) = revolve_motion(frame, origin, dir, angle)?;
+    let full = angle == TAU;
+    let (mut profile, touches) = profile.normalized_touches()?;
+    let axis = turning(&mut profile, frame, origin, a, full, &touches)?;
+    let (e_rho, e_theta) = (axis.frame.x, axis.frame.y);
     // Cut where the loops touch, and the caps' chains round the region, read with the outline
     // counter-clockwise; then the loops turned to run with the turn about the axis.
     let touching = profile.cut_at(&touches)?;
@@ -1298,7 +1350,8 @@ pub(crate) fn revolve_unchecked(
                 .collect()
         })
         .collect();
-    let turn = Transform::rotation(origin, a, angle);
+    let mut revolution = RevolutionBuilder::new(axis, angle, touching.touch.len());
+    let turn = revolution.turn;
 
     let mut b = Brep::new();
     let start_frame = Frame {
@@ -1328,16 +1381,6 @@ pub(crate) fn revolve_unchecked(
             faces.extend([pair.0, pair.1]);
         }
     }
-    let points = touching.touch.len();
-    let mut revolution = RevolutionBuilder {
-        axis,
-        angle,
-        full,
-        turn,
-        made_v0: vec![None; points],
-        made_v1: vec![None; points],
-        made_rings: vec![None; points],
-    };
     let mut all_e0: Vec<Vec<Option<EdgeId>>> = Vec::new();
     let mut all_e1: Vec<Vec<Option<EdgeId>>> = Vec::new();
     let mut side: Vec<Vec<TurnedFace>> = Vec::new();
@@ -1450,6 +1493,32 @@ pub(crate) fn revolve_unchecked(
     Ok(b)
 }
 
+pub(crate) fn revolve_run(
+    b: &mut Brep,
+    run: &[NamedSegment],
+    frame: &Frame,
+    origin: Point3,
+    dir: Vec3,
+    angle: f64,
+    feature: &str,
+) -> Result<Vec<FaceId>> {
+    let (a, angle) = revolve_motion(frame, origin, dir, angle)?;
+    let (mut profile, closed) = Profile::run(run)?;
+    let axis = turning(&mut profile, frame, origin, a, angle == TAU, &[])?;
+    if frame.z.dot(axis.frame.y) < 0.0 {
+        profile.loops[0].reverse();
+    }
+    let placed = place(&profile, frame);
+    let points = placed[0].segs.len() + usize::from(!closed);
+    let ids: Vec<_> = (0..points).collect();
+    let mut revolution = RevolutionBuilder::new(axis, angle, points);
+    let walls = revolution.revolved_walls(b, &placed[0], &ids, feature);
+    if walls.sides.contains(&None) {
+        return invalid("a segment on the revolve axis sweeps no face");
+    }
+    Ok(walls.faces)
+}
+
 struct RevolutionBuilder {
     axis: Axis,
     angle: f64,
@@ -1468,6 +1537,18 @@ struct Revolved {
 }
 
 impl RevolutionBuilder {
+    fn new(axis: Axis, angle: f64, points: usize) -> Self {
+        Self {
+            turn: Transform::rotation(axis.origin, axis.frame.z, angle),
+            axis,
+            angle,
+            full: angle == TAU,
+            made_v0: vec![None; points],
+            made_v1: vec![None; points],
+            made_rings: vec![None; points],
+        }
+    }
+
     fn revolved_walls(
         &mut self,
         b: &mut Brep,
@@ -1480,15 +1561,12 @@ impl RevolutionBuilder {
         let (angle, full, turn) = (self.angle, self.full, self.turn);
         let on_axis = |p: Point3| axis.radius(p) <= tol::LINEAR;
         let k = lp.segs.len();
-        let pts: Vec<Point3> = lp
-            .segs
-            .iter()
-            .map(|(s, _)| s.curve.eval(traversal(s).0))
-            .collect();
-        let v0: Vec<VertexId> = (0..k)
+        let corners = ids.len();
+        let pts = lp.points(corners);
+        let v0: Vec<VertexId> = (0..corners)
             .map(|i| *self.made_v0[ids[i]].get_or_insert_with(|| b.add_vertex(pts[i])))
             .collect();
-        let v1: Vec<VertexId> = (0..k)
+        let v1: Vec<VertexId> = (0..corners)
             .map(|i| {
                 if full || on_axis(pts[i]) {
                     v0[i]
@@ -1497,7 +1575,7 @@ impl RevolutionBuilder {
                 }
             })
             .collect();
-        let rings: Vec<Option<EdgeId>> = (0..k)
+        let rings: Vec<Option<EdgeId>> = (0..corners)
             .map(|i| {
                 *self.made_rings[ids[i]].get_or_insert_with(|| {
                     (!on_axis(pts[i])).then(|| {
@@ -1512,7 +1590,7 @@ impl RevolutionBuilder {
             })
             .collect();
         let ends = |i: usize, s: &PlacedSegment, v: &[VertexId]| {
-            let (va, vb) = (v[i], v[(i + 1) % k]);
+            let (va, vb) = (v[i], v[(i + 1) % corners]);
             if s.forward { (va, vb) } else { (vb, va) }
         };
         let on_axis_seg: Vec<bool> = lp
@@ -1553,7 +1631,7 @@ impl RevolutionBuilder {
         let mut seg_face: Vec<Option<FaceId>> = vec![None; k];
         for (i, (s, name)) in lp.segs.iter().enumerate() {
             let Some(sweep) = &sweeps[i] else { continue };
-            let j = (i + 1) % k;
+            let j = (i + 1) % corners;
             let (ta, tb) = traversal(s);
             let tm = 0.5 * (s.range.0 + s.range.1);
             let (_, tangent) = s.curve.d1(tm);
@@ -1684,7 +1762,7 @@ impl RevolutionBuilder {
                             })
                         })
                     };
-                    (f, on(rings[i], true), on(rings[(i + 1) % k], false))
+                    (f, on(rings[i], true), on(rings[(i + 1) % corners], false))
                 })
             })
             .collect();

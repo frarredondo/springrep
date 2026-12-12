@@ -30,6 +30,16 @@ use crate::{
 /// yet or of more than one pass of the loops through them. `oriented` is `profile` with its
 /// outline counter-clockwise and its holes clockwise, which the arms at a point are read from.
 pub(super) fn refuse_crossings(profile: &Profile, oriented: &Profile) -> Result<Vec<Vec2>> {
+    check(profile, true, Some(oriented))
+}
+
+/// [`refuse_crossings`] of loops that close only when `closed`. With no `oriented` profile every
+/// touch is refused, as a sheet swept through it would use an edge more than twice.
+pub(super) fn check(
+    profile: &Profile,
+    closed: bool,
+    oriented: Option<&Profile>,
+) -> Result<Vec<Vec2>> {
     let segments: Vec<(usize, usize, &NamedSegment)> = profile
         .loops
         .iter()
@@ -57,10 +67,10 @@ pub(super) fn refuse_crossings(profile: &Profile, oriented: &Profile) -> Result<
     let boxes: Vec<Aabb> = segments.iter().map(|s| segment_box(&s.2.segment)).collect();
     for (i, j) in pairs_of_meeting_boxes(&boxes) {
         let ((la, ia, a), (lb, ib, b)) = (segments[i], segments[j]);
-        let loop_len = profile.loops[la].segments.len();
+        let corners = profile.loops[la].segments.len() + usize::from(!closed);
         let (a_then_b, b_then_a) = (
-            la == lb && ib == (ia + 1) % loop_len,
-            la == lb && ia == (ib + 1) % loop_len,
+            la == lb && ib == (ia + 1) % corners,
+            la == lb && ia == (ib + 1) % corners,
         );
         let mut shared = Vec::new();
         if a_then_b {
@@ -85,7 +95,7 @@ pub(super) fn refuse_crossings(profile: &Profile, oriented: &Profile) -> Result<
         if touches.iter().any(|q| q.dist(p) <= 2.0 * touch::REACH) {
             continue;
         }
-        if touch::ordered(touch::arms_at(oriented, p)).is_err() {
+        if oriented.is_none_or(|o| touch::ordered(touch::arms_at(o, p)).is_err()) {
             return meet(segments[i].2, segments[j].2, p);
         }
         touches.push(p);
