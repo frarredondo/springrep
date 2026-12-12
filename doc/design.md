@@ -234,6 +234,13 @@ Connections replace the default matching. They split outlines at given points, r
 point as the seam of a whole circle or ellipse. They then match edges in order from the first
 connection. Holes and unequal edge counts after splitting are unsupported.
 
+A path carries a rotation-minimizing frame from the first section's axes, as `sweep::along_curve`
+does. The first section sits at the range's start, the last at its end, and each other one where
+the path first crosses its plane after the section before. Each section is read in the frame at its
+place, matched and fitted across the sections against arc length along the path, and carried back
+out at stations that double until every column stays within a tenth of `LINEAR` of its track. A
+path with an apex, an end condition or connections is unsupported.
+
 `loft_developable` joins two convex sections on parallel planes by rulings between points where
 their tangents run the same way, and so builds their convex hull: the plane through a ruling and
 the two parallel tangents at its ends touches the side all along the ruling. Each outline is read

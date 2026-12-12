@@ -10,9 +10,11 @@
 //! Bézier through the first and last sections that fits the others within the linear tolerance.
 //! With an end condition ([`loft_with`]) they are carried by a cubic spline instead.
 //! [Connections](LoftOptions::connect) replace the default matching.
+//! A [path](LoftOptions::along) carries sections along a curve in its rotation-minimizing frame.
 
 mod developable;
 mod guide;
+mod path;
 pub(crate) mod rail;
 mod skin;
 #[cfg(test)]
@@ -73,7 +75,7 @@ pub enum EndCondition {
     },
 }
 
-/// End conditions and connections for [`loft_with`].
+/// End conditions, connections and a path for [`loft_with`].
 #[derive(Clone, Debug, Default, PartialEq)]
 #[non_exhaustive]
 pub struct LoftOptions {
@@ -84,6 +86,8 @@ pub struct LoftOptions {
     /// Each connection gives one point on each section's outline in order. The side edges follow
     /// those points. Omit the apex from the points.
     pub connections: Vec<Vec<Point3>>,
+    /// A curve the sides follow, and the range of it from the first section to the last.
+    pub path: Option<(Curve, (f64, f64))>,
 }
 
 impl LoftOptions {
@@ -101,6 +105,14 @@ impl LoftOptions {
     pub fn connect(mut self, points: Vec<Point3>) -> LoftOptions {
         self.connections.push(points);
         self
+    }
+
+    /// These options with [`path`](LoftOptions::path) set to `path` over `range`.
+    pub fn along(self, path: Curve, range: (f64, f64)) -> LoftOptions {
+        LoftOptions {
+            path: Some((path, range)),
+            ..self
+        }
     }
 }
 
@@ -482,15 +494,16 @@ fn chord_params(columns: &[Vec<Rail>], n: usize) -> (Vec<f64>, f64) {
     (params, total)
 }
 
-/// How the control points run across the sections of a smooth loft: the lowest-degree Bézier
-/// that passes within the linear tolerance of every section, or a cubic through them all.
-fn across(columns: &[Vec<Rail>], n: usize) -> Result<Across> {
-    let (params, _) = chord_params(columns, n);
+/// How the control points run across the sections of a smooth loft, at `params` from 0 to 1: the
+/// lowest-degree Bézier that passes within the linear tolerance of every section, or a cubic
+/// through them all.
+fn across(columns: &[Vec<Rail>], params: &[f64]) -> Result<Across> {
+    let n = params.len();
     if n == 2 {
-        return rail::bezier_fit(&params, 1);
+        return rail::bezier_fit(params, 1);
     }
     for p in 2..=MAX_ACROSS_DEGREE.min(n - 1) {
-        let fit = rail::bezier_fit(&params, p)?;
+        let fit = rail::bezier_fit(params, p)?;
         let mut worst: f64 = 0.0;
         for col in columns {
             for m in 0..col[0].pw.len() {
@@ -505,7 +518,7 @@ fn across(columns: &[Vec<Rail>], n: usize) -> Result<Across> {
             return Ok(fit);
         }
     }
-    rail::interpolation(&params)
+    rail::interpolation(params)
 }
 
 /// Lofts through `sections` in order, ruled (straight between consecutive sections) or smooth. The
@@ -536,17 +549,27 @@ pub fn loft_to_point(
     )
 }
 
-/// [`loft`], or [`loft_to_point`] with an `apex`, with optional end conditions and connections.
+/// [`loft`], or [`loft_to_point`] with an `apex`, with optional end conditions, connections and
+/// path.
 ///
 /// With a [`Normal`](EndCondition::Normal) end, the loft is smooth even through two sections.
 /// Each control column is fitted in homogeneous coordinates by a cubic spline through all
 /// sections, with a knot at each section and a natural end at any free end. The derivative scale
 /// is measured before the fit or further refinement of the matched columns.
 ///
+/// Along a [`path`](LoftOptions::path), the first section sits at the range's start, the last at
+/// its end, and each other one where the path first crosses its plane after the section before.
+/// The path carries its rotation-minimizing frame from the first section's axes, and each section
+/// is read in the frame at its place, so one off the path keeps its offset. The readings run
+/// across the sections by arc length along the path, and the frame carries them back out.
+///
 /// Returns [`Error::InvalidInput`] for a condition on a ruled loft or at the apex, if the
-/// magnitude is not finite and positive, or for a connection that does not take one point on each
-/// section's outline or that crosses another between sections. Returns [`Error::Unsupported`]
-/// for connections between sections with holes or stretches with unequal edge counts.
+/// magnitude is not finite and positive, for a connection that does not take one point on each
+/// section's outline or that crosses another between sections, or for a path whose range does not
+/// increase, does not cross a section's plane after the section before, or runs in a section's
+/// plane at its place. Returns [`Error::Unsupported`] for connections between sections with holes
+/// or stretches with unequal edge counts, or for a path with an apex, an end condition or
+/// connections.
 pub fn loft_with(
     sections: &[Section],
     apex: Option<Point3>,
@@ -555,6 +578,17 @@ pub fn loft_with(
     feature: &str,
 ) -> Result<Brep> {
     let ends = [&options.start, &options.end];
+    if let Some((curve, range)) = &options.path {
+        if apex.is_some()
+            || ends.iter().any(|&e| *e != EndCondition::Free)
+            || !options.connections.is_empty()
+        {
+            return Err(Error::Unsupported(
+                "a loft along a path with an apex, an end condition or connections".into(),
+            ));
+        }
+        return path::lofted(sections, ruled, curve, *range, feature);
+    }
     if ruled && ends.iter().any(|&e| *e != EndCondition::Free) {
         return invalid("a ruled loft takes no end condition");
     }
@@ -947,7 +981,8 @@ fn lofted(
         } else if ruled || rows == 2 {
             ruled_bands(&pieces, &columns)?
         } else {
-            vec![smooth_band(&columns, rows, &across(&columns, rows)?)?]
+            let (params, _) = chord_params(&columns, rows);
+            vec![smooth_band(&columns, rows, &across(&columns, &params)?)?]
         };
         let names: Vec<Names> = pieces[0].iter().map(|p| p.names.clone()).collect();
         if !connections.is_empty() {
