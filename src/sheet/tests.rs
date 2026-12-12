@@ -419,6 +419,18 @@ fn a_cylinder_and_a_half_one_thickened_are_tubes() {
     close(measure::volume(&pipe), PI * 10.0 * (25.0 - 9.0) / 2.0);
 }
 
+#[test]
+fn a_cylinder_thickened_inward_past_the_opposite_wall() {
+    let can = cylinder(&Frame::WORLD, 2.0, 6.0, "can").unwrap();
+    let side = from_faces(&can, &named(&can, &["can.side"])).unwrap();
+    let out = thicken(&side, 0.0, 5.0, Corners::Sharp, "t").unwrap();
+    let radius = 5.0 - 2.0;
+    close(measure::volume(&out), PI * radius * radius * 6.0);
+    let capped = from_faces(&can, &named(&can, &["can.side", "can.end"])).unwrap();
+    let got = thicken(&capped, 0.0, 5.0, Corners::Sharp, "t");
+    assert!(matches!(got, Err(Error::Unsupported(_))), "{got:?}");
+}
+
 // The natural cubic through four points at chord lengths. By symmetry its two inner second
 // derivatives are opposites, so the first is 6 times the change of chord slope over the length.
 #[test]
