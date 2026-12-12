@@ -1310,8 +1310,11 @@ fn fillet_variable_raw(
 
 /// `s` with each of `edges` rounded at its own radius, each edge with its tangent chain. Where
 /// three rounds of different radii meet at a corner of three planes the corner is closed without
-/// a crease (`uneven`); where rounds of different radii meet any other way they are mitred, the
-/// solid less every round's region.
+/// a crease (`uneven`). Where convex rounds of different radii meet any other way they are
+/// mitred, the solid less every round's region. Where concave rounds of radii `ra < rb` meet,
+/// the corner takes the round at `ra` and the edge of `rb` runs on at `rb` beside it: the solid
+/// with, for each radius `r` named, the fill of every concave edge named at `r` or more rounded at
+/// `r` added. The concave rounds are made first, and the convex ones run on round them.
 pub fn fillet_radii(s: &Brep, edges: &[(EdgeId, f64)], feature: &str) -> Result<Brep> {
     super::twins::fillet_radii(&Ctx::NONE, s, edges, feature)
 }
@@ -1349,20 +1352,82 @@ fn fillet_radii_raw(ctx: &Ctx, s: &Brep, edges: &[(EdgeId, f64)]) -> Result<Brep
     if let Ok(Some(smooth)) = uneven::rounded(s, edges) {
         return Ok(smooth);
     }
-    let mut radii: Vec<f64> = edges.iter().map(|e| e.1).collect();
+    if edges.is_empty() {
+        return Err(Error::InvalidInput("no edges to round".into()));
+    }
+    let convex = |e: EdgeId| {
+        s.coedge_ids()
+            .find(|&c| s.coedge(c).edge == e)
+            .and_then(|c| super::run::convex(s, c))
+            .unwrap_or(true)
+    };
+    let (outer, inner): (Vec<_>, Vec<_>) = edges.iter().copied().partition(|e| convex(e.0));
+    // The concave rounds first, as one call blends them: the convex ones then run on round them.
+    let filled = concave_radii(ctx, s, &inner)?;
+    if outer.is_empty() {
+        return Ok(filled);
+    }
+    // A convex edge is found again in the filled solid by its middle, which no fill reaches: a
+    // fill lies on the far side of the concave edge's faces from the convex edge's material.
+    let outer = if inner.is_empty() {
+        outer
+    } else {
+        outer
+            .iter()
+            .map(|&(e, r)| {
+                let x = s.edge(e);
+                let curve = x.curve.as_ref().ok_or_else(|| {
+                    Error::InvalidInput("a round along an edge with no curve".into())
+                })?;
+                let middle = curve.eval(0.5 * (x.range.0 + x.range.1));
+                let (found, _) = measure::edge_at(&filled, middle).ok_or_else(|| {
+                    Error::Unsupported(
+                        "rounds of different radii where a concave round covers a convex edge's \
+                         middle"
+                            .into(),
+                    )
+                })?;
+                Ok((found, r))
+            })
+            .collect::<Result<Vec<_>>>()?
+    };
+    let mut radii: Vec<f64> = outer.iter().map(|e| e.1).collect();
     radii.sort_by(|a, b| b.total_cmp(a));
     radii.dedup();
     let mut out: Option<Brep> = None;
     for r in radii {
         ctx.poll()?;
-        let these: Vec<EdgeId> = edges.iter().filter(|e| e.1 == r).map(|e| e.0).collect();
-        let round = super::fillet_edges_in(ctx, s, &these, r, "\u{1}fil")?;
+        let these: Vec<EdgeId> = outer.iter().filter(|e| e.1 == r).map(|e| e.0).collect();
+        let round = super::fillet_edges_in(ctx, &filled, &these, r, "\u{1}fil")?;
         out = Some(match out {
             None => round,
             Some(o) => boolean::twins::intersection_in(ctx, &o, &round)?,
         });
     }
-    out.ok_or_else(|| Error::InvalidInput("no edges to round".into()))
+    Ok(out.expect("a convex edge"))
+}
+
+/// `s` with each concave edge of `edges` rounded at its own radius, or `s` where there are none.
+/// A concave round adds a fill to the solid, and a ball of a smaller radius fills less of the same
+/// edge, so the result is the union, over each radius `r` named, of `s` with every edge named at
+/// `r` or more rounded at `r`. Along an edge alone that is its own round; where edges of radii
+/// `ra < rb` meet, it is their corner rounded at `ra` and the edge of `rb` running on at `rb`
+/// to where its round ends as an edge's alone does.
+fn concave_radii(ctx: &Ctx, s: &Brep, edges: &[(EdgeId, f64)]) -> Result<Brep> {
+    let mut radii: Vec<f64> = edges.iter().map(|e| e.1).collect();
+    radii.sort_by(|a, b| a.total_cmp(b));
+    radii.dedup();
+    let mut out: Option<Brep> = None;
+    for r in radii {
+        ctx.poll()?;
+        let these: Vec<EdgeId> = edges.iter().filter(|e| e.1 >= r).map(|e| e.0).collect();
+        let round = super::fillet_edges_in(ctx, s, &these, r, "\u{1}fil")?;
+        out = Some(match out {
+            None => round,
+            Some(o) => boolean::twins::union_in(ctx, &o, &round)?,
+        });
+    }
+    Ok(out.unwrap_or_else(|| s.clone()))
 }
 
 /// `s` with each of `edges` chamfered at its own distance, each edge with its tangent chain: each
