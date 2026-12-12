@@ -1701,14 +1701,21 @@ other), and joins the sides: both keep the parting line, so the cut faces betwee
 and the union removes them, and each piece keeps its face's names.
 
 A surface with no exact offset of its own kind gets a certified one: a spline within a tenth of the
-linear tolerance of the true offset `p + d·n` at the middle of every span, refined until it is or
+linear tolerance of the true offset `p + d·n` at samples inside every span, refined until it is or
 refused. An extrusion's offset is the extrusion of its curve's offset and a revolution's, where
 its turned curve lies in one plane through the axis (decided on the curve's control points), the
 revolution of its meridian's, so only that curve is fitted: a C¹ cubic through the true offset and
 its derivative at nodes that include the curve's own knots (where the offset's curvature jumps, so a
-C² interpolant would converge only as h²), with a double knot at each node. Any other surface
-(ruled, a spline, a revolution of a curve off every plane through its axis, as a hyperboloid turned
-from a skew line, whose normal leaves the plane its curve would be moved in) is fitted as a bicubic through a grid over the face's parameter box. The box is
+C² interpolant would converge only as h²), with a double knot at each node.
+
+Where the face's parameter box lies in its domain or wraps a whole period, a B-spline surface's
+offset is first fitted with its own degrees and weights. Each inner knot gains one copy up to the
+degree, since the normal loses one derivative there. The fit takes the weighted offset at the
+Greville abscissae and halves spans that miss at their quarters up to eight times.
+
+Otherwise, or if that fit fails, the surface (a spline, a ruled surface or a revolution of a curve
+off every plane through its axis, as a hyperboloid turned from a skew line) is fitted as a bicubic
+through a grid over the face's parameter box. The box is
 read from the face's pcurves, poles among them, so a face that wraps a whole period (a spline ball,
 closed on its seam) spans that period, where projecting its edges' points reads only a sliver round
 the seam; along a period it does not wrap the box may run past the period's ends. The surface's
@@ -2062,7 +2069,7 @@ tests have no solid to test.
 
 `sheet::thicken(sheet, front, back, corners, feature)` builds the solid the sheet sweeps moving
 from `back` behind it to `front` in front of it along its normals. Each side is built alone, and
-two sides are united along the sheet.
+two sides are united along the sheet. With no crease, both styles use the rounded construction.
 
 - **Rounded.** One side thickened by `d` is the points within `d` of the sheet on that side, the
   union of a piece for each face, crease and corner (Rossignac and Requicha 1986)
@@ -2071,7 +2078,7 @@ two sides are united along the sheet.
   solid's take, so an ellipse drawn in two halves is thickened past its bend as a whole,
   or on a surface of revolution, a ruled surface or a B-spline surface the slab sewn from the face,
   the face moved onto its fitted offset and the walls its edges sweep along the normals
-  ([`sheet/slab.rs`](../src/sheet/slab.rs));
+  ([`sheet/slab.rs`](../src/sheet/slab.rs)), a seam bounding each face twice with no wall;
   at each crease the side turns convex at, the sector of the tube about the crease between its two
   faces' normals (a straight crease's extruded, a circle's turned, each while the normals keep
   their angle to the crease along it); and at each corner where two or more such creases meet other

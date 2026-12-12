@@ -321,6 +321,36 @@ impl Basis {
         out
     }
 
+    // The normal costs one derivative at each inner knot. Keep at least continuity of position.
+    fn offset_knots(&self) -> Vec<f64> {
+        let p = self.degree;
+        let (a, b) = self.domain();
+        let mut knots = vec![a; p + 1];
+        for run in self.knots[p + 1..self.n].chunk_by(|x, y| x == y) {
+            if a < run[0] && run[0] < b {
+                knots.extend(std::iter::repeat_n(run[0], (run.len() + 1).min(p)));
+            }
+        }
+        knots.extend(std::iter::repeat_n(b, p + 1));
+        knots
+    }
+
+    fn collocation(&self) -> Result<(Vec<f64>, numeric::BandLu)> {
+        let p = self.degree;
+        let mut sites: Vec<_> = (0..self.n)
+            .map(|i| self.knots[i + 1..=i + p].iter().sum::<f64>() / p as f64)
+            .collect();
+        (sites[0], sites[self.n - 1]) = self.domain();
+        let rows: Vec<_> = sites
+            .iter()
+            .map(|&t| {
+                let i = self.span(t);
+                (i - p, self.ders::<M>(i, t, 0)[0][..=p].to_vec())
+            })
+            .collect();
+        Ok((sites, numeric::BandLu::factor(&rows)?))
+    }
+
     /// The distinct knots of the domain, ends included.
     fn spans(&self) -> Vec<f64> {
         let mut out: Vec<f64> = Vec::new();
@@ -2097,6 +2127,87 @@ impl NurbsSurface {
             }
             out
         })
+    }
+
+    /// Fit the offset at the Greville abscissae in homogeneous coordinates. The weight
+    /// function is already in this basis, so a circular section can stay exact.
+    pub(crate) fn offset_in_own_basis(
+        &self,
+        at: &dyn Fn(f64, f64) -> Point3,
+        accuracy: f64,
+    ) -> Option<Self> {
+        let (pu, pv) = self.degrees();
+        let (mut ku, mut kv) = (self.bu.offset_knots(), self.bv.offset_knots());
+        for _ in 0..=8 {
+            let (nu, nv) = (ku.len() - pu - 1, kv.len() - pv - 1);
+            let bu = Basis::new(pu, ku, nu).ok()?;
+            let bv = Basis::new(pv, kv, nv).ok()?;
+            let (us, along_u) = bu.collocation().ok()?;
+            let (vs, along_v) = bv.collocation().ok()?;
+            let mut net = Vec::with_capacity(nu * nv);
+            for (i, &u) in us.iter().enumerate() {
+                for &v in &vs {
+                    let w = self
+                        .weights
+                        .as_ref()
+                        .map_or(1.0, |_| self.homogeneous(u, v)[3]);
+                    let p = at(u, v) * w;
+                    net.push([p.x, p.y, p.z, w]);
+                }
+                along_v.solve(&mut net[i * nv..]);
+            }
+            let mut column = vec![[0.0; 4]; nu];
+            for j in 0..nv {
+                for (x, row) in column.iter_mut().zip(net.chunks_exact(nv)) {
+                    *x = row[j];
+                }
+                along_u.solve(&mut column);
+                for (x, row) in column.iter().zip(net.chunks_exact_mut(nv)) {
+                    row[j] = *x;
+                }
+            }
+            let ctrl = net
+                .iter()
+                .map(|&[x, y, z, w]| Vec3::new(x, y, z) / w)
+                .collect();
+            let weights = self
+                .weights
+                .as_ref()
+                .map(|_| net.iter().map(|h| h[3]).collect());
+            let fit = Self::new((pu, pv), (bu.knots, bv.knots), (nu, nv), ctrl, weights).ok()?;
+
+            // A quadratic's middle can itself be a collocation point. Test at the quarters.
+            let (u, v) = (fit.bu.spans(), fit.bv.spans());
+            let quarters = |s: &[f64]| [0.25, 0.75].map(|f| s[0] + f * (s[1] - s[0]));
+            let miss = |a, b| fit.eval(a, b).dist(at(a, b));
+            let (mut finer_u, mut finer_v) = (vec![false; u.len() - 1], vec![false; v.len() - 1]);
+            for (i, a) in u.windows(2).enumerate() {
+                for (j, b) in v.windows(2).enumerate() {
+                    let (qu, qv) = (quarters(a), quarters(b));
+                    let across_u = miss(qu[0], b[0]).max(miss(qu[1], b[0]));
+                    let across_v = miss(a[0], qv[0]).max(miss(a[0], qv[1]));
+                    let inside = across_u.max(across_v) <= accuracy
+                        && qu
+                            .iter()
+                            .any(|&x| qv.iter().any(|&y| miss(x, y) > accuracy));
+                    finer_u[i] |= across_u > accuracy || inside && across_u >= across_v;
+                    finer_v[j] |= across_v > accuracy || inside && across_v > across_u;
+                }
+            }
+            if !finer_u.contains(&true) && !finer_v.contains(&true) {
+                return Some(fit);
+            }
+            (ku, kv) = (fit.bu.knots, fit.bv.knots);
+            for (knots, spans, finer) in [(&mut ku, u, finer_u), (&mut kv, v, finer_v)] {
+                for (s, split) in spans.windows(2).zip(finer) {
+                    if split {
+                        knots.push(s[0].midpoint(s[1]));
+                    }
+                }
+                knots.sort_unstable_by(f64::total_cmp);
+            }
+        }
+        None
     }
 
     /// The surface at `(u, v)` in homogeneous coordinates: the weighted sum of its control points

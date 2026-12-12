@@ -786,11 +786,10 @@ pub(crate) fn in_meridian_plane(r: &Revolution) -> bool {
 /// over `(u, v)` (a face's parameter box, with room): an extrusion's is the extrusion of its
 /// curve's offset and a revolution whose turned curve lies in one plane through its axis
 /// ([`in_meridian_plane`]) the revolution of its meridian's, so only that curve is fitted; any
-/// other surface, a revolution of a curve off every such plane among them (a hyperboloid turned
-/// from a skew line), is fitted as a bicubic through a grid. Every fit is checked against the true
-/// offset `p + d·n` at the middle of each span and refined until within [`OFFSET_FIT`]: the
-/// meridian's against its own offset, which is the surface's only where the meridian lies in its
-/// plane.
+/// other surface is fitted in its own spline basis where possible, otherwise as a bicubic through
+/// a grid. Every fit is checked against the true offset `p + d·n` inside each span and refined
+/// until within [`OFFSET_FIT`]. The meridian's own offset is the surface's only where the
+/// meridian lies in its plane.
 pub(crate) fn offset_fitted(
     s: &Surface,
     d: f64,
@@ -847,6 +846,18 @@ pub(crate) fn offset_fitted(
             })))
         }
         _ => {
+            if let Surface::Nurbs(n) = s {
+                let covered = |(a, b): (f64, f64), (lo, hi): (f64, f64), period: Option<f64>| {
+                    a >= lo && b <= hi || period.is_some_and(|p| b >= a + p)
+                };
+                let (du, dv) = n.domain();
+                if covered(u, du, n.u_period())
+                    && covered(v, dv, n.v_period())
+                    && let Some(fit) = n.offset_in_own_basis(&at, OFFSET_FIT)
+                {
+                    return Ok(Surface::Nurbs(Box::new(fit)));
+                }
+            }
             // The surface's own knots cut the box into blocks: across one the offset's curvature
             // jumps, so an interpolant through it would converge only as h². Each block is fitted
             // on its own and the blocks are joined at triple knots, along the curves both share.
@@ -1671,30 +1682,27 @@ fn move_faces_carried(
                 edges.push(out.add_edge(c, range, s, t));
                 continue;
             }
-            let fractions: &[f64] = if x.start == x.end {
-                &[0.0, 1.0 / 3.0, 2.0 / 3.0]
-            } else {
-                &[0.0, 0.5, 1.0]
+            let moved_at = |k: f64| {
+                let q = old.eval(x.range.0 + (x.range.1 - x.range.0) * k);
+                let uv = from.project(q);
+                to.eval(uv.x, uv.y)
             };
-            let pts: Vec<Point3> = fractions
-                .iter()
-                .map(|&k| {
-                    let q = old.eval(x.range.0 + (x.range.1 - x.range.0) * k);
-                    let uv = from.project(q);
-                    to.eval(uv.x, uv.y)
-                })
-                .collect();
             // Its ends are the moved vertices, which a face beside it may have carried along it.
-            let ends = if x.start == x.end {
-                [a, pts[1], pts[2]]
+            let pts = if x.start == x.end {
+                [a, moved_at(1.0 / 3.0), moved_at(2.0 / 3.0)]
             } else {
-                [a, pts[1], z]
+                [a, moved_at(0.5), z]
             };
-            let pts = ends;
             let Some(circle) = circle_through(pts[0], pts[1], pts[2]) else {
                 return unsupported("moving a seam that is not a circle");
             };
             let c = Curve::Circle(circle);
+            for k in [1., 3., 5., 7.] {
+                let p = moved_at(k / 8.0);
+                if c.eval(c.project(p, 0.0, TAU)).dist(p) > tol::LINEAR {
+                    return unsupported("moving a seam that is not a circle");
+                }
+            }
             let lo = c.project(pts[0], 0.0, TAU);
             let hi = if x.start == x.end {
                 lo + TAU

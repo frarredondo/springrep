@@ -2,8 +2,6 @@
 //! of revolution, a ruled surface or a B-spline surface. It is sewn from the face, the face moved
 //! along its normal and the walls its edges sweep.
 
-use crate::hash::HashMap;
-
 use super::near::plane_fixed;
 use crate::{
     edit::tweak::{face_box, fit_offset_curve, offset_fitted},
@@ -12,7 +10,7 @@ use crate::{
     math::{Point3, Vec3},
     sew::{Piece, Span, sew},
     tol,
-    topo::{Brep, CoedgeId, EdgeId, FaceId},
+    topo::{Brep, CoedgeId, FaceId},
 };
 
 fn unsupported<T>(why: &str) -> Result<T> {
@@ -32,25 +30,13 @@ fn unsupported<T>(why: &str) -> Result<T> {
 ///   keeps its tangent plane ([`plane_fixed`]) moves along one normal to a straight edge, and its
 ///   wall is a flat rectangle.
 ///
-/// A face with a seam or a pole is refused: its sewn slab would be bounded by a wall of no width.
-/// So is a slab whose pieces do not sew into a valid solid.
+/// A seam bounds each face twice and sweeps no wall. A pole is refused, as is a slab whose
+/// pieces do not sew into a valid solid.
 pub(super) fn sewn_slab(sheet: &Brep, f: FaceId, d: f64, feature: &str) -> Result<Brep> {
     let face = sheet.face(f);
     let surface = &face.surface;
     let natural = if face.reversed { -d } else { d };
     let moved = offset_fitted(surface, natural, face_box(sheet, f))?;
-    let mut uses: HashMap<EdgeId, usize> = HashMap::default();
-    for &lp in &face.loops {
-        for &c in &sheet.lp(lp).coedges {
-            *uses.entry(sheet.coedge(c).edge).or_default() += 1;
-        }
-    }
-    if uses.values().any(|&n| n > 1) {
-        return unsupported(&format!(
-            "the slab of {} face with a seam",
-            surface.a_kind()
-        ));
-    }
     let mut base = Vec::new();
     let mut top = Vec::new();
     let mut walls = Vec::new();
@@ -68,7 +54,12 @@ pub(super) fn sewn_slab(sheet: &Brep, f: FaceId, d: f64, feature: &str) -> Resul
             let (lo, hi) = x.range;
             let moved_curve = offset_curve(sheet, c, curve, (lo, hi), d)?;
             let (t0, t1) = if co.reversed { (hi, lo) } else { (lo, hi) };
-            walls.push(offset_wall(curve, &moved_curve, (lo, hi), co.reversed)?);
+            if sheet
+                .partner(c)
+                .is_none_or(|other| sheet.coedge_face(other) != f)
+            {
+                walls.push(offset_wall(curve, &moved_curve, (lo, hi), co.reversed)?);
+            }
             below.push(Span::new(curve.clone(), t0, t1));
             above.push(Span::new(moved_curve, t0, t1));
         }

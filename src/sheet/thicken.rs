@@ -11,6 +11,7 @@ use crate::{
     ctx::Ctx,
     edit,
     error::{Error, Result, invalid},
+    pick::{concave_edges, convex_edges},
     tol,
     topo::{Brep, FaceId},
 };
@@ -131,6 +132,9 @@ fn thicken_in(
 fn one_side(ctx: &Ctx, sheet: &Brep, d: f64, corners: Corners, feature: &str) -> Result<Brep> {
     match corners {
         Corners::Rounded => front(sheet, d, feature),
+        Corners::Sharp if concave_edges(sheet)?.is_empty() && convex_edges(sheet)?.is_empty() => {
+            front(sheet, d, feature)
+        }
         Corners::Sharp => {
             let behind = front(&flipped(sheet)?, d, feature)?;
             let faces: Vec<FaceId> = behind
