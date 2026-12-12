@@ -8,7 +8,7 @@ mod near;
 mod slab;
 mod thicken;
 
-pub use copy::{flipped, from_faces};
+pub use copy::{flipped, from_faces, from_faces_of};
 pub use fill::fill;
 pub(crate) use thicken::twins;
 pub use thicken::{Corners, thicken};
