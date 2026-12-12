@@ -277,7 +277,7 @@ pub(super) fn chain(
         if step > 1 && end.is_some_and(|g| rises_off(body, g, v, curve, (near, far), SAMPLES)) {
             break;
         }
-        if step > 1 && runs_past(body, s, c) {
+        if step > 1 && smooth_past(body, c) {
             break;
         }
         out.push(e);
@@ -304,11 +304,19 @@ fn turns_away(f: impl Fn(f64) -> f64, near: f64, far: f64, samples: usize) -> bo
 
 /// Whether the strip runs on past the edge of `c` as if its face ran on: a smooth edge whose
 /// face beyond curves the same way as the blend ([`bends_with`]). The blend keeps its radius
-/// there and meets that face along a crease, so the edge does not bound the strip, a walk past an
-/// end stops short of it, and the face beyond does not trim the piece.
+/// there and meets that face along a crease, so the edge does not bound the strip.
 pub(super) fn runs_past(body: &Brep, s: &Section, c: CoedgeId) -> bool {
     tangent(body, c)
         && across(body, c).is_some_and(|f| bends_with(body, f, body.coedge(c).edge, s.convex))
+}
+
+/// Whether a walk past an end, beyond the end's own short edge, stops short of the edge of `c`:
+/// a smooth edge, whose face beyond is the section's, not the end's. Where that face curves the
+/// same way as the blend, the blend runs on past the edge as if its own face did and meets that
+/// face along a crease ([`runs_past`]); where it curves the other way or not at all, the ball
+/// rolls over onto it. Either way the face beyond neither counts as taken nor trims the piece.
+fn smooth_past(body: &Brep, c: CoedgeId) -> bool {
+    tangent(body, c)
 }
 
 /// Whether a concave strip runs over the edge of `c`, `step` edges past the end, onto the face
@@ -358,7 +366,7 @@ pub(super) fn beyond(
             if is_picked(e) {
                 return Err("a blend that runs on past a short edge onto another blend".into());
             }
-            if step > 1 && runs_past(body, s, c) {
+            if step > 1 && smooth_past(body, c) {
                 break;
             }
             let edge = body.edge(e);
