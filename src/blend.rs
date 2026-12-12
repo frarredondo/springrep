@@ -1274,11 +1274,13 @@ fn blend_settled(
                 over => {
                     // A chain that turns a sharp corner is rolled a run at a time, the runs
                     // crossing past each corner ([`rolled_cross`]).
-                    let crossed = match kind {
-                        Kind::Fillet { radius } if spines.is_empty() => {
-                            rolled_cross::blend(ctx, body, &picked, group, radius, kind, feature)
-                        }
-                        _ => Ok(None),
+                    let crossed = if spines.is_empty()
+                        && (matches!(kind, Kind::Fillet { .. })
+                            || group.iter().all(|&i| !swept(&picked[i])))
+                    {
+                        rolled_cross::blend(ctx, body, &picked, group, shape, kind, feature)
+                    } else {
+                        Ok(None)
                     };
                     let made = match crossed {
                         Ok(Some(out)) => Ok(out),

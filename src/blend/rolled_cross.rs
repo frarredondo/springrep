@@ -62,7 +62,7 @@ fn crossing(c: &Corner, what: &str, e: Error) -> Error {
     ))
 }
 
-/// The fillet of `radius` along the picked edges `group` of `picked`, a chain that turns at least
+/// The blend along the picked edges `group` of `picked`, a chain that turns at least
 /// one sharp corner, or none where it turns none or is not such a chain as this makes.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn blend(
@@ -70,7 +70,7 @@ pub(super) fn blend(
     body: &Brep,
     picked: &[Picked],
     group: &[usize],
-    radius: f64,
+    shape: rolling::Shape,
     kind: Kind,
     feature: &str,
 ) -> Result<Option<Brep>> {
@@ -140,6 +140,32 @@ pub(super) fn blend(
     {
         return Ok(None);
     }
+    let names_of = |i: usize| -> BTreeSet<FaceName> {
+        picked[i]
+            .pairs
+            .iter()
+            .map(|&p| kind.face_name(feature, p))
+            .collect()
+    };
+    let Kind::Fillet { radius } = kind else {
+        // Intersecting the two results keeps both cuts, but would lose a concave bevel's fill.
+        let [a, b] = &runs[..] else {
+            return Ok(None);
+        };
+        if concave
+            || sharp.iter().any(|&(v, [i, j])| {
+                faces_at(body, v).len() != 3 || bend_between(body, picked, (i, j), v) != Some(true)
+            })
+        {
+            return Ok(None);
+        }
+        let bevel = |members: &[usize]| {
+            let chain: Vec<_> = members.iter().map(|&i| picked[i].clone()).collect();
+            let names: Vec<_> = members.iter().copied().map(names_of).collect();
+            rolling::swept(ctx, body, &chain, shape, None, &names, &[])
+        };
+        return boolean::twins::intersection_in(ctx, &bevel(a)?, &bevel(b)?).map(Some);
+    };
     // Each corner: two runs sharing one face, their walls planes meeting at a convex edge there.
     let mut corners: Vec<Corner> = Vec::new();
     for &(v, [i, j]) in &sharp {
@@ -220,13 +246,6 @@ pub(super) fn blend(
     let lift = 0.1 * radius;
 
     // Each run made as a solid, run on past its ends far enough to cross its neighbours' strips.
-    let names_of = |i: usize| -> BTreeSet<FaceName> {
-        picked[i]
-            .pairs
-            .iter()
-            .map(|&p| kind.face_name(feature, p))
-            .collect()
-    };
     let mut blend_names: BTreeSet<FaceName> = BTreeSet::new();
     for &i in group {
         blend_names.extend(names_of(i));

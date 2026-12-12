@@ -6403,6 +6403,22 @@ fn rolled(
         dropped_edges.insert(ps.edge);
         dropped_vertices.insert(ps.vertex);
     }
+    // A pocket's bevel can open the other wall past the tip. Search at most one
+    // turn of its periodic rim so the two contacts stay on the same turn.
+    let spline_reach = |s: &BSpline, (a, b): (f64, f64)| {
+        if convex
+            && past == Past::Curve
+            && matches!(shape, Shape::Bevel { .. })
+            && !shape.varies()
+            && let Some(period) = s.period()
+        {
+            let span = b - a;
+            let extra = span.min((period - span).max(0.0) / 2.0);
+            (a - extra, b + extra)
+        } else {
+            (a, b)
+        }
+    };
     let mut trim_corners = BTreeMap::new();
     for (ti, e) in ends.iter().enumerate() {
         let mut found = Vec::with_capacity(2);
@@ -6436,13 +6452,13 @@ fn rolled(
                     found.push((next, body.edge(next).start == w));
                     break;
                 }
-                // A line, circle or ellipse runs on past its ends, so the first edge's contact may
-                // lie past the vertex, where the blend opens the end face.
+                // The first edge's contact may lie past the vertex where the blend opens the face.
                 let span = x.range.1 - x.range.0;
                 let reach = match c {
                     Curve::Line(_) | Curve::Circle(_) | Curve::Ellipse(_) if steps == 0 => {
                         (x.range.0 - span, x.range.1 + span)
                     }
+                    Curve::BSpline(s) if steps == 0 => spline_reach(s, x.range),
                     _ => x.range,
                 };
                 if let Ok(t) = nearest_param(c, p, reach) {
@@ -7203,6 +7219,7 @@ fn rolled(
                 Curve::Line(_) | Curve::Circle(_) | Curve::Ellipse(_) => {
                     (x.range.0 - span, x.range.1 + span)
                 }
+                Curve::BSpline(ref s) => spline_reach(s, x.range),
                 _ => x.range,
             };
             if let Some(p) = at_start {
