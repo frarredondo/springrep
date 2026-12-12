@@ -175,6 +175,148 @@ fn a_sheet_turned_over_faces_the_other_way() {
 }
 
 #[test]
+fn offset_across_a_crease_and_a_corner() {
+    let b = block(&Frame::WORLD, Vec3::new(10.0, 10.0, 10.0), "b").unwrap();
+    let angle = from_faces(&b, &named(&b, &["b.end", "b.u_max"])).unwrap();
+    let normal = |s, p| measure::normal_at(s, p, crate::tol::LINEAR).unwrap();
+    let out = offset(&angle, 1.0, "o").unwrap();
+    close(measure::area(&out), 200.0 + 10.0 * PI / 2.0);
+    assert_eq!(normal(&out, Vec3::new(5.0, 5.0, 11.0)), Vec3::Z);
+    let n = (Vec3::X + Vec3::Z) * FRAC_1_SQRT_2;
+    close(normal(&out, Vec3::new(10.0, 5.0, 10.0) + n).dot(n), 1.0);
+    let inside = offset(&angle, -1.0, "o").unwrap();
+    assert_eq!(normal(&inside, Vec3::new(5.0, 5.0, 9.0)), Vec3::Z);
+
+    let corner = from_faces(&b, &named(&b, &["b.v_max", "b.u_max", "b.end"])).unwrap();
+    let out = offset(&corner, 1.0, "o").unwrap();
+    close(measure::area(&out), 300.0 + 3.0 * 5.0 * PI + 4.0 * PI / 8.0);
+    assert_eq!(out.face_count(), 7);
+    for (f, g) in corner.face_ids().zip(out.face_ids()) {
+        assert_eq!(out.face(g).names, corner.face(f).names);
+    }
+    assert_eq!(faces_named(&out, "o.round").len(), 4);
+    let inset = offset(&corner, -1.0, "o").unwrap();
+    for (s, count, area) in [(&inside, 2, 9.0 * 10.0), (&inset, 3, 9.0 * 9.0)] {
+        assert_eq!(s.face_count(), count);
+        for f in s.face_ids() {
+            close(measure::face_area(s, f), area);
+        }
+    }
+}
+
+#[test]
+fn offset_joins_moved_faces_on_one_surface() {
+    let (a, b) = (5.0, 3.0);
+    let arc = |start, sweep, name| {
+        let ellipse = Segment::Ellipse {
+            center: Vec2::ZERO,
+            rotation: 0.0,
+            major: a,
+            minor: b,
+            start,
+            sweep,
+        };
+        NamedSegment::new(ellipse, name)
+    };
+    let drum = |arcs: Vec<NamedSegment>, holes: &[(f64, f64)]| {
+        let holes = holes
+            .iter()
+            .flat_map(|&(x, y)| Profile::named_circle(Vec2::new(x, y), 0.9, "k").loops);
+        extrude(
+            &Profile::outline(arcs).with_holes(holes),
+            &Frame::WORLD,
+            10.0,
+            "e",
+        )
+        .unwrap()
+    };
+    let halves = || vec![arc(0.0, PI, "h1"), arc(PI, PI, "h2")];
+    let walls = |b: &Brep, names: &[&str]| from_faces(b, &named(b, names)).unwrap();
+    let side = walls(&drum(halves(), &[]), &["e.h1"]);
+    let mut speed = |t: f64| Vec2::new(a * t.sin(), b * t.cos()).norm();
+    let perimeter = crate::numeric::integrate(&mut speed, 0.0, TAU, 1e-13);
+    for d in [1.0, -1.0] {
+        let out = offset(&side, d, "o").unwrap();
+        close(measure::area(&out), 10.0 * (perimeter + TAU * d));
+        assert_eq!(faces_named(&out, "e.h2").len(), 1);
+    }
+
+    // Two holes beside h2 cut pieces of h2 alone from the halves' one slab; a hole beside a
+    // short arc h3 takes all of h3's.
+    let holed = drum(halves(), &[(-2.0, -1.35), (2.0, -1.35)]);
+    let out = offset(&walls(&holed, &["e.h1", "e.end", "e.k"]), -1.0, "o").unwrap();
+    let h1 = out
+        .face_ids()
+        .filter(|&g| out.face(g).names.iter().any(|n| n.face == "h1"));
+    assert_eq!(h1.count(), 1);
+    let arcs = vec![
+        arc(0.0, PI - 0.2, "h1"),
+        arc(PI - 0.2, 0.4, "h3"),
+        arc(PI + 0.2, PI - 0.2, "h2"),
+    ];
+    let holed = drum(arcs, &[(-3.5, 0.0)]);
+    let lost = offset(&walls(&holed, &["e.h1", "e.end", "e.k"]), -1.0, "o");
+    assert!(matches!(lost, Err(Error::InvalidInput(_))));
+
+    // Faces a and b of a box's side on one plane, moved in with the wall c beside b and the
+    // end: b keeps a corner joined to a's face, though its middle and the middle of the edge
+    // they share are cut away.
+    let corners = [(0, 0), (14, 0), (14, 10), (10, 10), (0, 10)];
+    let corners = corners.map(|(x, y)| Vec2::new(x as f64, y as f64));
+    let prism = Profile::polygon(&corners, &["s", "c", "b", "a", "s"]);
+    let prism = extrude(&prism, &Frame::WORLD, 5.0, "l").unwrap();
+    let sheet = from_faces(&prism, &named(&prism, &["l.a", "l.c", "l.end"])).unwrap();
+    let out = offset(&sheet, -3.0, "o").unwrap();
+    close(measure::area(&out), (11.0 + 7.0) * (5.0 - 3.0) + 11.0 * 7.0);
+    assert_eq!(faces_named(&out, "l.b").len(), 1);
+}
+
+#[test]
+fn offset_of_loft_walls_with_straight_spline_creases() {
+    let sections = [0.0, 5.0, 10.0]
+        .map(|z| Section::new(Profile::rect(Vec2::ZERO, 10.0, 10.0), at(0.0, 0.0, z)));
+    let b = loft(&sections, false, "b").unwrap();
+    let walls = from_faces(&b, &named(&b, &["b.side"])).unwrap();
+    let out = offset(&walls, 1.0, "o").unwrap();
+    close(measure::area(&out), 4.0 * 100.0 + TAU * 10.0);
+}
+
+#[test]
+fn a_torus_offset_past_its_axis_keeps_its_outer_part() {
+    let (major, minor) = (2.1, 2.0);
+    let ring = torus(&Frame::WORLD, major, minor, "ring").unwrap();
+    let sheet = from_faces(&ring, &named(&ring, &["ring.tube"])).unwrap();
+    for d in [0.5, 2.0] {
+        let out = offset(&sheet, d, "o").unwrap();
+        // The circle of radius a about (R, 0) where ρ ≥ 0, turned about the axis:
+        // 2π a ∫ (R + a cos v) dv over |v| ≤ acos(−R / a).
+        let a = minor + d;
+        let v = (-major / a).acos();
+        assert_eq!(out.face_count(), 1);
+        close(
+            measure::area(&out),
+            4.0 * PI * a * (major * v + a * v.sin()),
+        );
+    }
+}
+
+#[test]
+fn offset_refuses_a_lost_face_and_bad_inputs() {
+    let b = block(&Frame::WORLD, Vec3::new(10.0, 10.0, 0.5), "b").unwrap();
+    let s = from_faces(&b, &named(&b, &["b.end", "b.u_max"])).unwrap();
+    for d in [-1.0, 0.0, 1e-9, f64::NAN, f64::INFINITY] {
+        assert!(matches!(offset(&s, d, "o"), Err(Error::InvalidInput(_))));
+    }
+    assert!(matches!(offset(&b, 1.0, "o"), Err(Error::InvalidInput(_))));
+    let c = cylinder(&Frame::WORLD, 5.0, 10.0, "c").unwrap();
+    let wall = from_faces(&c, &named(&c, &["c.side"])).unwrap();
+    assert!(matches!(
+        offset(&wall, -5.0, "o"),
+        Err(Error::InvalidInput(_))
+    ));
+}
+
+#[test]
 fn a_rectangle_thickened_is_a_box() {
     let b = block(&at(0.0, 0.0, -1.0), Vec3::new(10.0, 8.0, 1.0), "p").unwrap();
     let sheet = from_faces(&b, &named(&b, &["p.end"])).unwrap();
