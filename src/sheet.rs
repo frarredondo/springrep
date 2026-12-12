@@ -3,11 +3,13 @@
 //! and thickened into a solid.
 
 mod copy;
+mod fill;
 mod near;
 mod slab;
 mod thicken;
 
 pub use copy::{flipped, from_faces};
+pub use fill::fill;
 pub(crate) use thicken::twins;
 pub use thicken::{Corners, thicken};
 

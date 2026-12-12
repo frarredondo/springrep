@@ -26,7 +26,7 @@ pub fn coons(boundary: &[Span; 4]) -> Result<NurbsSurface> {
             ));
         }
     }
-    let rail = |s: &Span, back: bool| -> Result<Vec<Rail>> {
+    let rail = |s: &Span, back: bool| -> Result<Rail> {
         let (t0, t1) = if back { (s.t1, s.t0) } else { (s.t0, s.t1) };
         let r = Rail::of_curve(&s.curve, t0, t1)?.normalized();
         let w = r.pw[0][3];
@@ -36,10 +36,15 @@ pub fn coons(boundary: &[Span; 4]) -> Result<NurbsSurface> {
                 s.curve.kind()
             )));
         }
-        Ok(vec![r])
+        Ok(r)
     };
-    let mut along_u = [rail(&boundary[0], false)?, rail(&boundary[2], true)?].concat();
-    let mut along_v = [rail(&boundary[3], true)?, rail(&boundary[1], false)?].concat();
+    coons_patch(
+        [rail(&boundary[0], false)?, rail(&boundary[2], true)?],
+        [rail(&boundary[3], true)?, rail(&boundary[1], false)?],
+    )
+}
+
+pub(crate) fn coons_patch(mut along_u: [Rail; 2], mut along_v: [Rail; 2]) -> Result<NurbsSurface> {
     make_compatible(&mut along_u);
     make_compatible(&mut along_v);
     let ctrl = |r: &Rail| -> Vec<Point3> { r.pw.iter().map(|&h| point(h)).collect() };

@@ -9,6 +9,7 @@ pub use crate::sheet::twins::*;
 use crate::{
     Result,
     ctx::Ctx,
+    sew::Span,
     topo::{Brep, FaceId},
 };
 
@@ -22,4 +23,10 @@ pub fn from_faces(ctx: &Ctx, s: &Brep, faces: &[FaceId]) -> Result<Brep> {
 pub fn flipped(ctx: &Ctx, sheet: &Brep) -> Result<Brep> {
     ctx.poll()?;
     ctx.finish(crate::sheet::flipped(sheet))
+}
+
+/// [`crate::sheet::fill`], under `ctx`.
+pub fn fill(ctx: &Ctx, boundary: &[Span], feature: &str) -> Result<Brep> {
+    ctx.poll()?;
+    ctx.finish(crate::sheet::fill(boundary, feature))
 }

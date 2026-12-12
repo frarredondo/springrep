@@ -18,6 +18,7 @@ use crate::{
 mod coons;
 pub(crate) mod face;
 pub use coons::coons;
+pub(crate) use coons::coons_patch;
 mod caps;
 pub(crate) use caps::join_caps;
 
@@ -43,17 +44,17 @@ impl Span {
         Ok(Span::new(Curve::Line(line), 0.0, len))
     }
 
-    fn start(&self) -> Point3 {
+    pub(crate) fn start(&self) -> Point3 {
         self.curve.eval(self.t0)
     }
 
-    fn end(&self) -> Point3 {
+    pub(crate) fn end(&self) -> Point3 {
         self.curve.eval(self.t1)
     }
 
     /// Points along the span in its own direction, at least `per` to each piece between
     /// breakpoints.
-    fn samples(&self, per: usize) -> Vec<Point3> {
+    pub(crate) fn samples(&self, per: usize) -> Vec<Point3> {
         let (a, z) = (self.t0.min(self.t1), self.t0.max(self.t1));
         let mut cuts = vec![a];
         cuts.extend(self.curve.breakpoints(a, z));
@@ -74,7 +75,7 @@ impl Span {
 /// head to tail, the outer loop first.
 #[derive(Clone, Debug)]
 pub struct Piece {
-    surface: Surface,
+    pub(crate) surface: Surface,
     loops: Vec<Vec<Span>>,
     name: String,
     /// Whether the outer loop runs clockwise in the parameter plane, where that is known.
