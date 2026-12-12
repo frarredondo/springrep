@@ -1152,7 +1152,7 @@ impl<T: Run, C: Cells> DomainOf<T, C> {
         if let Some(inside) = self.inside_image(uv) {
             return Some(inside);
         }
-        if !matches!(self.surface, Surface::Revolution(_)) {
+        if !self.surface.covers_twice() {
             return None;
         }
         self.surface
@@ -1365,7 +1365,7 @@ impl Domain {
     /// brings it back.
     pub(crate) fn shift_point_into(&self, p: Point3, uv: Vec2) -> Vec2 {
         let first = self.shift_into(uv);
-        if !matches!(self.surface, Surface::Revolution(_)) || self.in_window(first) {
+        if !self.surface.covers_twice() || self.in_window(first) {
             return first;
         }
         self.surface

@@ -444,3 +444,70 @@ fn rays_cross_a_union_of_spline_prisms_whose_sides_run_a_micrometre_apart() {
     assert!((ts[0] - 5.0).abs() <= 1e-9, "{ts:?}");
     assert!((ts[1] - (5.0 + raised + height)).abs() <= 1e-9, "{ts:?}");
 }
+
+#[test]
+fn points_under_a_spindle_torus_dome_near_its_axis_lie_inside() {
+    // A post of radius R topped by a quarter circle of radius r = R(1 − 10⁻⁷) whose center is
+    // ε = R − r off the axis, turned: a dome on a spindle torus. Its two sheets, the tube circles
+    // either side of the axis, lie 2ε·cos v apart at tube angle v, within the linear tolerance of
+    // each other out to about r/12 from the axis. A ray's crossing of the dome there could come
+    // out nearer the inner sheet, which the face does not hold, and was dropped, so points under
+    // the dome read outside.
+    let big = 6.030245198622939;
+    let r = big * (1.0 - 1e-7);
+    let eps = big - r;
+    let h = 14.062730750841116;
+    let zc = h - r;
+    let line = |a: Vec2, b: Vec2, name: &str| seg(Segment::Line { a, b }, name);
+    let p = Profile {
+        loops: vec![ProfileLoop {
+            segments: vec![
+                line(Vec2::ZERO, Vec2::new(big, 0.0), "foot"),
+                line(Vec2::new(big, 0.0), Vec2::new(big, zc), "side"),
+                seg(
+                    Segment::Arc {
+                        center: Vec2::new(eps, zc),
+                        radius: r,
+                        start: 0.0,
+                        sweep: PI / 2.0,
+                    },
+                    "dome",
+                ),
+                line(Vec2::new(eps, h), Vec2::new(0.0, h), "cap"),
+                line(Vec2::new(0.0, h), Vec2::ZERO, "axis"),
+            ],
+        }],
+    };
+    let xz = Frame::new(Vec3::ZERO, Vec3::new(0.0, -1.0, 0.0), Vec3::X).unwrap();
+    let post = revolve(&p, &xz, Vec3::ZERO, Vec3::Z, TAU, "post").unwrap();
+    assert!(post.face_ids().any(|f| matches!(
+        &post.face(f).surface,
+        Surface::Torus(t) if t.minor > t.major
+    )));
+    let rays = Rays::new(&post).unwrap();
+    // Points under and over the dome's top fifth, out to r/12 from the axis, turned by the golden
+    // angle, against the dome's own circle.
+    let n = 4000;
+    let mut wrong = Vec::new();
+    for i in 0..n {
+        let t = (i as f64 + 0.5) / n as f64;
+        let a = i as f64 * PI * (3.0 - 5f64.sqrt());
+        let rho = r / 12.0 * t.sqrt();
+        let z = h + 0.01 * r - 0.2 * r * ((i * 7919 % 997) as f64 + 0.5) / 997.0;
+        let off = (rho - eps).hypot(z - zc) - r;
+        if off.abs() < 1e-6 {
+            continue;
+        }
+        let q = Vec3::new(rho * a.cos(), rho * a.sin(), z);
+        let inside = matches!(rays.side(q), springrep::rays::Side::Inside);
+        if inside != (off < 0.0 && z < h) {
+            wrong.push((rho, z));
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "{} of {n} read wrong: {:?}",
+        wrong.len(),
+        &wrong[..wrong.len().min(5)]
+    );
+}

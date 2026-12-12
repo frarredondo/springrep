@@ -677,8 +677,21 @@ impl Surface {
     /// Every parameter pair of the point of the surface nearest `p`: one, but on a surface of
     /// revolution whose meridian crosses its axis, where each half of the meridian turned about the
     /// axis may cover the same points, one for each half that comes as near. A face on such a
-    /// surface uses one half, and a point of it is told by the pair that half gives it.
+    /// surface uses one half, and a point of it is told by the pair that half gives it. So too on
+    /// a cone or a spindle torus, whose meridian plane through `p` holds two generators or two
+    /// tube circles: each that comes within [`tol::LINEAR`] of as near gives a pair. Near a spindle
+    /// torus's axis its two sheets lie within that of each other, and a point of one may come out
+    /// nearer the other by rounding.
     pub(crate) fn project_all(&self, p: Point3) -> Vec<Vec2> {
+        if self.covers_twice() && !matches!(self, Surface::Revolution(_)) {
+            let pairs = [self.project_in_half_plane(p), self.project_across_axis(p)];
+            let off = pairs.map(|uv| self.eval(uv.x, uv.y).dist(p));
+            let least = off[0].min(off[1]);
+            return (0..2)
+                .filter(|&i| off[i] <= least + tol::LINEAR)
+                .map(|i| pairs[i])
+                .collect();
+        }
         let Surface::Revolution(s) = self else {
             return vec![self.project(p)];
         };
@@ -702,6 +715,18 @@ impl Surface {
             out.push(self.project(p));
         }
         out
+    }
+
+    /// Whether a point of the surface may take two pairs of parameters that are not a period
+    /// apart ([`Surface::project_all`]): on a surface of revolution, whose meridian may cross its
+    /// axis, a cone, whose two sheets meet at its apex, and a spindle torus, whose two meet on its
+    /// axis.
+    pub(crate) fn covers_twice(&self) -> bool {
+        match self {
+            Surface::Revolution(_) | Surface::Cone(_) => true,
+            Surface::Torus(t) => t.minor > t.major,
+            _ => false,
+        }
     }
 
     /// [`Surface::project`] onto a surface of revolution whose meridian `m` holds, for many points
