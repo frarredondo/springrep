@@ -1218,3 +1218,45 @@ fn pieces_of_one_cut_curve_keep_their_fit() {
         }
     }
 }
+
+#[test]
+fn a_ring_cut_by_a_face_along_its_axis_and_a_hair_off_it_splits_where_the_face_is() {
+    // A ring about the y axis, its tube of radius r at R, and a block from the plane x = d, along
+    // the axis, out past the ring. The block holds half the ring less a sliver d wide through the
+    // tube at either side of the axis: `π²Rr² − 2πr²·d`. A plane within the tolerance's order of
+    // the axis meets the ring only on meridians within d/R of a quarter turn from its normal,
+    // which reading the meridians' angle could not resolve: the block came back holding the whole
+    // ring, or none, or was refused.
+    let (big, r) = (7.8, 0.1);
+    let xy = Frame::new(Vec3::ZERO, Vec3::Z, Vec3::X).unwrap();
+    let ring = revolve(
+        &Profile::circle(Vec2::new(big, 0.0), 2.0 * r),
+        &xy,
+        Vec3::ZERO,
+        Vec3::Y,
+        TAU,
+        "ring",
+    )
+    .unwrap();
+    let whole = 2.0 * PI * PI * big * r * r;
+    let near = |got: f64, want: f64| {
+        // The cut's two circles, `4πr` round, each within the tolerance of where it is.
+        assert!(
+            (got - want).abs() <= 4.0 * PI * r * 1e-7,
+            "{got:.12} against {want:.12}"
+        );
+    };
+    for d in [0.0, 3e-8, 5e-8, 6e-8, 1e-7, 1.5e-7, 1e-6, 1e-5, 1e-3] {
+        let b = block("b", [d, -1.0, -10.0], [d + 10.0, 1.0, 10.0]);
+        let inside = whole / 2.0 - 2.0 * PI * r * r * d;
+        let i = intersection(&ring, &b).unwrap();
+        let o = difference(&ring, &b).unwrap();
+        let u = union(&ring, &b).unwrap();
+        for s in [&i, &o, &u] {
+            assert!(check::check(s).is_empty(), "d {d:e}");
+        }
+        near(measure::volume(&i), inside);
+        near(measure::volume(&o), whole - inside);
+        near(measure::volume(&u), 400.0 + whole - inside);
+    }
+}

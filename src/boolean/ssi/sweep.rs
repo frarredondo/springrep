@@ -1,6 +1,7 @@
 //! Analytic pairs where one surface is swept by a family of lines or circles, each meeting the
 //! other surface in at most two points: a cylinder's generators against another cylinder or a
-//! sphere, and a torus's meridian circles against a plane or a sphere.
+//! sphere, a torus's meridian circles against a plane or a sphere, and its parallels against a
+//! plane along its axis.
 //!
 //! Each family is laid out so that its member at angle `θ` depends on `c = cos θ` alone for how
 //! far it crosses the other surface: the member's *margin*, in mm, is the least of two functions of
@@ -504,6 +505,41 @@ impl Family for MeridiansPlane {
     }
 }
 
+/// A torus's parallels, the circles about its axis at tube angle `v`, of radius
+/// `ρ = major + minor·cos v` at height `minor·sin v`, against a plane along the axis at offset
+/// `e`: each lies in a plane square to the axis, where the plane is a line `|e|` from its center,
+/// crossed where `ρ ≥ |e|`.
+struct ParallelsPlane {
+    torus: Torus,
+    /// The plane's normal, square to the axis, and the axis crossed with it, along the plane.
+    n: Vec3,
+    along: Vec3,
+    /// The plane's offset from the torus's centre along `n`.
+    e: f64,
+}
+
+impl Family for ParallelsPlane {
+    fn margins(&self, c: f64) -> [f64; 2] {
+        let rho = self.torus.major + self.torus.minor * c;
+        [rho - self.e.abs(), f64::INFINITY]
+    }
+
+    fn chord(&self, theta: f64) -> (Point3, Vec3, f64) {
+        let (s, c) = theta.sin_cos();
+        let rho = self.torus.major + self.torus.minor * c;
+        let centre = self.torus.frame.origin + self.torus.frame.z * (self.torus.minor * s);
+        (
+            centre + self.n * self.e,
+            self.along,
+            (rho - self.e) * (rho + self.e),
+        )
+    }
+
+    fn member(&self, _: f64) -> Option<Curve> {
+        None
+    }
+}
+
 /// A torus's meridians against a sphere whose centre is off the axis.
 struct MeridiansSphere {
     m: Meridians,
@@ -628,6 +664,9 @@ pub(super) fn intersect(a: &Surface, b: &Surface, region: &Aabb) -> Option<Ssi> 
         (Surface::Torus(t), _) | (_, Surface::Torus(t)) if t.major < t.minor => None,
         (Surface::Torus(t), Surface::Plane(p)) | (Surface::Plane(p), Surface::Torus(t)) => {
             let other = if matches!(a, Surface::Plane(_)) { a } else { b };
+            if let Some(f) = parallels_plane(t, p) {
+                return run(&f, other);
+            }
             meridians_plane(t, p).and_then(|f| run(&f, other))
         }
         (Surface::Torus(t), Surface::Sphere(s)) | (Surface::Sphere(s), Surface::Torus(t)) => {
@@ -657,6 +696,25 @@ pub(super) fn intersect(a: &Surface, b: &Surface, region: &Aabb) -> Option<Ssi> 
     }
 }
 
+/// A torus's parallels against a plane along its axis, where it is: within [`tol::ANGULAR`] of
+/// square to the plane's normal. The meridians would meet such a plane only where `cos θ` is
+/// within its offset over the radius of naught, all of the curve on meridians within as little of
+/// a half turn from the plane's normal, which a reading of the angle cannot resolve where the
+/// plane passes close by the axis.
+fn parallels_plane(t: &Torus, p: &Plane) -> Option<ParallelsPlane> {
+    let n = p.frame.z;
+    if n.dot(t.frame.z).abs() > tol::ANGULAR {
+        return None;
+    }
+    let n = (n - t.frame.z * n.dot(t.frame.z)).unit()?;
+    Some(ParallelsPlane {
+        torus: t.clone(),
+        n,
+        along: t.frame.z.cross(n),
+        e: n.dot(p.frame.origin - t.frame.origin),
+    })
+}
+
 fn meridians_plane(t: &Torus, p: &Plane) -> Option<MeridiansPlane> {
     let n = p.frame.z;
     let nz = n.dot(t.frame.z);
@@ -673,11 +731,14 @@ fn meridians_plane(t: &Torus, p: &Plane) -> Option<MeridiansPlane> {
     })
 }
 
-/// A plane holding a torus's axis cuts it in the two meridian circles in that plane.
+/// A plane holding a torus's axis cuts it in the two meridian circles in that plane. They lie on
+/// the torus and off the plane by its offset from the axis, so the plane holds the axis where
+/// that is within half the tolerance, leaving the other half to the points the circles are read
+/// at; a plane farther off along the axis is cut by [`ParallelsPlane`].
 pub(super) fn plane_through_axis(t: &Torus, p: &Plane) -> Option<Ssi> {
     let n = p.frame.z;
     if n.dot(t.frame.z).abs() > tol::ANGULAR
-        || n.dot(p.frame.origin - t.frame.origin).abs() > tol::LINEAR
+        || n.dot(p.frame.origin - t.frame.origin).abs() > 0.5 * tol::LINEAR
     {
         return None;
     }
