@@ -381,6 +381,147 @@ fn connections_refuse_bad_points_holes_and_unequal_edge_counts() {
     assert!(matches!(got, Err(Error::Unsupported(_))), "{got:?}");
 }
 
+fn quarter_arc(radius: f64) -> LoftOptions {
+    let circle = crate::geom::Circle {
+        frame: Frame::WORLD,
+        radius,
+    };
+    LoftOptions::default().along(Curve::Circle(circle), (0.0, PI / 2.0))
+}
+
+/// `profile` square to the arc of `radius` about z at angle `a`, its x axis turned `turn` from
+/// pointing out from the axis toward +z.
+fn on_arc(profile: &Profile, radius: f64, a: f64, turn: f64) -> Section {
+    let out = Vec3::new(a.cos(), a.sin(), 0.0);
+    let along = Vec3::new(-a.sin(), a.cos(), 0.0);
+    let x = out * turn.cos() + Vec3::Z * turn.sin();
+    sec(profile.clone(), Frame::new(out * radius, along, x).unwrap())
+}
+
+// A section square to an arc of radius R, centred on it, sweeps R dθ times its area, so a loft
+// along the arc from the x axis to the y axis holds R(π/2) ∫ A dσ, σ the fraction of arc length.
+fn check_arc(sections: &[Section], radius: f64, ruled: bool, mean_area: f64) {
+    let b = loft_with(sections, None, ruled, &quarter_arc(radius), "lf").unwrap();
+    let want = radius * PI / 2.0 * mean_area;
+    let got = volume(&b);
+    assert!(
+        rel(got, want) < tol::ANGULAR,
+        "ruled {ruled}: {got} vs {want}"
+    );
+}
+
+// A circle turned 45° in the last section still lofts to the quarter torus.
+#[test]
+fn circles_along_an_arc_sweep_their_pappus_volume() {
+    let disc = Profile::circle(Vec2::ZERO, 4.0);
+    let circles = [
+        on_arc(&disc, 20.0, 0.0, 0.0),
+        on_arc(&disc, 20.0, PI / 2.0, PI / 4.0),
+    ];
+    check_arc(&circles, 20.0, false, PI * 2.0 * 2.0);
+}
+
+// A side growing from 10 to 20 gives ∫ 100(1 + σ)² dσ = 700/3, as does growing over a third
+// and shrinking over the rest. Smooth through all three, the half side is 5 + aσ(1 − σ) with
+// a = 45/2, and ∫ 4(5 + aσ(1 − σ))² dσ = 4(25 + 10a/6 + a²/30).
+#[test]
+fn squares_along_an_arc_run_by_arc_length() {
+    let sq = |side: f64, a, turn| on_arc(&Profile::rect(Vec2::ZERO, side, side), 50.0, a, turn);
+    let start = sq(10.0, 0.0, 0.0);
+    let pair = [start.clone(), sq(20.0, PI / 2.0, PI / 2.0)];
+    check_arc(&pair, 50.0, true, 700.0 / 3.0);
+    let three = [start, sq(20.0, PI / 6.0, 0.0), sq(10.0, PI / 2.0, 0.0)];
+    check_arc(&three, 50.0, true, 700.0 / 3.0);
+    let a: f64 = 22.5;
+    let mean = 4.0 * (25.0 + 10.0 * a / 6.0 + a * a / 30.0);
+    check_arc(&three, 50.0, false, mean);
+
+    let hollow = [
+        on_arc(&hollow_square(10.0, 5.0), 50.0, 0.0, 0.0),
+        on_arc(&hollow_square(20.0, 10.0), 50.0, PI / 2.0, PI / 2.0),
+    ];
+    check_arc(&hollow, 50.0, true, (1.0 - 0.5 * 0.5) * 700.0 / 3.0);
+}
+
+// The straight cubic gives the frustum h/3 · (A₀ + A₁ + √(A₀A₁)) = 7000/3 by arc length.
+#[test]
+fn sections_off_a_straight_cubic_loft_as_without_it() {
+    let pts = [0.0, 1.0, 3.0, 10.0].map(|z| Vec3::Z * z).to_vec();
+    let knots = vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
+    let cubic = Curve::BSpline(crate::geom::BSpline::new(3, knots, pts).unwrap());
+    let options = LoftOptions::default().along(cubic, (0.0, 1.0));
+    let off = |profile: Profile, z: f64| sec(profile, at_z(z).translated(Vec3::X * 3.0));
+    let frustum = [
+        off(Profile::rect(Vec2::ZERO, 10.0, 10.0), 0.0),
+        off(Profile::rect(Vec2::ZERO, 20.0, 20.0), 10.0),
+    ];
+    let b = loft_with(&frustum, None, true, &options, "lf").unwrap();
+    assert!(rel(volume(&b), 7000.0 / 3.0) < tol::ANGULAR);
+    assert!((measure::bbox(&b).min.x - (3.0 - 10.0)).abs() < tol::LINEAR);
+
+    let triangle = [
+        Vec2::new(-6.0, -4.0),
+        Vec2::new(6.0, -4.0),
+        Vec2::new(0.0, 8.0),
+    ];
+    let mixed = [
+        frustum[0].clone(),
+        off(Profile::polygon(&triangle, &["t"]), 10.0),
+    ];
+    let b = loft_with(&mixed, None, true, &options, "lf").unwrap();
+    let want = volume(&loft(&mixed, true, "lf").unwrap());
+    assert!(rel(volume(&b), want) < tol::ANGULAR);
+}
+
+// Equal sections square to a path at its ends, in the frame it carries, loft to its sweep.
+#[test]
+fn equal_sections_along_an_s_curve_loft_to_its_sweep() {
+    let ys = [0.0, 10.0, -10.0, 0.0, 5.0];
+    let pts: Vec<_> = (0..5)
+        .map(|i| Vec3::new(20.0 * i as f64, ys[i], 0.0))
+        .collect();
+    let spline = crate::geom::BSpline::interpolate(&pts).unwrap();
+    let range = spline.domain();
+    let path = Curve::BSpline(spline);
+    let rect = Profile::rect(Vec2::ZERO, 10.0, 2.0);
+    let at = |u: f64| {
+        let (p, d) = path.d1(u);
+        sec(rect.clone(), Frame::new(p, d, Vec3::Z).unwrap())
+    };
+    let ends = [at(range.0), at(range.1)];
+    let options = LoftOptions::default().along(path.clone(), range);
+    let got = volume(&loft_with(&ends, None, true, &options, "lf").unwrap());
+    let swept = crate::sweep::along_curve(&rect, &ends[0].frame, &path, range, 0.0, "sw").unwrap();
+    let want = volume(&swept);
+    assert!(rel(got, want) < tol::ANGULAR, "{got} vs {want}");
+}
+
+#[test]
+fn a_loft_along_a_path_refuses_sections_it_cannot_place() {
+    let disc = Profile::circle(Vec2::ZERO, 4.0);
+    let at = |degrees: f64| on_arc(&disc, 20.0, degrees.to_radians(), 0.0);
+    let arc = quarter_arc(20.0);
+    let (path, _) = arc.path.clone().unwrap();
+    let flat = sec(disc.clone(), at_z(0.0).translated(Vec3::X * 20.0));
+    for (sections, options) in [
+        (
+            vec![at(0.0), at(90.0)],
+            LoftOptions::default().along(path, (PI / 2.0, 0.0)),
+        ),
+        (vec![at(0.0), at(120.0), at(90.0)], arc.clone()),
+        (vec![flat, at(90.0)], arc.clone()),
+    ] {
+        let got = loft_with(&sections, None, false, &options, "lf");
+        assert!(matches!(got, Err(Error::InvalidInput(_))), "{got:?}");
+    }
+    let ends = [at(0.0), at(90.0)];
+    let normal = arc.clone().start(EndCondition::Normal { magnitude: 1.0 });
+    for (apex, options) in [(Some(Vec3::Z * 30.0), &arc), (None, &normal)] {
+        let got = loft_with(&ends, apex, false, options, "lf");
+        assert!(matches!(got, Err(Error::Unsupported(_))), "{got:?}");
+    }
+}
+
 #[test]
 fn ruled_rectangles_make_a_planar_frustum() {
     let b = loft(
