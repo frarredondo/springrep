@@ -5469,14 +5469,68 @@ fn piece(s: &Section, o: &Outline, ends: [End; 2], feature: &str) -> Result<Brep
             // vertex. The other end, or a ring's far side, may lie on the wrong side of this end's
             // surface, so only that neighbourhood is trimmed.
             let reach = 1.25 * (ext[k].max(back[k]) + o.radius);
-            tool = clipped(&tool, &clip, ats[k], reach, feature)?;
+            // A curved face the end section lies wholly on the kept side of enters the piece
+            // only past the vertex: where it comes back across the piece behind the vertex, as a
+            // smaller circle's wall continued round does across a ring that kinks into it, that
+            // is the surface's far side, and the edge's own run up to the vertex keeps it.
+            let onward = match s.path {
+                Path::Prism { frame, .. } => frame.z,
+                Path::Ring {
+                    circle, t0, span, ..
+                } => circle
+                    .z
+                    .cross(circle.radial(if k == 1 { t0 + span } else { t0 })),
+            } * if k == 1 { 1.0 } else { -1.0 };
+            let enters = cap_points(o)
+                .into_iter()
+                .any(|q| clip_takes(&clip, s.path.place(q, k == 1)));
+            tool = if enters {
+                clipped(&tool, &clip, ats[k], reach, feature)?
+            } else {
+                clipped_past(&tool, &clip, ats[k], Some(onward), reach, feature)?
+            };
         }
     }
     Ok(tool)
 }
 
+/// Whether `clip` takes `p` away: `p` lies on its wrong side by more than the tolerance. A plane
+/// end is not asked: what lies behind a plane through the vertex is all on one side of it.
+fn clip_takes(clip: &Clip, p: Point3) -> bool {
+    let Clip::About {
+        origin,
+        axis,
+        r0,
+        slope,
+        inside,
+    } = *clip
+    else {
+        return true;
+    };
+    let rel = p - origin;
+    let h = rel.dot(axis);
+    let off = (rel - axis * h).norm() - (r0 + slope * h);
+    if inside {
+        off > tol::LINEAR
+    } else {
+        off < -tol::LINEAR
+    }
+}
+
 /// `tool` less what lies on the wrong side of `clip` within `reach` of `at`.
 fn clipped(tool: &Brep, clip: &Clip, at: Point3, reach: f64, feature: &str) -> Result<Brep> {
+    clipped_past(tool, clip, at, None, reach, feature)
+}
+
+/// [`clipped`], and with `onward` only what lies past the plane through `at` square to it.
+fn clipped_past(
+    tool: &Brep,
+    clip: &Clip,
+    at: Point3,
+    onward: Option<Vec3>,
+    reach: f64,
+    feature: &str,
+) -> Result<Brep> {
     let square = Profile::rect(Vec2::ZERO, 2.0 * reach, 2.0 * reach);
     match *clip {
         Clip::Plane { origin, keep } => {
@@ -5491,12 +5545,19 @@ fn clipped(tool: &Brep, clip: &Clip, at: Point3, reach: f64, feature: &str) -> R
             slope,
             inside,
         } => {
-            let near = sweep::extrude(
+            let mut near = sweep::extrude(
                 &square,
                 &Frame::from_axis(at - axis * reach, axis)?,
                 2.0 * reach,
                 feature,
             )?;
+            if let Some(d) = onward {
+                // The cube's half behind the plane, its corners within `√3·reach` of `at`.
+                let wide = Profile::rect(Vec2::ZERO, 4.0 * reach, 4.0 * reach);
+                let behind =
+                    sweep::extrude(&wide, &Frame::from_axis(at, -d)?, 2.0 * reach, feature)?;
+                near = boolean::difference(&near, &behind)?;
+            }
             let h = (at - origin).dot(axis);
             // The cone runs past the box's ends, by less where its apex lies just past them.
             let span = |k: f64| {
