@@ -475,6 +475,19 @@ fn a_tube_swept_along_a_spline_thickens_either_way() {
 }
 
 #[test]
+fn a_torus_thickened_inward_past_the_opposite_wall() {
+    let ring = torus(&Frame::WORLD, 8.0, 2.0, "ring").unwrap();
+    let skin = from_faces(&ring, &named(&ring, &["ring.tube"])).unwrap();
+    let out = thicken(&skin, 0.0, 5.0, Corners::Sharp, "t").unwrap();
+    let radius = 5.0 - 2.0;
+    close(measure::volume(&out), TAU * 8.0 * PI * radius * radius);
+    let spindle = spindle_torus(&Frame::WORLD, 3.0, 4.0, "ring").unwrap();
+    let skin = from_faces(&spindle, &named(&spindle, &["ring.tube"])).unwrap();
+    let got = thicken(&skin, 0.0, 5.0, Corners::Sharp, "t");
+    assert!(matches!(got, Err(Error::Unsupported(_))), "{got:?}");
+}
+
+#[test]
 fn a_sphere_thickened_both_ways_is_a_shell() {
     let ball = sphere(&Frame::WORLD, 5.0, "ball").unwrap();
     let skin = from_faces(&ball, &named(&ball, &["ball.skin"])).unwrap();
