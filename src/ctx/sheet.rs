@@ -1,8 +1,8 @@
 //! The functions of [`crate::sheet`], with a [`Ctx`] first, each marking its context done when it
 //! returns.
 //!
-//! Thickening reports [`Stage::Offsetting`](super::Stage::Offsetting) and polls as it goes,
-//! within the booleans it runs. The other functions poll before they start.
+//! Thickening and offsetting report [`Stage::Offsetting`](super::Stage::Offsetting) and poll
+//! within their booleans. The other functions poll before they start.
 
 pub use crate::sheet::twins::*;
 
