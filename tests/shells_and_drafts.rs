@@ -184,6 +184,102 @@ fn a_draft_tapers_the_walls_from_the_neutral_plane() {
     assert_eq!(b.name_counts().get("block.u_min"), Some(&1));
 }
 
+fn face(b: &Brep, name: &str) -> FaceId {
+    *faces_named(b, name).first().unwrap()
+}
+
+#[test]
+fn a_draft_keeps_both_sloping_parting_edges() {
+    let yz = Frame::new(Vec3::ZERO, Vec3::X, Vec3::Y).unwrap();
+    let points = [(0., 0.), (10., 4.), (10., 10.), (0., 10.)].map(|(y, z)| Vec2::new(y, z));
+    let profile = Profile::polygon(&points, &["bottom", "back", "top", "front"]);
+    let b = extrude(&profile, &yz, 10.0, "block").unwrap();
+    let neutral = Frame::from_axis(Vec3::ZERO, Vec3::new(0.0, -4.0, 10.0)).unwrap();
+    let ends = ["block.start", "block.end"].map(|name| (face(&b, name), neutral));
+    let angle = 5f64.to_radians();
+    let out = edit::draft_faces(&b, &ends, Vec3::Z, angle).unwrap();
+    for x in [0.0, 10.0] {
+        for p in [Vec3::new(x, 0.0, 0.0), Vec3::new(x, 10.0, 4.0)] {
+            assert!(
+                out.vertex_ids()
+                    .any(|v| out.vertex(v).point.dist(p) < tol::LINEAR)
+            );
+        }
+    }
+    // Each end loses a wedge of width (z − 0.4y) cos β tan θ, from z = 0.4y to 10.
+    let cos_beta = 10.0 / 116f64.sqrt();
+    let theta = (angle.sin() / cos_beta).asin();
+    let wedge = 980.0 / 3.0 * cos_beta * theta.tan();
+    assert!((measure::volume(&out) - (800.0 - 2.0 * wedge)).abs() < 1e-9);
+    for a in [-70f64, 70.0] {
+        assert!(matches!(
+            edit::draft_faces(&b, &ends[1..], Vec3::Z, a.to_radians()),
+            Err(Error::InvalidInput(_))
+        ));
+    }
+}
+
+#[test]
+fn a_draft_can_hinge_opposite_walls_at_different_heights() {
+    let size = Vec3::new(10.0, 10.0, 10.0);
+    let b = springrep::primitive::block(&Frame::WORLD, size, "box").unwrap();
+    let (left, right) = (face(&b, "box.u_min"), face(&b, "box.u_max"));
+    let angle = 5f64.to_radians();
+    let walls = [(left, up(0.0)), (right, up(10.0))];
+    let out = edit::draft_faces(&b, &walls, Vec3::Z, angle).unwrap();
+    // The wedge lost on the left is gained on the right.
+    assert!((measure::volume(&out) - 1000.0).abs() < 1e-9);
+
+    let near = Frame::from_axis(Vec3::X * 10.0, Vec3::new(1.0, 0.0, 1e-9)).unwrap();
+    let lean = |plane| edit::draft_faces(&b, &[(right, plane)], Vec3::Z, angle).unwrap();
+    let tilted = lean(up(0.0));
+    let want = 1000.0 - 500.0 * angle.tan();
+    assert!((measure::volume(&tilted) - want).abs() < 1e-9);
+    assert!((measure::volume(&lean(near)) - want).abs() < 1e-9);
+    let back = edit::draft_faces(&tilted, &[(right, up(0.0))], Vec3::Z, 0.0).unwrap();
+    assert!(back.face(right).surface.normal(0.0, 0.0).z.abs() < tol::ANGULAR);
+
+    let frame = Frame::new(Vec3::ZERO, Vec3::new(0.0, 3.0, 4.0), Vec3::X).unwrap();
+    let b = springrep::primitive::block(&frame, size, "box").unwrap();
+    for n in [Vec3::X, -Vec3::X] {
+        let plane = Frame::from_axis(Vec3::ZERO, n).unwrap();
+        assert!(matches!(
+            edit::draft_faces(&b, &[(face(&b, "box.end"), plane)], Vec3::Z, angle),
+            Err(Error::InvalidInput(_))
+        ));
+    }
+}
+
+#[test]
+fn a_shared_neutral_gives_the_same_draft_when_the_top_closes() {
+    let b = springrep::primitive::block(&Frame::WORLD, Vec3::new(4.0, 6.0, 5.0), "box").unwrap();
+    let wall = face(&b, "box.u_min");
+    let angle = 1.2;
+    let out = edit::draft_faces(&b, &[(wall, Frame::WORLD)], Vec3::Z, angle).unwrap();
+    let other = edit::draft(&b, &[wall], &Frame::WORLD, angle).unwrap();
+    let points = |b: &Brep| {
+        b.vertex_ids()
+            .map(|v| b.vertex(v).point.to_array().map(f64::to_bits))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(points(&out), points(&other));
+    let want = 6.0 * 4.0 * (4.0 / angle.tan()) / 2.0;
+    assert!((measure::volume(&out) - want).abs() < 1e-9);
+}
+
+#[test]
+fn a_cylinder_needs_a_neutral_plane_square_to_the_pull() {
+    let b = can(4.0, 8.0);
+    let side = face(&b, "can.side");
+    let angle = 5f64.to_radians();
+    let lean = |plane| edit::draft_faces(&b, &[(side, plane)], Vec3::Z, angle);
+    let r = 4.0 - 8.0 * angle.tan();
+    let want = PI * 8.0 / 3.0 * (16.0 + 4.0 * r + r * r);
+    assert!((measure::volume(&lean(up(0.0)).unwrap()) - want).abs() < 1e-9);
+    let skew = Frame::from_axis(Vec3::ZERO, Vec3::new(0.5, 0.0, 1.0)).unwrap();
+    assert!(matches!(lean(skew), Err(Error::Unsupported(_))));
+}
+
 #[test]
 fn a_cylinder_shelled_open_at_the_top_is_a_cup_with_a_round_wall() {
     // R10 × 20 hollowed 2 mm, the top open: the cavity is the cylinder R8 from z = 2 to 20, its
