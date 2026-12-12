@@ -11,6 +11,7 @@ use crate::{
     ctx::Ctx,
     edit,
     error::{Error, Result, invalid},
+    geom::Surface,
     pick::{concave_edges, convex_edges},
     tol,
     topo::{Brep, FaceId},
@@ -93,6 +94,28 @@ fn thicken_in(
     if !issues.is_empty() {
         let issues: Vec<String> = issues.into_iter().map(|i| i.message).collect();
         return invalid(format!("an invalid sheet: {}", issues.join("; ")));
+    }
+    let (mut front, mut back) = (front, back);
+    for f in sheet.face_ids() {
+        let face = sheet.face(f);
+        if let Surface::Cylinder(c) = &face.surface {
+            let (inward, outward) = if face.reversed {
+                (front, &mut back)
+            } else {
+                (back, &mut front)
+            };
+            // A whole turn sweeps past the opposite wall as far as an outward thicken by the excess
+            // over the diameter. The slab of any other cylinder face is refused past its axis.
+            let excess = inward - 2.0 * c.radius;
+            if excess > *outward + tol::LINEAR {
+                if sheet.face_count() > 1 {
+                    return Err(Error::Unsupported(
+                        "thickening one of several faces past its cylinder's opposite wall".into(),
+                    ));
+                }
+                *outward = excess;
+            }
+        }
     }
     // A gap the sheet's tolerances close stays open in the pieces built from its edges.
     let side = |s: &Brep, d| {
