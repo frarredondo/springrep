@@ -7212,6 +7212,38 @@ fn rolled(
                 return unsupported("that cuts an edge to a point off its curve");
             }
             if range.1 - range.0 <= tol::LINEAR {
+                // Cut from one end to its other end, the edge lies wholly under the strip, as a
+                // wall's seam does where the wall is lower than the radius and the contact rides
+                // its foot all round. Where the blend takes every other edge of each of its faces
+                // too, the chain's, a rim ridden whole or an edge dropped, those faces go whole,
+                // and the edge with them, as a passed junction's edge goes. A face that keeps an
+                // edge would be left open where the edge was, so that is still refused.
+                let other = match (at_start, at_end) {
+                    (Some(p), None) => Some((p, x.end)),
+                    (None, Some(p)) => Some((p, x.start)),
+                    _ => None,
+                };
+                let taken = |d: EdgeId| {
+                    d == e
+                        || chain_edges.contains(&d)
+                        || dropped_edges.contains(&d)
+                        || split.get(&d).is_some_and(|kept| kept.is_empty())
+                };
+                let faces_go = body.edge_uses(e).iter().all(|&u| {
+                    body.face(body.coedge_face(u)).loops.iter().all(|&lp| {
+                        body.lp(lp)
+                            .coedges
+                            .iter()
+                            .all(|&c| taken(body.coedge(c).edge))
+                    })
+                });
+                if let Some((p, w)) = other
+                    && faces_go
+                    && p.dist(body.vertex(w).point) <= tol::LINEAR
+                {
+                    dropped_edges.insert(e);
+                    continue;
+                }
                 return unsupported("that cuts an edge back past its other end");
             }
         }
@@ -7376,8 +7408,10 @@ fn rolled(
             };
             // Where more than one edge leaves a vertex, as a seam does beside a closed edge
             // through it, the loop goes on as the body's did: to what is kept of the coedge after
-            // the one it came along; else it closes; else it takes an edge the blend made, the
-            // contact that took the place of what it rode or crossed; else any.
+            // the one it came along; else, where nothing of that coedge is kept, to an edge the
+            // blend made, the contact that took the place of what it rode or crossed, as of a
+            // closed rim ridden all round, whose seam's two uses would otherwise close on each
+            // other at its vertex; else it closes; else an edge the blend made; else any.
             let pick = |at: usize, first: usize, walked: &[bool]| -> Option<usize> {
                 let free: Vec<usize> = leaving
                     .get(&to(&parts[at]))
@@ -7387,11 +7421,14 @@ fn rolled(
                     .filter(|&i| i == first || !walked[i])
                     .collect();
                 let kept = parts[at].2.map(after);
+                let made = || free.iter().copied().find(|&i| parts[i].2.is_none());
+                let gone = kept.is_some_and(|c| parts.iter().all(|x| x.2 != Some(c)));
                 free.iter()
                     .copied()
                     .find(|&i| kept.is_some() && parts[i].2 == kept)
+                    .or_else(|| if gone { made() } else { None })
                     .or_else(|| free.contains(&first).then_some(first))
-                    .or_else(|| free.iter().copied().find(|&i| parts[i].2.is_none()))
+                    .or_else(made)
                     .or_else(|| free.first().copied())
             };
             let mut walked = vec![false; parts.len()];

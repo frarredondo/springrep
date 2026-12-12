@@ -3994,18 +3994,11 @@ fn check_width(
                 }
                 // An edge bending the other way that the strip crosses, the ball rides; but one
                 // past an end is the end's, which the faces across it trim, unless the strip
-                // crosses it at the chain's middle too, beside it all along. The ball leans over
-                // onto the edge only as far as the edge lies off its sphere: where it lies on it
-                // within the tolerance, the ridden round is the plain one, whose strip ends on the
-                // edge.
-                let leans = || {
-                    let sign = if s.convex { -1.0 } else { 1.0 };
-                    fillet_centre(s, o.radius, sign).is_ok_and(|centre| {
-                        crossing.iter().any(|&q| {
-                            ((in_section(s, q).0 - centre).norm() - o.radius).abs() > tol::LINEAR
-                        })
-                    })
-                };
+                // crosses it at the chain's middle too, beside it all along. It rides even where
+                // the edge lies on the plain ball's sphere within the tolerance: the round is then
+                // the plain one's surface, but its strip ends on the edge, short of the plain
+                // contact by more than the tolerance, and the plain round would leave a sliver
+                // standing past the edge.
                 let beside = || {
                     let at: Vec<f64> = crossing.iter().filter_map(|&q| along_path(s, q)).collect();
                     at.len() < crossing.len()
@@ -4014,7 +4007,6 @@ fn check_width(
                 if ride
                     && (!answered.contains(&id) || beside())
                     && run::convex(body, c) == Some(!s.convex)
-                    && leans()
                 {
                     return Ok(Fit::Rides(Error::Unsupported(format!(
                         "a fillet whose ball rides the rim of face {} where its strip runs past it",
