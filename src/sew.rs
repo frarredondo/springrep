@@ -16,6 +16,7 @@ use crate::{
 };
 
 mod coons;
+pub(crate) mod face;
 pub use coons::coons;
 mod caps;
 pub(crate) use caps::join_caps;

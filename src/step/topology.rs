@@ -18,6 +18,7 @@ use crate::{
     check,
     geom::{Circle, Cone, Curve, Line, Surface, azimuth_turns, plane_meets},
     math::{Frame, Point3, Transform, Vec2},
+    sew::face::{self, Side, gap_is_pole, pole_free},
     tol,
     topo::{Brep, CoedgeSpec, EdgeId, FaceId, PCurve, ShellId, SolidId, VertexId, project_on},
 };
@@ -1465,7 +1466,6 @@ impl<'g, 'a> Reader<'g, 'a> {
 /// were read off, where they were.
 #[derive(Clone, Debug)]
 struct Track {
-    ts: Vec<f64>,
     uvs: Vec<Vec2>,
     pcurve: Option<PCurve>,
 }
@@ -1539,15 +1539,22 @@ impl Builder {
         for (_, _, t) in tracks.iter_mut().skip(1) {
             shift_into(surface, t, lo, hi);
         }
-        let face = self.b.add_face(surface.clone(), f.reversed, []);
-        for (_, uses, ts) in &tracks {
-            let specs = self.specs(surface, uses, ts);
-            self.b.add_loop(face, specs);
-        }
+        let loops = tracks.into_iter().map(|(_, uses, ts)| {
+            uses.iter()
+                .zip(ts)
+                .map(|(u, tr)| Side {
+                    edge: self.edges[u.edge],
+                    reversed: u.reversed,
+                    start: tr.uvs[0],
+                    end: tr.uvs[tr.uvs.len() - 1],
+                    pcurve: tr.pcurve,
+                })
+                .collect()
+        });
+        let face = face::add(&mut self.b, surface, f.reversed, loops);
         for &p in &f.points {
             let v = self.vertices[p];
             let mut at = [Track {
-                ts: vec![0.0],
                 uvs: vec![surface.project(self.b.vertex(v).point)],
                 pcurve: None,
             }];
@@ -1564,49 +1571,6 @@ impl Builder {
             self.b.add_loop(face, vec![spec]);
         }
         Ok(())
-    }
-
-    fn specs(&mut self, s: &Surface, uses: &[Use], tracks: &[Track]) -> Vec<CoedgeSpec> {
-        let mut out = Vec::new();
-        let n = uses.len();
-        for k in 0..n {
-            let (edge, reversed) = (self.edges[uses[k].edge], uses[k].reversed);
-            let tr = &tracks[k];
-            let pcurve = match (s, &self.b.edge(edge).curve) {
-                _ if tr.pcurve.is_some() => tr.pcurve.clone().expect("just found"),
-                (Surface::Plane(_), Some(Curve::Line(_))) => {
-                    let (t0, t1) = (tr.ts[0], tr.ts[tr.ts.len() - 1]);
-                    let (a, z) = (tr.uvs[0], tr.uvs[tr.uvs.len() - 1]);
-                    let dir = (z - a) / (t1 - t0);
-                    PCurve::Affine {
-                        origin: a - dir * t0,
-                        dir,
-                    }
-                }
-                _ => PCurve::Projected { seed: tr.uvs[0] },
-            };
-            out.push(CoedgeSpec {
-                edge,
-                reversed,
-                pcurve,
-            });
-            let end = tr.uvs[tr.uvs.len() - 1];
-            let next = tracks[(k + 1) % n].uvs[0];
-            if gap_is_pole(s, end, next) {
-                let e = self.b.edge(edge);
-                let v = if reversed { e.start } else { e.end };
-                let d = self.b.add_degenerate_edge(v, (0.0, 1.0));
-                out.push(CoedgeSpec {
-                    edge: d,
-                    reversed: false,
-                    pcurve: PCurve::Affine {
-                        origin: end,
-                        dir: next - end,
-                    },
-                });
-            }
-        }
-        out
     }
 
     /// The 3-D samples of a use of an edge, in its direction.
@@ -1803,11 +1767,7 @@ impl Builder {
             {
                 plain.push(other);
             }
-            let track = Track {
-                ts: ts.clone(),
-                uvs,
-                pcurve: None,
-            };
+            let track = Track { uvs, pcurve: None };
             if slit {
                 slits.push(track);
             } else {
@@ -1907,11 +1867,7 @@ fn other_image(
         }
         None
     });
-    Some(Track {
-        ts: ts.to_vec(),
-        uvs: back,
-        pcurve,
-    })
+    Some(Track { uvs: back, pcurve })
 }
 
 /// Whether `s` is a spline closed in neither parameter: one on which a point's feet a long way
@@ -1958,18 +1914,6 @@ fn coincides_with_twin(uses: &[Use], acc: &[Track], k: usize, uvs: &[Vec2]) -> b
     })
 }
 
-/// Whether `uv` is on a pole of the surface: `(u free, v free)` where the whole line of that
-/// parameter through `uv` is one point. The derivative is the filter, [`Surface::line_is_point`]
-/// the test: along a line where the surface only stands still the derivative vanishes too, and
-/// the line is a curve that the loop runs along as along any other.
-fn pole_free(s: &Surface, uv: Vec2) -> (bool, bool) {
-    let (_, su, sv) = s.d1(uv.x, uv.y);
-    (
-        su.norm() <= tol::LINEAR && s.line_is_point(uv, false),
-        sv.norm() <= tol::LINEAR && s.line_is_point(uv, true),
-    )
-}
-
 /// The poles of `s` through which an edge of a face on it may pass between its vertices: a
 /// sphere's two, `origin ± radius·z`. The other surfaces with poles are not split for: an edge
 /// through a cone's apex passes from one nappe to the other, and the reader keeps a cone face on
@@ -1989,17 +1933,6 @@ fn poles(s: &Surface) -> Vec<Point3> {
 fn closes(s: &Surface, a: Vec2, b: Vec2) -> bool {
     let near = |d: f64, p: Option<f64>| p.is_none_or(|p| d.abs() < 0.25 * p);
     near(a.x - b.x, s.u_period()) && near(a.y - b.y, s.v_period())
-}
-
-/// Whether the step from `a` to `b` is a pole's span: one point in space, apart in parameters.
-fn gap_is_pole(s: &Surface, a: Vec2, b: Vec2) -> bool {
-    let free = pole_free(s, a);
-    if free == (false, false) {
-        return false;
-    }
-    let (du, dv) = ((a.x - b.x).abs(), (a.y - b.y).abs());
-    let (moved, held) = (1e-9, 1e-6);
-    (free.0 && du > moved && dv <= held) || (free.1 && dv > moved && du <= held)
 }
 
 fn area2(tracks: &[Track]) -> f64 {
@@ -2113,7 +2046,6 @@ fn file_track(
         }
     }
     Some(Track {
-        ts: ts.to_vec(),
         uvs,
         pcurve: Some(pc.mapped(&|q| q + d)),
     })
