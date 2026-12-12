@@ -12,7 +12,7 @@ use crate::{
     geom::Curve,
     math::{Frame, Point3, Vec3},
     profile::Profile,
-    sweep::{Helix, Leg, Meet},
+    sweep::{Helix, Leg, Meet, SweepOptions},
     topo::Brep,
 };
 
@@ -69,6 +69,22 @@ pub fn along_curve(
     ctx.poll()?;
     ctx.finish(crate::sweep::along_curve(
         profile, sketch, path, range, twist, feature,
+    ))
+}
+
+/// [`crate::sweep::along_curve_with`], under `ctx`.
+pub fn along_curve_with(
+    ctx: &Ctx,
+    profile: &Profile,
+    sketch: &Frame,
+    path: &Curve,
+    range: (f64, f64),
+    options: &SweepOptions,
+    feature: &str,
+) -> Result<Brep> {
+    ctx.poll()?;
+    ctx.finish(crate::sweep::along_curve_with(
+        profile, sketch, path, range, options, feature,
     ))
 }
 

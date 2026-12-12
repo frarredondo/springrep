@@ -1,5 +1,5 @@
-//! A planar profile swept along a space curve, kept square to it: its axes turn with the curve's
-//! rotation-minimizing frame (`N′ = −(T′·N) T`, no turn about `T`) and a twist that grows evenly
+//! A planar profile swept along a space curve, with its axes fixed or carried by the curve's
+//! rotation-minimizing frame (`N′ = −(T′·N) T`, no turn about `T`). Twist and scale vary evenly
 //! with arc length.
 //!
 //! The frame is carried along by double reflection (W. Wang, B. Jüttler, D. Zheng and Y. Liu,
@@ -46,10 +46,6 @@ impl Station {
             y: self.e2,
             z: self.t,
         }
-    }
-
-    fn place(&self, xy: (f64, f64)) -> Point3 {
-        self.at + self.e1 * xy.0 + self.e2 * xy.1
     }
 }
 
@@ -157,6 +153,67 @@ fn straight(path: &Curve, u0: f64, u1: f64) -> Option<f64> {
     }
 }
 
+/// How a path sweep carries the sketch's axes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum FrameMode {
+    /// Turn with the tangent without spinning about it.
+    Minimal,
+    /// Keep the axes fixed as the profile translates and scales. A twist is invalid.
+    Fixed,
+}
+
+/// How [`along_curve_with`] carries the profile. The default is [`FrameMode::Minimal`] with
+/// no twist and unit scale.
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[non_exhaustive]
+pub struct SweepOptions {
+    /// The frame before any twist.
+    pub frame: FrameMode,
+    /// The finite angle in radians turned about the tangent by the end of the path.
+    pub twist: f64,
+    /// The finite, positive scale about the path point at the end of the path.
+    pub scale: f64,
+}
+
+impl Default for SweepOptions {
+    fn default() -> Self {
+        Self {
+            frame: FrameMode::Minimal,
+            twist: 0.0,
+            scale: 1.0,
+        }
+    }
+}
+
+impl SweepOptions {
+    /// Sets the [`frame`](Self::frame).
+    pub const fn frame(self, frame: FrameMode) -> Self {
+        Self { frame, ..self }
+    }
+
+    /// Sets the end [`twist`](Self::twist), varying evenly with arc length from zero.
+    pub const fn twist(self, twist: f64) -> Self {
+        Self { twist, ..self }
+    }
+
+    /// Sets the end [`scale`](Self::scale), varying evenly with arc length from one.
+    pub const fn scale(self, scale: f64) -> Self {
+        Self { scale, ..self }
+    }
+}
+
+fn path_start(path: &Curve, (u0, u1): (f64, f64)) -> Result<(Point3, Vec3)> {
+    if u1.partial_cmp(&u0) != Some(std::cmp::Ordering::Greater) {
+        return invalid("a path sweep runs over a range of the path");
+    }
+    let (start, d0) = path.d1(u0);
+    let Some(t0) = d0.unit() else {
+        return invalid("a path sweep's path must start moving");
+    };
+    Ok((start, t0))
+}
+
 /// Sweeps `profile`, drawn on `sketch`'s xy plane, along `path` over `range`, turning it through
 /// `twist` radians by the end. The sketch lies at the path's start square to it. An untwisted
 /// circular path gives [`revolve`]'s solid, and more than a turn is invalid input.
@@ -168,25 +225,54 @@ pub fn along_curve(
     twist: f64,
     feature: &str,
 ) -> Result<Brep> {
-    let (u0, u1) = range;
-    if u1.partial_cmp(&u0) != Some(std::cmp::Ordering::Greater) {
-        return invalid("a path sweep runs over a range of the path");
-    }
-    let (start, d0) = path.d1(u0);
-    let Some(t0) = d0.unit() else {
-        return invalid("a path sweep's path must start moving");
-    };
+    let (start, t0) = path_start(path, range)?;
     if start.dist(sketch.origin) > tol::LINEAR || sketch.z.cross(t0).norm() > tol::ANGULAR {
         return Err(Error::InvalidInput(
             "a path sweep's profile must lie at the path's start, square to it".into(),
         ));
     }
-    // A straight path has no frame to carry: the sweep is a prism, or with a twist the profile
-    // screwed along the path, both exact.
-    if sketch.z.dot(t0) > 0.0
+    let options = SweepOptions::default().twist(twist);
+    along_curve_with(profile, sketch, path, range, &options, feature)
+}
+
+/// Sweeps `profile` on `sketch` along `path` over `range`. The sketch keeps its placement in the
+/// starting frame and may lie anywhere unless its plane contains the start tangent's direction.
+/// An untwisted circular path at unit scale in [`FrameMode::Minimal`] whose axis lies in the
+/// sketch's plane gives [`revolve`]'s solid.
+pub fn along_curve_with(
+    profile: &Profile,
+    sketch: &Frame,
+    path: &Curve,
+    range: (f64, f64),
+    options: &SweepOptions,
+    feature: &str,
+) -> Result<Brep> {
+    let SweepOptions {
+        frame: mode,
+        twist,
+        scale,
+    } = *options;
+    if !twist.is_finite() || !scale.is_finite() || scale <= 0.0 {
+        return invalid("a path sweep needs a finite twist and a finite positive scale");
+    }
+    if mode == FrameMode::Fixed && twist != 0.0 {
+        return invalid("a path sweep with fixed axes cannot twist");
+    }
+    let (u0, u1) = range;
+    let (start, t0) = path_start(path, range)?;
+    if sketch.z.dot(t0).abs() <= tol::ANGULAR {
+        return invalid("a path sweep's sketch plane contains the path's starting direction");
+    }
+    let square = sketch.z.cross(t0).norm() <= tol::ANGULAR;
+    // A sketch at the start, square to the path, is placed on the path's own frame.
+    let on_start = mode == FrameMode::Minimal && square && start.dist(sketch.origin) <= tol::LINEAR;
+    if scale == 1.0
+        && sketch.z.dot(t0) > 0.0
+        && square
         && let Some(length) = straight(path, u0, u1)
     {
-        let placed = Frame::new(start, t0, sketch.x)?;
+        let origin = if on_start { start } else { sketch.origin };
+        let placed = Frame::new(origin, t0, sketch.x)?;
         if twist.abs() <= tol::ANGULAR {
             return extrude(profile, &placed, length, feature);
         }
@@ -198,8 +284,12 @@ pub fn along_curve(
         };
         return helix(profile, &placed, &motion, twist.abs(), feature);
     }
-    if twist.abs() <= tol::ANGULAR
+    if mode == FrameMode::Minimal
+        && scale == 1.0
+        && twist.abs() <= tol::ANGULAR
         && let Curve::Circle(circle) = path
+        && circle.frame.z.dot(sketch.z).abs() <= tol::ANGULAR
+        && (circle.frame.origin - sketch.origin).dot(sketch.z).abs() <= tol::LINEAR
     {
         return revolve(
             profile,
@@ -242,11 +332,19 @@ pub fn along_curve(
                 .collect::<Result<Vec<_>>>()
         })
         .collect::<Result<_>>()?;
-    // Each world point of the profile as its place in the start frame's axes, which the frame at
-    // any station carries along.
-    let first = stations(path, &[u0], sketch.x, twist, length)[0];
-    let local = |p: Point3| ((p - first.at).dot(first.e1), (p - first.at).dot(first.e2));
-    let controls: Vec<(f64, f64)> = loops
+    let axes = |s: &Station| match mode {
+        FrameMode::Minimal => s.frame(),
+        FrameMode::Fixed => Frame {
+            origin: s.at,
+            ..Frame::WORLD
+        },
+    };
+    let first = axes(&stations(path, &[u0], sketch.x, twist, length)[0]);
+    let local = |p| {
+        let l = first.to_local(p);
+        if on_start { Vec3 { z: 0.0, ..l } } else { l }
+    };
+    let controls: Vec<_> = loops
         .iter()
         .flatten()
         .flat_map(|s| s.rail.pw.iter().map(|&h| local(point(h))))
@@ -258,8 +356,12 @@ pub fn along_curve(
     breaks.extend(path.breakpoints(u0, u1));
     breaks.push(u1);
     let spans = breaks.len() - 1;
+    let place = |s: &Station, p: Vec3| {
+        let k = 1.0 + (scale - 1.0) * (s.along / length);
+        axes(s).to_world(p * k)
+    };
     let mut per = 8;
-    let (us, frames, across) = loop {
+    let (frames, across) = loop {
         let n = per * spans;
         let mut fine: Vec<f64> = breaks
             .windows(2)
@@ -274,25 +376,25 @@ pub fn along_curve(
         let across = interpolation_pieces(&us, per)?;
         let worst = controls
             .iter()
-            .map(|&xy| {
-                let data: Vec<_> = frames.iter().map(|f| hom(f.place(xy), 1.0)).collect();
+            .map(|&p| {
+                let data: Vec<_> = frames.iter().map(|f| hom(place(f, p), 1.0)).collect();
                 let ctrl = across.apply(&data);
                 (0..n)
                     .map(|k| {
                         let got = point(column_at(&across, &ctrl, fine[2 * k + 1]));
-                        got.dist(all[2 * k + 1].place(xy))
+                        got.dist(place(&all[2 * k + 1], p))
                     })
                     .fold(0.0, f64::max)
             })
             .fold(0.0, f64::max);
         if worst <= FIT {
-            break (us, frames, across);
+            break (frames, across);
         }
         if n >= 512 {
             // At the limit, a wall short of the tenth but within the tolerance is still the
             // sweep to the kernel's accuracy; only one that misses by more is refused.
             if worst <= tol::LINEAR {
-                break (us, frames, across);
+                break (frames, across);
             }
             return Err(Error::Numerical(format!(
                 "path sweep misses its profile by {worst:e} mm at the fit limit"
@@ -300,11 +402,12 @@ pub fn along_curve(
         }
         per *= 2;
     };
-    let _ = us;
-    let last = *frames.last().expect("a sweep has stations");
+    let last = &frames[frames.len() - 1];
+    let end_direction = |d| axes(last).dir_to_world(first.dir_to_local(d));
+    let at_end = |p| place(last, local(p));
     let column = |p: Point3| -> Vec<Point3> {
-        let xy = local(p);
-        let data: Vec<_> = frames.iter().map(|f| hom(f.place(xy), 1.0)).collect();
+        let p = local(p);
+        let data: Vec<_> = frames.iter().map(|f| hom(place(f, p), 1.0)).collect();
         across.apply(&data).into_iter().map(point).collect()
     };
     let motion = Motion {
@@ -312,9 +415,17 @@ pub fn along_curve(
         knots: across.knots.clone(),
         range,
         column: Box::new(column),
-        at_end: Box::new(|p| last.place(local(p))),
+        at_end: Box::new(at_end),
         velocity: Box::new(move |_| t0),
-        end_frame: Frame::new(last.at, last.t, last.e1)?,
+        end_frame: if on_start {
+            Frame::new(last.at, last.t, last.e1)?
+        } else {
+            Frame::new(
+                at_end(frame.origin),
+                end_direction(frame.z),
+                end_direction(frame.x),
+            )?
+        },
         screw: None,
     };
     assemble(&loops, frame, &motion, feature)

@@ -10,7 +10,7 @@ mod miter;
 mod solid;
 mod until;
 
-pub use curve::along_curve;
+pub use curve::{FrameMode, SweepOptions, along_curve, along_curve_with};
 pub(crate) use curve::{Station, column_at, stations};
 pub(crate) use helix::SCREW_FIT;
 #[cfg(test)]
