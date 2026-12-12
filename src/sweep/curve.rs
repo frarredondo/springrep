@@ -27,16 +27,27 @@ const FIT: f64 = tol::LINEAR / 10.0;
 /// Reflection steps between neighbouring stations.
 const STEPS: usize = 32;
 
-/// The path's point and the profile's turned axes at one parameter.
+/// The path's point and the profile's turned axes at one parameter, `along` the path's arc
+/// length from the first station.
 #[derive(Clone, Copy, Debug)]
-struct Station {
+pub(crate) struct Station {
     at: Point3,
     t: Vec3,
     e1: Vec3,
     e2: Vec3,
+    pub(crate) along: f64,
 }
 
 impl Station {
+    pub(crate) fn frame(&self) -> Frame {
+        Frame {
+            origin: self.at,
+            x: self.e1,
+            y: self.e2,
+            z: self.t,
+        }
+    }
+
     fn place(&self, xy: (f64, f64)) -> Point3 {
         self.at + self.e1 * xy.0 + self.e2 * xy.1
     }
@@ -85,7 +96,13 @@ fn arc(c: &Curve, a: f64, b: f64) -> f64 {
 
 /// The frames at `us`, carried from `r0` at the path's start, the twist reaching `twist` at the
 /// path's `length`.
-fn stations(path: &Curve, us: &[f64], r0: Vec3, twist: f64, length: f64) -> Vec<Station> {
+pub(crate) fn stations(
+    path: &Curve,
+    us: &[f64],
+    r0: Vec3,
+    twist: f64,
+    length: f64,
+) -> Vec<Station> {
     let tangent = |u: f64| path.d1(u).1.unit().unwrap_or(Vec3::Z);
     let (mut x, mut t) = (path.eval(us[0]), tangent(us[0]));
     let mut r = (r0 - t * r0.dot(t)).unit().unwrap_or(r0);
@@ -117,6 +134,7 @@ fn stations(path: &Curve, us: &[f64], r0: Vec3, twist: f64, length: f64) -> Vec<
             t,
             e1: r * c + n2 * sn,
             e2: r * -sn + n2 * c,
+            along: s,
         });
     }
     out
@@ -318,7 +336,7 @@ pub fn along_curve(
 /// of nonzero terms is never `−0`, so adding a signed zero changes nothing. A `t` outside the
 /// interior spans, where the recurrence's last span takes the domain's end, goes to
 /// [`Across::eval`] itself.
-fn column_at(across: &Across, ctrl: &[Hom], t: f64) -> Hom {
+pub(crate) fn column_at(across: &Across, ctrl: &[Hom], t: f64) -> Hom {
     let (p, knots) = (across.degree, &across.knots[..]);
     let n = knots.len() - p - 1;
     if ctrl.len() != n || !(t >= knots[p] && t < knots[n]) {
