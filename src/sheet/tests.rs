@@ -1,6 +1,6 @@
 mod filling;
 
-use std::f64::consts::{FRAC_1_SQRT_2, PI, TAU};
+use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2, PI, TAU};
 
 use super::*;
 use crate::{
@@ -13,7 +13,9 @@ use crate::{
     pick::faces_named,
     primitive::{block, cylinder, sphere},
     profile::{NamedSegment, Profile, Segment},
+    sheet,
     sweep::extrude,
+    tol,
     topo::{Brep, FaceId, FaceName},
 };
 
@@ -75,6 +77,119 @@ fn a_sheet_turned_over_faces_the_other_way() {
     for (f, g) in s.face_ids().zip(t.face_ids()) {
         assert_ne!(s.face(f).reversed, t.face(g).reversed);
         assert_eq!(s.face(f).names, t.face(g).names);
+    }
+}
+
+fn wall<'a>(s: &'a Brep, name: &str) -> &'a Surface {
+    &s.face(named(s, &[name])[0]).surface
+}
+
+fn boundary(s: &Brep) -> usize {
+    s.edge_ids()
+        .filter(|&e| !s.edge(e).is_degenerate() && s.edge_uses(e).len() == 1)
+        .count()
+}
+
+fn front(s: &Brep, p: Vec3, n: Vec3) {
+    assert!(measure::normal_at(s, p, tol::LINEAR).unwrap().dist(n) < tol::ANGULAR);
+}
+
+#[test]
+fn run_extruded_either_way_keeps_its_front_and_shares_the_upright() {
+    let p = Vec2::new;
+    let run = [
+        NamedSegment::line(Vec2::ZERO, p(4.0, 0.0), "line"),
+        NamedSegment::arc(p(4.0, 3.0), 3.0, -FRAC_PI_2, FRAC_PI_2, "arc"),
+    ];
+    for d in [5.0, -5.0] {
+        let s = sheet::extrude(&run, &Frame::WORLD, d, "e").unwrap();
+        assert!(matches!(wall(&s, "e.line"), Surface::Plane(_)));
+        assert!(matches!(wall(&s, "e.arc"), Surface::Cylinder(_)));
+        assert_eq!((s.edge_ids().count(), boundary(&s)), (7, 6));
+        close(measure::area(&s), (4.0 + 3.0 * FRAC_PI_2) * 5.0);
+        front(&s, Vec3::new(2.0, 0.0, d / 2.0), -Vec3::Y);
+        let n = (Vec3::X - Vec3::Y) * FRAC_1_SQRT_2;
+        front(&s, Vec3::new(4.0, 3.0, d / 2.0) + n * 3.0, n);
+    }
+}
+
+#[test]
+fn run_extruded_closed_fronts_as_drawn() {
+    let sweep = |run: &[NamedSegment], d| sheet::extrude(run, &Frame::WORLD, d, "e").unwrap();
+    let circle = Profile::circle(Vec2::ZERO, 4.0);
+    let s = sweep(&circle.loops[0].segments, 3.0);
+    close(measure::area(&s), TAU * 2.0 * 3.0);
+    let mut rect = Profile::rect(Vec2::ZERO, 10.0, 4.0);
+    for n in [Vec3::X, -Vec3::X] {
+        let s = sweep(&rect.loops[0].segments, 2.0);
+        close(measure::area(&s), 2.0 * (10.0 + 4.0) * 2.0);
+        front(&s, Vec3::new(5.0, 0.0, 1.0), n);
+        rect.loops[0].reverse();
+    }
+}
+
+fn turn(run: &[NamedSegment], angle: f64) -> Brep {
+    sheet::revolve(run, &Frame::WORLD, Vec3::ZERO, Vec3::Y, angle, "r").unwrap()
+}
+
+#[test]
+fn run_turned_to_make_a_wall_and_a_lid() {
+    let p = Vec2::new;
+    let cup = [
+        NamedSegment::line(p(10.0, 0.0), p(10.0, 5.0), "wall"),
+        NamedSegment::line(p(10.0, 5.0), p(0.0, 5.0), "lid"),
+    ];
+    for angle in [FRAC_PI_2, -FRAC_PI_2] {
+        let s = turn(&cup[..1], angle);
+        assert!(matches!(wall(&s, "r.wall"), Surface::Cylinder(_)));
+        close(measure::area(&s), 10.0 * 5.0 * FRAC_PI_2);
+        let n = (Vec3::X - Vec3::Z * angle.signum()) * FRAC_1_SQRT_2;
+        front(&s, n * 10.0 + Vec3::Y * 2.5, n);
+    }
+    let s = turn(&cup, TAU);
+    let area = TAU * 10.0 * 5.0 + PI * 10.0 * 10.0;
+    close(measure::area(&s), area);
+    assert_eq!(boundary(&s), 1);
+    assert!(matches!(wall(&s, "r.lid"), Surface::Plane(_)));
+    front(&s, Vec3::new(5.0, 5.0, 0.0), Vec3::Y);
+    close(measure::area(&turn(&cup, FRAC_PI_2)), area / 4.0);
+}
+
+#[test]
+fn run_of_an_arc_turned_about_the_y_axis() {
+    let p = Vec2::new;
+    let arc = NamedSegment::arc(Vec2::ZERO, 5.0, 0.0, FRAC_PI_2, "dome");
+    let s = turn(&[arc], TAU);
+    assert!(matches!(wall(&s, "r.dome"), Surface::Sphere(_)));
+    close(measure::area(&s), TAU * 5.0 * 5.0);
+    let run = [NamedSegment::arc(p(2.0, 0.0), 2.0, FRAC_PI_2, PI, "touch")];
+    for (angle, count) in [(FRAC_PI_2, 2), (TAU, 1)] {
+        let s = turn(&run, angle);
+        assert_eq!(s.face_count(), count);
+        for f in s.face_ids() {
+            assert!(s.face(f).names.contains(&FaceName::new("r", "touch")));
+            assert!(matches!(s.face(f).surface, Surface::Torus(_)));
+        }
+        // Integral of x ds on the left semicircle, x = 2 + 2 cos(t), ds = 2 dt.
+        close(measure::area(&s), angle * (4.0 * PI - 8.0));
+    }
+}
+
+#[test]
+fn run_and_motion_must_be_valid() {
+    let p = Vec2::new;
+    let line = |a, b| NamedSegment::line(a, b, "l");
+    let (a, b, c, d) = (p(-1.0, 0.0), p(1.0, 2.0), p(-1.0, 2.0), p(1.0, 0.0));
+    let sweep = |run: &[NamedSegment], h| sheet::extrude(run, &Frame::WORLD, h, "e");
+    let rotate = |s, dir| sheet::revolve(&[s], &Frame::WORLD, Vec3::ZERO, dir, TAU, "r");
+    for result in [
+        sweep(&[], 1.0),
+        sweep(&[line(a, d), line(c, b)], 1.0),
+        sweep(&[line(a, d), line(d, p(0.0, 0.0))], 1.0),
+        rotate(line(a, b), Vec3::Y),
+        rotate(line(a, d), Vec3::X),
+    ] {
+        assert!(matches!(result, Err(Error::InvalidInput(_))));
     }
 }
 
