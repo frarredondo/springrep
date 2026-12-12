@@ -376,6 +376,15 @@ fn walk(
         }
         pts.push((q, params(a, b, q)));
     } else if let Some(q) = onto {
+        // Where the surfaces still cross at the stall, the steps that shrank toward it are the
+        // approach to `q`, not a band the two share.
+        let sin = a
+            .normal(uv.0.x, uv.0.y)
+            .cross(b.normal(uv.1.x, uv.1.y))
+            .norm();
+        if sin > tol::TANGENT {
+            without_approach(&mut pts, q);
+        }
         pts.push((q, params(a, b, q)));
     }
     (pts, false, end)
@@ -394,6 +403,11 @@ fn walk(
 /// A walk that stops where its surfaces touch keeps every point: in the band about the touching,
 /// where the two lie within the tolerance of each other, a point of the fit is as near both
 /// wherever it lies, and only the walk's own points say where the curve runs through it.
+///
+/// A walk that stalls short of a known point of both surfaces, where they still cross, loses its
+/// last points the same way: as the surfaces close on tangency a point found on both to a
+/// hundredth of the tolerance lies anywhere across a band that hundredth over the sine of their
+/// angle wide, microns where the sine is millionths, and the walk's last steps wander over it.
 fn without_approach(pts: &mut Vec<(Point3, UvPair)>, q: Point3) {
     while pts.len() > 2 && pts[pts.len() - 1].0.dist(q) < 1e-2 * tol::RESOLVED {
         pts.pop();

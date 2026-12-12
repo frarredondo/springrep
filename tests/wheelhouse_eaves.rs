@@ -1318,3 +1318,35 @@ fn a_corner_round_up_between_eaves_rolled_onto_the_rim_is_refused() {
         );
     }
 }
+
+#[test]
+fn eaves_rolled_onto_the_rim_leave_creases_smooth_to_their_ends() {
+    // Where two fitted eaves cross past a back corner of the house, their surfaces close on
+    // tangency toward the vertex the crease ends at, and a point on both is found only across a
+    // band microns wide. The crease's curve still ends on its vertex, within the vertex's
+    // tolerance, and runs into it along the way it was going: at each end of every edge the
+    // tangent is the one a thousandth of its length in, to the turn a smooth curve makes over
+    // that. A rim a hair wider (1e-8) walks the crease to stall short of its vertex there.
+    for rim in [RIM, RIM + 1e-8] {
+        let body = on_deck_rimmed(Some(rim));
+        let eaves = fillet_edges(&body, &eave_edges(&body), R, "eave").unwrap();
+        for e in eaves.edge_ids() {
+            let x = eaves.edge(e);
+            let Some(c) = &x.curve else { continue };
+            let (a, b) = x.range;
+            let tangent = |t: f64| c.d1(t).1.unit().unwrap();
+            for (end, v, into) in [(a, x.start, b - a), (b, x.end, a - b)] {
+                let gap = c.eval(end).dist(eaves.vertex(v).point);
+                assert!(
+                    gap <= eaves.vertex_tolerance(v),
+                    "{rim}: {e:?} ends {gap:e} from its vertex"
+                );
+                let inner = tangent(end + 1e-3 * into);
+                for k in [1e-9, 1e-7, 1e-5] {
+                    let turn = tangent(end + k * into).dot(inner).clamp(-1.0, 1.0).acos();
+                    assert!(turn < 1e-2, "{rim}: {e:?} turns {turn} toward its end");
+                }
+            }
+        }
+    }
+}
