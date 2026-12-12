@@ -604,6 +604,129 @@ mod tests {
     }
 
     #[test]
+    fn a_frenet_sweep_follows_the_normal_and_binormal_in_either_knot_unit() {
+        // 10(t, t², t³) starts with N = Y and B = Z. At t = 1, B ∝ (3, −3, 1), N = B × T.
+        let square = Profile::rect(Vec2::ZERO, 1.0, 1.0);
+        let sketch = Frame::new(Vec3::ZERO, Vec3::X, Vec3::Y).unwrap();
+        let end = Vec3::new(10.0, 10.0, 10.0);
+        let controls = vec![
+            Vec3::ZERO,
+            Vec3::X * (10.0 / 3.0),
+            Vec3::new(20.0, 10.0, 0.0) / 3.0,
+            end,
+        ];
+        let n = Vec3::new(-11.0, -8.0, 9.0) / 266f64.sqrt();
+        let b = Vec3::new(3.0, -3.0, 1.0) / 19f64.sqrt();
+        for top in [1.0, 1e6] {
+            let knots = [[0.0; 4], [top; 4]].concat();
+            let c = Curve::BSpline(BSpline::new(3, knots, controls.clone()).unwrap());
+            let opts = SweepOptions::default().frame(FrameMode::Frenet);
+            let frenet = along_curve_with(&square, &sketch, &c, (0.0, top), &opts, "sw").unwrap();
+            let corners = || frenet.vertex_ids().map(|v| frenet.vertex(v).point);
+            for d in [n + b, n - b, b - n, -n - b] {
+                assert!(corners().any(|p| p.dist(end + d * 0.5) < 1e-14));
+            }
+            let length = arc_length(&c, 0.0, top);
+            assert!((measure::volume(&frenet) - length).abs() < tol::LINEAR);
+        }
+    }
+
+    // The blossom of (20t, k(t − a)³, h(t − a)²) on the given knots.
+    fn cubic(a: f64, k: f64, h: f64, inner: &[f64]) -> Curve {
+        let knots = [&[0.0; 4], inner, &[1.0; 4]].concat();
+        let ctrl = knots[1..knots.len() - 1]
+            .windows(3)
+            .map(|w| {
+                let (u, v, s) = (w[0] - a, w[1] - a, w[2] - a);
+                Vec3::new(
+                    20.0 * w.iter().sum::<f64>() / 3.0,
+                    k * u * v * s,
+                    h * (u * v + v * s + s * u) / 3.0,
+                )
+            })
+            .collect();
+        Curve::BSpline(BSpline::new(3, knots, ctrl).unwrap())
+    }
+
+    #[test]
+    fn a_frenet_sweep_refuses_zero_curvature_anywhere_on_the_range() {
+        let opts = SweepOptions::default().frame(FrameMode::Frenet);
+        let section = Profile::rect(Vec2::ZERO, 0.04, 0.02);
+        let refuse = |c: Curve| {
+            let (p, t) = c.d1(0.0);
+            let sketch = Frame::new(p, t, Vec3::Z.cross(t)).unwrap();
+            let r = along_curve_with(&section, &sketch, &c, (0.0, 1.0), &opts, "sw");
+            assert!(matches!(r, Err(Error::InvalidInput(_))), "{c:?}");
+        };
+        refuse(Curve::Line(Line {
+            origin: Vec3::ZERO,
+            dir: Vec3::X,
+        }));
+        refuse(path(&[
+            [0.0, 5.0, 0.0],
+            [5.0, 0.0, 0.0],
+            [10.0, 0.0, 0.0],
+            [15.0, 0.0, 0.0],
+            [20.0, 0.0, 0.0],
+        ]));
+        for a in [0.0, 1.0, 1.0 / 3.0] {
+            refuse(cubic(a, 5.0, 0.0, &[]));
+        }
+        refuse(cubic(1.0 / 3.0, 1e5, 0.0, &[]));
+        refuse(cubic(0.5, 5.0, tol::ANGULAR, &[]));
+
+        // y = u⁴ − 6h²u², u = t − a. Its second derivative vanishes at a ± h.
+        let a = 17.0 / 32.0;
+        for h in [0.0, 1.0 / 64.0] {
+            let ctrl = (0..=4)
+                .map(|i| {
+                    let [u, v, s, t] = [0, 1, 2, 3].map(|j| f64::from(j < i) - a);
+                    let y = u * v * s * t - h * h * (u * v + u * s + u * t + v * s + v * t + s * t);
+                    Vec3::new(5.0 * i as f64, y, 0.0)
+                })
+                .collect();
+            let knots = [[0.0; 5], [1.0; 5]].concat();
+            refuse(Curve::Nurbs(Box::new(
+                crate::geom::NurbsCurve::new(4, knots, ctrl, None).unwrap(),
+            )));
+        }
+    }
+
+    #[test]
+    fn a_frenet_sweep_gives_area_times_length_through_sharp_turns_and_a_seam() {
+        let opts = SweepOptions::default().frame(FrameMode::Frenet);
+        let check = |c: Curve, range: (f64, f64), w, h| {
+            let (p, t) = c.d1(range.0);
+            let sketch = Frame::new(p, t, Vec3::Z).unwrap();
+            let section = Profile::rect(Vec2::ZERO, w, h);
+            let solid = along_curve_with(&section, &sketch, &c, range, &opts, "sw").unwrap();
+            let want = w * h * arc_length(&c, range.0, range.1);
+            assert!((measure::volume(&solid) - want).abs() < tol::LINEAR);
+        };
+        let arc = Circle {
+            frame: Frame::WORLD,
+            radius: 500.0,
+        };
+        check(Curve::Circle(arc), (0.0, 2.0 * PI), 2.0, 2.0);
+        let ring = (0..8)
+            .map(|i| {
+                let (s, c) = (i as f64 * PI / 4.0).sin_cos();
+                Vec3::new(20.0 * c, 20.0 * s, 0.0)
+            })
+            .collect::<Vec<_>>();
+        let seam = BSpline::periodic_uniform(3, &ring).unwrap();
+        check(Curve::BSpline(seam), (7.65, 8.25), 1.0, 1.0);
+        let a = 0.5 + 1.0 / 2048.0;
+        let mut knots = vec![a];
+        for j in 0..10 {
+            let d = 2f64.powi(j) / 2048.0;
+            knots.extend([a - d, a + d]);
+        }
+        knots.sort_by(f64::total_cmp);
+        check(cubic(a, 5.0, 0.007, &knots), (0.0, 1.0), 0.04, 0.02);
+    }
+
+    #[test]
     fn a_fixed_section_sweeps_its_area_times_the_rise() {
         let square = Profile::rect(Vec2::ZERO, 2.0, 2.0);
         let path = rising_arc(10.0);
