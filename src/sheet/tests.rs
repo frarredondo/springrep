@@ -67,6 +67,94 @@ fn faces_apart_are_shells_apart_and_a_face_is_taken_once() {
     assert!(matches!(from_faces(&b, &[]), Err(Error::InvalidInput(_))));
 }
 
+fn cube(x: f64, z: f64) -> Brep {
+    block(&at(x, 0.0, z), Vec3::new(10.0, 10.0, 10.0), "b").unwrap()
+}
+
+fn counts(s: &Brep) -> (usize, usize, usize) {
+    (s.face_count(), s.edge_ids().count(), s.shell_ids().count())
+}
+
+#[test]
+fn from_faces_of_joins_a_floor_and_a_wall_and_turns_the_wall_if_needed() {
+    let base = cube(0.0, 0.0);
+    let floor = named(&base, &["b.end"])[0];
+    let (slabs, bar) = (2.0 * 10.0 * 10.0, 1.0 * 1.0 * 10.0);
+    for (x, side, turn) in [(10.0, "b.u_min", false), (0.0, "b.u_max", true)] {
+        let upper = cube(x, 10.0);
+        let wall = named(&upper, &[side])[0];
+        let s = from_faces_of(&[(&base, floor), (&upper, wall)], None).unwrap();
+        assert_eq!(counts(&s), (2, 7, 1));
+        assert_eq!(
+            s.face(s.face_ids().last().unwrap()).reversed,
+            upper.face(wall).reversed ^ turn
+        );
+        let front = thicken(&s, 1.0, 0.0, Corners::Sharp, "t").unwrap();
+        close(measure::volume(&front), slabs - bar);
+        if !turn {
+            let back = thicken(&s, 0.0, 1.0, Corners::Sharp, "t").unwrap();
+            close(measure::volume(&back), slabs + bar);
+        }
+    }
+}
+
+#[test]
+fn from_faces_of_joins_a_disc_and_a_cylinder_into_a_cup() {
+    let a = cylinder(&Frame::WORLD, 5.0, 10.0, "a").unwrap();
+    let b = cylinder(&at(0.0, 0.0, 10.0), 5.0, 10.0, "b").unwrap();
+    let faces = [
+        (&a, named(&a, &["a.end"])[0]),
+        (&b, named(&b, &["b.side"])[0]),
+    ];
+    let cup = from_faces_of(&faces, None).unwrap();
+    let solid = thicken(&cup, 1.0, 0.0, Corners::Sharp, "t").unwrap();
+    close(
+        measure::volume(&solid),
+        PI * (5.0 * 5.0 * 10.0 - 4.0 * 4.0 * 9.0),
+    );
+}
+
+#[test]
+fn from_faces_of_one_body_is_from_faces() {
+    let b = cube(0.0, 0.0);
+    let fs = named(&b, &["b.end", "b.u_max"]);
+    let s = from_faces_of(&[(&b, fs[0]), (&b, fs[1])], None).unwrap();
+    assert!(s == from_faces(&b, &fs).unwrap());
+}
+
+#[test]
+fn from_faces_of_joins_tops_within_tolerance() {
+    let a = cube(0.0, 0.0);
+    let top = named(&a, &["b.end"])[0];
+    let join = |x, tolerance| from_faces_of(&[(&a, top), (&cube(x, 0.0), top)], tolerance);
+    let x = 10.0 + 1e-6;
+    assert_eq!(counts(&join(x, None).unwrap()), (2, 8, 2));
+    let joined = join(x, Some(1e-5)).unwrap();
+    assert_eq!(counts(&joined), (2, 7, 1));
+    let e = joined
+        .edge_ids()
+        .find(|&e| joined.edge_uses(e).len() == 2)
+        .unwrap();
+    assert_eq!(joined.edge_tolerance(e), x - 10.0);
+    for v in [joined.edge(e).start, joined.edge(e).end] {
+        assert_eq!(joined.vertex_tolerance(v), x - 10.0);
+    }
+}
+
+#[test]
+fn from_faces_of_refuses_no_face_a_repeat_and_three_faces_on_an_edge() {
+    let (a, b, c) = (cube(0.0, 0.0), cube(10.0, 0.0), cube(0.0, 10.0));
+    let top = named(&a, &["b.end"])[0];
+    let side = named(&c, &["b.u_max"])[0];
+    let faces = [(&a, top), (&b, top), (&c, side)];
+    for fs in [&[][..], &[faces[0]; 2], &faces] {
+        assert!(matches!(
+            from_faces_of(fs, None),
+            Err(Error::InvalidInput(_))
+        ));
+    }
+}
+
 #[test]
 fn a_sheet_turned_over_faces_the_other_way() {
     let s = angle();
