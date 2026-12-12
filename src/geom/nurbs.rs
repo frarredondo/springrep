@@ -3263,8 +3263,44 @@ impl NurbsSurface {
     }
 
     /// The parameters of the surface point nearest `p`, found from `hint` when the surface passes
-    /// within tolerance there, globally otherwise.
+    /// within tolerance there, globally otherwise. The foot Newton finds from the hint is taken as
+    /// the nearest where it is that near: a point stepped along a sheet that crosses itself keeps
+    /// its own sheet's foot. It is the nearest only where the seed spacing resolves the sheets;
+    /// [`NurbsSurface::project_nearest`] is certain of it.
     pub fn project_near(&self, p: Point3, hint: Vec2) -> Vec2 {
+        self.project_from(p, hint, false)
+    }
+
+    /// [`NurbsSurface::project_near`], certain the point found is the nearest, as the sign of
+    /// `p`'s distance read off it must be. However near the surface, no foot from the hint is
+    /// certain from the seeds: beside a crest, as along a closely twisted sheet's helical ridge,
+    /// two flanks come as near each other as they please, and Newton from a hint on the ridge can
+    /// settle on the far one. The bounded search started from the foot looks only at the patches
+    /// that meet the ball of its distance about `p`, and at none where `p` lies on the surface.
+    pub(crate) fn project_nearest(&self, p: Point3, hint: Vec2) -> Vec2 {
+        self.project_from(p, hint, true)
+    }
+
+    /// Where `p`, a point of a curve that lies on the surface, has been placed at `uv`, the surface
+    /// point `at` there, and that misses `p` by more than the tolerance: the parameters of a point
+    /// of the surface within the tolerance of `p`, if there is one, to place it from instead.
+    ///
+    /// The foot [`NurbsSurface::project_near`] continues from a hint can miss though it settled:
+    /// beside a crest, as along a closely twisted sheet's helical ridge, the two flanks come as
+    /// near each other as they please, and Newton from a hint on the ridge can land on the far
+    /// one. The bounded search held to the tolerance looks only at the patches that near `p`. A
+    /// foot within the tolerance is kept, and nothing is searched: a curve on a sheet that
+    /// crosses itself stays on its own sheet through the crossing.
+    pub(crate) fn onto(&self, p: Point3, uv: Vec2, at: Point3) -> Option<Vec2> {
+        let d = p.dist(at);
+        if d.is_nan() || d <= tol::LINEAR {
+            return None;
+        }
+        let (e, on) = self.bounded_to(p, (d, uv), Some(tol::LINEAR));
+        (e <= tol::LINEAR).then_some(on)
+    }
+
+    fn project_from(&self, p: Point3, hint: Vec2, certain: bool) -> Vec2 {
         // A hint on a pole says nothing of the free parameter: Newton from it finds the point
         // nearest along that one line out of the pole, which can be a boundary's, not the patch's.
         let at = self.d2(hint.x, hint.y);
@@ -3272,6 +3308,9 @@ impl NurbsSurface {
             return self.project(p);
         }
         let (local, d, settled) = self.search(p, hint, Some(at));
+        if settled && certain {
+            return self.bounded(p, (d, local)).1;
+        }
         // Global projection trusts the seed grid to resolve the surface: no two of its sheets come
         // within a fraction of the seed spacing of one point. A foot that near the surface is
         // therefore the nearest.

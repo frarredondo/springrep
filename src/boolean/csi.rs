@@ -100,7 +100,9 @@ impl<'a> Tracker<'a> {
             return signed_distance(self.s, p);
         };
         let uv = match self.last {
-            Some((q, uv, d)) if d.abs() + q.dist(p) <= n.near_radius() => n.project_near(p, uv),
+            // The sign read off the foot must be the nearest point's, or a crossing is counted
+            // where the point only nears the far flank of a ridge.
+            Some((q, uv, d)) if d.abs() + q.dist(p) <= n.near_radius() => n.project_nearest(p, uv),
             _ => n.project(p),
         };
         let d = (p - n.eval(uv.x, uv.y)).dot(self.s.normal(uv.x, uv.y));

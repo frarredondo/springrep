@@ -1241,3 +1241,83 @@ fn a_full_ellipse_is_a_closed_loop_either_way_round() {
         }
     }
 }
+
+#[test]
+fn a_closely_twisted_disc_taken_in_common_with_a_block_round_it_is_itself() {
+    use springrep::{boolean, geom::BSpline, primitive};
+
+    // A disc of radius 0.5 whose center is 1.5 off a straight path of length 10, turned 64 times
+    // about it: its wall is a helical sheet whose ridge passes 0.156 from its next turn. Every
+    // section square to the path is the disc turned, so the solid's volume is the path's length
+    // times the disc's area (Cavalieri), however it is twisted.
+    // Set obliquely in space, as a part is.
+    let sketch = Frame::new(
+        Vec3::new(
+            0.12035460903154416,
+            -0.17203969027208466,
+            -4.494906648194489,
+        ),
+        Vec3::new(
+            -0.8356833119502171,
+            0.546371475320488,
+            -0.055781834713729106,
+        ),
+        Vec3::new(
+            -0.14354815732362636,
+            -0.31533056545527194,
+            -0.938062130681465,
+        ),
+    )
+    .unwrap();
+    let ctrl = (0..4)
+        .map(|i| sketch.to_world(Vec3::new(0.0, 0.0, 10.0 * i as f64 / 3.0)))
+        .collect();
+    let knots = vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
+    let path = Curve::BSpline(BSpline::new(3, knots, ctrl).unwrap());
+    let disc = Profile::circle(Vec2::new(1.5, 0.0), 1.0);
+    let coil = along_curve(&disc, &sketch, &path, (0.0, 1.0), 64.0 * TAU, "coil").unwrap();
+    let volume = 10.0 * PI * 0.25;
+
+    // A block round it, touching it nowhere, leaves it whole: no point of the wall is taken for
+    // one on the far flank of a ridge, which would put pieces of the solid inside one another.
+    let frame = Frame::new(
+        sketch.to_world(Vec3::new(-3.0, -3.0, -1.0)),
+        sketch.z,
+        sketch.x,
+    )
+    .unwrap();
+    let block = primitive::block(&frame, Vec3::new(6.0, 6.0, 12.0), "block").unwrap();
+    let both = boolean::intersection(&coil, &block).unwrap();
+    let issues = check::check(&both);
+    assert!(issues.is_empty(), "{issues:?}");
+    let v = measure::volume(&both);
+    assert!(
+        (v - volume).abs() <= 1e-6 * volume,
+        "volume {v} vs {volume}"
+    );
+
+    // Its section by an oblique plane. Each plane square to the path meets the cutting plane in a
+    // line, and the section in the chord that line cuts from the disc there: the area is the
+    // chords' lengths integrated along the path, over the sine of the plane's angle to it.
+    let origin = Vec3::new(-4.058061950719541, 2.559817686330356, -4.773815821763134);
+    let normal = Vec3::new(0.6223256095795682, 0.0905684040587652, 0.7775012539203182);
+    let n = normal.unit().unwrap();
+    let (nx, ny, nz) = (n.dot(sketch.x), n.dot(sketch.y), n.dot(sketch.z));
+    let d = n.dot(origin - sketch.origin);
+    let flat = (nx * nx + ny * ny).sqrt();
+    let chord = |z: f64| {
+        let (sin, cos) = (64.0 * TAU * z / 10.0).sin_cos();
+        let h = (nx * 1.5 * cos + ny * 1.5 * sin + nz * z - d) / flat;
+        2.0 * (0.25 - h * h).max(0.0).sqrt()
+    };
+    // The midpoint rule: the chord's square-root ends cost it a step to the power 1.5 each.
+    let steps = 10_000_000;
+    let step = 10.0 / steps as f64;
+    let area = (0..steps)
+        .map(|i| chord((i as f64 + 0.5) * step))
+        .sum::<f64>()
+        * step
+        / flat;
+    let a = measure::section_area(&both, origin, normal).unwrap();
+    assert!((a - area).abs() <= 1e-6 * area, "area {a} vs {area}");
+}

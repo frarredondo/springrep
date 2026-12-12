@@ -165,6 +165,16 @@ fn unsupported<T>(why: &str) -> Result<T> {
     Err(Error::Unsupported(format!("a rolling-ball fillet {why}")))
 }
 
+/// Whether places `a` and `b` along `roll`'s chain are one place on it: less than the tolerance
+/// apart along it, as two vertices are on an edge. A span between them would be a sliver whose
+/// contacts stand still, as where the two contacts of a closed chain cross onto their next faces
+/// a rounding apart either side of its seam, or a contact crosses a hair from a vertex.
+fn same_place(roll: &Roll, a: f64, b: f64) -> bool {
+    let along = gap(a, b, roll.total, roll.closed);
+    let rate_at = |s: f64| roll.chain_d2(roll.on(roll.link_at(s), s)).1.norm();
+    along <= 1e-9 * roll.total.max(1.0) || along * rate_at(a).max(rate_at(b)) <= tol::LINEAR
+}
+
 /// How far apart places `a` and `b` along a chain of length `total` lie: round a closed chain
 /// the shorter way, so a place found a hair before its end lies a hair from its start.
 fn gap(a: f64, b: f64, total: f64, closed: bool) -> f64 {
@@ -6256,10 +6266,7 @@ fn rolled(
         .filter(|&i| !runs_on(i))
         .map(at_vertex_s)
         .filter(|&t| !chorded(t))
-        .filter(|&t| {
-            !own.iter()
-                .any(|&a| gap(a, t, total, closed) <= 1e-9 * total.max(1.0))
-        })
+        .filter(|&t| !own.iter().any(|&a| same_place(&roll, a, t)))
         .collect();
     for (w, end) in roll.vanish.iter().enumerate() {
         let Some(end) = end else {
@@ -6494,7 +6501,7 @@ fn rolled(
         cuts.push(hi);
     }
     cuts.sort_by(f64::total_cmp);
-    let close = |a: f64, b: f64| gap(a, b, total, closed) <= 1e-9 * total.max(1.0);
+    let close = |a: f64, b: f64| same_place(&roll, a, b);
     let mut bounds: Vec<f64> = Vec::new();
     for t in cuts {
         if !bounds.iter().any(|&b| close(t, b)) {

@@ -920,6 +920,41 @@ fn a_chamfer_of_two_distances_takes_its_first_face_from_anywhere_along_the_chain
 }
 
 #[test]
+fn a_chamfer_round_a_closed_edge_is_whole_where_its_contacts_cross_a_hair_apart() {
+    use springrep::{
+        blend::chamfer_two_edges,
+        measure::{edge_at, face_at},
+        primitive,
+    };
+    // A rod of radius 2 standing through a ring's tube, of radii 10 and 3: where it leaves the
+    // tube's top it meets it in one closed edge. A chamfer round that edge crosses each face's
+    // seam where the edge does, both contacts and the edge's own vertex within a hair of each
+    // other along it: one place, where the chamfer's band is cut once.
+    let ring = primitive::torus(&Frame::WORLD, 10.0, 3.0, "ring").unwrap();
+    let rod_frame = Frame::new(Vec3::new(10.0, 0.0, -6.0), Vec3::Z, Vec3::X).unwrap();
+    let rod = primitive::cylinder(&rod_frame, 2.0, 12.0, "rod").unwrap();
+    let body = union(&ring, &rod).unwrap();
+    let (edge, _) = edge_at(
+        &body,
+        Vec3::new(11.135235568916716, -1.646584405084155, 2.724272975610068),
+    )
+    .unwrap();
+    let (first, _) = face_at(&body, Vec3::new(-10.0, 0.0, 3.0)).unwrap();
+    let (d1, d2) = (1.0, 0.5);
+    let cut = chamfer_two_edges(&body, edge, first, d1, d2, "cha").unwrap();
+    let issues = check::check(&cut);
+    assert!(issues.is_empty(), "{issues:?}");
+    // The groove's triangle, of legs `d1` and `d2`, is no more than half their product across,
+    // swept round an edge on the rod that, rising and falling over the tube, is shorter than twice
+    // the rod's circumference.
+    let added = measure::volume(&cut) - measure::volume(&body);
+    assert!(
+        added > 0.0 && added < 0.5 * d1 * d2 * 2.0 * 2.0 * PI * 2.0,
+        "{added}"
+    );
+}
+
+#[test]
 fn a_chamfer_sets_back_along_a_ball_by_the_chord() {
     use springrep::{
         blend::chamfer_two_edges,

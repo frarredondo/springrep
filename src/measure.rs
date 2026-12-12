@@ -1120,6 +1120,11 @@ fn coedge_integral<const K: usize>(
                 match surface {
                     Surface::Nurbs(n) if !to_pole => {
                         let (uv, d2) = surface.project_near_d2(n, p, hint(t));
+                        // A foot on the far flank of a ridge, the curve's point on the near one.
+                        let (uv, d2) = match n.onto(p, uv, d2[0]) {
+                            Some(on) => surface.project_near_d2(n, p, on),
+                            None => (uv, d2),
+                        };
                         let rate = foot_rate(n, p, uv, dp, d2);
                         (uv, rate.unwrap_or_else(|| uv_rate(d2[1], d2[2], dp)))
                     }

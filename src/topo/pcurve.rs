@@ -224,10 +224,24 @@ fn settle(s: &Surface, p: Point3, mut uv: Vec2, held: Option<bool>) -> Option<Ve
     (at.dist(p) <= SPLINE_FIT).then_some(uv)
 }
 
+/// The parameters of the point at `t` of `curve`, which lies on `s`, continued from `hint`; on a
+/// spline from a point of the surface within the tolerance of it where the foot continued from
+/// the hint misses it ([`NurbsSurface::onto`]).
+pub(crate) fn project_on(s: &Surface, curve: &Curve, t: f64, toward: f64, hint: Vec2) -> Vec2 {
+    let uv = project_continued(s, curve, t, toward, hint);
+    let Surface::Nurbs(n) = s else {
+        return uv;
+    };
+    match n.onto(curve.eval(t), uv, s.eval(uv.x, uv.y)) {
+        Some(on) => project_continued(s, curve, t, toward, on),
+        None => uv,
+    }
+}
+
 /// `curve(t)` projected onto `s` near `hint`. At a pole, where every `u` is the same point, `u` is
 /// the angle the curve leaves the pole at towards `toward`, a parameter beside `t`: the limit of
 /// its neighbours' `u`, which every caller finds alike whatever its sampling.
-pub(crate) fn project_on(s: &Surface, curve: &Curve, t: f64, toward: f64, hint: Vec2) -> Vec2 {
+fn project_continued(s: &Surface, curve: &Curve, t: f64, toward: f64, hint: Vec2) -> Vec2 {
     // A plane has no pole. Its derivatives are its frame's `x` and `y` at every `uv`, so where
     // both are longer than the tolerance, `pole_param` returns `None` at its first test, for `u`
     // and for `v` alike, and [`project_on_poles`] answers `project_near` itself. On a plane that is
@@ -300,7 +314,17 @@ pub(crate) fn project_past(s: &Surface, p: Point3, hint: Vec2) -> Vec2 {
         Surface::Cylinder(x) => (s.project_near(p, hint), x.frame.z),
         _ => {
             let (uv, _, sv) = s.project_near_with_d1(p, hint);
-            (uv, sv)
+            match s {
+                // A foot on the far flank of a ridge, the edge's point on the near one.
+                Surface::Nurbs(n) => match n.onto(p, uv, s.eval(uv.x, uv.y)) {
+                    Some(on) => {
+                        let (uv, _, sv) = s.project_near_with_d1(p, on);
+                        (uv, sv)
+                    }
+                    None => (uv, sv),
+                },
+                _ => (uv, sv),
+            }
         }
     };
     if sv.norm() <= tol::LINEAR && s.line_is_point(uv, true) {

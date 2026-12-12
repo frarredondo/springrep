@@ -93,6 +93,45 @@ fn tangent(a: &Surface, b: &Surface, (ua, ub): UvPair) -> Option<Vec3> {
     (n.norm() > f64::EPSILON.sqrt()).then(|| n.unit_or_zero())
 }
 
+/// The curvature of the intersection at a point of it, from its parameters on both surfaces: the
+/// curve's curvature vector `k` lies square to its tangent `t`, and its components along the two
+/// unit normals are the surfaces' normal curvatures along `t`, so `k = α·n_a + β·n_b` with
+/// `α + β·c = κ_a`, `α·c + β = κ_b`, `c = n_a·n_b`. Each normal curvature is `−dn/ds · t`, the
+/// normal's turn along `t` by central differences, as [`crate::measure`] takes curvature. None
+/// where the curve has no direction.
+fn curvature(a: &Surface, b: &Surface, (ua, ub): UvPair) -> Option<f64> {
+    let t = tangent(a, b, (ua, ub))?;
+    let normal_curvature = |s: &Surface, uv: Vec2| -> Option<f64> {
+        let (_, su, sv) = s.d1(uv.x, uv.y);
+        let (e, f, g) = (su.dot(su), su.dot(sv), sv.dot(sv));
+        let det = e * g - f * f;
+        if det <= f64::EPSILON * e * g {
+            return None;
+        }
+        let (du, dv) = (
+            (g * t.dot(su) - f * t.dot(sv)) / det,
+            (e * t.dot(sv) - f * t.dot(su)) / det,
+        );
+        let h = 1e-5 / (su * du + sv * dv).norm().max(f64::MIN_POSITIVE);
+        let at = |k: f64| (uv.x + k * h * du, uv.y + k * h * dv);
+        let ((u0, v0), (u1, v1)) = (at(-1.0), at(1.0));
+        let ds = s.eval(u1, v1).dist(s.eval(u0, v0));
+        (ds > 0.0).then(|| -(s.normal(u1, v1) - s.normal(u0, v0)).dot(t) / ds)
+    };
+    let (ka, kb) = (normal_curvature(a, ua)?, normal_curvature(b, ub)?);
+    let c = a.normal(ua.x, ua.y).dot(b.normal(ub.x, ub.y));
+    let sin2 = 1.0 - c * c;
+    if sin2 <= f64::EPSILON {
+        return None;
+    }
+    let (alpha, beta) = ((ka - c * kb) / sin2, (kb - c * ka) / sin2);
+    Some(
+        (alpha * alpha + beta * beta + 2.0 * alpha * beta * c)
+            .max(0.0)
+            .sqrt(),
+    )
+}
+
 fn inside(region: &Aabb, p: Point3) -> bool {
     (0..3).all(|k| p[k] >= region.min[k] && p[k] <= region.max[k])
 }
@@ -293,12 +332,18 @@ fn walk(
             None => refine_on_contour(a, b, uv, (r - p) * 0.5)
                 .is_some_and(|m| m.0.dist(p.lerp(r, 0.5)) < 0.1 * p.dist(r)),
         };
+        // The tangents compared at a step's two ends say nothing where the curve turns a whole
+        // wiggle and back between them, as a section of a closely twisted sheet does: the step
+        // lands a wiggle on, every check met. The curve turns by about `κ·s` over a step of
+        // length `s`, so the curvature here holds each step to the turn allowed too. Where the
+        // curve turns smoothly the two agree, and the steps are the ones the ends allow.
+        let kappa = curvature(a, b, uv).unwrap_or(0.0);
         let mut accepted = None;
         while h >= h_min {
             if let Some((r, ruv)) = next(h) {
                 let step = r.dist(p);
-                let turn_ok =
-                    tangent(a, b, ruv).is_some_and(|tr| (tr * sign).dot(t) > MAX_TURN.cos());
+                let turn_ok = kappa * step <= MAX_TURN
+                    && tangent(a, b, ruv).is_some_and(|tr| (tr * sign).dot(t) > MAX_TURN.cos());
                 // Refinement can land behind `p` on the same curve, or on another branch; a step
                 // must go the way the tangent points, or the walk can shuttle between two points.
                 let ahead = (r - p).dot(t) > 0.5 * step;
