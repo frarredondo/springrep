@@ -809,99 +809,23 @@ pub(crate) fn extrude_unchecked(
     }
     let placed = place(&touching.profile, &base);
     let points = touching.touch.len();
-    let mut bottom_v: Vec<Option<VertexId>> = vec![None; points];
-    let mut top_v: Vec<Option<VertexId>> = vec![None; points];
-    let mut vertical_e: Vec<Option<EdgeId>> = vec![None; points];
+    let mut extrusion = ExtrusionBuilder {
+        n,
+        h,
+        lift,
+        bottom_v: vec![None; points],
+        top_v: vec![None; points],
+        vertical_e: vec![None; points],
+    };
     let mut bottom_e: Vec<Vec<EdgeId>> = Vec::with_capacity(placed.len());
     let mut top_e: Vec<Vec<EdgeId>> = Vec::with_capacity(placed.len());
-    // Each side face, and its coedges on the vertical edges at its start and its end.
     let mut side: Vec<Vec<(FaceId, CoedgeId, CoedgeId)>> = Vec::with_capacity(placed.len());
 
     for (l, lp) in placed.iter().enumerate() {
-        let k = lp.segs.len();
-        let ids = &touching.starts[l];
-        let start_pts: Vec<Point3> = lp
-            .segs
-            .iter()
-            .map(|(s, _)| s.curve.eval(traversal(s).0))
-            .collect();
-        for (i, &p) in start_pts.iter().enumerate() {
-            if bottom_v[ids[i]].is_none() {
-                bottom_v[ids[i]] = Some(b.add_vertex(p));
-            }
-        }
-        for (i, &p) in start_pts.iter().enumerate() {
-            if top_v[ids[i]].is_none() {
-                top_v[ids[i]] = Some(b.add_vertex(p + up));
-            }
-        }
-        let bv = |i: usize| bottom_v[ids[i]].expect("each vertex is made");
-        let tv = |i: usize| top_v[ids[i]].expect("each vertex is made");
-        let mut lo_edges = Vec::with_capacity(k);
-        let mut hi_edges = Vec::with_capacity(k);
-        for (i, (s, _)) in lp.segs.iter().enumerate() {
-            let (va, vb) = (i, (i + 1) % k);
-            let (s0, s1) = if s.forward { (va, vb) } else { (vb, va) };
-            lo_edges.push(b.add_edge(s.curve.clone(), s.range, bv(s0), bv(s1)));
-            hi_edges.push(b.add_edge(s.curve.transformed(&lift), s.range, tv(s0), tv(s1)));
-        }
-        for (i, &p) in start_pts.iter().enumerate() {
-            if vertical_e[ids[i]].is_none() {
-                let line = Line { origin: p, dir: n };
-                vertical_e[ids[i]] = Some(b.add_edge(Curve::Line(line), (0.0, h), bv(i), tv(i)));
-            }
-        }
-        let ve = |i: usize| vertical_e[ids[i % k]].expect("each vertical edge is made");
-        let mut sides = Vec::with_capacity(k);
-        for (i, (s, name)) in lp.segs.iter().enumerate() {
-            let surface = match &s.curve {
-                Curve::Line(l) => Surface::Plane(Plane {
-                    frame: Frame {
-                        origin: l.origin,
-                        x: l.dir,
-                        y: n,
-                        z: l.dir.cross(n),
-                    },
-                }),
-                Curve::Circle(c) => Surface::Cylinder(Cylinder {
-                    frame: c.frame,
-                    radius: c.radius,
-                }),
-                other => Surface::Extrusion(Box::new(Extrusion {
-                    curve: other.clone(),
-                    dir: n,
-                })),
-            };
-            let face = b.add_face(surface, !s.forward, FaceName::all(feature, name));
-            let (ta, tb) = traversal(s);
-            let lp_id = b.add_loop(
-                face,
-                vec![
-                    coedge(
-                        lo_edges[i],
-                        !s.forward,
-                        affine(Vec2::ZERO, Vec2::new(1.0, 0.0)),
-                    ),
-                    coedge(
-                        ve(i + 1),
-                        false,
-                        affine(Vec2::new(tb, 0.0), Vec2::new(0.0, 1.0)),
-                    ),
-                    coedge(
-                        hi_edges[i],
-                        s.forward,
-                        affine(Vec2::new(0.0, h), Vec2::new(1.0, 0.0)),
-                    ),
-                    coedge(ve(i), true, affine(Vec2::new(ta, 0.0), Vec2::new(0.0, 1.0))),
-                ],
-            );
-            let cs = &b.lp(lp_id).coedges;
-            sides.push((face, cs[3], cs[1]));
-            faces.push(face);
-        }
-        bottom_e.push(lo_edges);
-        top_e.push(hi_edges);
-        side.push(sides);
+        let walls = extrusion.extruded_walls(&mut b, lp, &touching.starts[l], feature, &mut faces);
+        bottom_e.push(walls.bottom);
+        top_e.push(walls.top);
+        side.push(walls.sides);
     }
     let lo_loop = |cycle: &[(usize, usize)]| -> Vec<CoedgeSpec> {
         cycle
@@ -955,6 +879,122 @@ pub(crate) fn extrude_unchecked(
     let shells: Vec<_> = shells.into_iter().map(|f| b.add_shell(f)).collect();
     b.add_solid_of(shells, outer);
     Ok(b)
+}
+
+struct ExtrusionBuilder {
+    n: Vec3,
+    h: f64,
+    lift: Transform,
+    bottom_v: Vec<Option<VertexId>>,
+    top_v: Vec<Option<VertexId>>,
+    vertical_e: Vec<Option<EdgeId>>,
+}
+
+struct Extruded {
+    bottom: Vec<EdgeId>,
+    top: Vec<EdgeId>,
+    // Each side face, and its coedges on the vertical edges at its start and its end.
+    sides: Vec<(FaceId, CoedgeId, CoedgeId)>,
+}
+
+impl ExtrusionBuilder {
+    fn extruded_walls(
+        &mut self,
+        b: &mut Brep,
+        lp: &PlacedLoop,
+        ids: &[usize],
+        feature: &str,
+        faces: &mut Vec<FaceId>,
+    ) -> Extruded {
+        let (n, h, lift) = (self.n, self.h, self.lift);
+        let up = lift.t;
+        let k = lp.segs.len();
+        let start_pts: Vec<Point3> = lp
+            .segs
+            .iter()
+            .map(|(s, _)| s.curve.eval(traversal(s).0))
+            .collect();
+        for (i, &p) in start_pts.iter().enumerate() {
+            if self.bottom_v[ids[i]].is_none() {
+                self.bottom_v[ids[i]] = Some(b.add_vertex(p));
+            }
+        }
+        for (i, &p) in start_pts.iter().enumerate() {
+            if self.top_v[ids[i]].is_none() {
+                self.top_v[ids[i]] = Some(b.add_vertex(p + up));
+            }
+        }
+        let bv = |i: usize| self.bottom_v[ids[i]].expect("each vertex is made");
+        let tv = |i: usize| self.top_v[ids[i]].expect("each vertex is made");
+        let mut lo_edges = Vec::with_capacity(k);
+        let mut hi_edges = Vec::with_capacity(k);
+        for (i, (s, _)) in lp.segs.iter().enumerate() {
+            let (va, vb) = (i, (i + 1) % k);
+            let (s0, s1) = if s.forward { (va, vb) } else { (vb, va) };
+            lo_edges.push(b.add_edge(s.curve.clone(), s.range, bv(s0), bv(s1)));
+            hi_edges.push(b.add_edge(s.curve.transformed(&lift), s.range, tv(s0), tv(s1)));
+        }
+        for (i, &p) in start_pts.iter().enumerate() {
+            if self.vertical_e[ids[i]].is_none() {
+                let line = Line { origin: p, dir: n };
+                self.vertical_e[ids[i]] =
+                    Some(b.add_edge(Curve::Line(line), (0.0, h), bv(i), tv(i)));
+            }
+        }
+        let ve = |i: usize| self.vertical_e[ids[i % k]].expect("each vertical edge is made");
+        let mut sides = Vec::with_capacity(k);
+        for (i, (s, name)) in lp.segs.iter().enumerate() {
+            let surface = match &s.curve {
+                Curve::Line(l) => Surface::Plane(Plane {
+                    frame: Frame {
+                        origin: l.origin,
+                        x: l.dir,
+                        y: n,
+                        z: l.dir.cross(n),
+                    },
+                }),
+                Curve::Circle(c) => Surface::Cylinder(Cylinder {
+                    frame: c.frame,
+                    radius: c.radius,
+                }),
+                other => Surface::Extrusion(Box::new(Extrusion {
+                    curve: other.clone(),
+                    dir: n,
+                })),
+            };
+            let face = b.add_face(surface, !s.forward, FaceName::all(feature, name));
+            let (ta, tb) = traversal(s);
+            let lp_id = b.add_loop(
+                face,
+                vec![
+                    coedge(
+                        lo_edges[i],
+                        !s.forward,
+                        affine(Vec2::ZERO, Vec2::new(1.0, 0.0)),
+                    ),
+                    coedge(
+                        ve(i + 1),
+                        false,
+                        affine(Vec2::new(tb, 0.0), Vec2::new(0.0, 1.0)),
+                    ),
+                    coedge(
+                        hi_edges[i],
+                        s.forward,
+                        affine(Vec2::new(0.0, h), Vec2::new(1.0, 0.0)),
+                    ),
+                    coedge(ve(i), true, affine(Vec2::new(ta, 0.0), Vec2::new(0.0, 1.0))),
+                ],
+            );
+            let cs = &b.lp(lp_id).coedges;
+            sides.push((face, cs[3], cs[1]));
+            faces.push(face);
+        }
+        Extruded {
+            bottom: lo_edges,
+            top: hi_edges,
+            sides,
+        }
+    }
 }
 
 /// The cap faces of an extrusion of `touching`: the closed chains round the boundary of the
@@ -1259,7 +1299,6 @@ pub(crate) fn revolve_unchecked(
         })
         .collect();
     let turn = Transform::rotation(origin, a, angle);
-    let on_axis = |p: Point3| axis.radius(p) <= tol::LINEAR;
 
     let mut b = Brep::new();
     let start_frame = Frame {
@@ -1290,9 +1329,15 @@ pub(crate) fn revolve_unchecked(
         }
     }
     let points = touching.touch.len();
-    let mut made_v0: Vec<Option<VertexId>> = vec![None; points];
-    let mut made_v1: Vec<Option<VertexId>> = vec![None; points];
-    let mut made_rings: Vec<Option<Option<EdgeId>>> = vec![None; points];
+    let mut revolution = RevolutionBuilder {
+        axis,
+        angle,
+        full,
+        turn,
+        made_v0: vec![None; points],
+        made_v1: vec![None; points],
+        made_rings: vec![None; points],
+    };
     let mut all_e0: Vec<Vec<Option<EdgeId>>> = Vec::new();
     let mut all_e1: Vec<Vec<Option<EdgeId>>> = Vec::new();
     let mut side: Vec<Vec<TurnedFace>> = Vec::new();
@@ -1300,221 +1345,11 @@ pub(crate) fn revolve_unchecked(
     let mut loops_faces: Vec<Vec<FaceId>> = Vec::new();
 
     for (l, lp) in placed.iter().enumerate() {
-        let k = lp.segs.len();
-        let ids = &touching.starts[l];
-        let pts: Vec<Point3> = lp
-            .segs
-            .iter()
-            .map(|(s, _)| s.curve.eval(traversal(s).0))
-            .collect();
-        let v0: Vec<VertexId> = (0..k)
-            .map(|i| *made_v0[ids[i]].get_or_insert_with(|| b.add_vertex(pts[i])))
-            .collect();
-        let v1: Vec<VertexId> = (0..k)
-            .map(|i| {
-                if full || on_axis(pts[i]) {
-                    v0[i]
-                } else {
-                    *made_v1[ids[i]].get_or_insert_with(|| b.add_vertex(turn.point(pts[i])))
-                }
-            })
-            .collect();
-        let rings: Vec<Option<EdgeId>> = (0..k)
-            .map(|i| {
-                *made_rings[ids[i]].get_or_insert_with(|| {
-                    (!on_axis(pts[i])).then(|| {
-                        let h = axis.height(pts[i]);
-                        let circle = crate::geom::Circle {
-                            frame: axis.at_height(h),
-                            radius: axis.radius(pts[i]),
-                        };
-                        b.add_edge(Curve::Circle(circle), (0.0, angle), v0[i], v1[i])
-                    })
-                })
-            })
-            .collect();
-        let ends = |i: usize, s: &PlacedSegment, v: &[VertexId]| {
-            let (va, vb) = (v[i], v[(i + 1) % k]);
-            if s.forward { (va, vb) } else { (vb, va) }
-        };
-        let on_axis_seg: Vec<bool> = lp
-            .segs
-            .iter()
-            .map(|(s, _)| {
-                let (t0, t1) = s.range;
-                [t0, 0.5 * (t0 + t1), t1]
-                    .iter()
-                    .all(|&t| on_axis(s.curve.eval(t)))
-            })
-            .collect();
-        let sweeps: Vec<Option<Sweep>> = lp
-            .segs
-            .iter()
-            .zip(&on_axis_seg)
-            .map(|((s, _), &ax)| (!ax).then(|| classify(&axis, s)))
-            .collect();
-        // Profile edges at angle 0 and at the end angle; a full turn needs them only as seams.
-        let mut e0: Vec<Option<EdgeId>> = vec![None; k];
-        let mut e1: Vec<Option<EdgeId>> = vec![None; k];
-        for (i, (s, _)) in lp.segs.iter().enumerate() {
-            let needed = !full || matches!(sweeps[i], Some(Sweep::Curved { .. }));
-            if !needed {
-                continue;
-            }
-            let (s0, s1) = ends(i, s, &v0);
-            let first = b.add_edge(s.curve.clone(), s.range, s0, s1);
-            e0[i] = Some(first);
-            e1[i] = Some(if full || on_axis_seg[i] {
-                first
-            } else {
-                let (s0, s1) = ends(i, s, &v1);
-                b.add_edge(s.curve.transformed(&turn), s.range, s0, s1)
-            });
-        }
-        let mut loop_faces = Vec::new();
-        let mut seg_face: Vec<Option<FaceId>> = vec![None; k];
-        for (i, (s, name)) in lp.segs.iter().enumerate() {
-            let Some(sweep) = &sweeps[i] else { continue };
-            let j = (i + 1) % k;
-            let (ta, tb) = traversal(s);
-            let tm = 0.5 * (s.range.0 + s.range.1);
-            let (_, tangent) = s.curve.d1(tm);
-            let tangent = if s.forward { tangent } else { -tangent };
-            let half = Transform::rotation(origin, a, 0.5 * angle);
-            let outward = half.vector(tangent.cross(e_theta));
-            match sweep {
-                Sweep::Curved {
-                    surface,
-                    v0: vo,
-                    dv,
-                } => {
-                    let v_at = |t: f64| vo + dv * t;
-                    let natural = surface.normal(0.5 * angle, v_at(tm));
-                    let face = b.add_face(
-                        surface.clone(),
-                        natural.dot(outward) < 0.0,
-                        FaceName::all(feature, name),
-                    );
-                    let ring_or_pole = |b: &mut Brep, idx: usize| -> EdgeId {
-                        match rings[idx] {
-                            Some(r) => r,
-                            None => b.add_degenerate_edge(v0[idx], (0.0, angle)),
-                        }
-                    };
-                    let rb = ring_or_pole(&mut b, j);
-                    let ra = ring_or_pole(&mut b, i);
-                    let (e0i, e1i) = (
-                        e0[i].expect("curved sweep has edges"),
-                        e1[i].expect("curved sweep has edges"),
-                    );
-                    b.add_loop(
-                        face,
-                        vec![
-                            coedge(
-                                e0i,
-                                !s.forward,
-                                affine(Vec2::new(0.0, *vo), Vec2::new(0.0, *dv)),
-                            ),
-                            coedge(
-                                rb,
-                                false,
-                                affine(Vec2::new(0.0, v_at(tb)), Vec2::new(1.0, 0.0)),
-                            ),
-                            coedge(
-                                e1i,
-                                s.forward,
-                                affine(Vec2::new(angle, *vo), Vec2::new(0.0, *dv)),
-                            ),
-                            coedge(
-                                ra,
-                                true,
-                                affine(Vec2::new(0.0, v_at(ta)), Vec2::new(1.0, 0.0)),
-                            ),
-                        ],
-                    );
-                    loop_faces.push(face);
-                    seg_face[i] = Some(face);
-                }
-                Sweep::Plane { surface, frame: pf } => {
-                    let natural = pf.z;
-                    let face = b.add_face(
-                        surface.clone(),
-                        natural.dot(outward) < 0.0,
-                        FaceName::all(feature, name),
-                    );
-                    let ring_coedge = |idx: usize, reversed: bool| {
-                        rings[idx].map(|r| {
-                            let p = if reversed {
-                                turn.point(pts[idx])
-                            } else {
-                                pts[idx]
-                            };
-                            coedge(
-                                r,
-                                reversed,
-                                PCurve::Projected {
-                                    seed: plane_uv(pf, p),
-                                },
-                            )
-                        })
-                    };
-                    if full {
-                        let mut loops: Vec<(f64, CoedgeSpec)> = Vec::new();
-                        for (idx, rev) in [(j, false), (i, true)] {
-                            if let Some(c) = ring_coedge(idx, rev) {
-                                loops.push((axis.radius(pts[idx]), c));
-                            }
-                        }
-                        loops.sort_by(|x, y| y.0.total_cmp(&x.0));
-                        for (_, c) in loops {
-                            b.add_loop(face, vec![c]);
-                        }
-                    } else {
-                        let start = s.curve.eval(s.range.0);
-                        let sr = axis.radius(start);
-                        let (_, d) = s.curve.d1(s.range.0);
-                        let dr = d.dot(e_rho);
-                        let (c, sn) = (angle.cos(), angle.sin());
-                        let mut l = vec![coedge(
-                            e0[i].expect("partial sweep has edges"),
-                            !s.forward,
-                            affine(Vec2::new(sr, 0.0), Vec2::new(dr, 0.0)),
-                        )];
-                        l.extend(ring_coedge(j, false));
-                        l.push(coedge(
-                            e1[i].expect("partial sweep has edges"),
-                            s.forward,
-                            affine(Vec2::new(sr * c, sr * sn), Vec2::new(dr * c, dr * sn)),
-                        ));
-                        l.extend(ring_coedge(i, true));
-                        b.add_loop(face, l);
-                    }
-                    loop_faces.push(face);
-                    seg_face[i] = Some(face);
-                }
-            }
-        }
-        // The coedges of each face on the ring at its end, run with the turn, and at its start.
-        side.push(
-            (0..k)
-                .map(|i| {
-                    seg_face[i].map(|f| {
-                        let on = |ring: Option<EdgeId>, reversed: bool| {
-                            let ring = ring?;
-                            b.face(f).loops.iter().find_map(|&lp| {
-                                b.lp(lp).coedges.iter().copied().find(|&c| {
-                                    b.coedge(c).edge == ring && b.coedge(c).reversed == reversed
-                                })
-                            })
-                        };
-                        (f, on(rings[i], true), on(rings[(i + 1) % k], false))
-                    })
-                })
-                .collect(),
-        );
-        all_e0.push(e0);
-        all_e1.push(e1);
-        loops_faces.push(loop_faces);
+        let walls = revolution.revolved_walls(&mut b, lp, &touching.starts[l], feature);
+        side.push(walls.sides);
+        all_e0.push(walls.e0);
+        all_e1.push(walls.e1);
+        loops_faces.push(walls.faces);
         for (f, (cap, after)) in caps.iter().zip(&cap_after).enumerate() {
             let Some(&(sc, ec)) = cap_faces_made.get(f) else {
                 continue;
@@ -1613,4 +1448,251 @@ pub(crate) fn revolve_unchecked(
         .collect();
     b.add_solid_of(shell_ids, count);
     Ok(b)
+}
+
+struct RevolutionBuilder {
+    axis: Axis,
+    angle: f64,
+    full: bool,
+    turn: Transform,
+    made_v0: Vec<Option<VertexId>>,
+    made_v1: Vec<Option<VertexId>>,
+    made_rings: Vec<Option<Option<EdgeId>>>,
+}
+
+struct Revolved {
+    e0: Vec<Option<EdgeId>>,
+    e1: Vec<Option<EdgeId>>,
+    faces: Vec<FaceId>,
+    sides: Vec<TurnedFace>,
+}
+
+impl RevolutionBuilder {
+    fn revolved_walls(
+        &mut self,
+        b: &mut Brep,
+        lp: &PlacedLoop,
+        ids: &[usize],
+        feature: &str,
+    ) -> Revolved {
+        let axis = &self.axis;
+        let (origin, a, e_rho, e_theta) = (axis.origin, axis.frame.z, axis.frame.x, axis.frame.y);
+        let (angle, full, turn) = (self.angle, self.full, self.turn);
+        let on_axis = |p: Point3| axis.radius(p) <= tol::LINEAR;
+        let k = lp.segs.len();
+        let pts: Vec<Point3> = lp
+            .segs
+            .iter()
+            .map(|(s, _)| s.curve.eval(traversal(s).0))
+            .collect();
+        let v0: Vec<VertexId> = (0..k)
+            .map(|i| *self.made_v0[ids[i]].get_or_insert_with(|| b.add_vertex(pts[i])))
+            .collect();
+        let v1: Vec<VertexId> = (0..k)
+            .map(|i| {
+                if full || on_axis(pts[i]) {
+                    v0[i]
+                } else {
+                    *self.made_v1[ids[i]].get_or_insert_with(|| b.add_vertex(turn.point(pts[i])))
+                }
+            })
+            .collect();
+        let rings: Vec<Option<EdgeId>> = (0..k)
+            .map(|i| {
+                *self.made_rings[ids[i]].get_or_insert_with(|| {
+                    (!on_axis(pts[i])).then(|| {
+                        let h = axis.height(pts[i]);
+                        let circle = crate::geom::Circle {
+                            frame: axis.at_height(h),
+                            radius: axis.radius(pts[i]),
+                        };
+                        b.add_edge(Curve::Circle(circle), (0.0, angle), v0[i], v1[i])
+                    })
+                })
+            })
+            .collect();
+        let ends = |i: usize, s: &PlacedSegment, v: &[VertexId]| {
+            let (va, vb) = (v[i], v[(i + 1) % k]);
+            if s.forward { (va, vb) } else { (vb, va) }
+        };
+        let on_axis_seg: Vec<bool> = lp
+            .segs
+            .iter()
+            .map(|(s, _)| {
+                let (t0, t1) = s.range;
+                [t0, 0.5 * (t0 + t1), t1]
+                    .iter()
+                    .all(|&t| on_axis(s.curve.eval(t)))
+            })
+            .collect();
+        let sweeps: Vec<Option<Sweep>> = lp
+            .segs
+            .iter()
+            .zip(&on_axis_seg)
+            .map(|((s, _), &ax)| (!ax).then(|| classify(axis, s)))
+            .collect();
+        // Profile edges at angle 0 and at the end angle; a full turn needs them only as seams.
+        let mut e0: Vec<Option<EdgeId>> = vec![None; k];
+        let mut e1: Vec<Option<EdgeId>> = vec![None; k];
+        for (i, (s, _)) in lp.segs.iter().enumerate() {
+            let needed = !full || matches!(sweeps[i], Some(Sweep::Curved { .. }));
+            if !needed {
+                continue;
+            }
+            let (s0, s1) = ends(i, s, &v0);
+            let first = b.add_edge(s.curve.clone(), s.range, s0, s1);
+            e0[i] = Some(first);
+            e1[i] = Some(if full || on_axis_seg[i] {
+                first
+            } else {
+                let (s0, s1) = ends(i, s, &v1);
+                b.add_edge(s.curve.transformed(&turn), s.range, s0, s1)
+            });
+        }
+        let mut loop_faces = Vec::new();
+        let mut seg_face: Vec<Option<FaceId>> = vec![None; k];
+        for (i, (s, name)) in lp.segs.iter().enumerate() {
+            let Some(sweep) = &sweeps[i] else { continue };
+            let j = (i + 1) % k;
+            let (ta, tb) = traversal(s);
+            let tm = 0.5 * (s.range.0 + s.range.1);
+            let (_, tangent) = s.curve.d1(tm);
+            let tangent = if s.forward { tangent } else { -tangent };
+            let half = Transform::rotation(origin, a, 0.5 * angle);
+            let outward = half.vector(tangent.cross(e_theta));
+            match sweep {
+                Sweep::Curved {
+                    surface,
+                    v0: vo,
+                    dv,
+                } => {
+                    let v_at = |t: f64| vo + dv * t;
+                    let natural = surface.normal(0.5 * angle, v_at(tm));
+                    let face = b.add_face(
+                        surface.clone(),
+                        natural.dot(outward) < 0.0,
+                        FaceName::all(feature, name),
+                    );
+                    let ring_or_pole = |b: &mut Brep, idx: usize| -> EdgeId {
+                        match rings[idx] {
+                            Some(r) => r,
+                            None => b.add_degenerate_edge(v0[idx], (0.0, angle)),
+                        }
+                    };
+                    let rb = ring_or_pole(b, j);
+                    let ra = ring_or_pole(b, i);
+                    let (e0i, e1i) = (
+                        e0[i].expect("curved sweep has edges"),
+                        e1[i].expect("curved sweep has edges"),
+                    );
+                    b.add_loop(
+                        face,
+                        vec![
+                            coedge(
+                                e0i,
+                                !s.forward,
+                                affine(Vec2::new(0.0, *vo), Vec2::new(0.0, *dv)),
+                            ),
+                            coedge(
+                                rb,
+                                false,
+                                affine(Vec2::new(0.0, v_at(tb)), Vec2::new(1.0, 0.0)),
+                            ),
+                            coedge(
+                                e1i,
+                                s.forward,
+                                affine(Vec2::new(angle, *vo), Vec2::new(0.0, *dv)),
+                            ),
+                            coedge(
+                                ra,
+                                true,
+                                affine(Vec2::new(0.0, v_at(ta)), Vec2::new(1.0, 0.0)),
+                            ),
+                        ],
+                    );
+                    loop_faces.push(face);
+                    seg_face[i] = Some(face);
+                }
+                Sweep::Plane { surface, frame: pf } => {
+                    let natural = pf.z;
+                    let face = b.add_face(
+                        surface.clone(),
+                        natural.dot(outward) < 0.0,
+                        FaceName::all(feature, name),
+                    );
+                    let ring_coedge = |idx: usize, reversed: bool| {
+                        rings[idx].map(|r| {
+                            let p = if reversed {
+                                turn.point(pts[idx])
+                            } else {
+                                pts[idx]
+                            };
+                            coedge(
+                                r,
+                                reversed,
+                                PCurve::Projected {
+                                    seed: plane_uv(pf, p),
+                                },
+                            )
+                        })
+                    };
+                    if full {
+                        let mut loops: Vec<(f64, CoedgeSpec)> = Vec::new();
+                        for (idx, rev) in [(j, false), (i, true)] {
+                            if let Some(c) = ring_coedge(idx, rev) {
+                                loops.push((axis.radius(pts[idx]), c));
+                            }
+                        }
+                        loops.sort_by(|x, y| y.0.total_cmp(&x.0));
+                        for (_, c) in loops {
+                            b.add_loop(face, vec![c]);
+                        }
+                    } else {
+                        let start = s.curve.eval(s.range.0);
+                        let sr = axis.radius(start);
+                        let (_, d) = s.curve.d1(s.range.0);
+                        let dr = d.dot(e_rho);
+                        let (c, sn) = (angle.cos(), angle.sin());
+                        let mut l = vec![coedge(
+                            e0[i].expect("partial sweep has edges"),
+                            !s.forward,
+                            affine(Vec2::new(sr, 0.0), Vec2::new(dr, 0.0)),
+                        )];
+                        l.extend(ring_coedge(j, false));
+                        l.push(coedge(
+                            e1[i].expect("partial sweep has edges"),
+                            s.forward,
+                            affine(Vec2::new(sr * c, sr * sn), Vec2::new(dr * c, dr * sn)),
+                        ));
+                        l.extend(ring_coedge(i, true));
+                        b.add_loop(face, l);
+                    }
+                    loop_faces.push(face);
+                    seg_face[i] = Some(face);
+                }
+            }
+        }
+        // The coedges of each face on the ring at its end, run with the turn, and at its start.
+        let sides = (0..k)
+            .map(|i| {
+                seg_face[i].map(|f| {
+                    let on = |ring: Option<EdgeId>, reversed: bool| {
+                        let ring = ring?;
+                        b.face(f).loops.iter().find_map(|&lp| {
+                            b.lp(lp).coedges.iter().copied().find(|&c| {
+                                b.coedge(c).edge == ring && b.coedge(c).reversed == reversed
+                            })
+                        })
+                    };
+                    (f, on(rings[i], true), on(rings[(i + 1) % k], false))
+                })
+            })
+            .collect();
+        Revolved {
+            e0,
+            e1,
+            faces: loop_faces,
+            sides,
+        }
+    }
 }
