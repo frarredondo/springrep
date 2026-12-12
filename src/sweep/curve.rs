@@ -402,7 +402,11 @@ use crate::topo::Brep;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{geom::BSpline, math::Vec2, measure};
+    use crate::{
+        geom::{BSpline, Circle, Line},
+        math::Vec2,
+        measure,
+    };
     use std::f64::consts::PI;
 
     fn path(ctrl: &[[f64; 3]]) -> Curve {
@@ -450,6 +454,70 @@ mod tests {
                     assert_eq!(got.map(f64::to_bits), want.map(f64::to_bits), "at {t}");
                 }
             }
+        }
+    }
+
+    fn rising_arc(radius: f64) -> Curve {
+        Curve::Circle(Circle {
+            frame: Frame::new(-Vec3::X * radius, -Vec3::Y, Vec3::X).unwrap(),
+            radius,
+        })
+    }
+
+    #[test]
+    fn a_fixed_section_sweeps_its_area_times_the_rise() {
+        let square = Profile::rect(Vec2::ZERO, 2.0, 2.0);
+        let path = rising_arc(10.0);
+        let angle = PI / 3.0;
+        let opts = SweepOptions::default().frame(FrameMode::Fixed);
+        let b = along_curve_with(&square, &Frame::WORLD, &path, (0.0, angle), &opts, "sw").unwrap();
+        assert!((measure::volume(&b) - 40.0 * angle.sin()).abs() < tol::LINEAR);
+    }
+
+    #[test]
+    fn a_taper_sweeps_the_mean_square_scale_times_area_and_length() {
+        let square = Profile::rect(Vec2::ZERO, 10.0, 10.0);
+        let line = Curve::Line(Line {
+            origin: Vec3::ZERO,
+            dir: Vec3::Z,
+        });
+        let opts = SweepOptions::default().scale(0.5);
+        for (path, end, length) in [(line, 6.0, 6.0), (rising_arc(20.0), PI / 2.0, 10.0 * PI)] {
+            let b =
+                along_curve_with(&square, &Frame::WORLD, &path, (0.0, end), &opts, "sw").unwrap();
+            let want = 100.0 * length * (1.0 + 0.5 + 0.25) / 3.0;
+            assert!((measure::volume(&b) - want).abs() < tol::LINEAR);
+        }
+    }
+
+    #[test]
+    fn an_offset_section_scales_about_the_path_point() {
+        let square = Profile::rect(Vec2::new(4.0, 0.0), 2.0, 2.0);
+        let path = Curve::Line(Line {
+            origin: Vec3::new(1.0, 0.0, 2.0),
+            dir: Vec3::Z,
+        });
+        let opts = SweepOptions::default().scale(0.5);
+        let b = along_curve_with(&square, &Frame::WORLD, &path, (0.0, 6.0), &opts, "sw").unwrap();
+        let end = *crate::pick::faces_named(&b, "sw.end").first().unwrap();
+        let centre = Vec3::new(1.0, 0.0, 8.0) + Vec3::new(3.0, 0.0, -2.0) * 0.5;
+        assert!(measure::face_centroid(&b, end).dist(centre) < tol::LINEAR);
+    }
+
+    #[test]
+    fn a_path_sweep_refuses_bad_options_or_a_sketch_along_the_tangent() {
+        let square = Profile::rect(Vec2::ZERO, 2.0, 2.0);
+        let path = rising_arc(10.0);
+        let opts = SweepOptions::default();
+        let upright = Frame::new(Vec3::ZERO, Vec3::Y, Vec3::X).unwrap();
+        for (sketch, options) in [
+            (Frame::WORLD, opts.frame(FrameMode::Fixed).twist(1.0)),
+            (Frame::WORLD, opts.scale(0.0)),
+            (Frame::WORLD, opts.twist(f64::NAN)),
+            (upright, opts),
+        ] {
+            let r = along_curve_with(&square, &sketch, &path, (0.0, 1.0), &options, "sw");
+            assert!(matches!(r, Err(Error::InvalidInput(_))));
         }
     }
 
