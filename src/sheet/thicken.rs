@@ -94,13 +94,22 @@ fn thicken_in(
         let issues: Vec<String> = issues.into_iter().map(|i| i.message).collect();
         return invalid(format!("an invalid sheet: {}", issues.join("; ")));
     }
+    // A gap the sheet's tolerances close stays open in the pieces built from its edges.
+    let side = |s: &Brep, d| {
+        one_side(ctx, s, d, corners, feature).map_err(|e| match e {
+            Error::InvalidInput(_) if sheet.has_tolerances() => {
+                Error::Unsupported(format!("a sheet with gaps within tolerance: {e}"))
+            }
+            e => e,
+        })
+    };
     let mut parts = Vec::new();
     if front > tol::LINEAR {
-        parts.push(one_side(ctx, sheet, front, corners, feature)?);
+        parts.push(side(sheet, front)?);
     }
     if back > tol::LINEAR {
         ctx.poll()?;
-        parts.push(one_side(ctx, &flipped(sheet)?, back, corners, feature)?);
+        parts.push(side(&flipped(sheet)?, back)?);
     }
     let mut out = match &parts[..] {
         [a, b] => boolean::twins::union_in(ctx, a, b)?,
