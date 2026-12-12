@@ -821,28 +821,13 @@ pub(crate) fn tangent_at(a: &Surface, b: &Surface, p: Point3) -> bool {
 
 /// `c` carried along `dir` onto the plane through `o` square to `n`: a parallel projection, which
 /// is affine, so a spline's image is the spline of its control points' images and a circle's or
-/// ellipse's is the ellipse on its two images of conjugate radii. A curve lying level with the
-/// plane is moved whole, and keeps its parameter.
+/// ellipse's is the ellipse on its two images of conjugate radii. Translate a level conic to
+/// keep its parameter and, for a circle, its kind.
 fn projected_along(c: &Curve, dir: Vec3, o: Point3, n: Vec3) -> Option<Curve> {
     let rate = dir.dot(n);
     let onto = |q: Point3| q + dir * ((o - q).dot(n) / rate);
     let flat = |v: Vec3| v - dir * (v.dot(n) / rate);
-    let (d0, d1) = c.domain();
-    let start = if d0.is_finite() { d0 } else { 0.0 };
-    let shift = onto(c.eval(start)) - c.eval(start);
-    let level = match c {
-        Curve::Line(l) => l.dir.dot(n).abs() <= tol::ANGULAR,
-        Curve::Circle(k) => parallel(k.frame.z, n),
-        Curve::Ellipse(k) => parallel(k.frame.z, n),
-        _ => {
-            let off = |t: f64| (c.eval(t) - c.eval(start)).dot(n).abs() <= tol::LINEAR;
-            (0..=32).all(|i| off(d0 + (d1 - d0) * i as f64 / 32.0))
-                && c.extremes(n, d0, d1).into_iter().all(off)
-        }
-    };
-    if level {
-        return Some(c.transformed(&crate::math::Transform::translation(shift)));
-    }
+    let translate = |q| Some(c.transformed(&crate::math::Transform::translation(onto(q) - q)));
     let conic = |centre: Point3, a: Vec3, b: Vec3| -> Option<Curve> {
         // The two radii of the image that are conjugate and square to each other.
         let t0 = 0.5 * (2.0 * a.dot(b)).atan2(a.dot(a) - b.dot(b));
@@ -865,6 +850,8 @@ fn projected_along(c: &Curve, dir: Vec3, o: Point3, n: Vec3) -> Option<Curve> {
             origin: onto(l.origin),
             dir: flat(l.dir).unit()?,
         })),
+        Curve::Circle(k) if parallel(k.frame.z, n) => translate(k.frame.origin),
+        Curve::Ellipse(k) if parallel(k.frame.z, n) => translate(k.frame.origin),
         Curve::Circle(k) => conic(
             onto(k.frame.origin),
             flat(k.frame.x * k.radius),
@@ -875,7 +862,9 @@ fn projected_along(c: &Curve, dir: Vec3, o: Point3, n: Vec3) -> Option<Curve> {
             flat(k.frame.x * k.major),
             flat(k.frame.y * k.minor),
         ),
-        Curve::BSpline(s) => {
+        Curve::BSpline(_) | Curve::Intersection(_) => {
+            // An extrusion of a fitted intersection evaluates its spline, not its supports.
+            let s = c.spline()?;
             let ctrl = s.control_points().iter().map(|&q| onto(q)).collect();
             let image = if s.is_periodic() {
                 crate::geom::BSpline::periodic(s.degree(), s.knots().to_vec(), ctrl).ok()?
@@ -887,10 +876,15 @@ fn projected_along(c: &Curve, dir: Vec3, o: Point3, n: Vec3) -> Option<Curve> {
         Curve::Nurbs(s) => {
             let ctrl = s.control_points().iter().map(|&q| onto(q)).collect();
             let w = s.weights().map(|w| w.to_vec());
-            let image = crate::geom::NurbsCurve::new(s.degree(), s.knots().to_vec(), ctrl, w);
+            let image = crate::geom::NurbsCurve::restore(
+                s.degree(),
+                s.knots().to_vec(),
+                ctrl,
+                w,
+                s.period(),
+            );
             Some(Curve::Nurbs(Box::new(image.ok()?)))
         }
-        Curve::Intersection(_) => None,
     }
 }
 
@@ -900,10 +894,21 @@ fn projected_along(c: &Curve, dir: Vec3, o: Point3, n: Vec3) -> Option<Curve> {
 fn swept(a: &Surface, b: &Surface, region: &Aabb) -> Option<Ssi> {
     match a {
         Surface::Extrusion(e) => {
+            // A transverse plane cuts each ruling once. Projection preserves spline knots and
+            // corners that a smooth intersection walk can miss. Near a plane along the rulings,
+            // avoid amplifying errors by dividing by an almost zero normal component.
             if let Surface::Plane(p) = b
-                && parallel(p.frame.z, e.dir)
+                && p.frame.z.dot(e.dir).abs() > tol::TANGENT
             {
                 let curve = projected_along(&e.curve, e.dir, p.frame.origin, p.frame.z)?;
+                if let Curve::Line(l) = &curve {
+                    return Some(Ssi::Curves {
+                        curves: line_curve(l.origin, l.dir, region, false)
+                            .into_iter()
+                            .collect(),
+                        points: Vec::new(),
+                    });
+                }
                 let range = curve.domain();
                 let closed = curve.period().is_some();
                 return Some(Ssi::Curves {
@@ -1567,6 +1572,32 @@ mod tests {
     }
 
     #[test]
+    fn an_oblique_cut_preserves_the_parameter_of_a_rational_quadratic() {
+        // A quarter unit circle extruded along z, cut by z = 2 + x - 2y.
+        let arc = crate::geom::NurbsCurve::new(
+            2,
+            vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            vec![Vec3::X, Vec3::X + Vec3::Y, Vec3::Y],
+            Some(vec![1.0, 0.5_f64.sqrt(), 1.0]),
+        )
+        .unwrap();
+        let e = Surface::Extrusion(Box::new(crate::geom::Extrusion {
+            curve: Curve::Nurbs(Box::new(arc)),
+            dir: Vec3::Z,
+        }));
+        let cut = plane([0.0, 0.0, 2.0], [-1.0, 2.0, 1.0]);
+        let (cs, _) = curves(&e, &cut);
+        assert_eq!(cs.len(), 1);
+        assert!(!cs[0].closed && matches!(cs[0].curve, Curve::Nurbs(_)));
+        for i in 0..=16 {
+            let t = i as f64 / 16.0;
+            let p = e.eval(t, 0.0);
+            let expected = Vec3::new(p.x, p.y, 2.0 + p.x - 2.0 * p.y);
+            assert!(cs[0].curve.eval(t).dist(expected) < 1e-12);
+        }
+    }
+
+    #[test]
     fn extrusions_meet_planes_and_parallel_cylinders_in_closed_form() {
         let e = spline_extrusion();
         let across = plane([0.0, 0.0, 3.0], [0.0, 0.0, 1.0]);
@@ -1574,6 +1605,11 @@ mod tests {
         assert_eq!(cs.len(), 1);
         assert!(cs[0].closed && matches!(cs[0].curve, Curve::BSpline(_)));
         on_both(&e, &across, &cs);
+        let oblique = plane([0.0, 0.0, 3.0], [0.2, 0.5, -1.0]);
+        let (cs, _) = curves(&oblique, &e);
+        assert_eq!(cs.len(), 1);
+        assert!(cs[0].closed && matches!(cs[0].curve, Curve::BSpline(_)));
+        on_both(&e, &oblique, &cs);
         let along = plane([2.0, 0.0, 0.0], [1.0, 0.0, 0.0]);
         let (cs, _) = curves(&e, &along);
         assert_eq!(cs.len(), 2);

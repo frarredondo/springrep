@@ -123,6 +123,58 @@ mod tests {
         close(section_area(&b, o, n).unwrap(), 6.0);
     }
 
+    #[test]
+    fn an_oblique_section_keeps_the_corners_of_a_periodic_spline_prism() {
+        use crate::{
+            geom::BSpline,
+            profile::{NamedSegment, Segment},
+        };
+        // Each linear span is one side of a regular polygon. The section projects onto the
+        // whole polygon, and central symmetry puts half the volume on either side of the cut.
+        let count = 48;
+        let step = 2.0 * PI / count as f64;
+        let ctrl: Vec<_> = (0..=count)
+            .map(|i| {
+                let (s, c) = (step * (i % count) as f64).sin_cos();
+                Vec3::new(3.0 * c, 3.0 * s, 0.0)
+            })
+            .collect();
+        let area = 0.5 * count as f64 * 9.0 * step.sin();
+        let o = Vec3::new(0.0, 0.0, 2.5);
+        for uneven in [false, true] {
+            let knots = (0..ctrl.len() + 2)
+                .map(|i| (i + if uneven { i / 2 } else { 0 }) as f64)
+                .collect();
+            let curve = BSpline::periodic(1, knots, ctrl.clone()).unwrap();
+            let profile = Profile::outline(vec![NamedSegment::new(
+                Segment::Spline {
+                    curve,
+                    reversed: false,
+                },
+                "wall",
+            )]);
+            let prism = extrude(&profile, &Frame::WORLD, 5.0, "p").unwrap();
+            // A steeper cut also crosses both end faces. Its projection leaves out a segment
+            // on each side, each twelve fan triangles less the triangle under their chord.
+            let clipped = area - 9.0 * (12.0 * step.sin() - 1.0);
+            for (n, projected) in [
+                (Vec3::new(0.2, -0.15, -1.0), area),
+                (Vec3::new(0.3, 0.6, 1.0), area),
+                (Vec3::new(2.5, 0.0, 3.0 * (PI / 4.0).cos()), clipped),
+            ] {
+                close(
+                    section_area(&prism, o, n).unwrap(),
+                    projected * n.norm() / n.z.abs(),
+                );
+                let (a, b) = split(&prism, o, n).unwrap();
+                for part in [&a, &b] {
+                    assert!(crate::check::check(part).is_empty());
+                    close(measure::volume(part), area * 2.5);
+                }
+            }
+        }
+    }
+
     /// The solid lofted through circles of each (radius, height), about the z axis.
     fn lofted(circles: &[(f64, f64)], ruled: bool) -> Brep {
         let sections: Vec<Section> = circles
