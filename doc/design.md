@@ -239,7 +239,7 @@ does. The first section sits at the range's start, the last at its end, and each
 the path first crosses its plane after the section before. Each section is read in the frame at its
 place, matched and fitted across the sections against arc length along the path, and carried back
 out at stations that double until every column stays within a tenth of `LINEAR` of its track. A
-path with an apex, an end condition or connections is unsupported.
+path with an apex, an end condition, connections or guides is unsupported.
 
 `loft_developable` joins two convex sections on parallel planes by rulings between points where
 their tangents run the same way, and so builds their convex hull: the plane through a ruling and
@@ -254,20 +254,26 @@ gives a flat triangle, a curved one a cone over it with its apex at the corner, 
 surface whose pole is the corner. Where both outlines hold a corner over a range, the two corners
 are joined by a side edge alone.
 
-`loft_guided` lofts along guide curves, one through each vertex of every loop of every section.
+`loft_guided` and `loft_with` take guides through some or all of a loop's vertices.
 Each guide is cut into a rail, the plane of each inner section found on it by sign changes of the
-distance over 512 samples and bisection, and the vertex there matched; the guides of a loop are
-ordered by the first section's vertices, and every section must hold them in that order. Each guide
-is then reparameterized piecewise linearly, its crossing parameters made knots of full multiplicity
-and moved to the guides' mean, so that all of a loop's guides cross each section at one parameter.
-The side between two neighbouring guides is the Gordon surface of its network (Gordon 1969; Piegl
-and Tiller 1997, §10.5): the ruled surface between the guides, plus the section edges interpolated
-across the sections (linearly through two rows, by the not-a-knot cubic through more), less the
-same interpolation of the corners ruled across; the three are brought to common degrees and knots
-in both directions and their control points summed. It then runs along both guides and through
-every section edge, and where the edges are straight it is the ruled surface between the guides,
-each ruling joining the points of one parameter. The sum is only the summed surface for polynomial
-nets, so a guided loft refuses rational curves. A loft to an apex ends every guide there.
+distance over 512 samples and bisection. A guide through the interior of an edge splits it there.
+Connections match the sections if given, otherwise each loop starts at its first guide. Each guide
+must hold the same place round the loop on every section, at most one guide per side edge.
+A loop without guides is matched and skinned as usual.
+
+Each guide is reparameterized piecewise linearly, its crossing parameters made knots of full
+multiplicity and moved to the guides' mean, so all of a loop's guides cross each section at one
+parameter. A side edge without a guide is interpolated like the section edges. End conditions
+apply only to unguided columns. A guide keeps its own end tangent, which must agree in direction
+with a normal end.
+
+Each side is the Gordon surface of its network (Gordon 1969; Piegl and Tiller 1997, §10.5):
+the ruled surface between the side edges, plus the section edges interpolated across the sections
+(by default linearly through two rows, by the not-a-knot cubic through more), less the
+same interpolation of the corners ruled across. The three are brought to common degrees and knots
+in both directions and their control points summed. Where neither side edge has a guide, the ruled
+surfaces cancel, leaving the skin. The sum is only the summed surface for polynomial nets, so a
+guided loop refuses rational curves. A loft to an apex ends every guide there.
 `Helix::spiral` gives a guide that is the path of a point screwed about an axis while its distance
 from the axis changes linearly with the turn (a helix when it does not change), in degree-7 Hermite
 pieces through its points and first three derivatives, spaced as a screw sweep's columns are with

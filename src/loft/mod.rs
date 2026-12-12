@@ -75,7 +75,7 @@ pub enum EndCondition {
     },
 }
 
-/// End conditions, connections and a path for [`loft_with`].
+/// End conditions, connections, guides and a path for [`loft_with`].
 #[derive(Clone, Debug, Default, PartialEq)]
 #[non_exhaustive]
 pub struct LoftOptions {
@@ -86,6 +86,8 @@ pub struct LoftOptions {
     /// Each connection gives one point on each section's outline in order. The side edges follow
     /// those points. Omit the apex from the points.
     pub connections: Vec<Vec<Point3>>,
+    /// Curves followed by individual side edges, as in [`loft_guided`].
+    pub guides: Vec<Guide>,
     /// A curve the sides follow, and the range of it from the first section to the last.
     pub path: Option<(Curve, (f64, f64))>,
 }
@@ -104,6 +106,12 @@ impl LoftOptions {
     /// These options with `points` added to [`connections`](LoftOptions::connections).
     pub fn connect(mut self, points: Vec<Point3>) -> LoftOptions {
         self.connections.push(points);
+        self
+    }
+
+    /// These options with `guide` added to [`guides`](LoftOptions::guides).
+    pub fn guide(mut self, guide: Guide) -> LoftOptions {
+        self.guides.push(guide);
         self
     }
 
@@ -331,18 +339,18 @@ impl Ring {
             .position(|piece| piece.at(0.0).dist(p) <= tol::LINEAR)
     }
 
-    fn vertex_at(&mut self, p: Point3) -> Result<()> {
+    fn vertex_at(&mut self, p: Point3) -> bool {
         if self.vertex_index(p).is_some() {
-            return Ok(());
+            return true;
         }
         for (i, piece) in self.pieces.iter().enumerate() {
             if let Some(t) = piece.project(p) {
                 let (a, b) = piece.split((t - piece.t0) / (piece.t1 - piece.t0));
                 self.pieces.splice(i..=i, [a, b]);
-                return Ok(());
+                return true;
             }
         }
-        invalid("a loft connection's point is off its section")
+        false
     }
 }
 
@@ -356,7 +364,9 @@ fn connect_rings(rings: &mut [Ring], connections: &[Vec<Point3>]) -> Result<Vec<
     for (s, ring) in rings.iter_mut().enumerate() {
         ring.seam_at(connections[0][s]);
         for points in connections {
-            ring.vertex_at(points[s])?;
+            if !ring.vertex_at(points[s]) {
+                return invalid("a loft connection's point is off its section");
+            }
         }
         let index = |ring: &Ring, p| {
             ring.vertex_index(p).ok_or_else(|| {
@@ -549,13 +559,17 @@ pub fn loft_to_point(
     )
 }
 
-/// [`loft`], or [`loft_to_point`] with an `apex`, with optional end conditions, connections and
-/// path.
+/// [`loft`], or [`loft_to_point`] with an `apex`, with optional end conditions, connections,
+/// guides and a path.
 ///
 /// With a [`Normal`](EndCondition::Normal) end, the loft is smooth even through two sections.
-/// Each control column is fitted in homogeneous coordinates by a cubic spline through all
+/// Each unguided control column is fitted in homogeneous coordinates by a cubic spline through all
 /// sections, with a knot at each section and a natural end at any free end. The derivative scale
 /// is measured before the fit or further refinement of the matched columns.
+///
+/// [Guides](loft_guided) keep their own end tangents. A guide on a ruled loft, or one whose
+/// tangent disagrees with a normal end, gives [`Error::InvalidInput`]. Connections take
+/// precedence over guides when matching sections.
 ///
 /// Along a [`path`](LoftOptions::path), the first section sits at the range's start, the last at
 /// its end, and each other one where the path first crosses its plane after the section before.
@@ -568,8 +582,8 @@ pub fn loft_to_point(
 /// section's outline or that crosses another between sections, or for a path whose range does not
 /// increase, does not cross a section's plane after the section before, or runs in a section's
 /// plane at its place. Returns [`Error::Unsupported`] for connections between sections with holes
-/// or stretches with unequal edge counts, or for a path with an apex, an end condition or
-/// connections.
+/// or stretches with unequal edge counts, or for a path with an apex, an end condition,
+/// connections or guides.
 pub fn loft_with(
     sections: &[Section],
     apex: Option<Point3>,
@@ -578,13 +592,17 @@ pub fn loft_with(
     feature: &str,
 ) -> Result<Brep> {
     let ends = [&options.start, &options.end];
+    if ruled && !options.guides.is_empty() {
+        return invalid("a ruled loft takes no guides");
+    }
     if let Some((curve, range)) = &options.path {
         if apex.is_some()
             || ends.iter().any(|&e| *e != EndCondition::Free)
             || !options.connections.is_empty()
+            || !options.guides.is_empty()
         {
             return Err(Error::Unsupported(
-                "a loft along a path with an apex, an end condition or connections".into(),
+                "a loft along a path with an apex, an end condition, connections or guides".into(),
             ));
         }
         return path::lofted(sections, ruled, curve, *range, feature);
@@ -931,16 +949,22 @@ fn lofted(
     let (mut length, mut points) = (0.0, 0);
     let mut frames = None;
     let mut matched = Vec::new();
+    let mut remaining: Vec<_> = options.guides.iter().collect();
     for li in 0..profiles[0].loops.len() {
         let mut rings: Vec<Ring> = sections
             .iter()
             .zip(&profiles)
             .map(|(s, p)| ring(s, &p.loops[li], along))
             .collect::<Result<_>>()?;
+        let guides = guide::split(&mut rings, sections, apex, &mut remaining)?;
         let connections = if connected {
             connect_rings(&mut rings, &options.connections)?
         } else {
-            match_rings(&mut rings)?;
+            if let Some(first) = guides.first() {
+                guide::align(&mut rings, first)?;
+            } else {
+                match_rings(&mut rings)?;
+            }
             Vec::new()
         };
         if frames.is_none() {
@@ -957,7 +981,10 @@ fn lofted(
             points += columns.iter().map(|col| col[0].pw.len()).sum::<usize>();
             params
         });
-        matched.push((pieces, columns, params, connections));
+        matched.push((pieces, columns, params, connections, guides));
+    }
+    if !remaining.is_empty() {
+        return invalid("a loft's guide misses its first section");
     }
     let frames =
         frames.ok_or_else(|| Error::InvalidInput("a loft section has no outline".into()))?;
@@ -970,9 +997,11 @@ fn lofted(
     let mut b = Brep::new();
     let mut faces = Vec::new();
     let (mut first, mut last) = (Vec::new(), Vec::new());
-    for (pieces, columns, params, connections) in matched {
+    for (pieces, columns, params, connections, guides) in matched {
         let rows = pieces.len();
-        let bands = if let Some(params) = params {
+        let bands = if !guides.is_empty() {
+            vec![guide::band(&columns, &guides, given)?]
+        } else if let Some(params) = params {
             vec![smooth_band(
                 &columns,
                 rows,
