@@ -13,7 +13,7 @@ use crate::{
     ctx::Ctx,
     edit::{Affine, Wall},
     geom::Surface,
-    math::{Frame, Transform},
+    math::{Frame, Transform, Vec3},
     topo::{Brep, FaceId},
 };
 
@@ -67,6 +67,18 @@ pub fn shell_rounded(
 pub fn draft(ctx: &Ctx, b: &Brep, faces: &[FaceId], neutral: &Frame, angle: f64) -> Result<Brep> {
     ctx.poll()?;
     ctx.finish(crate::edit::draft(b, faces, neutral, angle))
+}
+
+/// [`crate::edit::draft_faces`], under `ctx`.
+pub fn draft_faces(
+    ctx: &Ctx,
+    b: &Brep,
+    hinged: &[(FaceId, Frame)],
+    pull: Vec3,
+    angle: f64,
+) -> Result<Brep> {
+    ctx.poll()?;
+    ctx.finish(crate::edit::draft_faces(b, hinged, pull, angle))
 }
 
 /// [`crate::edit::move_faces`], under `ctx`.

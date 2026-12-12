@@ -8,7 +8,7 @@
 
 use crate::hash::HashMap;
 use std::collections::BTreeSet;
-use std::f64::consts::TAU;
+use std::f64::consts::{FRAC_PI_2, TAU};
 
 use crate::{
     Error, Result, check,
@@ -97,16 +97,52 @@ fn clear_of_contacts<'a>(b: &Brep, faces: impl IntoIterator<Item = &'a FaceId>) 
 /// `b` with each of `faces` tilted by `angle` about the line where it meets the `neutral` plane, its
 /// outward normal turned towards the plane's normal: positive angles narrow the part along it.
 pub fn draft(b: &Brep, faces: &[FaceId], neutral: &Frame, angle: f64) -> Result<Brep> {
-    let k = neutral.z;
+    let hinged = faces.iter().map(|&f| (f, neutral));
+    drafted(b, hinged, neutral.z, angle, Some(neutral))
+}
+
+/// [`draft`] with a neutral plane for each face and a separate pull direction. Each planar face
+/// turns about its line on its neutral plane until its outward unit normal has component
+/// `sin(angle)` along the pull. A cylinder along the pull becomes a cone through its circle on the
+/// neutral plane. Drafting a cylinder about a plane not square to the pull returns
+/// [`Error::Unsupported`].
+pub fn draft_faces(b: &Brep, hinged: &[(FaceId, Frame)], pull: Vec3, angle: f64) -> Result<Brep> {
+    let Some((_, first)) = hinged.first() else {
+        return invalid("a draft needs a face");
+    };
+    let Some(k) = pull.unit() else {
+        return invalid("a draft needs a pull direction");
+    };
+    if !angle.is_finite() || angle.abs() >= FRAC_PI_2 {
+        return invalid("a draft angle must be strictly between −π/2 and π/2");
+    }
+    let common = (first.z.dist(k) <= tol::ANGULAR
+        && hinged.iter().all(|(_, plane)| plane == first))
+    .then_some(first);
+    let faces = hinged.iter().map(|(f, plane)| (*f, plane));
+    drafted(b, faces, common.map_or(k, |fr| fr.z), angle, common)
+}
+
+fn drafted<'a>(
+    b: &Brep,
+    hinged: impl Iterator<Item = (FaceId, &'a Frame)>,
+    k: Vec3,
+    angle: f64,
+    common: Option<&Frame>,
+) -> Result<Brep> {
     let mut moved = HashMap::default();
     let mut cones = HashMap::default();
-    for &g in faces {
+    for (g, neutral) in hinged {
+        let square = neutral.z.cross(k).norm() <= tol::ANGULAR;
         let face = b.face(g);
         // A cylinder along the pull becomes the cone through its circle on the neutral plane:
         // narrowing along the pull where the material lies inside it, widening a bore.
         if let Surface::Cylinder(c) = &face.surface
             && c.frame.z.cross(k).norm() <= tol::ANGULAR
         {
+            if !square {
+                return unsupported("drafting a cylinder about a plane not square to the pull");
+            }
             let level = (neutral.origin - c.frame.origin).dot(k) / c.frame.z.dot(k);
             let frame = Frame::new(c.frame.origin + c.frame.z * level, k, c.frame.x)?;
             let half_angle = if face.reversed { angle } else { -angle };
@@ -123,6 +159,11 @@ pub fn draft(b: &Brep, faces: &[FaceId], neutral: &Frame, angle: f64) -> Result<
         let Some(fr) = plane_of(&face.surface) else {
             return unsupported(&format!("drafting {} face", face.surface.a_kind()));
         };
+        if !square {
+            let a = if face.reversed { -angle } else { angle };
+            moved.insert(g, sloped_hinge(&fr, neutral, k, a)?);
+            continue;
+        }
         let n = if face.reversed { -fr.z } else { fr.z };
         let (Some(level), Some(up)) = ((n - k * n.dot(k)).unit(), (k - n * n.dot(k)).unit()) else {
             return Err(Error::InvalidInput(
@@ -168,6 +209,7 @@ pub fn draft(b: &Brep, faces: &[FaceId], neutral: &Frame, angle: f64) -> Result<
         if cones.is_empty()
             && crate::edit::local::direct_allowed()
             && meeting::allowed()
+            && let Some(neutral) = common
             && let Some(out) = meeting::drafted(b, &moved, neutral, angle)
         {
             return Ok(out);
@@ -176,6 +218,36 @@ pub fn draft(b: &Brep, faces: &[FaceId], neutral: &Frame, angle: f64) -> Result<
             .map(|(out, _)| out)
             .map_err(|_| e)
     })
+}
+
+fn sloped_hinge(face: &Frame, neutral: &Frame, k: Vec3, angle: f64) -> Result<Frame> {
+    let n = face.z;
+    let h = n.cross(neutral.z);
+    let length = h.norm();
+    if length <= tol::ANGULAR {
+        return invalid("a face parallel to the neutral plane has no draft");
+    }
+    let axis = h / length;
+    let distance = (neutral.origin - face.origin).dot(neutral.z) / length;
+    let hinge = face.origin + axis.cross(n) * distance;
+
+    // In the plane square to the hinge, only the projection of the pull contributes to the angle.
+    let across = k.cross(axis);
+    let cos_beta = across.norm();
+    if cos_beta <= tol::ANGULAR {
+        return invalid("a hinge along the pull has no draft");
+    }
+    let lift = angle.sin() / cos_beta;
+    if lift.abs() >= 1.0 {
+        return invalid("the draft angle is too steep for the hinge");
+    }
+    let out = across / cos_beta;
+    let side = out.dot(n);
+    if side.abs() <= tol::ANGULAR {
+        return invalid("a face that turns as far either way about its hinge has no draft");
+    }
+    let tilted = out * (1.0 - lift * lift).sqrt().copysign(side) + axis.cross(out) * lift;
+    Frame::new(hinge, tilted, axis)
 }
 
 /// [`move_planes`], or [`move_faces`] where a curved face meets the moved planes.

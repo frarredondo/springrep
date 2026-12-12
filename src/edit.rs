@@ -41,7 +41,7 @@ use between::{Pairing, between};
 pub use delete::delete_faces;
 pub use parted::draft_parted;
 pub use rounded::shell_rounded;
-pub use tweak::{draft, move_faces, move_faces_by, offset_faces};
+pub use tweak::{draft, draft_faces, move_faces, move_faces_by, offset_faces};
 
 fn named(segment: Segment, name: &str) -> NamedSegment {
     NamedSegment::new(segment, name)
