@@ -168,7 +168,7 @@ fn arcs(c: &Curve, (t0, t1): (f64, f64)) -> Option<Vec<Arc<'_>>> {
                 .map(|w| {
                     s.segment(w[0], w[1])
                         .ok()
-                        .map(|x| Arc::Poly(x.control_points().to_vec(), (w[0], w[1])))
+                        .map(|x| Arc::Poly(x.control_points().to_vec(), x.domain()))
                 })
                 .collect()
         }

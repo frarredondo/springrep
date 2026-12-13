@@ -902,17 +902,27 @@ impl BSpline {
     pub(crate) fn segment(&self, a: f64, b: f64) -> Result<BSpline> {
         let p = self.degree;
         // An end on a knot to rounding is on it: one inserted beside it would leave a span too
-        // short to carry a direction.
+        // short to carry a direction. Where another span's parameters run far longer, an end may
+        // be that near a knot in them and far from it along the curve: it stays where it is.
         let (lo, hi) = self.domain();
         let near = 1e-9 * (hi - lo);
         let snap = |t: f64| {
             self.knots
                 .iter()
                 .copied()
-                .find(|k| (k - t).abs() <= near)
+                .min_by(|j, k| (j - t).abs().total_cmp(&(k - t).abs()))
+                .filter(|&k| {
+                    let speed = self.eval_ders(t, 1)[1].norm();
+                    (k - t).abs() <= near.min(tol::param(speed))
+                })
                 .unwrap_or(t)
         };
-        let (a, b) = (snap(a), snap(b));
+        // A piece whose two ends are both on one knot keeps its own ends.
+        let (a, b) = match (snap(a), snap(b)) {
+            (x, y) if x < y => (x, y),
+            _ if a < b => (a, b),
+            _ => return invalid("a spline's piece has a length"),
+        };
         let count = |s: &BSpline, t: f64| s.knots.iter().filter(|&&x| x == t).count();
         let s = self.with_knot(a, p.saturating_sub(count(self, a)))?;
         let s = s.with_knot(b, p.saturating_sub(count(&s, b)))?;

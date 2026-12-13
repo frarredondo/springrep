@@ -549,17 +549,12 @@ fn spans(c: &Curve, (t0, t1): (f64, f64)) -> Option<Vec<Span>> {
             let mut ks = vec![a];
             ks.extend(sp.breakpoints(a, z));
             ks.push(z);
-            // A span shorter than a spline tells its knots apart by has no piece of its own:
-            // its points lie within that of the next span's end, far inside the tolerance the
-            // spans are clipped with.
-            let (lo, hi) = sp.domain();
-            let least = 1e-9 * (hi - lo);
             ks.windows(2)
-                .filter(|w| w[1] - w[0] > least)
+                .filter(|w| w[1] > w[0])
                 .map(|w| {
                     sp.segment(w[0], w[1])
                         .ok()
-                        .map(|x| (x.control_points().to_vec(), (w[0], w[1])))
+                        .map(|x| (x.control_points().to_vec(), x.domain()))
                 })
                 .collect()
         }
