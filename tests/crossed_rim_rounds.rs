@@ -5,7 +5,8 @@
 //! of the rim's outline set back from both walls.
 
 use springrep::{
-    blend::fillet_edges,
+    Error,
+    blend::{fillet, fillet_edges},
     boolean::difference,
     check,
     math::{Frame, Vec2, Vec3},
@@ -191,4 +192,36 @@ fn rim_rounds_cross_past_a_sharp_corner_between_curved_walls() {
 #[test]
 fn rim_rounds_cross_past_a_sharp_corner_between_walls_that_bulge_unlike() {
     crossed(0.4, -0.3);
+}
+
+#[test]
+fn a_round_refuses_a_spline_rim_that_crosses_back_through_the_cut_plane() {
+    // The spline starts below the line continued past the kink and ends above it.
+    // Cutting at the whole plane leaves the far part of the spline rim sharp.
+    let (s, c) = 5.5_f64.to_radians().sin_cos();
+    let start = Vec2::new(-c, -s) * 20.0;
+    let back = start + Vec2::new(-s, c) * 20.0;
+    let q = Vec2::new;
+    let end = q(23.5, 6.0);
+    let right = end + q(-8.0, 15.0);
+    let spline = Segment::Bezier {
+        ctrl: vec![Vec2::ZERO, q(8.0, 0.0), q(16.0, 2.0), end],
+        weights: vec![1.0; 4],
+    };
+    let plan = Profile::outline(vec![
+        NamedSegment::line(start, Vec2::ZERO, "line"),
+        NamedSegment::new(spline, "spline"),
+        NamedSegment::line(end, right, "right"),
+        NamedSegment::line(right, back, "back"),
+        NamedSegment::line(back, start, "left"),
+    ]);
+    let plate = extrude(&plan, &Frame::WORLD, 10.0, "b").unwrap();
+    // Cut where the two rounds cross, and where the spline's alone ends.
+    let rims = [("b.end", "b.line"), ("b.end", "b.spline")];
+    for edges in [&rims[..], &rims[1..]] {
+        assert!(
+            matches!(fillet(&plate, edges, 0.3, "f"), Err(Error::Unsupported(_))),
+            "{edges:?}"
+        );
+    }
 }
