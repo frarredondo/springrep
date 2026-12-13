@@ -238,11 +238,16 @@ fn a_straight_rim_beside_a_spline_s_is_rounded_whole() {
 
 #[test]
 fn a_round_that_shows_the_end_of_a_run_is_refused() {
-    // The spline stays within the round's width of the line carried on, whose plane cuts the
-    // spline's round thin as far as it runs.
+    // The line carried on runs within the round's width of the spline: all along the first, and
+    // at the far end of the second, whose round its plane cuts there short of the rim.
     let q = Vec2::new;
-    let removed = line_and_spline([q(8.0, 0.0), q(16.0, 0.6), q(24.0, 1.2)]);
-    assert!(matches!(removed, Err(Error::Unsupported(_))), "{removed:?}");
+    for ctrl in [
+        [q(8.0, 0.0), q(16.0, 0.6), q(24.0, 1.2)],
+        [q(8.0, 0.0), q(16.0, 0.0), q(24.0, 1.1)],
+    ] {
+        let removed = line_and_spline(ctrl);
+        assert!(matches!(removed, Err(Error::Unsupported(_))), "{removed:?}");
+    }
 }
 
 #[test]
