@@ -4,8 +4,11 @@
 //! with them. The rounds cross behind the corner and meet in a crease that runs up to the point
 //! of the rim's outline set back from both walls.
 
+use std::f64::consts::PI;
+
 use springrep::{
-    blend::fillet_edges,
+    Error, Result,
+    blend::{fillet, fillet_edges},
     boolean::difference,
     check,
     math::{Frame, Vec2, Vec3},
@@ -186,6 +189,60 @@ fn rim_rounds_cross_past_a_sharp_corner_between_curved_walls() {
         "{corner:?}"
     );
     assert!(corner.x > 15.0 && corner.y > 15.0);
+}
+
+const KINK: f64 = 3.0 * PI / 180.0;
+
+/// What a round of 0.3 removes along two top rims of a plate: a line 20 long, and past a kink away
+/// from the plate the cubic from the origin along x on the control points `ctrl`.
+fn line_and_spline(ctrl: [Vec2; 3]) -> Result<f64> {
+    let q = Vec2::new;
+    let (s, c) = KINK.sin_cos();
+    let start = q(-c, -s) * 20.0;
+    let [_, before, end] = ctrl;
+    let along = (end - before) * (17.0 / (end - before).norm());
+    let (right, back) = (end + q(-along.y, along.x), start + q(-s, c) * 20.0);
+    let spline = Segment::Bezier {
+        ctrl: [&[Vec2::ZERO], &ctrl[..]].concat(),
+        weights: vec![1.0; 4],
+    };
+    let plan = Profile::outline(vec![
+        NamedSegment::line(start, Vec2::ZERO, "line"),
+        NamedSegment::new(spline, "spline"),
+        NamedSegment::line(end, right, "right"),
+        NamedSegment::line(right, back, "back"),
+        NamedSegment::line(back, start, "left"),
+    ]);
+    let plate = extrude(&plan, &Frame::WORLD, 10.0, "b")?;
+    let out = fillet(
+        &plate,
+        &[("b.end", "b.line"), ("b.end", "b.spline")],
+        0.3,
+        "f",
+    )?;
+    Ok(measure::volume(&plate) - measure::volume(&out))
+}
+
+#[test]
+fn a_straight_rim_beside_a_spline_s_is_rounded_whole() {
+    // The spline turns on away from the line past the kink, so its wall, run on behind the kink,
+    // crosses the line's round there.
+    let q = Vec2::new;
+    let removed = line_and_spline([q(8.0, 0.0), q(16.0, -0.8), q(23.92, -2.4)]).unwrap();
+    let turn = KINK + 2.0 * 0.1_f64.atan();
+    // The round's section has area r²(1 − π/4) and first moment r³(5/6 − π/4) about the wall. It
+    // runs along 20 of line and 24.08 of spline, and outward round the kink and the spline's turn.
+    let expected = 0.09 * (1.0 - PI / 4.0) * 44.08 + 0.027 * (5.0 / 6.0 - PI / 4.0) * turn;
+    assert!((removed - expected).abs() < 1e-7, "{removed} {expected}");
+}
+
+#[test]
+fn a_round_that_shows_the_end_of_a_run_is_refused() {
+    // The spline stays within the round's width of the line carried on, whose plane cuts the
+    // spline's round thin as far as it runs.
+    let q = Vec2::new;
+    let removed = line_and_spline([q(8.0, 0.0), q(16.0, 0.6), q(24.0, 1.2)]);
+    assert!(matches!(removed, Err(Error::Unsupported(_))), "{removed:?}");
 }
 
 #[test]
