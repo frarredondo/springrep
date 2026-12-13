@@ -811,6 +811,8 @@ pub(super) fn blend(
     let mut pieces: Vec<Brep> = Vec::with_capacity(runs.len());
     // The creases whose first run's piece holds what the two runs share past them.
     let mut whole: BTreeSet<VertexId> = BTreeSet::new();
+    // Whether a straight run crosses one along a spline's wall.
+    let mut beside_spline = false;
     for (r, members) in runs.iter().enumerate() {
         let mut piece = tools[r].clone();
         for (i, v, end) in ends_of(members) {
@@ -864,8 +866,30 @@ pub(super) fn blend(
                             piece
                         }
                         Some(Err(Error::Canceled)) => return Err(Error::Canceled),
-                        _ => clip_at_wall(&piece, f, p, -side)
-                            .map_err(|e| refused("its piece", v, e))?,
+                        _ => {
+                            let trim = |x: &Brep| clip_at_wall(x, f, p, -side);
+                            let cut = trim(&piece).map_err(|e| refused("its piece", v, e))?;
+                            // A spline's wall, run on behind the corner, can cut a straight run
+                            // past the other run's end, where nothing the two share puts it back.
+                            // The straight run is then cut only half as far back.
+                            let back = leaving(body, picked[i].edge, v).expect("checked above");
+                            let end = plans[run_index(j)].2.run;
+                            let beyond = |x: &Brep| {
+                                let off = |w| (x.vertex(w).point - p).dot(back);
+                                x.vertex_ids().filter(|&w| off(w) > end).count()
+                            };
+                            let here = straight(r) && spline(f);
+                            beside_spline |= here;
+                            if here && beyond(&cut) != beyond(&piece) {
+                                let o = p + back * (0.5 * end);
+                                clip(&piece, o, -back)
+                                    .and_then(|near| trim(&near))
+                                    .and_then(|near| boolean::union(&near, &clip(&piece, o, back)?))
+                                    .map_err(|e| refused("its piece", v, e))?
+                            } else {
+                                cut
+                            }
+                        }
                     };
                 }
             }
@@ -1147,6 +1171,16 @@ pub(super) fn blend(
     let problems = check::check(&out);
     if !problems.is_empty() {
         return unsupported(&format!("whose result does not check: {}", problems[0]));
+    }
+    // Where the two bend across each other again, the end of a run can be left showing: a face
+    // neither the blend's nor the body's.
+    let left_over = |f: FaceId| {
+        let face = out.face(f);
+        let holds = |b: FaceId| boolean::same_domain(&body.face(b).surface, &face.surface);
+        face.names.is_empty() && !body.face_ids().any(holds)
+    };
+    if beside_spline && out.face_ids().any(left_over) {
+        return unsupported("whose round shows the end of a run");
     }
     Ok(Some(out))
 }
