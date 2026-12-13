@@ -100,9 +100,7 @@ use crate::{
     math::{Frame, Point3, Vec2, Vec3},
     profile::{NamedSegment, Profile, ProfileLoop, Segment},
     sweep, tol,
-    topo::{
-        Brep, CoedgeId, CoedgeSpec, Edge, EdgeId, FaceId, FaceName, Facts, OnFace, PCurve, VertexId,
-    },
+    topo::{Brep, CoedgeId, CoedgeSpec, EdgeId, FaceId, FaceName, Facts, OnFace, PCurve, VertexId},
 };
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -301,7 +299,7 @@ fn chamfer_two_edges_in(
     along_other: f64,
     feature: &str,
 ) -> Result<Brep> {
-    let (apart, names, skip) = apart_names(body, &[edge])?;
+    let (apart, names, skip) = apart_names(body, std::slice::from_ref(&edge))?;
     let (a, b) = &names[0];
     let Some(first_is_a) = chain_side(&apart, a, b, first, &skip)? else {
         return invalid(
@@ -373,7 +371,7 @@ fn chamfer_distance_angle_in(
     if !(angle > tol::ANGULAR && angle < PI - tol::ANGULAR) {
         return invalid("a chamfer's angle must lie strictly between 0 and a half turn");
     }
-    let (apart, names, skip) = apart_names(body, &[edge])?;
+    let (apart, names, skip) = apart_names(body, std::slice::from_ref(&edge))?;
     let (a, b) = &names[0];
     let Some(first_is_a) = chain_side(&apart, a, b, first, &skip)? else {
         return invalid(
@@ -607,18 +605,95 @@ fn own_error(body: &Brep, e: Error) -> Error {
     }
 }
 
-/// What the pairs of temporary face names alone cannot tell: a point on each edge to leave out,
-/// and the indices of each edge picked, where several picks lie between the same faces.
+/// The edges picked by id, `given[i]` with index `i`. Empty for picks by name.
 #[derive(Default)]
 struct Skip<'a> {
-    points: Vec<Point3>,
-    seeds: Vec<(&'a Edge, BTreeSet<usize>)>,
+    given: &'a [EdgeId],
+    /// For the picks after a cut, the first pick and the solid it was made in.
+    first: Option<(&'a Brep, &'a [Picked])>,
+}
+
+impl Skip<'_> {
+    /// Which original edge `e` comes from. A cut can shorten one end and extend the other over
+    /// a wall it fills. Take the nearest edge between the same faces that still meets `e`.
+    fn original(&self, body: &Brep, e: EdgeId) -> Option<EdgeId> {
+        let Some((was, _)) = self.first else {
+            return Some(e);
+        };
+        let edge = body.edge(e);
+        let curve = edge.curve.as_ref()?;
+        let middle = curve.eval(0.5 * (edge.range.0 + edge.range.1));
+        let uses = body.edge_uses(e);
+        was.edge_ids()
+            .filter(|&o| {
+                let on =
+                    |&c: &CoedgeId| (was.edge_uses(o).iter()).any(|&d| same_face(body, c, was, d));
+                uses.iter().all(on)
+            })
+            .filter_map(|o| {
+                let old = was.edge(o);
+                let c = old.curve.as_ref()?;
+                let t = c.project(middle, old.range.0, old.range.1);
+                // A filled wall can also make a new rim across a gap from every old one.
+                let p = c.eval(t);
+                let u = curve.project(p, edge.range.0, edge.range.1);
+                (curve.eval(u).dist(p) <= tol::LINEAR).then(|| (p.dist(middle), o))
+            })
+            .min_by(|a, b| a.0.total_cmp(&b.0))
+            .map(|(_, o)| o)
+    }
+
+    /// The indices the edge `e` of `body` carries.
+    fn own(&self, body: &Brep, e: EdgeId) -> BTreeSet<usize> {
+        let Some((_, picked)) = self.first else {
+            return (0..self.given.len())
+                .filter(|&i| self.given[i] == e)
+                .collect();
+        };
+        self.original(body, e)
+            .and_then(|o| picked.iter().find(|pk| pk.edge == o))
+            .map_or_else(BTreeSet::new, |pk| pk.pairs.clone())
+    }
+
+    /// What is left of the first pick that the walk to `out` missed: a cut can take the whole of
+    /// `given[i]` and leave the rest of its chain, between other faces too.
+    fn missed(&self, body: &Brep, out: &[Picked]) -> Vec<Picked> {
+        let Some((was, picked)) = self.first else {
+            return Vec::new();
+        };
+        let left = |e: EdgeId| {
+            let &[c, d] = body.edge_uses(e) else {
+                return None;
+            };
+            picked.iter().find_map(|pk| {
+                let coedges = [[c, d], [d, c]]
+                    .into_iter()
+                    .find(|cs| (0..2).all(|k| same_face(body, cs[k], was, pk.coedges[k])))?;
+                (self.original(body, e) == Some(pk.edge)).then(|| Picked {
+                    edge: e,
+                    pairs: pk.pairs.clone(),
+                    faces: coedges.map(|c| body.coedge_face(c)),
+                    coedges,
+                })
+            })
+        };
+        body.edge_ids()
+            .filter(|&e| out.iter().all(|pk| pk.edge != e))
+            .filter_map(left)
+            .collect()
+    }
+}
+
+/// Whether the faces of coedge `c` of `a` and `d` of `b` share a name.
+fn same_face(a: &Brep, c: CoedgeId, b: &Brep, d: CoedgeId) -> bool {
+    let names = &a.face(a.coedge_face(c)).names;
+    !names.is_disjoint(&b.face(b.coedge_face(d)).names)
 }
 
 type Apart<'a> = (Brep, Vec<(String, String)>, Skip<'a>);
 
-/// `body` with its faces named apart, each edge's pair of names and which other edges to skip.
-fn apart_names<'a>(body: &'a Brep, edges: &[EdgeId]) -> Result<Apart<'a>> {
+/// `body` with its faces named apart, each edge's pair of names and the edges as picks.
+fn apart_names<'a>(body: &Brep, edges: &'a [EdgeId]) -> Result<Apart<'a>> {
     let mut apart = body.clone();
     let name = |f: FaceId| format!("{APART}.f{}", f.index());
     for f in body.face_ids() {
@@ -694,27 +769,11 @@ fn apart_names<'a>(body: &'a Brep, edges: &[EdgeId]) -> Result<Apart<'a>> {
         .iter()
         .map(|&[c, d]| (name(body.coedge_face(c)), name(body.coedge_face(d))))
         .collect();
-    let faces_of = |e: EdgeId| -> BTreeSet<FaceId> {
-        body.edge_uses(e)
-            .iter()
-            .map(|&c| body.coedge_face(c))
-            .collect()
+    let skip = Skip {
+        given: edges,
+        first: None,
     };
-    let wanted: Vec<BTreeSet<FaceId>> = edges.iter().map(|&e| faces_of(e)).collect();
-    let points = body
-        .edge_ids()
-        .filter(|e| !edges.contains(e) && wanted.contains(&faces_of(*e)))
-        .filter_map(|e| {
-            let edge = body.edge(e);
-            let c = edge.curve.as_ref()?;
-            Some(c.eval(0.5 * (edge.range.0 + edge.range.1)))
-        })
-        .collect();
-    let seeds = (0..)
-        .zip(edges)
-        .map(|(i, &e)| (body.edge(e), [i].into()))
-        .collect();
-    Ok((apart, names, Skip { points, seeds }))
+    Ok((apart, names, skip))
 }
 
 /// [`fillet`] of the edges `pairs` name.
@@ -919,15 +978,10 @@ fn blend_with(
         return invalid("a blend's size must be positive");
     }
     let picked = pick(body, pairs, skip, true)?;
-    // Later picks go by the indices each edge has now: a cut can take the whole of `edges[i]` and
-    // leave the rest of its chain.
-    let indexed = |pk: &Picked| (body.edge(pk.edge), pk.pairs.clone());
-    let seeds = match skip.seeds[..] {
-        [] => Vec::new(),
-        _ => picked.iter().map(indexed).collect(),
+    let skip = &Skip {
+        given: skip.given,
+        first: (!skip.given.is_empty()).then_some((body, &picked)),
     };
-    let points = skip.points.clone();
-    let skip = &Skip { points, seeds };
     // Concave and convex edges meeting at a vertex: the concave ones are blended first, and the
     // convex ones then run on round the rounds those leave, as a tangent chain picked again.
     let convex: Vec<Option<bool>> = picked
@@ -2903,20 +2957,14 @@ pub(crate) fn picked_edges(body: &Brep, pair: &EdgeName) -> Result<Vec<EdgeId>> 
 /// whole chain of each edge it names, tangent or kinked that slightly. An edge two pairs pick is
 /// blended once and carries both pairs' names.
 fn pick(body: &Brep, pairs: &[EdgeName], skip: &Skip, strict: bool) -> Result<Vec<Picked>> {
-    let picked = named(body, pairs, &skip.points, strict)?;
+    let picked = named(body, pairs, skip, strict)?;
     // Keep the order and sides the pairs picked. Only where several indices name the same
     // two faces do we need to follow the picks separately to tell whose rim each piece is.
-    if skip.seeds.is_empty() || picked.iter().all(|pk| pk.pairs.len() == 1) {
-        return Ok(run_on(body, picked, CHAIN_ANGLE));
-    }
+    let shared = |pk: &&Picked| !skip.given.is_empty() && pk.pairs.len() > 1;
     let mut reached: HashMap<EdgeId, BTreeSet<usize>> = HashMap::default();
-    for pk in picked.iter().filter(|pk| pk.pairs.len() > 1) {
+    for pk in picked.iter().filter(shared) {
         let mut seed = pk.clone();
-        let edge = body.edge(pk.edge);
-        seed.pairs.retain(|i| {
-            let mut seeds = skip.seeds.iter();
-            seeds.any(|(was, own)| own.contains(i) && remains_of(edge, was))
-        });
+        seed.pairs = skip.own(body, pk.edge);
         for link in run_on(body, vec![seed], CHAIN_ANGLE) {
             reached.entry(link.edge).or_default().extend(link.pairs);
         }
@@ -2929,29 +2977,16 @@ fn pick(body: &Brep, pairs: &[EdgeName], skip: &Skip, strict: bool) -> Result<Ve
             pk.pairs.retain(|i| indices.contains(i));
         }
     }
-    Ok(out)
-}
-
-/// A cut can shorten an edge and change its id. Test a point of the remaining stretch
-/// against the original edge, whose own midpoint the cut may have taken.
-fn remains_of(edge: &Edge, original: &Edge) -> bool {
-    let (Some(c), Some(old)) = (&edge.curve, &original.curve) else {
-        return false;
-    };
-    let q = c.eval(0.5 * (edge.range.0 + edge.range.1));
-    let t = old.project(q, original.range.0, original.range.1);
-    old.eval(t).dist(q) <= tol::LINEAR
+    let missed = skip.missed(body, &out);
+    if missed.is_empty() {
+        return Ok(out);
+    }
+    out.extend(missed);
+    Ok(run_on(body, out, CHAIN_ANGLE))
 }
 
 /// The edges named directly, before following their chains. A variable radius needs one such edge.
-fn named(body: &Brep, pairs: &[EdgeName], skip: &[Point3], strict: bool) -> Result<Vec<Picked>> {
-    let skipped = |e: EdgeId| {
-        let edge = body.edge(e);
-        edge.curve.as_ref().is_some_and(|c| {
-            skip.iter()
-                .any(|&q| c.eval(c.project(q, edge.range.0, edge.range.1)).dist(q) <= tol::LINEAR)
-        })
-    };
+fn named(body: &Brep, pairs: &[EdgeName], skip: &Skip, strict: bool) -> Result<Vec<Picked>> {
     let mut uses: HashMap<EdgeId, Vec<CoedgeId>> = HashMap::default();
     for c in body.coedge_ids() {
         uses.entry(body.coedge(c).edge).or_default().push(c);
@@ -2980,9 +3015,6 @@ fn named(body: &Brep, pairs: &[EdgeName], skip: &[Point3], strict: bool) -> Resu
             let Some((fs, cs)) = two_faced(e) else {
                 continue;
             };
-            if skipped(e) {
-                continue;
-            }
             let order = if on_a.contains(&fs[0]) && on_b.contains(&fs[1]) {
                 [0, 1]
             } else if on_a.contains(&fs[1]) && on_b.contains(&fs[0]) {
@@ -2990,6 +3022,10 @@ fn named(body: &Brep, pairs: &[EdgeName], skip: &[Point3], strict: bool) -> Resu
             } else {
                 continue;
             };
+            let given = |o| skip.given.contains(&o);
+            if !skip.given.is_empty() && !skip.original(body, e).is_some_and(given) {
+                continue;
+            }
             found = true;
             if let Some(&k) = index.get(&e) {
                 out[k].pairs.insert(i);
