@@ -1582,12 +1582,22 @@ fn blend_settled(
                     cornered = true;
                     continue;
                 }
-                ends[*i][end] = free_end(body, &picked[*i], &outlines[*i], v)?;
-                beyonds[*i][end] =
-                    run::beyond(body, &picked, &picked[*i], &sections[*i], &outlines[*i], v);
+                let (s, o) = (&sections[*i], &outlines[*i]);
+                ends[*i][end] = free_end(body, &picked[*i], o, v)?;
+                beyonds[*i][end] = run::beyond(body, &picked, &picked[*i], s, o, v);
                 let plain = beyonds[*i][end]
                     .as_ref()
                     .is_ok_and(run::Beyond::takes_nothing);
+                // No further wall ends the piece; a concave one past a short edge may be [`spilled`].
+                let alone = beyonds[*i][end]
+                    .as_ref()
+                    .is_ok_and(|b| b.extra.is_empty() && (plain || s.convex));
+                if alone && passes_beside(s, o, ends[*i][end], end) {
+                    return Err(Error::Unsupported(
+                        "a straight blend whose contact misses the cylinder or cone it ends on"
+                            .into(),
+                    ));
+                }
                 closes[*i][end] = match ends[*i][end] {
                     End::Exact if plain => Some(strip::Close::Square),
                     End::Trim(Clip::Plane { origin, keep }) if plain => Some(strip::Close::Plane {
@@ -5076,22 +5086,9 @@ fn surface_run(s: &Section, o: &Outline, clip: &Clip, k: usize) -> Option<(f64, 
     };
     let onward = if k == 1 { frame.z } else { -frame.z };
     let cap = cap_points(o);
-    // Each cap point p + onward·t lies off the surface by f(t) = A·t² + 2B·t + C, negative inside.
-    // With it, how far off zero f may be for a point the tolerance puts on the surface.
     let quadratics: Vec<[f64; 4]> = cap
         .iter()
-        .map(|&q| {
-            let p = s.path.place(q, k == 1) - origin;
-            let (h0, ah) = (p.dot(axis), onward.dot(axis));
-            let (rho, arho) = (p - axis * h0, onward - axis * ah);
-            let r = r0 + slope * h0;
-            [
-                arho.dot(arho) - slope * slope * ah * ah,
-                rho.dot(arho) - slope * ah * r,
-                rho.dot(rho) - r * r,
-                2.0 * r.abs() * tol::LINEAR,
-            ]
-        })
+        .map(|&q| off_round(s.path.place(q, k == 1) - origin, onward, axis, r0, slope))
         .collect();
     let gone = |t: f64| {
         quadratics.iter().all(|&[a, b, c, _]| {
@@ -5142,6 +5139,21 @@ fn surface_run(s: &Section, o: &Outline, clip: &Clip, k: usize) -> Option<(f64, 
         return Some((last + o.radius, back));
     }
     at_end.then_some((0.0, back))
+}
+
+/// How far the points `p + along·t`, `p` from a point of the axis, lie off the cylinder or cone about
+/// it: `A`, `B` and `C` of `A·t² + 2B·t + C`, negative inside, and how far off zero that may be for
+/// a point the tolerance puts on the surface.
+fn off_round(p: Vec3, along: Vec3, axis: Vec3, r0: f64, slope: f64) -> [f64; 4] {
+    let (h0, ah) = (p.dot(axis), along.dot(axis));
+    let (rho, arho) = (p - axis * h0, along - axis * ah);
+    let r = r0 + slope * h0;
+    [
+        arho.dot(arho) - slope * slope * ah * ah,
+        rho.dot(arho) - slope * ah * r,
+        rho.dot(rho) - r * r,
+        2.0 * r.abs() * tol::LINEAR,
+    ]
 }
 
 /// Points round the outline of a piece's section: each segment's start, and along each arc.
@@ -5363,6 +5375,33 @@ fn trimmed(
         }
     }
     Ok(tool)
+}
+
+/// Whether a contact line of a straight piece passes outside the cylinder or cone that trims end
+/// `k`, on the vertex's side of its axis. That surface then ends only part of the strip, and the
+/// rest runs on to the tool's own end.
+fn passes_beside(s: &Section, o: &Outline, end: End, k: usize) -> bool {
+    let (
+        Path::Prism { frame, .. },
+        End::Trim(Clip::About {
+            origin,
+            axis,
+            r0,
+            slope,
+            inside: false,
+        }),
+    ) = (s.path, end)
+    else {
+        return false;
+    };
+    let across = frame.z.cross(axis);
+    let from_axis = |q: Vec2| s.path.place(q, k == 1) - origin;
+    let side = from_axis(s.p).dot(across);
+    o.reach.iter().any(|&(dir, width)| {
+        let p = from_axis(s.p + dir * width);
+        let [a, b, c, slack] = off_round(p, frame.z, axis, r0, slope);
+        a > 0.0 && c - b * b / a > slack && side * p.dot(across) > 0.0
+    })
 }
 
 /// A concave piece trimmed by each face its strip runs onto, its faces on those faces marked as a
