@@ -2949,18 +2949,22 @@ fn edge_meets_face(
         .map(|(t, v)| (t, b.vertex(v).point, b.vertex_tolerance(v)))
         .collect();
     let along = b.edge_tolerance(e);
-    let at_shared = |t: f64, p: Point3| {
-        ends.iter().any(|&(tv, q, within)| {
-            q.dist(p) <= within
-                || (0..=8).all(|k| {
-                    let x = curve.eval(t + (tv - t) * k as f64 / 8.0);
-                    signed_distance(s, x).abs() <= along
-                })
+    let reaches = |t: f64, tv: f64| {
+        (0..=8).all(|k| {
+            let x = curve.eval(t + (tv - t) * k as f64 / 8.0);
+            signed_distance(s, x).abs() <= along
         })
     };
+    let at_shared = |t: f64, p: Point3| {
+        ends.iter()
+            .any(|&(tv, q, within)| q.dist(p) <= within || reaches(t, tv))
+    };
+    // Both the edge's ends the face's own, and the edge in the surface from `t` to each.
+    let spans = |t: f64| ends.len() == 2 && ends.iter().all(|&(tv, _, _)| reaches(t, tv));
     let near_end = |p: Point3| ends.iter().any(|&(_, q, within)| q.dist(p) <= within);
     let mut found: Vec<Point3> = Vec::new();
     let mut hugging: Vec<Point3> = Vec::new();
+    let mut spanning: Vec<Point3> = Vec::new();
     let boxes = cache.curve_boxes.entry(e).or_default();
     // Where a closed form gives every meeting of the whole edge, finding the stretches that come
     // near the surface costs more than the meetings; those outside the box are dropped below.
@@ -3005,11 +3009,16 @@ fn edge_meets_face(
         // A stretch in the surface that reaches a shared vertex without leaving it leaves that
         // vertex along the face's boundary, as an edge tangent to the face's own edge there
         // runs beside it for as long as the two are nearer than the tolerance, however short:
-        // it meets the face only where it lies inside it, off the boundary.
+        // it meets the face only where it lies inside it, off the boundary. One that stays in
+        // the surface from one of the face's vertices to another leaves neither: on the boundary
+        // between them it is a second edge along the face's own, which the two faces do not
+        // share.
         for k in 1..4 {
             let t = range.0 + (range.1 - range.0) * k as f64 / 4.0;
             let p = curve.eval(t);
-            if at_shared(t, p) {
+            if spans(t) {
+                spanning.push(p);
+            } else if at_shared(t, p) {
                 hugging.push(p);
             } else {
                 found.push(p);
@@ -3026,7 +3035,8 @@ fn edge_meets_face(
     let at_end = |p: Point3| near_end(p) || ends.iter().any(|&(_, q, _)| q.dist(p) <= reach);
     found.retain(|&p| in_box(p, bound) && !at_end(p) && gap(s, p) <= reach);
     hugging.retain(|&p| in_box(p, bound) && !at_end(p) && gap(s, p) <= reach);
-    if found.is_empty() && hugging.is_empty() {
+    spanning.retain(|&p| in_box(p, bound) && !at_end(p) && gap(s, p) <= reach);
+    if found.is_empty() && hugging.is_empty() && spanning.is_empty() {
         return None;
     }
     let dom = cache
@@ -3035,6 +3045,7 @@ fn edge_meets_face(
         .or_insert_with(|| std::rc::Rc::new(face_domain(b, y)));
     if let Some(p) = found
         .into_iter()
+        .chain(spanning)
         .find(|&p| dom.on_boundary(p) || dom.exact_side(p).is_some())
     {
         return Some(p);
@@ -4012,6 +4023,42 @@ mod tests {
             issues.iter().any(|m| m.starts_with("solid 0 has volume -")),
             "{issues:?}"
         );
+    }
+
+    #[test]
+    fn an_edge_along_a_face_s_boundary_from_one_of_its_vertices_to_another_meets_it() {
+        // A square in z = 0 and a triangle standing on its side from corner to corner, the side
+        // drawn twice: the triangle's foot is a second edge between the square's two corners,
+        // along the square's own edge its whole length. It leaves neither corner to run beside
+        // the boundary a little way: the faces meet along an edge they do not share.
+        let square: &[[f64; 3]] = &[
+            [0.0, 0.0, 0.0],
+            [2.0, 0.0, 0.0],
+            [2.0, 2.0, 0.0],
+            [0.0, 2.0, 0.0],
+        ];
+        let triangle: &[[f64; 3]] = &[[0.0, 0.0, 0.0], [2.0, 0.0, 0.0], [1.0, 0.0, 1.0]];
+        let b = flat_sheet(&[square, triangle]);
+        let faces: Vec<FaceId> = b.face_ids().collect();
+        let (fa, fb) = (faces[0], faces[1]);
+        let own: Vec<VertexId> = face_edges(&b, fa)
+            .into_iter()
+            .flat_map(|(_, e)| [b.edge(e).start, b.edge(e).end])
+            .collect();
+        let of_square: Vec<EdgeId> = face_edges(&b, fa).into_iter().map(|(_, e)| e).collect();
+        let foot = face_edges(&b, fb)
+            .into_iter()
+            .map(|(_, e)| e)
+            .find(|&e| {
+                let ends = [b.edge(e).start, b.edge(e).end].map(|v| b.vertex(v).point);
+                ends.contains(&Vec3::ZERO) && ends.contains(&Vec3::new(2.0, 0.0, 0.0))
+            })
+            .unwrap();
+        assert!(!of_square.contains(&foot), "the side is drawn twice");
+        let mut cache = PairCache::default();
+        let bound = cache.face_box(&b, fa);
+        let hit = edge_meets_face(&b, foot, fa, &bound, &own, &mut cache);
+        assert!(hit.is_some());
     }
 
     #[test]

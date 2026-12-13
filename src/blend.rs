@@ -1239,8 +1239,7 @@ fn blend_settled(
                 .collect();
             let shape = match kind {
                 Kind::Fillet { radius } => rolling::Shape::Ball {
-                    radius,
-                    fallback: Fallback::Cut,
+                    radius: [radius; 2],
                 },
                 Kind::Chamfer { setback } => rolling::Shape::Bevel {
                     setback: setback.map(|d| [d; 2]),
@@ -2969,6 +2968,23 @@ fn pick(body: &Brep, pairs: &[EdgeName], skip: &[Point3], strict: bool) -> Resul
         )));
     }
 
+    Ok(run_on(body, out))
+}
+
+/// `picked`, then every edge a picked one runs on into within [`CHAIN_ANGLE`], over a face the
+/// two share and with the same convexity, each carrying the pairs of the edge it runs on from.
+fn run_on(body: &Brep, mut out: Vec<Picked>) -> Vec<Picked> {
+    let mut uses: HashMap<EdgeId, Vec<CoedgeId>> = HashMap::default();
+    for c in body.coedge_ids() {
+        uses.entry(body.coedge(c).edge).or_default().push(c);
+    }
+    let two_faced = |e: EdgeId| -> Option<([FaceId; 2], [CoedgeId; 2])> {
+        let cs = uses.get(&e).filter(|cs| cs.len() == 2)?;
+        let fs = [body.coedge_face(cs[0]), body.coedge_face(cs[1])];
+        (fs[0] != fs[1]).then_some((fs, [cs[0], cs[1]]))
+    };
+    let mut index: HashMap<EdgeId, usize> =
+        out.iter().enumerate().map(|(k, pk)| (pk.edge, k)).collect();
     let mut at_vertex: HashMap<VertexId, Vec<EdgeId>> = HashMap::default();
     for e in body.edge_ids() {
         let edge = body.edge(e);
@@ -3049,7 +3065,7 @@ fn pick(body: &Brep, pairs: &[EdgeName], skip: &[Point3], strict: bool) -> Resul
             }
         }
     }
-    Ok(out)
+    out
 }
 
 /// The most an edge may turn from the way the last edge of a blend's chain arrives and still run

@@ -1559,6 +1559,21 @@ to 2 and the chamfer of 1 to 2 hold Pappus's volume and an area integrated by qu
 3.2e-12: their contacts are an Archimedes spiral on the end and a helix on the wall, neither
 rational, fitted.
 
+The rolling ball's radius may vary the same way. A ball is paired with a point of the chain by
+the plane square to the chain there: the ball that point sizes has its centre in that plane, the
+radius from both faces, and touches each at the foot of its centre, off the plane where the faces
+curve across it. That pairing holds on any faces and needs nothing of their parameters, it gives
+the cone on a straight edge between planes and the fillet where the radii are equal, and a ball so
+placed reaches no farther along the chain than its radius. `fillet_variable` rolls it along the
+tangent chain of the edge it is given, which may die out where its faces touch at an end, there at
+the end's radius; round a closed chain the radii must be equal. The centres' path then moves along
+both normals by the radius's rate as well as along their cross product, which the blend's
+parameter takes in. On the half cylinder's rim the ball's feet lie in the plane, its section is the
+circle above, and it holds the same Pappus measures; along a tangent chain of a line, an arc and a
+line it holds Pappus's volume; and on the crossed cylinders, where its feet leave the plane, each
+contact is the foot of a ball centred in the plane square to the edge at the point whose length
+sizes it, to 1e-6.
+
 What the region form cannot reach comes back as `Error::Unsupported`, never as a wrong solid:
 
 - a straight edge between faces other than planes and cylinders along it;
@@ -1646,7 +1661,8 @@ cut, so no fillet has to be cut against another.
 A radius that varies along a straight edge between planes has two definitions, and each has its
 own function. `fillet_variable` rolls a ball whose radius runs evenly along the edge: the balls'
 envelope is a right circular cone about the line of their centres, so its section square to the
-edge is an ellipse, and it rounds convex edges only. `fillet_variable_section` and
+edge is an ellipse. Elsewhere, on a concave edge too, it rolls the ball along the chain, above.
+`fillet_variable_section` and
 `chamfer_variable` ([`shaped/variable.rs`](../src/blend/shaped/variable.rs)) instead fix the
 section square to the edge: the circle tangent to both planes, or the line between a distance out
 along each, its sizes linear along the edge. That section is a fixed figure scaled (the circle) or
@@ -1814,12 +1830,17 @@ lies off its faces, so it needs no tube; a vertex where the convex edges only ru
 tangentially needs no ball. Each piece is exact:
 
 - a plane face's slab is the face extruded along its normal;
-- a cylinder's, cone's, sphere's or torus's face, bounded by parallels about its axis, sweeps a
-  strip or an annular sector in the meridian half plane, cut into pieces of at most a half turn and
-  clipped at the axis, and turned a whole turn. A point the sweep carries past the axis lies nearer
-  the same face on the other side of it, so the clip loses nothing. A face bounded by two meridians
-  as well is turned from one to the other, the way round its inside lies; there a point carried past
-  the axis would lie outside the turn, so such a sweep is refused;
+- a cylinder's, cone's, sphere's or torus's face, bounded by parallels about its axis and by
+  meridians, none or at least two, is cut into cells: the meridians cut the turn into wedges and
+  the parallels the meridian into stretches, and no boundary crosses a cell, so its middle decides
+  whether the face holds it. Each run of held stretches sweeps a strip or an annular sector in the
+  meridian half plane, cut into pieces of at most a half turn, turned over its wedges; neighbouring
+  wedges holding the same runs turn as one, so a face in one piece is one turn. A point the sweep carries past the axis, at `ρ < 0`, is the point at
+  `-ρ` half a turn round, so the part of the region past the axis is mirrored across it and turned
+  over the opposite angles; over part of a turn it touches the rest only along the axis. A sphere's
+  or torus's face moved inward past its meridian's centre by `s > r` comes out on the far side of
+  the centre, `s - r` from it: the sector of radius `d - r` over the opposite angles, which lies in
+  the sector of radius `r` only where the meridian is its whole circle and `d - r ≤ r`;
 - an extrusion face round a whole closed plane curve, square to its plane, sweeps the region
   between the curve and its parallel at `d`, extruded. Where `d` passes the curve's radius of
   curvature the parallel loops back in a swallowtail; it is cut where it crosses itself, and the
@@ -2075,7 +2096,9 @@ tests have no solid to test.
 
 `sheet::thicken(sheet, front, back, corners, feature)` builds the solid the sheet sweeps moving
 from `back` behind it to `front` in front of it along its normals. Each side is built alone, and
-two sides are united along the sheet. With no crease, both styles use the rounded construction.
+two sides are united along the sheet. The styles differ only at a crease the side turns convex at;
+with none, both use the rounded construction, and sharp corners fall back to moving the faces where
+it is refused, as at a concave crease closed to an acute wedge along a curve.
 
 - **Rounded.** One side thickened by `d` is the points within `d` of the sheet on that side, the
   union of a piece for each face, crease and corner (Rossignac and Requicha 1986)
@@ -2114,7 +2137,9 @@ two sides are united along the sheet. With no crease, both styles use the rounde
   boundary lie along the sheet's normals there, so the sheet's faces in it moved `d` out
   ([Moving faces](#moving-faces)), less it, is the sheet thickened to its front with every crease
   sharp. A face whose offset is fitted is moved onto the offset fitted over its own parameters;
-  where the sharp corner carries it further, the move is refused as unsupported.
+  where the sharp corner carries it further, the move is refused as unsupported. So is a cylinder
+  or torus face moved past its tube's center, which turned inside out no longer bounds what the
+  sweep past the center fills.
 
 The faces on the sheet and those moved from it keep the sheet's faces' names; the walls at its
 boundary are `<feature>.side` and the rounds `<feature>.round`.

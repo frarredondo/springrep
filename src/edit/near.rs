@@ -896,6 +896,9 @@ fn whole_loop(fr: &Frame, curve: &Curve, u0: f64, period: f64) -> Result<Profile
     })
 }
 
+/// A stretch of a parameter, from its first value to its second.
+type Span = (f64, f64);
+
 /// Where a face of revolution lies in its meridian half plane, `(ρ, h)` out from and along its
 /// axis: a line (a cylinder's or cone's) or a circle (a sphere's or torus's).
 enum Meridian {
@@ -903,9 +906,11 @@ enum Meridian {
     Circle { c: Vec2, r: f64 },
 }
 
-/// A face of revolution's slab: the region its meridian sweeps moving along its normal, clipped
-/// at the axis, turned a whole turn. A point the sweep carries past the axis lies nearer the face
-/// on the other side, so the clip loses nothing that is near the face at its foot.
+/// A face of revolution's slab, every point `p + s·n` for `p` on it and `s` from 0 to `by`: the
+/// region its meridian sweeps moving along its normal, each part of the meridian the face holds
+/// turned as far as the face holds it. What the sweep carries past the axis is that part of the
+/// region mirrored across the axis and turned over the opposite angles; over part of a turn it
+/// touches the rest only along the axis.
 fn turned_slab(s: &Brep, f: FaceId, by: f64, feature: &str) -> Result<Brep> {
     let face = s.face(f);
     let surface = &face.surface;
@@ -947,9 +952,9 @@ fn turned_slab(s: &Brep, f: FaceId, by: f64, feature: &str) -> Result<Brep> {
         let l = sf.to_local(p);
         Vec2::new(l.x.hypot(l.y), l.z)
     };
-    // The face must be bounded by parallels about its axis, its seam and its poles, and at most two
-    // meridians: it turns a whole turn, or from one meridian to the other, between the parallels'
-    // places on the meridian.
+    // The face must be bounded by parallels about its axis, its seam and its poles, and meridians,
+    // none or at least two: each part of it turns a whole turn, or from one meridian to the next,
+    // between two parallels' places on the meridian.
     let angle_of = |p: Point3| {
         let l = sf.to_local(p);
         l.y.atan2(l.x)
@@ -1025,150 +1030,201 @@ fn turned_slab(s: &Brep, f: FaceId, by: f64, feature: &str) -> Result<Brep> {
             by.signum()
         };
     let t = by.abs();
-    // A part of a turn runs from the meridian it leaves the interior point's way round.
-    let turn = match meridians[..] {
-        [] => (0.0, TAU),
-        [a, b] => {
-            let mid = angle_of(surface.eval(uv.x, uv.y));
-            let (a, b) = if (mid - a).rem_euclid(TAU) < (b - a).rem_euclid(TAU) {
-                (a, b)
-            } else {
-                (b, a)
-            };
-            (a, (b - a).rem_euclid(TAU))
+    // The face's bounding meridians cut the turn into wedges, and its parallels cut the meridian
+    // into stretches. No boundary crosses a cell, a wedge by a stretch, so the cell's middle
+    // decides whether the face holds all of it or none: the same parallels and meridians can
+    // enclose one cell or every other one.
+    let mut ms = meridians.clone();
+    ms.sort_by(f64::total_cmp);
+    let wedges: Vec<Span> = match ms.len() {
+        0 => vec![(0.0, TAU)],
+        1 => {
+            return unsupported("the slab of a face of revolution bounded by a single meridian");
         }
+        k => (0..k)
+            .map(|i| (ms[i], (ms[(i + 1) % k] - ms[i]).rem_euclid(TAU)))
+            .collect(),
+    };
+    // The stretches, each from one parallel's place on the meridian to the next's, by the
+    // surface's second parameter. A circle runs round, its last stretch back to its first
+    // parallel, except a sphere's, whose half from pole to pole covers the sphere.
+    let along = |p: Vec2| match meridian {
+        Meridian::Line { a, dir } => (p - a).dot(dir),
+        Meridian::Circle { c, .. } => (p.y - c.y).atan2(p.x - c.x),
+    };
+    let mut cuts: Vec<f64> = ends.iter().map(|&p| along(p)).collect();
+    let sphere = matches!(surface, Surface::Sphere(_));
+    if sphere {
+        cuts.extend([-0.5 * PI, 0.5 * PI]);
+    }
+    let gap = match meridian {
+        Meridian::Line { .. } => tol::LINEAR,
+        Meridian::Circle { .. } => tol::ANGULAR,
+    };
+    cuts.sort_by(f64::total_cmp);
+    cuts.dedup_by(|x, y| (*x - *y).abs() <= gap);
+    let round = matches!(meridian, Meridian::Circle { .. }) && !sphere;
+    let stretches: Vec<Span> = match (&meridian, cuts.len()) {
+        (Meridian::Line { .. }, 0) => return unsupported("the slab of an unbounded face"),
+        (Meridian::Line { .. }, 1) => {
+            return unsupported("the slab of a face with no length along its meridian");
+        }
+        (_, 0) => vec![(along(inner), along(inner) + TAU)],
+        (_, 1) => vec![(cuts[0], cuts[0] + TAU)],
         _ => {
-            return unsupported(
-                "the slab of a face of revolution bounded by other than two meridians",
-            );
+            let mut s: Vec<Span> = cuts.array_windows().map(|&[v, w]| (v, w)).collect();
+            if round {
+                s.push((cuts[cuts.len() - 1], cuts[0] + TAU));
+            }
+            s
         }
     };
-    let mut pieces = Vec::new();
-    match meridian {
-        Meridian::Line { a, dir } => {
-            let along = |p: Vec2| (p - a).dot(dir);
-            let (Some(lo), Some(hi)) = (
-                ends.iter().map(|&p| along(p)).min_by(f64::total_cmp),
-                ends.iter().map(|&p| along(p)).max_by(f64::total_cmp),
-            ) else {
-                return unsupported("the slab of an unbounded face");
-            };
-            if hi - lo <= tol::LINEAR {
-                return unsupported("the slab of a face with no length along its meridian");
+    // Each wedge's runs of consecutive stretches the face holds, a run round the end of a circle
+    // joined across it.
+    let runs_in = |(u, span): Span| {
+        let held: Vec<bool> = stretches
+            .iter()
+            .map(|&(v, w)| {
+                let p = surface.eval(u + 0.5 * span, 0.5 * (v + w));
+                dom.locate(p) != boolean::domain::Where::Outside
+            })
+            .collect();
+        let mut runs: Vec<Span> = Vec::new();
+        for (i, &(v, w)) in stretches.iter().enumerate() {
+            if !held[i] {
+                continue;
             }
-            let (p, q) = (a + dir * lo, a + dir * hi);
-            let m = Vec2::new(-dir.y, dir.x);
-            let m = if m.dot(n) > 0.0 { m } else { -m };
-            pieces.push((Region::polygon(&[p, q, q + m * t, p + m * t]), turn));
+            match runs.last_mut() {
+                Some(run) if i > 0 && held[i - 1] => run.1 = w,
+                _ => runs.push((v, w)),
+            }
         }
-        Meridian::Circle { c, r } => {
-            let angle = |p: Vec2| (p.y - c.y).atan2(p.x - c.x);
-            let mid = angle(inner);
-            let mut cuts: Vec<f64> = ends.iter().map(|&p| angle(p)).collect();
-            // The arc between the ends it runs between: from the last end before the inside to
-            // the first after it, counter-clockwise; round the whole circle where one end or none.
-            let ahead = |a: f64| (a - mid).rem_euclid(TAU);
-            cuts.sort_by(|x, y| ahead(*x).total_cmp(&ahead(*y)));
-            let (from, sweep) = match cuts.len() {
-                0 => (mid, TAU),
-                1 => (cuts[0], TAU),
-                _ => {
-                    let to = mid + ahead(cuts[0]);
-                    let from = mid - (TAU - ahead(cuts[cuts.len() - 1]));
-                    (from, to - from)
+        if round && runs.len() > 1 && held[0] && held[held.len() - 1] {
+            let last = runs.pop().expect("two runs");
+            runs[0] = (last.0, runs[0].1 + TAU);
+        }
+        runs
+    };
+    // Neighbouring wedges that hold the same runs turn as one.
+    let mut turns: Vec<(Span, Vec<Span>)> = Vec::new();
+    for w in wedges {
+        let runs = runs_in(w);
+        match turns.last_mut() {
+            Some(((_, span), prev)) if *prev == runs => *span += w.1,
+            _ => turns.push((w, runs)),
+        }
+    }
+    if turns.len() > 1 && turns[0].1 == turns[turns.len() - 1].1 {
+        let ((from, span), _) = turns.pop().expect("two turns");
+        turns[0].0 = (from, span + turns[0].0.1);
+    }
+    let mut pieces = Vec::new();
+    for (turn, runs) in turns {
+        for (lo, hi) in runs {
+            match meridian {
+                Meridian::Line { a, dir } => {
+                    if hi - lo <= tol::LINEAR {
+                        return unsupported("the slab of a face with no length along its meridian");
+                    }
+                    let (p, q) = (a + dir * lo, a + dir * hi);
+                    let m = Vec2::new(-dir.y, dir.x);
+                    let m = if m.dot(n) > 0.0 { m } else { -m };
+                    pieces.push((Region::polygon(&[p, q, q + m * t, p + m * t]), turn));
                 }
-            };
-            let out = n.dot(inner - c) > 0.0;
-            let (r0, r1) = if out { (r, r + t) } else { (r - t, r) };
-            let sector = |a0: f64, a1: f64| {
-                let arc = |radius: f64, x: f64, y: f64| Geom::Arc {
-                    c,
-                    r: radius,
-                    a0: x,
-                    sweep: y - x,
-                };
-                let polar = |radius: f64, a: f64| c + Vec2::new(a.cos(), a.sin()) * radius;
-                let geoms = if r0 > tol::LINEAR {
-                    vec![
-                        arc(r1, a0, a1),
-                        Geom::Line {
-                            a: polar(r1, a1),
-                            b: polar(r0, a1),
-                        },
-                        arc(r0, a1, a0),
-                        Geom::Line {
-                            a: polar(r0, a0),
-                            b: polar(r1, a0),
-                        },
-                    ]
-                } else {
-                    vec![
-                        arc(r1, a0, a1),
-                        Geom::Line {
-                            a: polar(r1, a1),
-                            b: c,
-                        },
-                        Geom::Line {
-                            a: c,
-                            b: polar(r1, a0),
-                        },
-                    ]
-                };
-                let segs = geoms
-                    .into_iter()
-                    .map(|geom| Seg {
-                        geom,
-                        names: BTreeSet::new(),
-                    })
-                    .collect();
-                Region {
-                    loops: vec![Loop { segs }],
-                }
-            };
-            // Pieces of at most half a turn, so each is simply connected.
-            let mut add = |from: f64, sweep: f64, turn| {
-                let k = (sweep / PI).ceil().max(1.0) as usize;
-                let at = |i| from + sweep * i as f64 / k as f64;
-                for i in 0..k {
-                    pieces.push((sector(at(i), at(i + 1)), turn));
-                }
-            };
-            // The same boundary can enclose a rectangle on a torus or its complement.
-            // Between consecutive parallels and meridians no boundary crosses the cell,
-            // so its middle decides the whole cell.
-            if matches!(surface, Surface::Torus(_))
-                && let [a, b] = meridians[..]
-                && cuts.len() >= 2
-            {
-                cuts.sort_by(f64::total_cmp);
-                cuts.push(cuts[0] + TAU);
-                for (u, end) in [(a, b), (b, a)] {
-                    let span = (end - u).rem_euclid(TAU);
-                    for &[v, w] in cuts.array_windows() {
-                        let p = surface.eval(u + 0.5 * span, 0.5 * (v + w));
-                        if dom.locate(p) != boolean::domain::Where::Outside {
-                            add(v, w - v, (u, span));
+                Meridian::Circle { c, r } => {
+                    let out = n.dot(inner - c) > 0.0;
+                    let (r0, r1) = if out { (r, r + t) } else { (r - t, r) };
+                    // Pieces of at most half a turn, so each is simply connected. Moved inward
+                    // past the meridian's center, by s > r, a point at angle a comes out at the
+                    // angle opposite, s - r from the center: a fan of radius t - r over the
+                    // opposite angles, inside the fan of radius r only where the run is the whole
+                    // circle and t - r is at most r.
+                    let past = r0 < -tol::LINEAR
+                        && (hi - lo < TAU - tol::ANGULAR || -r0 > r1 + tol::LINEAR);
+                    let k = ((hi - lo) / PI).ceil().max(1.0) as usize;
+                    let at = |i| lo + (hi - lo) * i as f64 / k as f64;
+                    for i in 0..k {
+                        pieces.push((sector(c, r0.max(0.0), r1, at(i), at(i + 1)), turn));
+                        if past {
+                            pieces.push((sector(c, 0.0, -r0, at(i) + PI, at(i + 1) + PI), turn));
                         }
                     }
                 }
-            } else {
-                add(from, sweep, turn);
             }
         }
     }
     let mut parts = Vec::new();
     for (piece, (from, turn)) in pieces {
-        if !meridians.is_empty() && crosses_axis(&piece) {
-            return unsupported("the slab of part of a turn carried past its axis");
+        // A point carried past the axis, at ρ < 0, is the point at -ρ half a turn round: the
+        // piece mirrored across the axis, turned over the opposite angles. Over a whole turn those
+        // are the same angles, and the piece is joined with its mirror before it is turned.
+        let mut sides = vec![(piece, from)];
+        if crosses_axis(&sides[0].0) {
+            let mirror = mirrored(&sides[0].0);
+            if turn >= TAU - tol::ANGULAR {
+                sides[0].0 = sides[0].0.combine(&mirror, Op::Add)?;
+            } else {
+                sides.push((mirror, from + PI));
+            }
         }
-        let radial = sf.x * from.cos() + sf.y * from.sin();
-        let plane = Frame::new(sf.origin, -sf.z.cross(radial), radial)?;
-        for profile in clipped(&piece)? {
-            parts.push(revolve(&profile, &plane, sf.origin, sf.z, turn, feature)?);
+        for (piece, from) in sides {
+            let radial = sf.x * from.cos() + sf.y * from.sin();
+            let plane = Frame::new(sf.origin, -sf.z.cross(radial), radial)?;
+            for profile in clipped(&piece)? {
+                parts.push(revolve(&profile, &plane, sf.origin, sf.z, turn, feature)?);
+            }
         }
     }
     let refs: Vec<&Brep> = parts.iter().collect();
     boolean::union_all(&refs)
+}
+
+/// The part of the ring about `c` between radii `r0` and `r1` from angle `a0` to `a1`; the
+/// sector of the disk when `r0` is nothing.
+fn sector(c: Vec2, r0: f64, r1: f64, a0: f64, a1: f64) -> Region {
+    let arc = |radius: f64, x: f64, y: f64| Geom::Arc {
+        c,
+        r: radius,
+        a0: x,
+        sweep: y - x,
+    };
+    let polar = |radius: f64, a: f64| c + Vec2::new(a.cos(), a.sin()) * radius;
+    let geoms = if r0 > tol::LINEAR {
+        vec![
+            arc(r1, a0, a1),
+            Geom::Line {
+                a: polar(r1, a1),
+                b: polar(r0, a1),
+            },
+            arc(r0, a1, a0),
+            Geom::Line {
+                a: polar(r0, a0),
+                b: polar(r1, a0),
+            },
+        ]
+    } else {
+        vec![
+            arc(r1, a0, a1),
+            Geom::Line {
+                a: polar(r1, a1),
+                b: c,
+            },
+            Geom::Line {
+                a: c,
+                b: polar(r1, a0),
+            },
+        ]
+    };
+    let segs = geoms
+        .into_iter()
+        .map(|geom| Seg {
+            geom,
+            names: BTreeSet::new(),
+        })
+        .collect();
+    Region {
+        loops: vec![Loop { segs }],
+    }
 }
 
 /// Whether `region` reaches past the axis, `ρ < 0`: the points a turn of less than a whole one
@@ -1194,6 +1250,39 @@ fn crosses_axis(region: &Region) -> bool {
                 left < -tol::LINEAR
             }
         })
+}
+
+/// `region` mirrored across the axis, `ρ` to `-ρ`, its loops still with material on their left.
+fn mirrored(region: &Region) -> Region {
+    let mirror = |p: Vec2| Vec2::new(-p.x, p.y);
+    Region {
+        loops: region
+            .loops
+            .iter()
+            .map(|l| Loop {
+                segs: l
+                    .segs
+                    .iter()
+                    .rev()
+                    .map(|s| Seg {
+                        geom: match s.geom {
+                            Geom::Line { a, b } => Geom::Line {
+                                a: mirror(b),
+                                b: mirror(a),
+                            },
+                            Geom::Arc { c, r, a0, sweep } => Geom::Arc {
+                                c: mirror(c),
+                                r,
+                                a0: PI - (a0 + sweep),
+                                sweep,
+                            },
+                        },
+                        names: s.names.clone(),
+                    })
+                    .collect(),
+            })
+            .collect(),
+    }
 }
 
 /// The profiles of `region` where `ρ ≥ 0`, the side of the axis it turns about.

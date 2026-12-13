@@ -404,7 +404,37 @@ impl ProfileLoop {
         }
     }
 
-    fn check_closed(&self) -> Result<()> {
+    fn check_segments(&self, require_closed: bool) -> Result<bool> {
+        for seg in &self.segments {
+            if let Segment::Bezier { ctrl, weights } = &seg.segment {
+                if !(2..=MAX_NURBS_DEGREE + 1).contains(&ctrl.len()) {
+                    return invalid(format!(
+                        "a Bézier of {} points: it has 2 to {}",
+                        ctrl.len(),
+                        MAX_NURBS_DEGREE + 1
+                    ));
+                }
+                if weights.len() != ctrl.len()
+                    || weights.iter().any(|&w| !(w > 0.0 && w.is_finite()))
+                {
+                    return invalid("a Bézier's weights must be positive, one for each point");
+                }
+            }
+            let pts: Vec<Vec2> = (0..=seg.segment.samples())
+                .map(|k| seg.segment.at(k as f64 / seg.segment.samples() as f64))
+                .collect();
+            if pts.iter().any(|p| !(p.x.is_finite() && p.y.is_finite())) {
+                return invalid(format!("profile segment {} is not finite", seg.label()));
+            }
+            let len: f64 = pts.windows(2).map(|w| w[0].dist(w[1])).sum();
+            if len <= tol::LINEAR {
+                return invalid(format!(
+                    "profile segment {} is {len:e} mm long, within the tolerance",
+                    seg.label()
+                ));
+            }
+        }
+
         let n = self.segments.len();
         if n == 0 {
             return invalid("a profile loop has no segments");
@@ -412,13 +442,16 @@ impl ProfileLoop {
         for i in 0..n {
             let a = &self.segments[i].segment;
             let b = &self.segments[(i + 1) % n].segment;
-            if n == 1 && !a.is_closed() {
+            if require_closed && n == 1 && !a.is_closed() {
                 return invalid("a single-segment loop must be a closed curve");
             }
             if n > 1 && a.is_closed() {
                 return invalid("a closed curve must be a loop on its own");
             }
             if a.end().dist(b.start()) > tol::LINEAR {
+                if !require_closed && i + 1 == n {
+                    return Ok(false);
+                }
                 return invalid(format!(
                     "profile segment {} ends at {:?} but the next starts at {:?}",
                     self.segments[i].label(),
@@ -427,7 +460,7 @@ impl ProfileLoop {
                 ));
             }
         }
-        Ok(())
+        Ok(true)
     }
 }
 
@@ -551,6 +584,14 @@ impl Profile {
         Profile {
             loops: vec![ProfileLoop { segments }],
         }
+    }
+
+    /// A single run in the order drawn, and whether its ends meet.
+    pub(crate) fn run(segments: &[NamedSegment]) -> Result<(Profile, bool)> {
+        let profile = Profile::outline(segments.to_vec());
+        let closed = profile.loops[0].check_segments(false)?;
+        crossing::check(&profile, closed, None)?;
+        Ok((profile, closed))
     }
 
     /// A `width × height` rectangle; its edges are `v_min`, `u_max`, `v_max`, `u_min`.
@@ -712,36 +753,7 @@ impl Profile {
         let lp = out.loops.remove(outer);
         out.loops.insert(0, lp);
         for (i, lp) in out.loops.iter_mut().enumerate() {
-            for seg in &lp.segments {
-                if let Segment::Bezier { ctrl, weights } = &seg.segment {
-                    if !(2..=MAX_NURBS_DEGREE + 1).contains(&ctrl.len()) {
-                        return invalid(format!(
-                            "a Bézier of {} points: it has 2 to {}",
-                            ctrl.len(),
-                            MAX_NURBS_DEGREE + 1
-                        ));
-                    }
-                    if weights.len() != ctrl.len()
-                        || weights.iter().any(|&w| !(w > 0.0 && w.is_finite()))
-                    {
-                        return invalid("a Bézier's weights must be positive, one for each point");
-                    }
-                }
-                let pts: Vec<Vec2> = (0..=seg.segment.samples())
-                    .map(|k| seg.segment.at(k as f64 / seg.segment.samples() as f64))
-                    .collect();
-                if pts.iter().any(|p| !(p.x.is_finite() && p.y.is_finite())) {
-                    return invalid(format!("profile segment {} is not finite", seg.label()));
-                }
-                let len: f64 = pts.windows(2).map(|w| w[0].dist(w[1])).sum();
-                if len <= tol::LINEAR {
-                    return invalid(format!(
-                        "profile segment {} is {len:e} mm long, within the tolerance",
-                        seg.label()
-                    ));
-                }
-            }
-            lp.check_closed()?;
+            lp.check_segments(true)?;
             let a = lp.signed_area2();
             if a.abs() <= tol::LINEAR * tol::LINEAR {
                 return invalid("a profile loop encloses no area");

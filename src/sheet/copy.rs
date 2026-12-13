@@ -34,7 +34,7 @@ pub fn flipped(sheet: &Brep) -> Result<Brep> {
 }
 
 /// Copies of `faces` of `s` as a checked sheet, each turned over when `flip`.
-fn copied(s: &Brep, faces: &[FaceId], flip: bool) -> Result<Brep> {
+pub(super) fn copied(s: &Brep, faces: &[FaceId], flip: bool) -> Result<Brep> {
     let mut out = Brep::new();
     let mut vertices: HashMap<VertexId, VertexId> = HashMap::default();
     let mut edges: HashMap<EdgeId, EdgeId> = HashMap::default();

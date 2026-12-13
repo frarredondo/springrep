@@ -1,6 +1,6 @@
 mod filling;
 
-use std::f64::consts::{FRAC_1_SQRT_2, PI, TAU};
+use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2, PI, TAU};
 
 use super::*;
 use crate::{
@@ -10,10 +10,12 @@ use crate::{
     loft::{Section, loft},
     math::{Frame, Vec2, Vec3},
     measure,
-    pick::faces_named,
+    pick::{concave_edges, convex_edges, faces_named},
     primitive::{block, cylinder, sphere, spindle_torus, torus},
     profile::{NamedSegment, Profile, Segment},
+    sheet,
     sweep::{extrude, revolve},
+    tol,
     topo::{Brep, FaceId, FaceName},
 };
 
@@ -174,6 +176,293 @@ fn a_sheet_turned_over_faces_the_other_way() {
     }
 }
 
+fn wall<'a>(s: &'a Brep, name: &str) -> &'a Surface {
+    &s.face(named(s, &[name])[0]).surface
+}
+
+fn boundary(s: &Brep) -> usize {
+    s.edge_ids()
+        .filter(|&e| !s.edge(e).is_degenerate() && s.edge_uses(e).len() == 1)
+        .count()
+}
+
+fn front(s: &Brep, p: Vec3, n: Vec3) {
+    assert!(measure::normal_at(s, p, tol::LINEAR).unwrap().dist(n) < tol::ANGULAR);
+}
+
+#[test]
+fn run_extruded_either_way_keeps_its_front_and_shares_the_upright() {
+    let p = Vec2::new;
+    let run = [
+        NamedSegment::line(Vec2::ZERO, p(4.0, 0.0), "line"),
+        NamedSegment::arc(p(4.0, 3.0), 3.0, -FRAC_PI_2, FRAC_PI_2, "arc"),
+    ];
+    for d in [5.0, -5.0] {
+        let s = sheet::extrude(&run, &Frame::WORLD, d, "e").unwrap();
+        assert!(matches!(wall(&s, "e.line"), Surface::Plane(_)));
+        assert!(matches!(wall(&s, "e.arc"), Surface::Cylinder(_)));
+        assert_eq!((s.edge_ids().count(), boundary(&s)), (7, 6));
+        close(measure::area(&s), (4.0 + 3.0 * FRAC_PI_2) * 5.0);
+        front(&s, Vec3::new(2.0, 0.0, d / 2.0), -Vec3::Y);
+        let n = (Vec3::X - Vec3::Y) * FRAC_1_SQRT_2;
+        front(&s, Vec3::new(4.0, 3.0, d / 2.0) + n * 3.0, n);
+    }
+}
+
+#[test]
+fn run_extruded_closed_or_parabolic() {
+    let sweep = |run: &[NamedSegment], d| sheet::extrude(run, &Frame::WORLD, d, "e").unwrap();
+    let circle = Profile::circle(Vec2::ZERO, 4.0);
+    let s = sweep(&circle.loops[0].segments, 3.0);
+    close(measure::area(&s), TAU * 2.0 * 3.0);
+    let mut rect = Profile::rect(Vec2::ZERO, 10.0, 4.0);
+    for n in [Vec3::X, -Vec3::X] {
+        let s = sweep(&rect.loops[0].segments, 2.0);
+        close(measure::area(&s), 2.0 * (10.0 + 4.0) * 2.0);
+        front(&s, Vec3::new(5.0, 0.0, 1.0), n);
+        rect.loops[0].reverse();
+    }
+    let parabola = Segment::Bezier {
+        ctrl: vec![Vec2::ZERO, Vec2::new(0.5, 0.0), Vec2::new(1.0, 1.0)],
+        weights: vec![1.0; 3],
+    };
+    let s = sweep(&[NamedSegment::new(parabola, "p")], 2.0);
+    assert!(matches!(wall(&s, "e.p"), Surface::Extrusion(_)));
+    // Length of (t, t²) from 0 to 1.
+    let length = 5.0_f64.sqrt() / 2.0 + 2.0_f64.asinh() / 4.0;
+    close(measure::area(&s), 2.0 * length);
+}
+
+fn turn(run: &[NamedSegment], angle: f64) -> Brep {
+    sheet::revolve(run, &Frame::WORLD, Vec3::ZERO, Vec3::Y, angle, "r").unwrap()
+}
+
+#[test]
+fn run_turned_to_make_a_wall_and_a_lid() {
+    let p = Vec2::new;
+    let cup = [
+        NamedSegment::line(p(10.0, 0.0), p(10.0, 5.0), "wall"),
+        NamedSegment::line(p(10.0, 5.0), p(0.0, 5.0), "lid"),
+    ];
+    for angle in [FRAC_PI_2, -FRAC_PI_2] {
+        let s = turn(&cup[..1], angle);
+        assert!(matches!(wall(&s, "r.wall"), Surface::Cylinder(_)));
+        close(measure::area(&s), 10.0 * 5.0 * FRAC_PI_2);
+        let n = (Vec3::X - Vec3::Z * angle.signum()) * FRAC_1_SQRT_2;
+        front(&s, n * 10.0 + Vec3::Y * 2.5, n);
+    }
+    let s = turn(&cup, TAU);
+    let area = TAU * 10.0 * 5.0 + PI * 10.0 * 10.0;
+    close(measure::area(&s), area);
+    assert_eq!(boundary(&s), 1);
+    assert!(matches!(wall(&s, "r.lid"), Surface::Plane(_)));
+    front(&s, Vec3::new(5.0, 5.0, 0.0), Vec3::Y);
+    close(measure::area(&turn(&cup, FRAC_PI_2)), area / 4.0);
+}
+
+#[test]
+fn run_of_an_arc_or_circle_turned_about_the_y_axis() {
+    let p = Vec2::new;
+    let arc = NamedSegment::arc(Vec2::ZERO, 5.0, 0.0, FRAC_PI_2, "dome");
+    let s = turn(&[arc], TAU);
+    assert!(matches!(wall(&s, "r.dome"), Surface::Sphere(_)));
+    close(measure::area(&s), TAU * 5.0 * 5.0);
+    let circle = Profile::circle(p(10.0, 0.0), 4.0);
+    let s = turn(&circle.loops[0].segments, TAU);
+    assert_eq!((s.face_count(), boundary(&s)), (1, 0));
+    assert!(matches!(wall(&s, "r.side"), Surface::Torus(_)));
+    close(measure::area(&s), 80.0 * PI * PI);
+    let run = [NamedSegment::arc(p(2.0, 0.0), 2.0, FRAC_PI_2, PI, "touch")];
+    for (angle, count) in [(FRAC_PI_2, 2), (TAU, 1)] {
+        let s = turn(&run, angle);
+        assert_eq!(s.face_count(), count);
+        for f in s.face_ids() {
+            assert!(s.face(f).names.contains(&FaceName::new("r", "touch")));
+            assert!(matches!(s.face(f).surface, Surface::Torus(_)));
+        }
+        // Integral of x ds on the left semicircle, x = 2 + 2 cos(t), ds = 2 dt.
+        close(measure::area(&s), angle * (4.0 * PI - 8.0));
+    }
+}
+
+#[test]
+fn run_and_motion_must_be_valid() {
+    let p = Vec2::new;
+    let line = |a, b| NamedSegment::line(a, b, "l");
+    let (a, b, c, d) = (p(-1.0, 0.0), p(1.0, 2.0), p(-1.0, 2.0), p(1.0, 0.0));
+    let sweep = |run: &[NamedSegment], h| sheet::extrude(run, &Frame::WORLD, h, "e");
+    let rotate = |s, dir| sheet::revolve(&[s], &Frame::WORLD, Vec3::ZERO, dir, TAU, "r");
+    for result in [
+        sweep(&[], 1.0),
+        sweep(&[line(a, d), line(c, b)], 1.0),
+        sweep(&[line(a, d), line(d, p(0.0, 0.0))], 1.0),
+        rotate(line(a, b), Vec3::Y),
+        rotate(line(a, d), Vec3::X),
+    ] {
+        assert!(matches!(result, Err(Error::InvalidInput(_))));
+    }
+}
+
+#[test]
+fn offset_across_a_crease_and_a_corner() {
+    let b = block(&Frame::WORLD, Vec3::new(10.0, 10.0, 10.0), "b").unwrap();
+    let angle = from_faces(&b, &named(&b, &["b.end", "b.u_max"])).unwrap();
+    let normal = |s, p| measure::normal_at(s, p, crate::tol::LINEAR).unwrap();
+    let out = offset(&angle, 1.0, "o").unwrap();
+    close(measure::area(&out), 200.0 + 10.0 * PI / 2.0);
+    assert_eq!(normal(&out, Vec3::new(5.0, 5.0, 11.0)), Vec3::Z);
+    let n = (Vec3::X + Vec3::Z) * FRAC_1_SQRT_2;
+    close(normal(&out, Vec3::new(10.0, 5.0, 10.0) + n).dot(n), 1.0);
+    let inside = offset(&angle, -1.0, "o").unwrap();
+    assert_eq!(normal(&inside, Vec3::new(5.0, 5.0, 9.0)), Vec3::Z);
+
+    let corner = from_faces(&b, &named(&b, &["b.v_max", "b.u_max", "b.end"])).unwrap();
+    let out = offset(&corner, 1.0, "o").unwrap();
+    close(measure::area(&out), 300.0 + 3.0 * 5.0 * PI + 4.0 * PI / 8.0);
+    assert_eq!(out.face_count(), 7);
+    for (f, g) in corner.face_ids().zip(out.face_ids()) {
+        assert_eq!(out.face(g).names, corner.face(f).names);
+    }
+    assert_eq!(faces_named(&out, "o.round").len(), 4);
+    let inset = offset(&corner, -1.0, "o").unwrap();
+    for (s, count, area) in [(&inside, 2, 9.0 * 10.0), (&inset, 3, 9.0 * 9.0)] {
+        assert_eq!(s.face_count(), count);
+        for f in s.face_ids() {
+            close(measure::face_area(s, f), area);
+        }
+    }
+}
+
+#[test]
+fn offset_joins_moved_faces_on_one_surface() {
+    let (a, b) = (5.0, 3.0);
+    let arc = |start, sweep, name| {
+        let ellipse = Segment::Ellipse {
+            center: Vec2::ZERO,
+            rotation: 0.0,
+            major: a,
+            minor: b,
+            start,
+            sweep,
+        };
+        NamedSegment::new(ellipse, name)
+    };
+    let drum = |arcs: Vec<NamedSegment>, holes: &[(f64, f64)]| {
+        let holes = holes
+            .iter()
+            .flat_map(|&(x, y)| Profile::named_circle(Vec2::new(x, y), 0.9, "k").loops);
+        extrude(
+            &Profile::outline(arcs).with_holes(holes),
+            &Frame::WORLD,
+            10.0,
+            "e",
+        )
+        .unwrap()
+    };
+    let halves = || vec![arc(0.0, PI, "h1"), arc(PI, PI, "h2")];
+    let walls = |b: &Brep, names: &[&str]| from_faces(b, &named(b, names)).unwrap();
+    let side = walls(&drum(halves(), &[]), &["e.h1"]);
+    let mut speed = |t: f64| Vec2::new(a * t.sin(), b * t.cos()).norm();
+    let perimeter = crate::numeric::integrate(&mut speed, 0.0, TAU, 1e-13);
+    for d in [1.0, -1.0] {
+        let out = offset(&side, d, "o").unwrap();
+        close(measure::area(&out), 10.0 * (perimeter + TAU * d));
+        assert_eq!(faces_named(&out, "e.h2").len(), 1);
+    }
+
+    // Two holes beside h2 cut pieces of h2 alone from the halves' one slab; a hole beside a
+    // short arc h3 takes all of h3's.
+    let holed = drum(halves(), &[(-2.0, -1.35), (2.0, -1.35)]);
+    let out = offset(&walls(&holed, &["e.h1", "e.end", "e.k"]), -1.0, "o").unwrap();
+    let h1 = out
+        .face_ids()
+        .filter(|&g| out.face(g).names.iter().any(|n| n.face == "h1"));
+    assert_eq!(h1.count(), 1);
+    let arcs = vec![
+        arc(0.0, PI - 0.2, "h1"),
+        arc(PI - 0.2, 0.4, "h3"),
+        arc(PI + 0.2, PI - 0.2, "h2"),
+    ];
+    let holed = drum(arcs, &[(-3.5, 0.0)]);
+    let lost = offset(&walls(&holed, &["e.h1", "e.end", "e.k"]), -1.0, "o");
+    assert!(matches!(lost, Err(Error::InvalidInput(_))));
+
+    // Faces a and b of a box's side on one plane, moved in with the wall c beside b and the
+    // end: b keeps a corner joined to a's face, though its middle and the middle of the edge
+    // they share are cut away.
+    let corners = [(0, 0), (14, 0), (14, 10), (10, 10), (0, 10)];
+    let corners = corners.map(|(x, y)| Vec2::new(x as f64, y as f64));
+    let prism = Profile::polygon(&corners, &["s", "c", "b", "a", "s"]);
+    let prism = extrude(&prism, &Frame::WORLD, 5.0, "l").unwrap();
+    let sheet = from_faces(&prism, &named(&prism, &["l.a", "l.c", "l.end"])).unwrap();
+    let out = offset(&sheet, -3.0, "o").unwrap();
+    close(measure::area(&out), (11.0 + 7.0) * (5.0 - 3.0) + 11.0 * 7.0);
+    assert_eq!(faces_named(&out, "l.b").len(), 1);
+}
+
+#[test]
+fn offset_keeps_tangent_walls_joined() {
+    let p = Vec2::new;
+    let profile = Profile::outline(vec![
+        NamedSegment::line(Vec2::ZERO, p(10.0, 0.0), "bottom"),
+        NamedSegment::line(p(10.0, 0.0), p(10.0, 8.0), "right"),
+        NamedSegment::arc(p(8.0, 8.0), 2.0, 0.0, PI / 2.0, "arc"),
+        NamedSegment::line(p(8.0, 10.0), p(0.0, 10.0), "top"),
+        NamedSegment::line(p(0.0, 10.0), Vec2::ZERO, "left"),
+    ]);
+    let b = extrude(&profile, &Frame::WORLD, 5.0, "b").unwrap();
+    let walls = from_faces(&b, &named(&b, &["b.right", "b.arc", "b.top"])).unwrap();
+    let out = offset(&walls, 1.0, "o").unwrap();
+    assert_eq!(out.shell_ids().count(), 1);
+    assert!(faces_named(&out, "o.round").is_empty());
+    close(measure::area(&out), 5.0 * (2.0 * 8.0 + 3.0 * PI / 2.0));
+}
+
+#[test]
+fn offset_of_loft_walls_with_straight_spline_creases() {
+    let sections = [0.0, 5.0, 10.0]
+        .map(|z| Section::new(Profile::rect(Vec2::ZERO, 10.0, 10.0), at(0.0, 0.0, z)));
+    let b = loft(&sections, false, "b").unwrap();
+    let walls = from_faces(&b, &named(&b, &["b.side"])).unwrap();
+    let out = offset(&walls, 1.0, "o").unwrap();
+    close(measure::area(&out), 4.0 * 100.0 + TAU * 10.0);
+}
+
+#[test]
+fn a_torus_offset_past_its_axis_keeps_its_outer_part() {
+    let (major, minor) = (2.1, 2.0);
+    let ring = torus(&Frame::WORLD, major, minor, "ring").unwrap();
+    let sheet = from_faces(&ring, &named(&ring, &["ring.tube"])).unwrap();
+    for d in [0.5, 2.0] {
+        let out = offset(&sheet, d, "o").unwrap();
+        // The circle of radius a about (R, 0) where ρ ≥ 0, turned about the axis:
+        // 2π a ∫ (R + a cos v) dv over |v| ≤ acos(−R / a).
+        let a = minor + d;
+        let v = (-major / a).acos();
+        assert_eq!(out.face_count(), 1);
+        close(
+            measure::area(&out),
+            4.0 * PI * a * (major * v + a * v.sin()),
+        );
+    }
+}
+
+#[test]
+fn offset_refuses_a_lost_face_and_bad_inputs() {
+    let b = block(&Frame::WORLD, Vec3::new(10.0, 10.0, 0.5), "b").unwrap();
+    let s = from_faces(&b, &named(&b, &["b.end", "b.u_max"])).unwrap();
+    for d in [-1.0, 0.0, 1e-9, f64::NAN, f64::INFINITY] {
+        assert!(matches!(offset(&s, d, "o"), Err(Error::InvalidInput(_))));
+    }
+    assert!(matches!(offset(&b, 1.0, "o"), Err(Error::InvalidInput(_))));
+    let c = cylinder(&Frame::WORLD, 5.0, 10.0, "c").unwrap();
+    let wall = from_faces(&c, &named(&c, &["c.side"])).unwrap();
+    assert!(matches!(
+        offset(&wall, -5.0, "o"),
+        Err(Error::InvalidInput(_))
+    ));
+}
+
 #[test]
 fn a_rectangle_thickened_is_a_box() {
     let b = block(&at(0.0, 0.0, -1.0), Vec3::new(10.0, 8.0, 1.0), "p").unwrap();
@@ -200,6 +489,11 @@ fn an_angle_thickened_outside_inside_and_rounded() {
     close(measure::volume(&out), 168.0);
     let inside = thicken(&s, 0.0, 1.0, Corners::Sharp, "t").unwrap();
     close(measure::volume(&inside), 152.0);
+    // Past the far end of the other arm, each arm's slab 10 × 12 × 8 runs on: they overlap in the
+    // 10 × 10 × 8 between the arms.
+    let deep = thicken(&s, 0.0, 12.0, Corners::Sharp, "t").unwrap();
+    assert!(check::check(&deep).is_empty());
+    close(measure::volume(&deep), 2.0 * 960.0 - 800.0);
     let round = thicken(&s, 1.0, 0.0, Corners::Rounded, "t").unwrap();
     close(measure::volume(&round), 160.0 + 8.0 * PI / 4.0);
 }
@@ -426,9 +720,251 @@ fn a_cylinder_thickened_inward_past_the_opposite_wall() {
     let out = thicken(&side, 0.0, 5.0, Corners::Sharp, "t").unwrap();
     let radius = 5.0 - 2.0;
     close(measure::volume(&out), PI * radius * radius * 6.0);
+    // With its top, whose slab reaches down to z = 1 inside the side's: the same solid. The
+    // crease turns concave inside, so sharp corners add nothing.
     let capped = from_faces(&can, &named(&can, &["can.side", "can.end"])).unwrap();
-    let got = thicken(&capped, 0.0, 5.0, Corners::Sharp, "t");
-    assert!(matches!(got, Err(Error::Unsupported(_))), "{got:?}");
+    let out = thicken(&capped, 0.0, 5.0, Corners::Sharp, "t").unwrap();
+    assert!(check::check(&out).is_empty());
+    close(measure::volume(&out), PI * radius * radius * 6.0);
+}
+
+/// The floor of length `l` from (-l, 0) to the origin, the quarter circle of radius `r` about
+/// (0, r) to (r, r) and the wall up to (r, r + l), closed behind the bend and swept `w` along z:
+/// faces `f.floor`, `f.bend` and `f.wall`, their normals pointing away from the bend's axis.
+fn bent_flange(l: f64, r: f64, w: f64) -> Brep {
+    let flange = Profile::outline(vec![
+        NamedSegment::line(Vec2::new(-l, 0.0), Vec2::ZERO, "floor"),
+        NamedSegment::arc(Vec2::new(0.0, r), r, -PI / 2.0, PI / 2.0, "bend"),
+        NamedSegment::line(Vec2::new(r, r), Vec2::new(r, r + l), "wall"),
+        NamedSegment::line(Vec2::new(r, r + l), Vec2::new(-l, r + l), "over"),
+        NamedSegment::line(Vec2::new(-l, r + l), Vec2::new(-l, 0.0), "end"),
+    ]);
+    extrude(&flange, &Frame::WORLD, w, "f").unwrap()
+}
+
+// The flange's floor, bend of radius r and wall meet tangentially: no crease. Thickened t > r
+// toward the bend's axis, the bend's slab passes through the axis. The section is the floor's band
+// l × t and the wall's t × l, which overlap in the square of side t − r past the bend, and the
+// quarter disk of radius r the bend bounds against them; what the bend carries past its axis lies
+// in that square. Its outline is the sheet's (2l + πr/2), the two ends t each and the two moved
+// faces, each l − (t − r).
+#[test]
+fn a_bent_flange_thickened_past_its_bend_closes_the_bend() {
+    let (l, r, t, w) = (10.0, 2.0, 3.0, 8.0);
+    let b = bent_flange(l, r, w);
+    let sheet = from_faces(&b, &named(&b, &["f.floor", "f.bend", "f.wall"])).unwrap();
+    assert!(convex_edges(&sheet).unwrap().is_empty() && concave_edges(&sheet).unwrap().is_empty());
+    let section = 2.0 * l * t - (t - r).powi(2) + PI * r * r / 4.0;
+    let outline = 2.0 * l + PI * r / 2.0 + 2.0 * t + 2.0 * (l - (t - r));
+    for corners in [Corners::Sharp, Corners::Rounded] {
+        let solid = thicken(&sheet, 0.0, t, corners, "t").unwrap();
+        assert!(check::check(&solid).is_empty());
+        close(measure::volume(&solid), w * section);
+        close(measure::area(&solid), 2.0 * section + w * outline);
+    }
+}
+
+// The bend alone, a quarter of the cylinder of radius r swept w, thickened t > r toward its axis:
+// each point p + s·n with s ≤ r fills the quarter disk of radius r, and with s > r comes out past
+// the axis on the far side, filling the opposite quarter disk of radius t − r. The two touch only
+// along the axis, so the volume is w·(π/4)(r² + (t − r)²) and the area each quarter cylinder's:
+// its two ends, its curved face and its two flat sides.
+#[test]
+fn a_lone_bend_thickened_past_its_axis_comes_out_on_the_far_side() {
+    let (r, w) = (2.0, 8.0);
+    let b = bent_flange(10.0, r, w);
+    let sheet = from_faces(&b, &named(&b, &["f.bend"])).unwrap();
+    for t in [3.0, 5.0] {
+        let q = t - r;
+        for corners in [Corners::Sharp, Corners::Rounded] {
+            let solid = thicken(&sheet, 0.0, t, corners, "t").unwrap();
+            assert!(check::check(&solid).is_empty());
+            close(measure::volume(&solid), w * PI / 4.0 * (r * r + q * q));
+            let ends = PI / 2.0 * (r * r + q * q);
+            close(
+                measure::area(&solid),
+                ends + w * (PI / 2.0 * (r + q) + 2.0 * (r + q)),
+            );
+        }
+    }
+}
+
+// A quarter of the sphere of radius r, its upper half over half a turn, a solid angle of π,
+// thickened t > r toward its center: the cone over it from the center, of radius r, and its
+// mirror through the center, of radius t − r, which touch only along the line where the turn's
+// two meridian planes meet the equator's. The volume is (π/3)(r³ + (t − r)³); the area each
+// piece's curved face, π times its radius squared, and flat sides, two quarter disks and a half
+// disk, π times its radius squared again.
+#[test]
+fn a_quarter_sphere_thickened_past_its_center_comes_out_on_the_far_side() {
+    let (r, t) = (2.0, 3.0);
+    let q = t - r;
+    let quarter_disk = Profile::outline(vec![
+        NamedSegment::line(Vec2::ZERO, Vec2::new(r, 0.0), "floor"),
+        NamedSegment::arc(Vec2::ZERO, r, 0.0, PI / 2.0, "skin"),
+        NamedSegment::line(Vec2::new(0.0, r), Vec2::ZERO, "axis"),
+    ]);
+    let b = revolve(&quarter_disk, &Frame::WORLD, Vec3::ZERO, Vec3::Y, PI, "s").unwrap();
+    let skin = named(&b, &["s.skin"]);
+    assert!(matches!(b.face(skin[0]).surface, Surface::Sphere(_)));
+    let sheet = from_faces(&b, &skin).unwrap();
+    let solid = thicken(&sheet, 0.0, t, Corners::Sharp, "t").unwrap();
+    assert!(check::check(&solid).is_empty());
+    close(measure::volume(&solid), PI / 3.0 * (r.powi(3) + q.powi(3)));
+    close(measure::area(&solid), 2.0 * PI * (r * r + q * q));
+}
+
+// The outer half of a torus's tube, major radius 10 and minor r, over a quarter turn, thickened
+// t > r toward the tube's center: its meridian sweeps the half disk of radius r, and past the
+// center the opposite half disk of radius t − r, which share their diameter's middle. By Pappus,
+// over the quarter turn each half disk of radius a gives (π/2)(πa²/2)(10 ± 4a/(3π)) of volume, its
+// arc (π/2)(πa)(10 ± 2a/π) of area, and each end the two half disks; the diameter keeps the
+// stretch of length 2r − 2(t − r) beyond the smaller disk, at radius 10.
+#[test]
+fn half_a_torus_tube_thickened_past_its_center_comes_out_on_the_far_side() {
+    let (major, r, t) = (10.0, 2.0, 3.0);
+    let q = t - r;
+    let c = Vec2::new(major, 0.0);
+    let tube = Profile::outline(vec![
+        NamedSegment::arc(c, r, -PI / 2.0, PI, "out"),
+        NamedSegment::arc(c, r, PI / 2.0, PI, "in"),
+    ]);
+    let b = revolve(&tube, &Frame::WORLD, Vec3::ZERO, Vec3::Y, PI / 2.0, "s").unwrap();
+    // The face named so alone: `named` would take the inner half on the same torus too.
+    let out: Vec<FaceId> = b
+        .face_ids()
+        .filter(|&f| b.face(f).names.contains(&FaceName::new("s", "out")))
+        .collect();
+    assert!(matches!(b.face(out[0]).surface, Surface::Torus(_)));
+    let sheet = from_faces(&b, &out).unwrap();
+    let solid = thicken(&sheet, 0.0, t, Corners::Sharp, "t").unwrap();
+    assert!(check::check(&solid).is_empty());
+    let quarter = PI / 2.0;
+    let disks = PI * (r * r + q * q) / 2.0;
+    let volume = quarter
+        * (PI * r * r / 2.0 * (major + 4.0 * r / (3.0 * PI))
+            + PI * q * q / 2.0 * (major - 4.0 * q / (3.0 * PI)));
+    close(measure::volume(&solid), volume);
+    let arcs = quarter * (PI * r * (major + 2.0 * r / PI) + PI * q * (major - 2.0 * q / PI));
+    let diameter = quarter * major * (2.0 * r - 2.0 * q);
+    close(measure::area(&solid), arcs + 2.0 * disks + diameter);
+}
+
+// A cup turned about its axis: a floor of radius c, a rounded rim, a quarter of a torus whose tube
+// has radius r, and a wall of radius R = c + r up to H, meeting tangentially. Thickened t > r
+// inward, the rim's sweep passes its tube's center and comes out in the quarter disk of radius
+// t − r opposite, which the floor's slab holds. The solid is the floor's slab, π c² t; the wall's
+// between z = r and H, π(R² − w²)(H − r) with w = R − t; less the ring both hold, π(c² − w²)(t − r);
+// and the rim's quarter disk turned, by Pappus (π r²/4)·2π(c + 4r/(3π)). Its area is the floor,
+// the rim, π r·2π(c + 2r/π) by Pappus, and the wall; the moved floor and wall; and the rim at H.
+#[test]
+fn a_rounded_cup_thickened_inward_past_its_rim_radius() {
+    let (c, r, h, t) = (4.0, 2.0, 10.0, 3.0);
+    let (big, w) = (c + r, c + r - t);
+    let cup = Profile::outline(vec![
+        NamedSegment::line(Vec2::ZERO, Vec2::new(c, 0.0), "floor"),
+        NamedSegment::arc(Vec2::new(c, r), r, -PI / 2.0, PI / 2.0, "rim"),
+        NamedSegment::line(Vec2::new(big, r), Vec2::new(big, h), "wall"),
+        NamedSegment::line(Vec2::new(big, h), Vec2::new(0.0, h), "mouth"),
+        NamedSegment::line(Vec2::new(0.0, h), Vec2::ZERO, "axis"),
+    ]);
+    let b = revolve(&cup, &Frame::WORLD, Vec3::ZERO, Vec3::Y, TAU, "cup").unwrap();
+    let rim = named(&b, &["cup.rim"]);
+    assert!(matches!(b.face(rim[0]).surface, Surface::Torus(_)));
+    let sheet = from_faces(&b, &named(&b, &["cup.floor", "cup.rim", "cup.wall"])).unwrap();
+    let solid = thicken(&sheet, 0.0, t, Corners::Sharp, "t").unwrap();
+    assert!(check::check(&solid).is_empty());
+    let volume = PI * c * c * t + PI * (big * big - w * w) * (h - r)
+        - PI * (c * c - w * w) * (t - r)
+        + PI * PI * r * r / 2.0 * (c + 4.0 * r / (3.0 * PI));
+    close(measure::volume(&solid), volume);
+    let area = PI * c * c
+        + PI * PI * r * (c + 2.0 * r / PI)
+        + TAU * big * (h - r)
+        + PI * w * w
+        + TAU * w * (h - t)
+        + PI * (big * big - w * w);
+    close(measure::area(&solid), area);
+}
+
+// A flange running out from the cup's mouth makes a crease the inside turns convex at, so sharp
+// corners move the faces; past the rim's tube center its moved face turns inside out, and that is
+// refused rather than built wrong.
+#[test]
+fn a_flanged_cup_thickened_sharp_past_its_rim_center_is_refused() {
+    let (c, r, h) = (4.0, 2.0, 10.0);
+    let big = c + r;
+    let cup = Profile::outline(vec![
+        NamedSegment::line(Vec2::ZERO, Vec2::new(c, 0.0), "floor"),
+        NamedSegment::arc(Vec2::new(c, r), r, -PI / 2.0, PI / 2.0, "rim"),
+        NamedSegment::line(Vec2::new(big, r), Vec2::new(big, h), "wall"),
+        NamedSegment::line(Vec2::new(big, h), Vec2::new(big + 2.0, h), "flange"),
+        NamedSegment::line(
+            Vec2::new(big + 2.0, h),
+            Vec2::new(big + 2.0, h + 1.0),
+            "lip",
+        ),
+        NamedSegment::line(
+            Vec2::new(big + 2.0, h + 1.0),
+            Vec2::new(0.0, h + 1.0),
+            "mouth",
+        ),
+        NamedSegment::line(Vec2::new(0.0, h + 1.0), Vec2::ZERO, "axis"),
+    ]);
+    let b = revolve(&cup, &Frame::WORLD, Vec3::ZERO, Vec3::Y, TAU, "cup").unwrap();
+    let faces = named(&b, &["cup.floor", "cup.rim", "cup.wall", "cup.flange"]);
+    let sheet = from_faces(&b, &faces).unwrap();
+    let sharp = thicken(&sheet, 0.0, 3.0, Corners::Sharp, "t");
+    assert!(
+        matches!(&sharp, Err(Error::Unsupported(why)) if why.contains("center")),
+        "{sharp:?}"
+    );
+    let shallow = thicken(&sheet, 0.0, 1.0, Corners::Sharp, "t").unwrap();
+    assert!(check::check(&shallow).is_empty());
+}
+
+// The side and bottom of a frustum of radii 6 and 2 and height 8, thickened 0.5 inward with sharp
+// corners. They meet at a concave crease the rounded construction refuses where the wedge closes
+// acute along a circle, so the faces are moved: in a half-section, the outline less the floor
+// raised 0.5 and the side moved 0.5 along its normal, its top cut along the side's normal at the
+// rim, turned about the axis.
+#[test]
+fn a_frustum_side_and_bottom_thicken_sharp_inward() {
+    let b = crate::primitive::cone(&Frame::WORLD, 6.0, 2.0, 8.0, "c").unwrap();
+    let sheet = from_faces(&b, &named(&b, &["c.side", "c.bottom"])).unwrap();
+    let solid = thicken(&sheet, 0.0, 0.5, Corners::Sharp, "t").unwrap();
+    assert!(check::check(&solid).is_empty());
+    let s5 = 5f64.sqrt();
+    let section = [
+        (0.0, 0.0),
+        (6.0, 0.0),
+        (2.0, 8.0),
+        (2.0 - 1.0 / s5, 8.0 - 0.5 / s5),
+        (5.75 - 0.25 * s5, 0.5),
+        (0.0, 0.5),
+    ];
+    // Pappus: 2π times the section's first moment about the axis.
+    let moment: f64 = (0..section.len())
+        .map(|i| {
+            let ((x0, y0), (x1, y1)) = (section[i], section[(i + 1) % section.len()]);
+            (x0 + x1) * (x0 * y1 - x1 * y0)
+        })
+        .sum::<f64>()
+        / 6.0;
+    close(measure::volume(&solid), TAU * moment);
+}
+
+// The inward normal of a ball of radius 2 runs through the center and, after 5, ends 3 past it:
+// together they fill the ball of radius 3.
+#[test]
+fn a_sphere_thickened_inward_past_its_center_fills_the_larger_ball() {
+    let b = sphere(&Frame::WORLD, 2.0, "ball").unwrap();
+    let sheet = from_faces(&b, &[b.face_ids().next().unwrap()]).unwrap();
+    for corners in [Corners::Sharp, Corners::Rounded] {
+        let solid = thicken(&sheet, 0.0, 5.0, corners, "t").unwrap();
+        assert!(check::check(&solid).is_empty());
+        close(measure::volume(&solid), 4.0 / 3.0 * PI * 27.0);
+    }
 }
 
 // The natural cubic through four points at chord lengths. By symmetry its two inner second
@@ -481,10 +1017,20 @@ fn a_torus_thickened_inward_past_the_opposite_wall() {
     let out = thicken(&skin, 0.0, 5.0, Corners::Sharp, "t").unwrap();
     let radius = 5.0 - 2.0;
     close(measure::volume(&out), TAU * 8.0 * PI * radius * radius);
+    // A spindle torus, its tube of radius 4 about the circle of radius 3, holds the arc of its
+    // meridian within a = acos(−3/4) of the outward direction. Thickened 5 inward, it sweeps the
+    // sector of radius 4 over that arc, and past the tube's center the sector of radius 1 over
+    // the opposite angles, of which only the b = π − a either side of the inward direction is
+    // new. By Pappus, with the centroids 3 + 8 sin a/(3a) and 3 − 2 sin b/(3b) from the axis:
     let spindle = spindle_torus(&Frame::WORLD, 3.0, 4.0, "ring").unwrap();
     let skin = from_faces(&spindle, &named(&spindle, &["ring.tube"])).unwrap();
-    let got = thicken(&skin, 0.0, 5.0, Corners::Sharp, "t");
-    assert!(matches!(got, Err(Error::Unsupported(_))), "{got:?}");
+    let out = thicken(&skin, 0.0, 5.0, Corners::Sharp, "t").unwrap();
+    assert!(check::check(&out).is_empty());
+    let a = (-0.75f64).acos();
+    let b = PI - a;
+    let big = 16.0 * a * (3.0 + 8.0 * a.sin() / (3.0 * a));
+    let small = b * (3.0 - 2.0 * b.sin() / (3.0 * b));
+    close(measure::volume(&out), TAU * (big + small));
 }
 
 #[test]
@@ -526,6 +1072,84 @@ fn a_trimmed_torus_thickens_over_all_three_quadrants() {
     }
 }
 
+/// The face of `b` named `name`, thickened by `front` and `back`, checked whole.
+fn thickened_clean(b: &Brep, name: &str, front: f64, back: f64) -> Brep {
+    let sheet = from_faces(b, &named(b, &[name])).unwrap();
+    let out = thicken(&sheet, front, back, Corners::Sharp, "t").unwrap();
+    assert!(check::check(&out).is_empty(), "{:?}", check::check(&out));
+    out
+}
+
+#[test]
+fn a_trimmed_sphere_cylinder_and_cone_thicken_over_every_part_left() {
+    // Each face less the block over y ≥ 0 and its upper part. Turned about the z axis, the slab
+    // is the meridian's strip of thickness t turned as far as the face holds each stretch of it.
+    let cut = |z: f64| block(&at(-20.0, 0.0, z), Vec3::new(40.0, 20.0, 30.0), "cut").unwrap();
+    let ball = crate::boolean::difference(&sphere(&Frame::WORLD, 5.0, "ball").unwrap(), &cut(0.0))
+        .unwrap();
+    let can = crate::boolean::difference(
+        &cylinder(&Frame::WORLD, 5.0, 10.0, "can").unwrap(),
+        &cut(5.0),
+    )
+    .unwrap();
+    let tip = crate::boolean::difference(
+        &crate::primitive::cone(&Frame::WORLD, 6.0, 2.0, 8.0, "tip").unwrap(),
+        &cut(4.0),
+    )
+    .unwrap();
+    for (front, back) in [(0.2, 0.0), (0.0, 0.2)] {
+        let (r0, r1) = (5.0 - back, 5.0 + front);
+        // The lower half of the sphere turns a whole turn and the upper half half a turn: three
+        // quarters of the spherical shell.
+        let out = thickened_clean(&ball, "ball.skin", front, back);
+        close(
+            measure::volume(&out),
+            0.75 * 4.0 * PI / 3.0 * (r1.powi(3) - r0.powi(3)),
+        );
+        // The side's lower 5 turns a whole turn and its upper 5 half a turn: by Pappus, the
+        // annulus between r0 and r1 times 5 + 2.5 of height.
+        let out = thickened_clean(&can, "can.side", front, back);
+        close(measure::volume(&out), PI * (r1 * r1 - r0 * r0) * 7.5);
+        // The cone's side runs from radius 6 at z = 0 to 2 at z = 8, √80 long, its normal out
+        // (8, 4)/√80. Each half's strip is √80/2 by t, its middle at radius 5 below and 3 above,
+        // moved by t/2 along the normal: by Pappus, a whole turn of the lower strip and half a
+        // turn of the upper.
+        let (t, side) = (front + back, 80f64.sqrt());
+        let shift = (front - back) / 2.0 * 8.0 / side;
+        let strip = side / 2.0 * t;
+        let out = thickened_clean(&tip, "tip.side", front, back);
+        close(
+            measure::volume(&out),
+            TAU * strip * (5.0 + shift) + PI * strip * (3.0 + shift),
+        );
+    }
+}
+
+#[test]
+fn a_quarter_sphere_and_cylinder_still_thicken_as_one_part() {
+    // The parts the block keeps: one quarter of the sphere, and the upper half of the side over
+    // y ≥ 0, a quarter of its whole.
+    let keep = |z: f64| block(&at(-20.0, 0.0, z), Vec3::new(40.0, 20.0, 30.0), "keep").unwrap();
+    let ball =
+        crate::boolean::intersection(&sphere(&Frame::WORLD, 5.0, "ball").unwrap(), &keep(0.0))
+            .unwrap();
+    let can = crate::boolean::intersection(
+        &cylinder(&Frame::WORLD, 5.0, 10.0, "can").unwrap(),
+        &keep(5.0),
+    )
+    .unwrap();
+    for (front, back) in [(0.2, 0.0), (0.0, 0.2)] {
+        let (r0, r1) = (5.0 - back, 5.0 + front);
+        let out = thickened_clean(&ball, "ball.skin", front, back);
+        close(
+            measure::volume(&out),
+            0.25 * 4.0 * PI / 3.0 * (r1.powi(3) - r0.powi(3)),
+        );
+        let out = thickened_clean(&can, "can.side", front, back);
+        close(measure::volume(&out), PI * (r1 * r1 - r0 * r0) * 2.5);
+    }
+}
+
 #[test]
 fn a_torus_thickened_past_its_axis_keeps_the_reflected_sweep() {
     let (major, inner, outer) = (2.1, 2.0, 2.5);
@@ -546,7 +1170,9 @@ fn a_torus_thickened_past_its_axis_keeps_the_reflected_sweep() {
     let want = cap(major, outer, 0.0) - cap(major, inner, x) + cap(-major, outer, x);
     close(measure::volume(&out), want);
 
-    // The tube's inner half alone misses the reflected sweep, so it is refused.
+    // The tube's inner half alone sweeps the inner half of the ring about c, and past the axis
+    // the mirror of what crosses it, a sliver of the reflected outer disc. That lies within the
+    // outer disc about c, so it adds only its part inside the inner disc, right of x.
     let c = Vec2::new(major, 0.0);
     let up = Vec2::new(0.0, inner);
     let half = Profile::outline(vec![
@@ -556,8 +1182,11 @@ fn a_torus_thickened_past_its_axis_keeps_the_reflected_sweep() {
     let plane = Frame::new(Vec3::ZERO, -Vec3::Y, Vec3::X).unwrap();
     let solid = revolve(&half, &plane, Vec3::ZERO, Vec3::Z, TAU, "half").unwrap();
     let band = from_faces(&solid, &named(&solid, &["half.band"])).unwrap();
-    let refused = thicken(&band, outer - inner, 0.0, Corners::Sharp, "t");
-    assert!(matches!(refused, Err(Error::Unsupported(_))), "{refused:?}");
+    let out = thicken(&band, outer - inner, 0.0, Corners::Sharp, "t").unwrap();
+    assert!(check::check(&out).is_empty());
+    let half_ring = cap(major, outer, 0.0) - cap(major, outer, major) + cap(major, inner, major);
+    let want = half_ring - cap(major, inner, x) + cap(-major, outer, x);
+    close(measure::volume(&out), want);
 }
 
 #[test]
@@ -602,7 +1231,7 @@ fn only_a_valid_sheet_is_thickened() {
         Err(Error::InvalidInput(_))
     ));
     let s = angle();
-    for (front, back) in [(0.0, 0.0), (-1.0, 2.0), (f64::NAN, 1.0)] {
+    for (front, back) in [(0.0, 0.0), (6e-8, 6e-8), (-1.0, 2.0), (f64::NAN, 1.0)] {
         assert!(matches!(
             thicken(&s, front, back, Corners::Sharp, "t"),
             Err(Error::InvalidInput(_))

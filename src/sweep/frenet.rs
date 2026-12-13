@@ -15,14 +15,22 @@ use crate::{
 const FLAT: &str = "a Frenet sweep needs nonzero curvature along the whole path";
 
 pub(super) fn frame(path: &Curve, u: f64, length: f64) -> Result<(Point3, Vec3, Vec3)> {
+    match bend(path, u, length) {
+        Some((p, t, n, _)) => Ok((p, t, n)),
+        None => invalid(FLAT),
+    }
+}
+
+pub(super) fn bend(path: &Curve, u: f64, length: f64) -> Option<(Point3, Vec3, Vec3, f64)> {
     let (p, d, dd) = path.d2(u);
     let cross = d.cross(dd);
-    if cross.norm() * length > tol::ANGULAR * d.norm().powi(3)
+    let speed3 = d.norm().powi(3);
+    if cross.norm() * length > tol::ANGULAR * speed3
         && let (Some(t), Some(b)) = (d.unit(), cross.unit())
     {
-        return Ok((p, t, b.cross(t)));
+        return Some((p, t, b.cross(t), speed3 / cross.norm()));
     }
-    invalid(FLAT)
+    None
 }
 
 pub(super) fn check(path: &Curve, breaks: &[f64], length: f64) -> Result<()> {

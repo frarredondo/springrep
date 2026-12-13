@@ -1,6 +1,6 @@
 //! Selections, sizes and settings for edge blends.
 
-use super::{CHAIN_ANGLE, EdgeName, Kind, Picked, fitted, rolling, shaped, twins};
+use super::{CHAIN_ANGLE, EdgeName, Picked, shaped, twins};
 use crate::{
     Error, Result,
     ctx::Ctx,
@@ -226,10 +226,14 @@ impl Edges<'_> {
     fn selected(self, body: &Brep) -> Result<Vec<Picked>> {
         match self {
             Self::Names(pairs) => super::pick(body, pairs, &[], true),
-            Self::Ids(ids) => ids
-                .iter()
-                .map(|&e| rolling::picked_edge(body, e, None))
-                .collect(),
+            Self::Ids(ids) => {
+                let (apart, names, skip) = super::apart_names(body, ids)?;
+                let pairs: Vec<_> = names
+                    .iter()
+                    .map(|(a, b)| EdgeName { a, b, exact: true })
+                    .collect();
+                super::pick(&apart, &pairs, &skip, true)
+            }
             Self::OnFace(..) => invalid("a first face is for an asymmetric chamfer"),
         }
     }
@@ -308,17 +312,6 @@ pub(super) fn fillet_in(
             }
         }
     }
-    if options.section == FilletSection::Circular && options.fallback == Fallback::Refuse {
-        for (i, pk) in edges.selected(body)?.iter().enumerate() {
-            let r = match radius {
-                PerEdge(rs) => *rs
-                    .get(i)
-                    .ok_or_else(|| Error::InvalidInput("missing radius".into()))?,
-                _ => size,
-            };
-            check_fallback(ctx, body, pk, r, options)?;
-        }
-    }
     options.check_settings()?;
     if let Constant(r) = radius {
         return match edges {
@@ -351,42 +344,6 @@ pub(super) fn fillet_in(
             shaped::fillet_setback_in(ctx, body, ids, radius, s, feature)
         }
         _ => invalid("a fillet needs one size per edge"),
-    }
-}
-
-// Only a failed ride calls for the cut that `refuse` forbids. A valid request for a
-// setting we cannot build still gets the setting's own refusal.
-fn check_fallback(
-    ctx: &Ctx,
-    body: &Brep,
-    pk: &Picked,
-    radius: f64,
-    options: &FilletOptions,
-) -> Result<()> {
-    if let Some(why) = super::edge_too_tight(body, pk.edge, radius) {
-        return invalid(why);
-    }
-    match fitted(body, pk, Kind::Fillet { radius }, &[]) {
-        Err(e @ Error::InvalidInput(_)) => return Err(e),
-        Ok(Err(Error::Unsupported(_))) | Err(Error::Unsupported(_))
-            if options.rim_other != RimOther::Extend => {}
-        _ => return Ok(()),
-    }
-    let shape = rolling::Shape::Ball {
-        radius,
-        fallback: options.fallback,
-    };
-    match rolling::swept(
-        ctx,
-        body,
-        std::slice::from_ref(pk),
-        shape,
-        None,
-        &[Default::default()],
-        &[],
-    ) {
-        Err(e @ (Error::Canceled | Error::InvalidInput(_))) => Err(e),
-        _ => Ok(()),
     }
 }
 

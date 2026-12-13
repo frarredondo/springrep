@@ -1463,4 +1463,88 @@ mod tests {
             close(measure::area(&out), a0 + 2.0 * rim);
         }
     }
+    /// A ball of radius 5 and a can of radius 5 and height 10, each less the block over y ≥ 0
+    /// and its upper part: z ≥ 0 on the ball, z ≥ 5 on the can.
+    fn trimmed_ball_and_can() -> (Brep, Brep) {
+        use crate::primitive::{block, cylinder, sphere};
+        let cut = |z: f64| {
+            block(
+                &Frame::WORLD.translated(Vec3::new(-20.0, 0.0, z)),
+                Vec3::new(40.0, 20.0, 30.0),
+                "cut",
+            )
+            .unwrap()
+        };
+        let ball =
+            boolean::difference(&sphere(&Frame::WORLD, 5.0, "ball").unwrap(), &cut(0.0)).unwrap();
+        let can = boolean::difference(
+            &cylinder(&Frame::WORLD, 5.0, 10.0, "can").unwrap(),
+            &cut(5.0),
+        )
+        .unwrap();
+        (ball, can)
+    }
+
+    #[test]
+    fn a_ball_and_can_less_a_quarter_grow_over_every_part_left() {
+        // Q is the block's wedge, y > 0 above the cut. Off Q a point's nearest point of the solid
+        // is the whole body's, so there the grown solid is the whole body grown. In Q it is the
+        // points within d of the two flats F1 on y = 0 and F2 on the cut: at least the slab d
+        // deep on each, less their overlap inside the box 10 long and d by d square, and at most
+        // half of each flat's parallel body, A·d + π·P·d²/4 + 2π·d³/3 for a flat of area A and
+        // perimeter P (Steiner's formula; Schneider, Convex Bodies: The Brunn–Minkowski Theory,
+        // 2nd ed., 2014, §4.2).
+        let (ball, can) = trimmed_ball_and_can();
+        let d = 0.2;
+        let half = |a: f64, p: f64| a * d + PI * p * d * d / 4.0 + 2.0 * PI * d.powi(3) / 3.0;
+        let half_disk = (12.5 * PI, 5.0 * PI + 10.0);
+        // The ball: three quarters of the ball of radius 5 + d off Q; both flats half disks.
+        let off = 0.75 * 4.0 / 3.0 * PI * (5.0 + d).powi(3);
+        let ball_in = (
+            off + 2.0 * half_disk.0 * d - 10.0 * d * d,
+            off + 2.0 * half(half_disk.0, half_disk.1),
+        );
+        // The can: the whole can grown, V + S·d + M·d² + 4π·d³/3, less half of its part above
+        // z = 5; F1 the 10 by 5 rectangle, F2 a half disk.
+        let grown = PI * (5.0 + d).powi(2) * 10.0
+            + 2.0 * PI * 25.0 * d
+            + PI * PI * 5.0 * d * d
+            + 4.0 * PI * d.powi(3) / 3.0;
+        let top = PI * (5.0 + d).powi(2) * 5.0
+            + PI * 25.0 * d
+            + PI * PI * 5.0 * d * d / 2.0
+            + 2.0 * PI * d.powi(3) / 3.0;
+        let off = grown - 0.5 * top;
+        let can_in = (
+            off + 50.0 * d + half_disk.0 * d - 10.0 * d * d,
+            off + half(50.0, 30.0) + half(half_disk.0, half_disk.1),
+        );
+        for (solid, (lo, hi)) in [(&ball, ball_in), (&can, can_in)] {
+            let out = offset(solid, d, "o").unwrap();
+            assert!(crate::check::check(&out).is_empty());
+            let v = measure::volume(&out);
+            assert!(lo <= v && v <= hi, "{v} not in [{lo}, {hi}]");
+        }
+    }
+
+    #[test]
+    fn a_can_less_a_quarter_shrunk_keeps_every_part_left() {
+        // Shrunk by d the can keeps the points d inside both the can and the block's wedge's
+        // complement: the can of radius R = 5 − d from z = d to 10 − d, less the points within d
+        // of the wedge y > 0, z > 5. Those fill the can's part over y > −d from z = 5 − d up, a
+        // circle's segment times 5, less the corner K at y < 0, z < 5 farther than d from the
+        // wedge's edge, of depth d − √(d² − y²) in z.
+        let (_, can) = trimmed_ball_and_can();
+        let d = 0.2;
+        let r = 5.0 - d;
+        let segment = PI * r * r / 2.0 + d * (r * r - d * d).sqrt() + r * r * (d / r).asin();
+        let mut corner = |y: f64| 2.0 * (r * r - y * y).sqrt() * (d - (d * d - y * y).sqrt());
+        let k = crate::numeric::integrate(&mut corner, -d, 0.0, 1e-13);
+        let out = offset(&can, -d, "o").unwrap();
+        assert!(crate::check::check(&out).is_empty());
+        close(
+            measure::volume(&out),
+            PI * r * r * (10.0 - 2.0 * d) - 5.0 * segment + k,
+        );
+    }
 }

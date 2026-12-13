@@ -13,10 +13,13 @@ use std::f64::consts::{PI, TAU};
 
 use super::slab::{coedge_normal, offset_curve, offset_wall, sewn_slab};
 use crate::{
-    boolean,
+    boolean::{
+        self,
+        domain::{Domain, Where},
+    },
     ctx::Ctx,
     edit::{
-        near::{ball, clipped, group_slab_of, slab_groups, slab_of},
+        near::{ball, group_slab_of, slab_groups, slab_of},
         tweak::planes_or_faces,
     },
     error::{Error, Result},
@@ -24,27 +27,23 @@ use crate::{
     loft::rail::{Hom, hom, interpolation_pieces, point},
     math::{Frame, Point3, Vec2, Vec3},
     pick::{concave_edges, convex_edges},
-    profile::{
-        NamedSegment, Profile,
-        region::{Op, Region},
-    },
+    profile::{NamedSegment, Profile},
     sew::{Piece, Span, join_caps, sew, simplest},
     sweep::{extrude, revolve},
     tol,
     topo::{Brep, CoedgeId, EdgeId, FaceId, FaceName, VertexId},
 };
 
-/// The feature of the names that mark, while a thicken runs, the faces lying on sheet face `i`: no
-/// design's feature.
-pub(super) const ON_SHEET: &str = "\u{1}sheet";
+#[derive(Clone, Copy)]
+pub(super) enum Source {
+    OnSheet,
+    Moved(FaceId),
+    Round,
+    Side,
+}
 
 fn unsupported<T>(why: &str) -> Result<T> {
     Err(Error::Unsupported(why.to_string()))
-}
-
-/// The name marking a face that lies on face `f` of the sheet.
-pub(super) fn on_sheet(f: FaceId) -> FaceName {
-    FaceName::new(ON_SHEET, f.index().to_string())
 }
 
 /// Face `f`'s outward normal at the point of its surface nearest `p`.
@@ -56,45 +55,49 @@ fn outward(s: &Brep, f: FaceId, p: Point3) -> Vec3 {
 }
 
 /// The points within `d` of `sheet` on its front, as the union of its faces' slabs, its convex
-/// creases' sectors and its corners' ball pieces. Each face lying on sheet face `f` is marked
-/// [`on_sheet`]`(f)`, each face of a slab on the far side of `f` carries `f`'s names, its sides are
-/// `<feature>.side` and the rest `<feature>.round`.
-pub(super) fn front(sheet: &Brep, d: f64, feature: &str) -> Result<Brep> {
+/// creases' sectors and its corners' ball pieces. Entry `i` of the map gives the source of face
+/// `i` of the solid. Faces on and moved from the sheet keep their names.
+pub(super) fn front(ctx: &Ctx, sheet: &Brep, d: f64, feature: &str) -> Result<(Brep, Vec<Source>)> {
     let concave = concave_edges(sheet)?;
     let convex = convex_edges(sheet)?;
     let cuts = Mitres::new(sheet, d);
-    let result = assembled(sheet, d, feature, &concave, &convex, &cuts);
+    let build = |cuts: &Mitres| assembled(ctx, sheet, d, feature, &concave, &convex, cuts);
+    let result = build(&cuts);
     if result.is_err() && !cuts.edges.is_empty() {
         // A neighboring trim may end before reaching the mitre. Keep the exact round available.
-        return assembled(sheet, d, feature, &concave, &convex, &Mitres::default()).or(result);
+        ctx.poll()?;
+        return build(&Mitres::default()).or(result);
     }
     result
 }
 
 /// Union the same slabs, sectors and corner balls with either mitred or exact crease cuts.
 fn assembled(
+    ctx: &Ctx,
     sheet: &Brep,
     d: f64,
     feature: &str,
     concave: &[EdgeId],
     convex: &[EdgeId],
     cuts: &Mitres,
-) -> Result<Brep> {
+) -> Result<(Brep, Vec<Source>)> {
     let mut parts = Vec::new();
+    let mut sources = Vec::new();
     // Faces on one closed extrusion that run round its whole curve between them take one slab,
     // trimmed as a whole past the curve's radius of curvature, as a solid's do: a part of the
     // curve alone may have its parallel cut away at its end.
     for group in slab_groups(sheet, sheet.face_ids()) {
         // Each slab with the faces it is of.
         let slabs: Vec<(Vec<FaceId>, Brep)> = match group[..] {
-            [f] => vec![(vec![f], face_slab(sheet, f, d, feature)?)],
-            _ => match group_slab(sheet, &group, d, feature) {
+            [f] => vec![(vec![f], face_slab(sheet, f, d, feature, &mut sources)?)],
+            _ => match group_slab(sheet, &group, d, feature, &mut sources) {
                 Ok(slab) => vec![(group.clone(), slab)],
                 // Faces that do not make one band round the curve take a slab each.
                 Err(e) => {
                     let mut each = Vec::new();
                     for &f in &group {
-                        let slab = face_slab(sheet, f, d, feature).map_err(|_| e.clone())?;
+                        let slab =
+                            face_slab(sheet, f, d, feature, &mut sources).map_err(|_| e.clone())?;
                         each.push((vec![f], slab));
                     }
                     each
@@ -109,6 +112,7 @@ fn assembled(
             parts.push(slab);
         }
     }
+    let slabs = parts.len();
     let convex: Vec<_> = convex
         .iter()
         .copied()
@@ -133,18 +137,53 @@ fn assembled(
             cuts,
         )?);
     }
-    let union = |cells: &[Brep]| boolean::union_all(&cells.iter().collect::<Vec<_>>());
+    let union =
+        |cells: &[Brep]| boolean::twins::union_all_in(ctx, &cells.iter().collect::<Vec<_>>());
     let joined = || match join_caps(&parts) {
         Ok(Some(groups)) => union(&groups).ok(),
         _ => None,
     };
-    if !cuts.edges.is_empty() {
-        return joined().map_or_else(|| union(&parts), Ok);
+    let solid = if !cuts.edges.is_empty() {
+        joined().map_or_else(|| union(&parts), Ok)?
+    } else {
+        match union(&parts) {
+            Err(e) if cuts.near_round => joined().ok_or(e),
+            result => result,
+        }?
+    };
+    for part in &parts[slabs..] {
+        for f in part.face_ids() {
+            if matches!(
+                part.face(f).surface,
+                Surface::Cylinder(_) | Surface::Torus(_) | Surface::Sphere(_) | Surface::Nurbs(_)
+            ) {
+                sources.push((boolean::face_domain(part, f), Source::Round));
+            }
+        }
     }
-    match union(&parts) {
-        Err(e) if cuts.near_round => joined().ok_or(e),
-        result => result,
-    }
+    // The union may split a face or give it a coplanar neighbor's frame. Locate each
+    // surviving piece on its source even when several faces share a surface and names.
+    let source = |g| {
+        let face = boolean::face_domain(&solid, g);
+        let uv = face.interior_point()?;
+        let p = face.surface.eval(uv.x, uv.y);
+        sources
+            .iter()
+            .find(|(domain, _)| {
+                boolean::same_domain(&face.surface, &domain.surface)
+                    && !matches!(domain.locate(p), Where::Outside)
+            })
+            .map(|&(_, source)| match source {
+                // One slab lies over all the faces of a group: the piece is from the one under it.
+                Source::Moved(f) => Source::Moved(under(sheet, f, p).unwrap_or(f)),
+                source => source,
+            })
+    };
+    let map = solid
+        .face_ids()
+        .map(|g| source(g).unwrap_or(Source::Side))
+        .collect();
+    Ok((solid, map))
 }
 
 /// The plane of each mitre and the rays where its two offset faces meet. At a vertex, the
@@ -310,58 +349,15 @@ impl Mitres {
 /// swept from a profile where the face's surface is a plane, an analytic surface of revolution or
 /// an extrusion ([`slab_of`]), sewn from the face, its fitted offset and the walls its edges sweep
 /// on a surface of revolution, a ruled surface or a B-spline surface ([`sewn_slab`]).
-fn face_slab(sheet: &Brep, f: FaceId, d: f64, feature: &str) -> Result<Brep> {
-    let face = sheet.face(f);
-    let surface = &face.surface;
-    let coedges = || face.loops.iter().flat_map(|&lp| &sheet.lp(lp).coedges);
-    let closed = coedges().all(|&c| faces_of(sheet, sheet.coedge(c).edge) == Some((f, f)));
-    if let Surface::Torus(t) = surface
-        && !face.reversed
-        && !closed
-        && t.minor < t.major
-    {
-        // Part of a torus misses the far side's sweep past the axis, so it is refused there. A
-        // point at ρ moves out to R + (ρ − R)(r + d)/r, nearest at the inner equator or else at a
-        // bounding parallel.
-        let inner = surface.eval(0.0, PI);
-        let nearest = if matches!(
-            boolean::face_domain(sheet, f).locate(inner),
-            boolean::domain::Where::Outside
-        ) {
-            coedges()
-                .filter_map(|&c| match &sheet.edge(sheet.coedge(c).edge).curve {
-                    Some(Curve::Circle(c)) if c.frame.z.cross(t.frame.z).norm() <= tol::ANGULAR => {
-                        Some(c.radius)
-                    }
-                    _ => None,
-                })
-                .fold(f64::INFINITY, f64::min)
-        } else {
-            t.major - t.minor
-        };
-        if t.major + (nearest - t.major) * (t.minor + d) / t.minor < -tol::LINEAR {
-            return unsupported("the slab of part of a torus carried past its axis");
-        }
-    }
-    let folded = closed
-        && matches!(surface, Surface::Torus(t)
-        if !face.reversed && t.minor < t.major && d > 2.0 * (t.major - t.minor) + tol::LINEAR);
+fn face_slab(
+    sheet: &Brep,
+    f: FaceId,
+    d: f64,
+    feature: &str,
+    sources: &mut Vec<(Domain, Source)>,
+) -> Result<Brep> {
+    let surface = &sheet.face(f).surface;
     let mut out = match surface {
-        Surface::Torus(t) if folded => {
-            // Past the bore's diameter the reflected sweep reaches inside the original tube.
-            // Its inner disc lies wholly across the axis, so only its outer disc adds material.
-            let c = Vec2::new(t.major, 0.0);
-            let r = t.minor + d;
-            let disc = |p, radius| Region::of(&Profile::circle(p, 2.0 * radius));
-            let ring = disc(c, r)?.combine(&disc(c, t.minor)?, Op::Cut)?;
-            let profiles = clipped(&ring.combine(&disc(-c, r)?, Op::Add)?)?;
-            let [profile] = profiles.as_slice() else {
-                return unsupported("a folded torus slab with more than one profile");
-            };
-            let frame = t.frame;
-            let plane = Frame::new(frame.origin, -frame.y, frame.x)?;
-            revolve(profile, &plane, frame.origin, frame.z, TAU, feature)?
-        }
         Surface::Revolution(_) | Surface::Ruled(_) | Surface::Nurbs(_) => {
             sewn_slab(sheet, f, d, feature)?
         }
@@ -369,9 +365,17 @@ fn face_slab(sheet: &Brep, f: FaceId, d: f64, feature: &str) -> Result<Brep> {
     };
     let side: BTreeSet<FaceName> = std::iter::once(FaceName::new(feature, "side")).collect();
     for g in out.face_ids().collect::<Vec<_>>() {
-        let names = if boolean::same_domain(&out.face(g).surface, surface) {
-            std::iter::once(on_sheet(f)).collect()
-        } else if folded || far_side(&out, g, sheet, f, d) {
+        let domain = boolean::face_domain(&out, g);
+        let on = boolean::same_domain(&domain.surface, surface);
+        let names = if on {
+            sources.push((domain, Source::OnSheet));
+            sheet.face(f).names.clone()
+        } else if far_side(&out, g, sheet, f, d) {
+            // Past an axis or a center the far side can lie nearer the sheet than `d`: named after
+            // the face, it is no offset of it.
+            if nearest_at(&out, g, sheet, f, d) {
+                sources.push((domain, Source::Moved(f)));
+            }
             sheet.face(f).names.clone()
         } else {
             side.clone()
@@ -385,32 +389,33 @@ fn face_slab(sheet: &Brep, f: FaceId, d: f64, feature: &str) -> Result<Brep> {
 /// between them ([`group_slab_of`]), its faces named as [`front`] says: each face lying on their
 /// surface or on its offset after the sheet face it lies on or over, or after all of them where
 /// its middle lies over none.
-fn group_slab(sheet: &Brep, group: &[FaceId], d: f64, feature: &str) -> Result<Brep> {
+fn group_slab(
+    sheet: &Brep,
+    group: &[FaceId],
+    d: f64,
+    feature: &str,
+    sources: &mut Vec<(Domain, Source)>,
+) -> Result<Brep> {
     let mut out = group_slab_of(&Ctx::NONE, sheet, group, d, feature)?;
     let surface = &sheet.face(group[0]).surface;
     let side: BTreeSet<FaceName> = std::iter::once(FaceName::new(feature, "side")).collect();
-    // The sheet face of `group` that the point of the surface nearest `p` lies in.
-    let under = |p: Point3| {
-        let uv = surface.project(p);
-        let foot = surface.eval(uv.x, uv.y);
-        group.iter().copied().find(|&f| {
-            !matches!(
-                boolean::face_domain(sheet, f).locate(foot),
-                boolean::domain::Where::Outside
-            )
-        })
-    };
     for g in out.face_ids().collect::<Vec<_>>() {
-        let Some(uv) = boolean::face_domain(&out, g).interior_point() else {
+        let domain = boolean::face_domain(&out, g);
+        let Some(uv) = domain.interior_point() else {
             continue;
         };
         let p = out.face(g).surface.eval(uv.x, uv.y);
         let on = boolean::same_domain(&out.face(g).surface, surface);
         let names = if on || group.iter().any(|&f| far_side(&out, g, sheet, f, d)) {
-            match under(p) {
-                Some(f) if on => std::iter::once(on_sheet(f)).collect(),
+            let from = under(sheet, group[0], p);
+            let source = if on {
+                Source::OnSheet
+            } else {
+                Source::Moved(from.unwrap_or(group[0]))
+            };
+            sources.push((domain, source));
+            match from {
                 Some(f) => sheet.face(f).names.clone(),
-                None if on => group.iter().map(|&f| on_sheet(f)).collect(),
                 None => group
                     .iter()
                     .flat_map(|&f| sheet.face(f).names.clone())
@@ -424,6 +429,20 @@ fn group_slab(sheet: &Brep, group: &[FaceId], d: f64, feature: &str) -> Result<B
     Ok(out)
 }
 
+/// The face of `sheet` on face `f`'s surface, facing its way, that the point of the surface
+/// nearest `p` lies in: of the faces of a group, the one a piece of its slab lies over.
+fn under(sheet: &Brep, f: FaceId, p: Point3) -> Option<FaceId> {
+    let face = sheet.face(f);
+    let uv = face.surface.project(p);
+    let foot = face.surface.eval(uv.x, uv.y);
+    sheet.face_ids().find(|&h| {
+        let other = sheet.face(h);
+        other.surface == face.surface
+            && other.reversed == face.reversed
+            && !matches!(boolean::face_domain(sheet, h).locate(foot), Where::Outside)
+    })
+}
+
 /// Whether face `g` of a slab lies `d` from sheet face `f`'s surface and parallel to it: the face
 /// the slab's far side moved to.
 fn far_side(slab: &Brep, g: FaceId, sheet: &Brep, f: FaceId, d: f64) -> bool {
@@ -433,11 +452,34 @@ fn far_side(slab: &Brep, g: FaceId, sheet: &Brep, f: FaceId, d: f64) -> bool {
     let surface = &slab.face(g).surface;
     let p = surface.eval(uv.x, uv.y);
     let on = &sheet.face(f).surface;
+    let n = surface.normal(uv.x, uv.y);
+    // The point `d` back along the normal lies on the sheet's surface, square to it there: not
+    // always the nearest point of the surface, as where the sweep has passed an axis or a center.
+    [d, -d].into_iter().any(|s| {
+        let q = p - n * s;
+        let st = on.project(q);
+        on.eval(st.x, st.y).dist(q) <= tol::LINEAR.max(1e-9 * d)
+            && n.cross(on.normal(st.x, st.y)).norm() <= tol::TANGENT
+    })
+}
+
+/// Whether face `g` of a slab lies `d` from the nearest point of sheet face `f`'s surface and
+/// parallel to it there: the offset of the face.
+fn nearest_at(slab: &Brep, g: FaceId, sheet: &Brep, f: FaceId, d: f64) -> bool {
+    let Some(uv) = boolean::face_domain(slab, g).interior_point() else {
+        return false;
+    };
+    let surface = &slab.face(g).surface;
+    let p = surface.eval(uv.x, uv.y);
+    let on = &sheet.face(f).surface;
     let st = on.project(p);
     let q = on.eval(st.x, st.y);
-    let n = surface.normal(uv.x, uv.y);
     (p.dist(q) - d).abs() <= tol::LINEAR.max(1e-9 * d)
-        && n.cross(on.normal(st.x, st.y)).norm() <= tol::ANGULAR
+        && surface
+            .normal(uv.x, uv.y)
+            .cross(on.normal(st.x, st.y))
+            .norm()
+            <= tol::TANGENT
 }
 
 /// Slab `slab` of sheet face `f` less what it sweeps past the plane bisecting each crease of

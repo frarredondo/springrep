@@ -161,7 +161,7 @@ fn invalid_inputs_take_precedence() {
 }
 
 #[test]
-fn refuse_when_the_ball_cannot_ride_a_rim() {
+fn fallback_is_unbuilt_even_where_the_ball_cannot_ride_a_rim() {
     // At midspan the ball's foot on the wall is the centre of the rod's end.
     // It would touch the whole rim at once, with no way to roll along it.
     let axis = Frame::from_axis(Vec3::new(8., 5., 1.), Vec3::X).unwrap();
@@ -171,6 +171,5 @@ fn refuse_when_the_ball_cannot_ride_a_rim() {
     let options = FilletOptions::default().fallback(Fallback::Refuse);
     let ask = |r| fillet_with(&b, Edges::Ids(&[e]), Radius::Constant(r), &options, "f");
     unsupported(ask(0.6), "fallback");
-    let got = ask(1.);
-    assert!(matches!(got, Err(Error::InvalidInput(_))), "{got:?}");
+    unsupported(ask(1.), "fallback");
 }

@@ -902,11 +902,18 @@ mod tests {
             measure::area(&out),
             600.0 + 800.0 - faces + ends + round,
         );
-        // The variable fillet that rolls a ball refuses the concave edge, saying so.
-        match fillet_variable(&b, e, pt([10.0, 10.0, 0.0]), 1.0, 3.0, "v") {
-            Err(Error::Unsupported(m)) => assert_eq!(m, "a variable fillet on a concave edge"),
-            other => panic!("{other:?}"),
-        }
+        // The variable fillet that rolls a ball fills it too. Each ball stands in the plane square
+        // to the edge, and between walls square to each other its feet lie in that plane, so its
+        // section is the same quarter circle.
+        let out = fillet_variable(&b, e, pt([10.0, 10.0, 0.0]), 1.0, 3.0, "v").unwrap();
+        assert!(check(&out).is_empty(), "{:?}", check(&out));
+        let [vol, faces, ends, round] = round_forms(10.0, PI / 2.0, 1.0, 3.0);
+        close("rolled L-block volume", measure::volume(&out), 3000.0 + vol);
+        close(
+            "rolled L-block area",
+            measure::area(&out),
+            600.0 + 800.0 - faces + ends + round,
+        );
     }
 
     #[test]

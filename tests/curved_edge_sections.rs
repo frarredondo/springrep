@@ -19,7 +19,7 @@ use springrep::{
     Error,
     blend::{
         EdgeName, chamfer, chamfer_distance_angle, chamfer_edges, chamfer_two_named,
-        chamfer_variable, fillet_variable_section,
+        chamfer_variable, fillet_edges, fillet_variable, fillet_variable_section,
     },
     boolean::{difference, union},
     check,
@@ -564,20 +564,16 @@ fn has_vertex(b: &Brep, p: Point3) -> bool {
 // with length along the rim, so with θ: d = 1 + θ/π, from 1 at angle 0, nearest (10, 0, 12), to
 // 2 at π; and ∫₀^π d² dθ = 7π/3, ∫₀^π d³ dθ = 15π/4.
 
-#[test]
-fn a_round_whose_radius_runs_along_a_half_cylinders_rim_holds_pappus() {
-    // The round's section is the r × r corner less a quarter disc, of area r²(1 − π/4) and first
-    // moment about the wall r³(5/6 − π/4), so its moment about the axis is R·r²(1 − π/4) −
-    // r³(5/6 − π/4). The flat side, at each end, loses that section where the round runs out onto
-    // it: the radii 1 and 2. The round's own area is that of the arc ρ = R − r + r sin φ,
-    // z = H − r + r cos φ for φ from 0 to π/2, turned through θ with r = r(θ): its area element
-    // is r·√(ρ² + r′²(1 − sin φ − cos φ)²) dφ dθ, which the quadrature integrates.
-    let (body, rim, _) = half_cylinder();
+/// The half cylinder's volume and area with its rim rounded from 1 at angle 0 to 2 at π by a
+/// section square to the rim that is the r × r corner less a quarter disc.
+///
+/// That section has area r²(1 − π/4) and first moment about the wall r³(5/6 − π/4), so its moment
+/// about the axis is R·r²(1 − π/4) − r³(5/6 − π/4). The flat side, at each end, loses that section
+/// where the round runs out onto it: the radii 1 and 2. The round's own area is that of the arc
+/// ρ = R − r + r sin φ, z = H − r + r cos φ for φ from 0 to π/2, turned through θ with r = r(θ):
+/// its area element is r·√(ρ² + r′²(1 − sin φ − cos φ)²) dφ dθ, which the quadrature integrates.
+fn rim_round_measures() -> (f64, f64) {
     let (big_r, h) = (10.0, 12.0);
-    let from = Point3::new(10.0, 0.0, 12.0);
-    let out = fillet_variable_section(&body, rim, from, 1.0, 2.0, "r").unwrap();
-    assert!(check::check(&out).is_empty());
-    assert!(named(&out, "r", "round"));
     let (sq, cu) = (7.0 * PI / 3.0, 15.0 * PI / 4.0);
     let removed = big_r * (1.0 - FRAC_PI_4) * sq - (5.0 / 6.0 - FRAC_PI_4) * cu;
     let volume = 0.5 * PI * big_r * big_r * h - removed;
@@ -599,6 +595,17 @@ fn a_round_whose_radius_runs_along_a_half_cylinders_rim_holds_pappus() {
     let wall = PI * big_r * h - big_r * 1.5 * PI;
     let flat = 2.0 * big_r * h - (1.0 - FRAC_PI_4) * (1.0 + 4.0);
     let area = top + 0.5 * PI * big_r * big_r + wall + flat + a8;
+    (volume, area)
+}
+
+#[test]
+fn a_round_whose_radius_runs_along_a_half_cylinders_rim_holds_pappus() {
+    let (body, rim, _) = half_cylinder();
+    let from = Point3::new(10.0, 0.0, 12.0);
+    let out = fillet_variable_section(&body, rim, from, 1.0, 2.0, "r").unwrap();
+    assert!(check::check(&out).is_empty());
+    assert!(named(&out, "r", "round"));
+    let (volume, area) = rim_round_measures();
     close(measure::volume(&out), volume, 1e-11, "volume");
     close(measure::area(&out), area, 1e-11, "area");
     // The radius 1 nearest `from`, at angle 0, and 2 at π: the contacts' ends on the flat side.
@@ -615,6 +622,139 @@ fn a_round_whose_radius_runs_along_a_half_cylinders_rim_holds_pappus() {
         "volume from the other end",
     );
     assert!(has_vertex(&back, Point3::new(9.0, 0.0, 12.0)));
+}
+
+// A ball whose radius runs along the rim stands in the plane square to the rim at the point that
+// sizes it ([`fillet_variable`]). That plane is a half plane through the axis, and both faces'
+// normals lie in it, so the ball's feet do too: its section is the quarter circle of the round
+// above, and so are its measures.
+
+#[test]
+fn a_ball_whose_radius_runs_along_a_half_cylinders_rim_holds_pappus() {
+    let (body, rim, _) = half_cylinder();
+    let from = Point3::new(10.0, 0.0, 12.0);
+    let out = fillet_variable(&body, rim, from, 1.0, 2.0, "r").unwrap();
+    assert!(check::check(&out).is_empty());
+    assert!(named(&out, "r", "round"));
+    let (volume, area) = rim_round_measures();
+    close(measure::volume(&out), volume, 1e-11, "volume");
+    close(measure::area(&out), area, 1e-11, "area");
+    for p in [(9.0, 12.0), (10.0, 11.0), (-8.0, 12.0), (-10.0, 10.0)] {
+        assert!(has_vertex(&out, Point3::new(p.0, 0.0, p.1)), "{p:?}");
+    }
+    let other = Point3::new(-10.0, 0.0, 12.0);
+    let back = fillet_variable(&body, rim, other, 2.0, 1.0, "r").unwrap();
+    close(
+        measure::volume(&back),
+        volume,
+        1e-11,
+        "volume from the other end",
+    );
+}
+
+/// The block 20 × 10 × 6 whose corner at (20, 10) is rounded to 4: its top edge runs from
+/// (20, 0) up the side x = 20, round the quarter circle about (16, 6) and along y = 10 to
+/// (0, 10), tangent at both joins and square to the block's other sides at both ends.
+fn rounded_corner_block() -> (Brep, EdgeId) {
+    let p = Vec2::new;
+    let outline = Profile::outline(vec![
+        NamedSegment::line(p(0.0, 0.0), p(20.0, 0.0), "front"),
+        NamedSegment::line(p(20.0, 0.0), p(20.0, 6.0), "right"),
+        NamedSegment::arc(p(16.0, 6.0), 4.0, 0.0, FRAC_PI_2, "corner"),
+        NamedSegment::line(p(16.0, 10.0), p(0.0, 10.0), "back"),
+        NamedSegment::line(p(0.0, 10.0), p(0.0, 0.0), "left"),
+    ]);
+    let body = extrude(&outline, &up(0.0), 6.0, "block").unwrap();
+    let arc = body
+        .edge_ids()
+        .find(|&e| {
+            let x = body.edge(e);
+            matches!(x.curve, Some(Curve::Circle(_))) && body.vertex(x.start).point.z > 3.0
+        })
+        .unwrap();
+    (body, arc)
+}
+
+#[test]
+fn a_ball_whose_radius_runs_along_a_tangent_chain_holds_pappus() {
+    // Named by its arc, the round runs the whole chain, side, arc and back, 6 + 2π + 16 long, its
+    // radius r(L) = 0.5 + L/T from the end at (20, 0) to 1.5 at (0, 10). The top and the walls
+    // meet square all along, so each ball's section is the r × r corner less a quarter disc, and
+    // the round ends square on the front and the left. By Pappus the straight parts lose
+    // (1 − π/4)·r² per length, and the arc, its section's centroid toward the corner's centre,
+    // (1 − π/4)·r² − (5/6 − π/4)·r³/4. With r linear in L, ∫ r² dL = Δ(r³)/(3k) and ∫ r³ dL =
+    // Δ(r⁴)/(4k), k the radius's slope.
+    let (body, arc) = rounded_corner_block();
+    let total = 6.0 + TAU + 16.0;
+    let (r0, r1) = (0.5, 1.5);
+    let k = (r1 - r0) / total;
+    let r = |l: f64| r0 + k * l;
+    let squares = |a: f64, b: f64| (r(b).powi(3) - r(a).powi(3)) / (3.0 * k);
+    let cubes = |a: f64, b: f64| (r(b).powi(4) - r(a).powi(4)) / (4.0 * k);
+    let removed = (1.0 - FRAC_PI_4) * squares(0.0, total)
+        - (5.0 / 6.0 - FRAC_PI_4) / 4.0 * cubes(6.0, 6.0 + TAU);
+    let volume = (200.0 - 16.0 * (1.0 - FRAC_PI_4)) * 6.0 - removed;
+    let out = fillet_variable(&body, arc, Point3::new(20.0, 0.0, 6.0), r0, r1, "r").unwrap();
+    assert!(check::check(&out).is_empty(), "{:?}", check::check(&out));
+    assert!(named(&out, "r", "round"));
+    close(measure::volume(&out), volume, 1e-11, "volume");
+    // The contacts' ends on the front at radius 0.5 and on the left at 1.5.
+    for p in [
+        [19.5, 0.0, 6.0],
+        [20.0, 0.0, 5.5],
+        [0.0, 8.5, 6.0],
+        [0.0, 10.0, 4.5],
+    ] {
+        assert!(has_vertex(&out, Point3::new(p[0], p[1], p[2])), "{p:?}");
+    }
+}
+
+/// The stadium of two half circles of radius 4 about (0, 0) and (10, 0) joined by lines, stood 6
+/// high: its top rim is a closed chain of four edges, each tangent to the next.
+fn stadium() -> (Brep, EdgeId) {
+    let p = Vec2::new;
+    let outline = Profile::outline(vec![
+        NamedSegment::line(p(0.0, -4.0), p(10.0, -4.0), "south"),
+        NamedSegment::arc(p(10.0, 0.0), 4.0, -FRAC_PI_2, PI, "east"),
+        NamedSegment::line(p(10.0, 4.0), p(0.0, 4.0), "north"),
+        NamedSegment::arc(p(0.0, 0.0), 4.0, FRAC_PI_2, PI, "west"),
+    ]);
+    let body = extrude(&outline, &up(0.0), 6.0, "stadium").unwrap();
+    let arc = body
+        .edge_ids()
+        .find(|&e| {
+            let x = body.edge(e);
+            matches!(x.curve, Some(Curve::Circle(_))) && body.vertex(x.start).point.z > 3.0
+        })
+        .unwrap();
+    (body, arc)
+}
+
+#[test]
+fn a_ball_round_a_closed_tangent_chain_keeps_one_radius() {
+    // A closed chain has no end for the radius to run between: unequal radii are refused. Equal
+    // ones give the fillet: by Pappus round a closed curve of length L, the section of area
+    // A = r²(1 − π/4) and first moment about the wall r³(5/6 − π/4) takes A·L − 2π·r³(5/6 − π/4).
+    let (body, arc) = stadium();
+    let from = Point3::new(14.0, 0.0, 6.0);
+    match fillet_variable(&body, arc, from, 1.0, 1.5, "r") {
+        Err(Error::InvalidInput(_)) => {}
+        other => panic!("{other:?}"),
+    }
+    let r = 1.0;
+    let length = 20.0 + 8.0 * PI;
+    let removed = (1.0 - FRAC_PI_4) * r * r * length - TAU * r.powi(3) * (5.0 / 6.0 - FRAC_PI_4);
+    let volume = (40.0 * 2.0 + 16.0 * PI) * 6.0 - removed;
+    let out = fillet_variable(&body, arc, from, r, r, "r").unwrap();
+    assert!(check::check(&out).is_empty());
+    close(measure::volume(&out), volume, 1e-11, "volume");
+    let edges = fillet_edges(&body, &[arc], r, "f").unwrap();
+    close(
+        measure::volume(&edges),
+        volume,
+        1e-11,
+        "the fillet's volume",
+    );
 }
 
 #[test]
