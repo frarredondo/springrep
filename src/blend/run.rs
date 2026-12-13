@@ -395,7 +395,11 @@ pub(super) fn beyond(
                 break;
             }
             if step > 1 && rises_off(body, *end_face, v, curve, (near, far), SAMPLES) {
-                if !runs_on(body, *walked.last().expect("a step past the first"), c) {
+                // A concave piece fills, and is joined to the body: where its strip runs off its
+                // face over a concave edge, it runs into the body under the face across, which
+                // takes in what lies there, as an end wall past a narrow corner chamfer does.
+                let into_body = !s.convex && convex(body, c) == Some(false);
+                if !into_body && !runs_on(body, *walked.last().expect("a step past the first"), c) {
                     return Err(
                         "a blend whose strip runs off the face it rolls on, past the \
                                 edges beyond its end"
