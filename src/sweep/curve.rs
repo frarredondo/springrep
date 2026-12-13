@@ -15,7 +15,7 @@ use crate::{
     error::invalid,
     geom::Curve,
     loft::rail::{Across, Hom, Rail, hom, interpolation_pieces, point},
-    math::{Frame, Point3, Vec3},
+    math::{Frame, Point3, Vec2, Vec3},
     profile::Profile,
     sweep::{extrude, revolve},
     tol,
@@ -369,10 +369,8 @@ pub fn along_curve_with(
     // path span has its own run of them: the frame's second derivative jumps where the path's
     // third does, which one cubic across a breakpoint follows only at second order.
     let spans = breaks.len() - 1;
-    let place = |s: &Station, p: Vec3| {
-        let k = 1.0 + (scale - 1.0) * (s.along / length);
-        axes(s).to_world(p * k)
-    };
+    let scale_at = |s: &Station| 1.0 + (scale - 1.0) * (s.along / length);
+    let place = |s: &Station, p: Vec3| axes(s).to_world(p * scale_at(s));
     let mut per = 8;
     let (frames, across) = loop {
         let n = per * spans;
@@ -384,6 +382,22 @@ pub fn along_curve_with(
             .collect();
         fine.push(u1);
         let all = stations(path, &fine, sketch.x, options, length)?;
+        // Fixed axes never turn the section, so it cannot fold about the centre of curvature.
+        for (&u, s) in fine.iter().zip(&all).filter(|_| mode != FrameMode::Fixed) {
+            let Some((_, _, normal, radius)) = frenet::bend(path, u, length) else {
+                continue;
+            };
+            // Read the inward normal back in the sketch, including the section's scale.
+            let d = first.dir_to_world(axes(s).dir_to_local(normal)) * scale_at(s);
+            let n = Vec2::new(d.dot(sketch.x), d.dot(sketch.y));
+            let c = d.dot(sketch.origin - first.origin) - radius;
+            // sides counts a point one tolerance past the line. Refuse one tolerance short.
+            if super::across::sides(&profile, n, c + 2.0 * tol::LINEAR)?.0 {
+                return Err(Error::Unsupported(
+                    "a path sweep whose section reaches the centre of curvature".into(),
+                ));
+            }
+        }
         let us: Vec<f64> = fine.iter().step_by(2).copied().collect();
         let frames: Vec<Station> = all.iter().step_by(2).copied().collect();
         let across = interpolation_pieces(&us, per)?;
@@ -528,7 +542,6 @@ mod tests {
     use super::*;
     use crate::{
         geom::{BSpline, Circle, Line},
-        math::Vec2,
         measure,
     };
     use std::f64::consts::PI;
