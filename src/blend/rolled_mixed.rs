@@ -53,8 +53,10 @@ use crate::{
     geom::{Curve, Cylinder, NurbsSurface, Surface},
     hash::HashMap,
     math::{Aabb, Point3, Vec3},
+    measure,
     rays::{Rays, Side},
     sew::{Piece, Span, sew},
+    tol,
     topo::{Brep, FaceId, FaceName, VertexId},
 };
 
@@ -1177,10 +1179,16 @@ pub(super) fn blend(
         return unsupported(&format!("whose result does not check: {}", problems[0]));
     }
     // Where the two bend across each other again, the end of a run can be left showing: a face
-    // neither the blend's nor the body's.
+    // neither the blend's nor the body's. One in a wall's plane but clear of the wall is left too.
     let left_over = |f: FaceId| {
-        let face = out.face(f);
-        let holds = |b: FaceId| boolean::same_domain(&body.face(b).surface, &face.surface);
+        let (face, reach) = (out.face(f), measure::face_box(&out, f));
+        let holds = |b: FaceId| {
+            let wall = measure::face_box(body, b);
+            (0..3).all(|k| {
+                wall.min[k] <= reach.max[k] + tol::LINEAR
+                    && reach.min[k] <= wall.max[k] + tol::LINEAR
+            }) && boolean::same_domain(&body.face(b).surface, &face.surface)
+        };
         face.names.is_empty() && !body.face_ids().any(holds)
     };
     if beside_spline && out.face_ids().any(left_over) {
