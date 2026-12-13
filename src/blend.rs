@@ -7022,6 +7022,22 @@ mod tests {
     use crate::boolean::csi::signed_distance;
     use crate::{check, measure, mesh};
 
+    #[test]
+    fn joined_stretches_keep_one_speed_across_the_joint() {
+        use crate::geom::BSpline;
+
+        let a = BSpline::new(1, vec![0., 0., 1., 1.], vec![Vec3::ZERO, Vec3::X]).unwrap();
+        let b = BSpline::new(
+            1,
+            vec![0., 0., 1., 2., 2.],
+            vec![Vec3::X, Vec3::X * 3., Vec3::X * 5.],
+        )
+        .unwrap();
+        let joined = stretches_joined(&[a, b]).unwrap();
+        let velocity = |t| joined.eval_ders(t, 1)[1];
+        assert_eq!(velocity(1.0_f64.next_down()), velocity(1.0));
+    }
+
     fn up(z: f64) -> Frame {
         Frame::new(Vec3::new(0.0, 0.0, z), Vec3::Z, Vec3::X).unwrap()
     }
