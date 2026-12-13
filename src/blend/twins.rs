@@ -121,15 +121,9 @@ pub fn chamfer_two_edges(
     ctx.poll()?;
     ctx.enter(Stage::Blending, None);
     let inner = ctx.clone_without_progress();
-    ctx.finish(super::chamfer_two_edges_in(
-        &inner,
-        body,
-        edge,
-        first,
-        along_first,
-        along_other,
-        super::CHAIN_ANGLE,
-        feature,
+    let size = super::ChamferSize::Two(along_first, along_other);
+    ctx.finish(super::chamfer_edge_in(
+        &inner, body, edge, first, size, feature,
     ))
 }
 
@@ -146,15 +140,9 @@ pub fn chamfer_distance_angle(
     ctx.poll()?;
     ctx.enter(Stage::Blending, None);
     let inner = ctx.clone_without_progress();
-    ctx.finish(super::chamfer_distance_angle_in(
-        &inner,
-        body,
-        edge,
-        first,
-        distance,
-        angle,
-        super::CHAIN_ANGLE,
-        feature,
+    let size = super::ChamferSize::DistanceAngle { distance, angle };
+    ctx.finish(super::chamfer_edge_in(
+        &inner, body, edge, first, size, feature,
     ))
 }
 
