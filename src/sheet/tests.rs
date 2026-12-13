@@ -114,7 +114,7 @@ fn run_extruded_either_way_keeps_its_front_and_shares_the_upright() {
 }
 
 #[test]
-fn run_extruded_closed_fronts_as_drawn() {
+fn run_extruded_closed_or_parabolic() {
     let sweep = |run: &[NamedSegment], d| sheet::extrude(run, &Frame::WORLD, d, "e").unwrap();
     let circle = Profile::circle(Vec2::ZERO, 4.0);
     let s = sweep(&circle.loops[0].segments, 3.0);
@@ -126,6 +126,15 @@ fn run_extruded_closed_fronts_as_drawn() {
         front(&s, Vec3::new(5.0, 0.0, 1.0), n);
         rect.loops[0].reverse();
     }
+    let parabola = Segment::Bezier {
+        ctrl: vec![Vec2::ZERO, Vec2::new(0.5, 0.0), Vec2::new(1.0, 1.0)],
+        weights: vec![1.0; 3],
+    };
+    let s = sweep(&[NamedSegment::new(parabola, "p")], 2.0);
+    assert!(matches!(wall(&s, "e.p"), Surface::Extrusion(_)));
+    // Length of (t, t²) from 0 to 1.
+    let length = 5.0_f64.sqrt() / 2.0 + 2.0_f64.asinh() / 4.0;
+    close(measure::area(&s), 2.0 * length);
 }
 
 fn turn(run: &[NamedSegment], angle: f64) -> Brep {
@@ -156,12 +165,17 @@ fn run_turned_to_make_a_wall_and_a_lid() {
 }
 
 #[test]
-fn run_of_an_arc_turned_about_the_y_axis() {
+fn run_of_an_arc_or_circle_turned_about_the_y_axis() {
     let p = Vec2::new;
     let arc = NamedSegment::arc(Vec2::ZERO, 5.0, 0.0, FRAC_PI_2, "dome");
     let s = turn(&[arc], TAU);
     assert!(matches!(wall(&s, "r.dome"), Surface::Sphere(_)));
     close(measure::area(&s), TAU * 5.0 * 5.0);
+    let circle = Profile::circle(p(10.0, 0.0), 4.0);
+    let s = turn(&circle.loops[0].segments, TAU);
+    assert_eq!((s.face_count(), boundary(&s)), (1, 0));
+    assert!(matches!(wall(&s, "r.side"), Surface::Torus(_)));
+    close(measure::area(&s), 80.0 * PI * PI);
     let run = [NamedSegment::arc(p(2.0, 0.0), 2.0, FRAC_PI_2, PI, "touch")];
     for (angle, count) in [(FRAC_PI_2, 2), (TAU, 1)] {
         let s = turn(&run, angle);
