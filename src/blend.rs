@@ -1065,6 +1065,16 @@ fn kinked_corner(body: &Brep, picked: &[Picked]) -> Option<Point3> {
     None
 }
 
+/// Whether part of `body`'s edge `e` is left in `out`, made from `body` by booleans: an edge they
+/// trim keeps its curve.
+fn remains(body: &Brep, e: EdgeId, out: &Brep) -> bool {
+    let rim = body.edge(e);
+    out.edge_ids().any(|id| {
+        let left = out.edge(id);
+        left.curve == rim.curve && left.range.0 < rim.range.1 && rim.range.0 < left.range.1
+    })
+}
+
 /// [`blend_picked`]; `settled` once a fillet's radius has been moved, within the tolerance, to the
 /// one at which its corner balls take an edge whole ([`whole_edge`]); `balls` while a swing round
 /// a sharp edge on a sphere may be built as its patch ([`corner::sharp`]).
@@ -1362,9 +1372,13 @@ fn blend_settled(
                             }
                         });
                         match parts {
-                            Ok(out) => return Ok(out),
+                            // An edge only the chain reached has no name to pick it again by once
+                            // the first pass has taken the edge it runs on from.
+                            Ok(out) if !picked.iter().any(|pk| remains(body, pk.edge, &out)) => {
+                                return Ok(out);
+                            }
                             Err(Error::Canceled) => return Err(Error::Canceled),
-                            Err(_) => Err(e),
+                            _ => Err(e),
                         }
                     }
                 }
