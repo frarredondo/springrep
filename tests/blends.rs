@@ -3527,6 +3527,72 @@ fn a_rim_fillet_whose_ball_would_pass_the_axis_is_refused_as_invalid() {
     }
 }
 
+fn round_below_post(r_to: f64) -> Brep {
+    let cube = block("b", 10.0, 10.0, 10.0);
+    let top = Frame::WORLD.translated(Vec3::new(4.0, 2.0, 10.0));
+    let post = springrep::primitive::block(&top, Vec3::new(2.0, 2.0, 10.0), "p").unwrap();
+    let body = union(&cube, &post).unwrap();
+    let rim = measure::edge_at(&body, Vec3::new(5.0, 0.0, 10.0))
+        .unwrap()
+        .0;
+    fillet_variable(&body, rim, Vec3::ZERO, 1.0, r_to, "f").unwrap()
+}
+
+#[test]
+fn a_variable_fillet_leaves_the_post_above_its_rim_whole() {
+    // Each end loses a unit square less a quarter disc. The post adds 40 in volume and
+    // its four sides add 80 in area.
+    let end = 1.0 - PI / 4.0;
+    let out = round_below_post(1.0);
+    assert_solid(&out, 1040.0 - 10.0 * end, 680.0 - 22.0 * end);
+}
+
+#[test]
+fn a_growing_fillet_leaves_the_post_above_its_rim_whole() {
+    // The feet reach at most 1.6 under the post's span. The cut is the same as on the cube alone.
+    let cube = block("b", 10.0, 10.0, 10.0);
+    let rim = measure::edge_at(&cube, Vec3::new(5.0, 0.0, 10.0))
+        .unwrap()
+        .0;
+    let bare = fillet_variable(&cube, rim, Vec3::ZERO, 1.0, 2.0, "f").unwrap();
+    assert_solid(
+        &round_below_post(2.0),
+        measure::volume(&bare) + 40.0,
+        measure::area(&bare) + 80.0,
+    );
+}
+
+#[test]
+fn a_variable_fillet_stops_at_a_post_overhanging_its_rim() {
+    // The post stands 1 proud of the front wall, its underside flush with the top. The rim to its
+    // left is 4 long.
+    let cube = block("b", 10.0, 10.0, 10.0);
+    let top = Frame::WORLD.translated(Vec3::new(4.0, -1.0, 10.0));
+    let post = springrep::primitive::block(&top, Vec3::new(2.0, 3.0, 10.0), "p").unwrap();
+    let body = union(&cube, &post).unwrap();
+    let rim = measure::edge_at(&body, Vec3::new(2.0, 0.0, 10.0))
+        .unwrap()
+        .0;
+    let out = fillet_variable(&body, rim, Vec3::ZERO, 1.0, 1.0, "f").unwrap();
+    let end = 1.0 - PI / 4.0;
+    assert_solid(&out, 1060.0 - 4.0 * end, 704.0 - 8.0 * end);
+}
+
+#[test]
+fn a_variable_fillet_that_would_run_on_under_a_round_slot_is_refused() {
+    // The slot is 0.5 deep where it crosses the rim, the round 1: below the slot the wedge
+    // joins the rim beyond it.
+    let cube = block("b", 10.0, 10.0, 10.0);
+    let across = Frame::from_axis(Vec3::new(5.0, -1.0, 10.0), Vec3::Y).unwrap();
+    let slot = springrep::primitive::cylinder(&across, 0.5, 12.0, "s").unwrap();
+    let body = difference(&cube, &slot).unwrap();
+    let rim = measure::edge_at(&body, Vec3::new(2.0, 0.0, 10.0))
+        .unwrap()
+        .0;
+    let out = fillet_variable(&body, rim, Vec3::ZERO, 1.0, 1.0, "f");
+    assert!(matches!(out, Err(Error::Unsupported(_))), "{out:?}");
+}
+
 #[test]
 fn a_variable_fillet_on_a_closed_edge_is_the_fillet_or_refused() {
     // A closed edge has no end for a variable fillet's radius to change between: with its two
