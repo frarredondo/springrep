@@ -1067,4 +1067,20 @@ mod tests {
         assert_eq!(low.len(), 1, "{low:?}");
         assert!((low[0].t - all[0].t).abs() <= 1e-12, "{low:?} {all:?}");
     }
+
+    #[test]
+    fn a_stretch_that_ends_a_hair_before_a_knot_is_read_at_its_own_parameters() {
+        use crate::geom::BSpline;
+        // The second span's parameters run far longer, so the curve all but stops before t = 1.
+        let ctrl = [0.0, 1.0, 2.0, 3.0, 4.0].map(|x| Vec3::new(x, x * x, 0.0));
+        let knots = vec![0.0, 0.0, 0.0, 0.0, 1.0, 1e10, 1e10, 1e10, 1e10];
+        let c = Curve::BSpline(BSpline::new(3, knots, ctrl.to_vec()).unwrap());
+        for arc in arcs(&c, (0.0, 0.999)).unwrap() {
+            let Arc::Poly(pts, (a, b)) = arc.halves()[0].clone() else {
+                panic!("a polynomial stretch")
+            };
+            assert!(pts[0].dist(c.eval(a)) <= tol::LINEAR);
+            assert!(pts[pts.len() - 1].dist(c.eval(b)) <= tol::LINEAR);
+        }
+    }
 }

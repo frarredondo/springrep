@@ -482,18 +482,21 @@ fn a_hole_touching_a_curved_side_inside_it_cuts_the_curve_there() {
         ctrl: ctrl.to_vec(),
         weights: vec![1.0; 3],
     };
-    let curve = springrep::geom::BSpline::new(
-        2,
-        vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
-        ctrl.iter().map(|q| Vec3::new(q.x, q.y, 0.0)).collect(),
-    )
-    .unwrap();
-    let spline = Segment::Spline {
-        curve,
-        reversed: false,
+    let spline = |knots: &[f64], ctrl: &[Vec2]| {
+        let ctrl = ctrl.iter().map(|q| Vec3::new(q.x, q.y, 0.0)).collect();
+        Segment::Spline {
+            curve: springrep::geom::BSpline::new(2, knots.to_vec(), ctrl).unwrap(),
+            reversed: false,
+        }
     };
+    let even = spline(&[0.0, 0.0, 0.0, 1.0, 1.0, 1.0], &ctrl);
+    // The same parabola in two spans that meet at x = 2, the second's parameters far longer.
+    let uneven = spline(
+        &[0.0, 0.0, 0.0, 1.0, 1.0, 1e10, 1e10, 1e10],
+        &[ctrl[0], p(-1.0, -3.0), p(2.0, -1.5), p(3.0, -1.0), ctrl[2]],
+    );
     let triangle = Profile::polygon(&[p(0.0, -2.0), p(1.0, 1.0), p(-1.0, 1.0)], &["h"; 3]);
-    for bottom in [bezier, spline] {
+    for bottom in [bezier, even, uneven] {
         let outline = Profile::outline(vec![
             NamedSegment::new(bottom, "bottom"),
             NamedSegment::line(p(4.0, 0.0), p(4.0, 4.0), "r"),

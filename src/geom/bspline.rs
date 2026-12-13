@@ -1486,4 +1486,27 @@ mod tests {
             assert!(same(&ring, &open, open.domain()) < 1e-12, "{lo}");
         }
     }
+
+    #[test]
+    fn a_piece_keeps_its_ends_beside_a_far_longer_span_and_where_it_is_a_hair_long() {
+        let hair = 1e-12;
+        for (end, pieces) in [
+            (1e10, [(0.0, 0.5), (0.25, 0.75), (0.5, 1e10)]),
+            (2.0, [(0.0, hair), (1.0, 1.0 + hair), (2.0 - hair, 2.0)]),
+        ] {
+            let ctrl = [0.0, 10.0, 20.0].map(|x| Vec3::X * x).to_vec();
+            let s = BSpline::new(1, vec![0.0, 0.0, 1.0, end, end], ctrl).unwrap();
+            for (a, b) in pieces {
+                let piece = s.segment(a, b).unwrap();
+                assert_eq!(piece.domain(), (a, b));
+                for t in [a, 0.5 * (a + b), b] {
+                    assert!(piece.eval(t).dist(s.eval(t)) < 1e-13, "{t} of {a}..{b}");
+                }
+            }
+        }
+        // One that turns back through its start at t = 0.4, a knot that near only in space.
+        let ctrl = [0.0, -2.0, 6.0, 7.0, 8.0].map(|x| Vec3::X * x).to_vec();
+        let s = BSpline::new(2, vec![0.0, 0.0, 0.0, 1.0, 1.0, 1e10, 1e10, 1e10], ctrl).unwrap();
+        assert_eq!(s.segment(0.4, 0.8).unwrap().domain(), (0.4, 0.8));
+    }
 }

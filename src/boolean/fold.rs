@@ -1502,4 +1502,12 @@ mod tests {
         assert!(one_place(&cusp, at(-1e-4), at(1e-4)));
         assert!(!one_place(&cusp, at(-1e-2), at(1e-2)));
     }
+
+    #[test]
+    fn a_span_beside_one_of_far_longer_parameters_is_kept() {
+        let ctrl = [0.0, 10.0, 20.0].map(|x| Vec3::X * x).to_vec();
+        let s = crate::geom::BSpline::new(1, vec![0.0, 0.0, 1.0, 1e10, 1e10], ctrl).unwrap();
+        let spans = spans(&Curve::BSpline(s), (0.0, 0.5)).unwrap();
+        assert_eq!(spans, [(vec![Vec3::ZERO, Vec3::X * 5.0], (0.0, 0.5))]);
+    }
 }
