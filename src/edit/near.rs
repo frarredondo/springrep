@@ -1197,7 +1197,7 @@ fn crosses_axis(region: &Region) -> bool {
 }
 
 /// The profiles of `region` where `ρ ≥ 0`, the side of the axis it turns about.
-fn clipped(region: &Region) -> Result<Vec<Profile>> {
+pub(crate) fn clipped(region: &Region) -> Result<Vec<Profile>> {
     let (mut lo, mut hi) = (
         Vec2::new(f64::INFINITY, f64::INFINITY),
         Vec2::new(f64::NEG_INFINITY, f64::NEG_INFINITY),
