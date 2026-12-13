@@ -3276,6 +3276,14 @@ impl Roll<'_> {
         // A contact that has come to the junction: past the edge of a face whose surface ends
         // there its foot stays on that edge, and the offset is nothing from there on.
         let reached = |d: f64| d.abs() <= 1e-12;
+        // Half the period the face closes in across a seam, the offset there running between
+        // less and more half of it ([`Roll::across`]).
+        let half = if j.seam {
+            self.seam_param(j)
+                .map_or(f64::INFINITY, |(_, period)| 0.5 * period)
+        } else {
+            f64::INFINITY
+        };
         let steps = 32;
         let mut guess = None;
         let mut prev: Option<(f64, f64, [FaceId; 2])> = None;
@@ -3316,7 +3324,9 @@ impl Roll<'_> {
                         (d, c, faces) = (own, near, fp);
                     }
                 }
-                let wraps = j.seam && (d - dp).abs() > 1.0;
+                // Half a turn from the seam the offset jumps from half the period to less half
+                // of it: a jump of more than half the period is that, not the crossing.
+                let wraps = (d - dp).abs() > half;
                 // By halving, not [`bracketed_root`]: between two steps the offset need not
                 // cross zero once. Where the ball stops at a corner rounded as it is, it jumps
                 // across zero, then comes back down all but to touch it again by the far step.
@@ -3352,17 +3362,53 @@ impl Roll<'_> {
         unsupported("whose contact never crosses onto the next face")
     }
 
+    /// Whether the seam `j` lies at one value of its face's second parameter rather than its
+    /// first, and the period the face closes in along that one: the first round a surface of
+    /// revolution, the second round a pipe swept along a path, and on a surface closed in both,
+    /// as a torus, the one the seam's edge keeps from its vertex to its middle.
+    fn seam_param(&self, j: &Junction) -> Option<(bool, f64)> {
+        let s = self.surface(j.before);
+        let near = |d: f64, p: f64| ((d + 0.5 * p).rem_euclid(p) - 0.5 * p).abs();
+        match (s.u_period(), s.v_period()) {
+            (Some(a), Some(b)) => {
+                let x = self.body.edge(j.edge);
+                let c = x.curve.as_ref()?;
+                let at = crate::measure::face_params(self.body, j.before, j.at);
+                let mid = crate::measure::face_params(
+                    self.body,
+                    j.before,
+                    c.eval(0.5 * (x.range.0 + x.range.1)),
+                );
+                Some(if near(mid.x - at.x, a) <= near(mid.y - at.y, b) {
+                    (false, a)
+                } else {
+                    (true, b)
+                })
+            }
+            (Some(a), None) => Some((false, a)),
+            (None, Some(b)) => Some((true, b)),
+            (None, None) => None,
+        }
+    }
+
     /// How far section `sec`'s contact on side `k` lies short of the junction `j`, zero where it
     /// reaches it: across a seam's parameter, or across the curve between two faces.
     fn across(&self, j: &Junction, k: usize, sec: &Section) -> Result<f64> {
         if j.seam {
-            let s = self.surface(j.before);
-            let up = s.u_period().unwrap_or(f64::INFINITY);
-            // The face's own `u`: a surface of revolution whose meridian crosses its axis gives
-            // each point a pair from the other half too, half a turn round.
-            let seam_u = crate::measure::face_params(self.body, j.before, j.at).x;
-            let u = crate::measure::face_params(self.body, j.before, sec.contact[k]).x;
-            return Ok((u - seam_u + 0.5 * up).rem_euclid(up) - 0.5 * up);
+            // Across the parameter the face closes in, from the seam's value of it. The face's
+            // own parameters: a surface of revolution whose meridian crosses its axis gives each
+            // point a pair from the other half too, half a turn round.
+            let Some((along_v, period)) = self.seam_param(j) else {
+                return unsupported("whose seam lies along no parameter its face closes in");
+            };
+            let pick = |p: Vec2| if along_v { p.y } else { p.x };
+            let seam = pick(crate::measure::face_params(self.body, j.before, j.at));
+            let x = pick(crate::measure::face_params(
+                self.body,
+                j.before,
+                sec.contact[k],
+            ));
+            return Ok((x - seam + 0.5 * period).rem_euclid(period) - 0.5 * period);
         }
         // The foot on the face before the junction, across the junction curve from it.
         let x = self.body.edge(j.edge);
