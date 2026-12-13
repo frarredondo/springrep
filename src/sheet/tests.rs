@@ -577,7 +577,7 @@ fn only_a_valid_sheet_is_thickened() {
         Err(Error::InvalidInput(_))
     ));
     let s = angle();
-    for (front, back) in [(0.0, 0.0), (-1.0, 2.0), (f64::NAN, 1.0)] {
+    for (front, back) in [(0.0, 0.0), (6e-8, 6e-8), (-1.0, 2.0), (f64::NAN, 1.0)] {
         assert!(matches!(
             thicken(&s, front, back, Corners::Sharp, "t"),
             Err(Error::InvalidInput(_))
