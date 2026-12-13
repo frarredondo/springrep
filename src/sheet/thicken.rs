@@ -11,10 +11,11 @@ use crate::{
     ctx::Ctx,
     edit,
     error::{Error, Result, invalid},
-    geom::Surface,
+    geom::{Curve, Surface},
+    math::Vec3,
     pick::{concave_edges, convex_edges},
     tol,
-    topo::{Brep, FaceId},
+    topo::{Brep, EdgeId, FaceId},
 };
 
 /// How a thickened sheet closes the gap its moved faces leave where they part, at a crease its
@@ -98,23 +99,38 @@ fn thicken_in(
     let (mut front, mut back) = (front, back);
     for f in sheet.face_ids() {
         let face = sheet.face(f);
-        if let Surface::Cylinder(c) = &face.surface {
-            let (inward, outward) = if face.reversed {
-                (front, &mut back)
-            } else {
-                (back, &mut front)
-            };
-            // A whole turn sweeps past the opposite wall as far as an outward thicken by the excess
-            // over the diameter. The slab of any other cylinder face is refused past its axis.
-            let excess = inward - 2.0 * c.radius;
-            if excess > *outward + tol::LINEAR {
-                if sheet.face_count() > 1 {
-                    return Err(Error::Unsupported(
-                        "thickening one of several faces past its cylinder's opposite wall".into(),
-                    ));
-                }
-                *outward = excess;
+        let radius = match &face.surface {
+            Surface::Cylinder(c) => c.radius,
+            Surface::Torus(t) => t.minor,
+            _ => continue,
+        };
+        let (inward, outward) = if face.reversed {
+            (front, &mut back)
+        } else {
+            (back, &mut front)
+        };
+        if inward <= radius + tol::LINEAR {
+            continue;
+        }
+        // Past its centre, a tube cut along a parallel or by the axis also sweeps the sector
+        // opposite its arc.
+        if let Surface::Torus(t) = &face.surface
+            && (t.minor > t.major || sheet.edge_ids().any(|e| parallel(sheet, f, e, t.frame.z)))
+        {
+            return Err(Error::Unsupported(
+                "thickening past its tube centre a torus whose tube is cut across".into(),
+            ));
+        }
+        // A whole turn sweeps past the opposite wall as far as an outward thicken by the excess
+        // over the diameter. The slab of any other cylinder face is refused past its axis.
+        let excess = inward - 2.0 * radius;
+        if excess > *outward + tol::LINEAR {
+            if sheet.face_count() > 1 {
+                return Err(Error::Unsupported(
+                    "thickening one of several faces past its tube's opposite wall".into(),
+                ));
             }
+            *outward = excess;
         }
     }
     // A gap the sheet's tolerances close stays open in the pieces built from its edges.
@@ -193,6 +209,17 @@ fn one_side(ctx: &Ctx, sheet: &Brep, d: f64, corners: Corners, feature: &str) ->
             })
         }
     }
+}
+
+/// Whether edge `e` bounds face `f` of `sheet` once, along a circle about `axis`.
+fn parallel(sheet: &Brep, f: FaceId, e: EdgeId, axis: Vec3) -> bool {
+    let uses = sheet
+        .edge_uses(e)
+        .iter()
+        .filter(|&&c| sheet.coedge_face(c) == f);
+    uses.count() == 1
+        && matches!(&sheet.edge(e).curve,
+            Some(Curve::Circle(c)) if c.frame.z.cross(axis).norm() <= tol::ANGULAR)
 }
 
 /// Whether a face of `sheet` lies on a surface with no exact offset of its own kind, whose offset
