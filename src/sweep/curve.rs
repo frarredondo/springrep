@@ -393,9 +393,7 @@ pub fn along_curve_with(
             let c = d.dot(sketch.origin - first.origin) - radius;
             // sides counts a point one tolerance past the line. Refuse one tolerance short.
             if super::across::sides(&profile, n, c + 2.0 * tol::LINEAR)?.0 {
-                return Err(Error::Unsupported(
-                    "a path sweep whose section reaches the centre of curvature".into(),
-                ));
+                return invalid("sweep section crosses the centre of curvature");
             }
         }
         let us: Vec<f64> = fine.iter().step_by(2).copied().collect();
@@ -789,7 +787,7 @@ mod tests {
         let k = 4.99;
         let want = 16.0 * (10.0 * PI / 2.0) * (1.0 + k + k * k) / 3.0;
         assert!((measure::volume(&sweep(k).unwrap()) - want).abs() < tol::LINEAR);
-        assert!(matches!(sweep(6.0), Err(Error::Unsupported(_))));
+        assert!(matches!(sweep(6.0), Err(Error::InvalidInput(_))));
     }
 
     #[test]
@@ -803,7 +801,7 @@ mod tests {
             [3.0, 0.0, 5.3],
         ]);
         let r = along_curve(&disc, &Frame::WORLD, &bend, (0.0, 1.0), 1e-3, "sw");
-        assert!(matches!(r, Err(Error::Unsupported(_))));
+        assert!(matches!(r, Err(Error::InvalidInput(_))));
     }
 
     #[test]
