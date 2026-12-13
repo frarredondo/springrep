@@ -2254,8 +2254,16 @@ impl<'a> Work<'a> {
             curves.retain(|c| {
                 let x = |k: usize| c.range.0 + (c.range.1 - c.range.0) * k as f64 / 8.0;
                 let at = |k: usize| c.curve.eval(x(k));
-                // Where the surfaces are tangent at the trace's own point, along its own direction.
-                let touching = |k: usize| contact::band(sa, sb, at(k), c.curve.d1(x(k)).1) > 0.0;
+                // Where the surfaces are tangent at the trace's own point, along its own direction;
+                // or where they do not pass through each other beside it by more than the
+                // tolerance. A trace beside a curve the surfaces are tangent along lies a little
+                // off it, where their normals differ by the gap's bend times that little, which
+                // need not be within the tangent angle.
+                let touching = |k: usize| {
+                    let dir = c.curve.d1(x(k)).1;
+                    contact::band(sa, sb, at(k), dir) > 0.0
+                        || contact::dip(sa, sb, at(k), dir).is_some_and(|d| d <= tol::LINEAR)
+                };
                 !on_edges.iter().any(|&bi| {
                     let tangent = tangent_band(&self.bases[bi]).is_some();
                     (0..=8).all(|k| {

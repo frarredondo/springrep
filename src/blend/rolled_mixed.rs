@@ -43,7 +43,7 @@ use std::collections::BTreeSet;
 
 use super::{
     Clip, Kind, Picked, SIDE_MARK, bend_between, clipped, cuts_along, faces_at, leaving, outward,
-    rolled_into::contacts_on_body, rolling, run, shared_edges, sides_on_body,
+    remains, rolled_into::contacts_on_body, rolling, run, shared_edges, sides_on_body,
 };
 use crate::{
     Error, Result, boolean,
@@ -1143,6 +1143,10 @@ pub(super) fn blend(
                 )));
             }
         }
+    }
+    // A wall can cut a run again beyond its corner.
+    if group.iter().any(|&i| remains(body, picked[i].edge, &out)) {
+        return unsupported("whose cut leaves part of a picked edge sharp");
     }
     let problems = check::check(&out);
     if !problems.is_empty() {
