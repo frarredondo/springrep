@@ -26,10 +26,9 @@ fn same(got: Result<Brep>, old: Result<Brep>) {
 }
 
 #[test]
-fn defaults_keep_the_whole_solid_to_the_bit() {
+fn defaults_give_the_closed_volumes_and_the_shaped_builders_solids() {
     let b = block();
     let names = Edges::Names(&[PAIR]);
-    let pairs = &[(PAIR.a, PAIR.b)];
     let at = |p| measure::edge_at(&b, p).unwrap().0;
     let e = at(Vec3::new(5., 0., 10.));
     let r = Radius::Constant(1.);
@@ -39,10 +38,18 @@ fn defaults_keep_the_whole_solid_to_the_bit() {
     let on = Edges::OnFace(&[e], first);
     let round = |edges, r| fillet_with(&b, edges, r, &FilletOptions::default(), "f");
     let bevel = |edges, size| chamfer_with(&b, edges, size, &ChamferOptions::default(), "f");
-    same(round(names, r), fillet(&b, pairs, 1., "f"));
-    same(round(ids, r), fillet_edges(&b, &[e], 1., "f"));
-    same(bevel(names, d), chamfer(&b, pairs, 1., "f"));
-    same(bevel(ids, d), chamfer_edges(&b, &[e], 1., "f"));
+    // The section removed over length 10 is a unit square less a quarter disc,
+    // or a right triangle with unit legs.
+    for edges in [names, ids] {
+        let volume = measure::volume(&round(edges, r).unwrap());
+        assert!((volume - (1000. - 10. * (1. - FRAC_PI_4))).abs() < 1e-9);
+        let volume = measure::volume(&bevel(edges, d).unwrap());
+        assert!((volume - 995.).abs() < 1e-9);
+    }
+    same(
+        round(names, variable()),
+        fillet_variable(&b, e, Vec3::ZERO, 1., 2., "f"),
+    );
     same(
         bevel(names, ChamferSize::Two(1., 2.)),
         chamfer_two_named(&b, &[PAIR], 1., 2., "f"),
@@ -147,16 +154,106 @@ fn unbuilt_settings_are_named() {
 fn invalid_inputs_take_precedence() {
     let b = block();
     let edges = Edges::Names(&[PAIR]);
+    let at = |p| measure::edge_at(&b, p).unwrap().0;
+    let e = at(Vec3::new(5., 0., 10.));
+    let other = at(Vec3::new(0., 5., 10.));
+    let first = measure::face_at(&b, Vec3::new(5., 5., 10.)).unwrap().0;
+    let wrong = measure::face_at(&b, Vec3::new(5., 5., 0.)).unwrap().0;
+    let ids = Edges::Ids(&[e]);
+    let two = Edges::Ids(&[e, other]);
+    let on = Edges::OnFace(&[e], first);
+    let missing = Edges::Names(&[EdgeName {
+        b: "missing",
+        ..PAIR
+    }]);
+    let f = || FilletOptions::default().rim_same(RimSame::Shrink);
+    let c = ChamferOptions::default().corner(Corner::Flat);
     let invalid = |got| assert!(matches!(got, Err(Error::InvalidInput(_))), "{got:?}");
     for angle in [-0.1, 0.2, f64::NAN] {
-        let f = FilletOptions::default()
-            .rim_same(RimSame::Shrink)
-            .chain_angle(angle);
-        let c = ChamferOptions::default()
-            .corner(Corner::Flat)
-            .chain_angle(angle);
-        invalid(fillet_with(&b, edges, Radius::Constant(1.), &f, "f"));
-        invalid(chamfer_with(&b, edges, ChamferSize::Distance(1.), &c, "f"));
+        invalid(fillet_with(
+            &b,
+            edges,
+            Radius::Constant(1.),
+            &f().chain_angle(angle),
+            "f",
+        ));
+        invalid(chamfer_with(
+            &b,
+            edges,
+            ChamferSize::Distance(1.),
+            &c.clone().chain_angle(angle),
+            "c",
+        ));
+    }
+    let r = Radius::Constant(1.);
+    let conic = FilletSection::Conic {
+        rho: 2.,
+        measure: Measure::Straight,
+    };
+    let setback = |setbacks| Radius::Setback {
+        radius: 1.,
+        setbacks,
+    };
+    for (selection, size, settings) in [
+        (on, r, f()),
+        (missing, r, f()),
+        (two, variable(), f()),
+        (Edges::Ids(&[]), variable(), f()),
+        (ids, Radius::PerEdge(&[1., 2.]), f()),
+        (two, setback(&[3.]), f()),
+        (Edges::Ids(&[]), setback(&[]), f()),
+        (ids, Radius::Constant(f64::NAN), f()),
+        (
+            ids,
+            Radius::Variable {
+                from: Vec3::ZERO,
+                r_from: 1.,
+                r_to: 0.,
+            },
+            f(),
+        ),
+        (two, Radius::PerEdge(&[1., -1.]), f()),
+        (ids, setback(&[1.]), f()),
+        (edges, variable(), f().section(conic.clone())),
+        (
+            edges,
+            r,
+            f().section(FilletSection::CurvatureContinuous { center: 0. }),
+        ),
+        (
+            ids,
+            r,
+            f().section(FilletSection::Given {
+                ctrl: vec![],
+                weights: vec![],
+            }),
+        ),
+        (
+            edges,
+            r,
+            f().section(conic).keep(vec![Vec3::new(5., 5., 10.)]),
+        ),
+        (ids, r, f().keep(vec![Vec3::new(5., 5., 5.)])),
+    ] {
+        invalid(fillet_with(&b, selection, size, &settings, "f"));
+    }
+    use ChamferSize::*;
+    let angled = |angle| DistanceAngle {
+        distance: 1.,
+        angle,
+    };
+    for (selection, size) in [
+        (missing, Distance(1.)),
+        (ids, Two(1., 2.)),
+        (ids, angled(FRAC_PI_4)),
+        (on, Distance(1.)),
+        (Edges::OnFace(&[], first), Two(1., 2.)),
+        (Edges::OnFace(&[e], wrong), angled(FRAC_PI_4)),
+        (edges, Distance(0.)),
+        (on, Two(1., f64::INFINITY)),
+        (on, angled(PI)),
+    ] {
+        invalid(chamfer_with(&b, selection, size, &c, "c"));
     }
 }
 
@@ -172,4 +269,44 @@ fn fallback_is_unbuilt_even_where_the_ball_cannot_ride_a_rim() {
     let ask = |r| fillet_with(&b, Edges::Ids(&[e]), Radius::Constant(r), &options, "f");
     unsupported(ask(0.6), "fallback");
     unsupported(ask(1.), "fallback");
+}
+
+#[test]
+fn a_variable_radius_follows_the_chain_of_one_named_edge() {
+    // Rounding the upright joins two sides of the top rim with a tangent arc.
+    let b = fillet(&block(), &[("b.v_min", "b.u_min")], 3., "join").unwrap();
+    let e = measure::edge_at(&b, Vec3::new(5., 0., 10.)).unwrap().0;
+    same(
+        fillet_with(
+            &b,
+            Edges::Names(&[PAIR]),
+            variable(),
+            &FilletOptions::default(),
+            "f",
+        ),
+        fillet_variable(&b, e, Vec3::ZERO, 1., 2., "f"),
+    );
+}
+
+#[test]
+fn a_closed_rim_needs_equal_radii_even_with_an_unbuilt_law() {
+    let b = primitive::cylinder(&Frame::WORLD, 5., 10., "b").unwrap();
+    let pair = EdgeName {
+        b: "b.side",
+        ..PAIR
+    };
+    let edges = Edges::Names(&[pair]);
+    let law = FilletOptions::default().law(Law::Cubic);
+    let got = fillet_with(&b, edges, variable(), &law, "f");
+    assert!(matches!(got, Err(Error::InvalidInput(_))), "{got:?}");
+    let e = measure::edge_at(&b, Vec3::new(5., 0., 10.)).unwrap().0;
+    let equal = Radius::Variable {
+        from: Vec3::ZERO,
+        r_from: 1.,
+        r_to: 1.,
+    };
+    same(
+        fillet_with(&b, edges, equal, &FilletOptions::default(), "f"),
+        fillet_edges(&b, &[e], 1., "f"),
+    );
 }
