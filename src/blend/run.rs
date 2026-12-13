@@ -33,6 +33,9 @@ pub(super) struct Beyond {
     pub dropped: Vec<EdgeId>,
     /// Surfaces of the faces past the end, other than the one at its vertex, that trim the piece.
     pub extra: Vec<Clip>,
+    /// How far past the end the piece must run to reach `extra`, where its own wall ends only
+    /// part of the strip; 0 elsewhere.
+    pub run: f64,
     /// Whether the face past the short edge rises off the end face, away from the piece: the
     /// piece stops on the end face beneath it, and the vertex where they meet stays, so `gone`
     /// does not say what sewing would need.
