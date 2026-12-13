@@ -5,6 +5,7 @@
 //! across the seam of its side.
 
 use crate::{
+    boolean::same_domain,
     error::{Error, Result},
     geom::{Curve, Surface},
     math::{Point3, Vec3},
@@ -168,7 +169,10 @@ pub(super) fn end_plane(
     let at = s.vertex(v).point;
     let others: Vec<FaceId> = faces_at(s, v)
         .into_iter()
-        .filter(|f| !faces.contains(f))
+        .filter(|&f| {
+            let flush = |g| same_domain(&s.face(f).surface, &s.face(g).surface);
+            !faces.iter().any(|&g| f == g || flush(g))
+        })
         .collect();
     if others.is_empty() {
         return Err(Error::Unsupported(

@@ -1258,16 +1258,29 @@ fn fillet_variable_raw(
     }
     let cos = (1.0 - sigma * sigma).sqrt();
     let rho = |l: f64| cos * (r_from + sigma * (l + sigma * r_from) / (1.0 - sigma * sigma));
-    // Past each end by twice the larger ball, short of the apex where the radius reaches nought.
+    // The two lines of feet are mirror images meeting where the radius would reach nought, so they
+    // lie in one plane. Keep only the wedge between that plane, the walls and the two ends.
+    let (d0, d1) = (r_from / half.tan(), r_to / half.tan());
+    let (qa0, qa1, qb0) = (p0 + ua * d0, p1 + ua * d1, p0 + ub * d0);
+    let mut n = (qa1 - qa0)
+        .cross(qb0 - qa0)
+        .unit()
+        .ok_or_else(|| Error::InvalidInput("a fillet with no width".into()))?;
+    if n.dot(p0 - qa0) < 0.0 {
+        n = -n;
+    }
+    let feet = [(qa0 + qa1) * 0.5, (qb0 + p1 + ub * d1) * 0.5];
+    let wedge = variable_wedge(ctx, s, e, feet, n)?;
+    // An oblique end can run well past its vertex. Span the whole wedge along the cone's
+    // axis, stopping short of the apex where the radius reaches nought.
+    let (lo, hi) = measure::extent(&wedge, axis);
+    let (lo, hi) = (lo - c0.dot(axis), hi - c0.dot(axis));
     let margin = 2.0 * r_from.max(r_to);
-    let (mut la, mut lb) = (-margin, span + margin);
-    if sigma != 0.0 {
-        let apex = -r_from * (1.0 - sigma * sigma) / sigma - sigma * r_from;
-        if sigma > 0.0 {
-            la = la.max(0.5 * apex);
-        } else {
-            lb = lb.min(0.5 * (apex + span));
-        }
+    let (mut la, mut lb) = (lo - margin, hi + margin);
+    if sigma > 0.0 {
+        la = la.max(0.5 * (lo - r_from / sigma));
+    } else if sigma < 0.0 {
+        lb = lb.min(0.5 * (hi - r_from / sigma));
     }
     let (ra, rb) = (rho(la), rho(lb));
     if ra <= 0.0 || rb <= 0.0 {
@@ -1318,20 +1331,62 @@ fn fillet_variable_raw(
         TAU,
         "\u{1}ball",
     )?;
-    // The two lines of feet are mirror images meeting where the radius would reach nought, so they
-    // lie in one plane: the corner's side of it, less the cone, is what goes.
-    let (d0, d1) = (r_from / half.tan(), r_to / half.tan());
-    let (qa0, qa1, qb0) = (p0 + ua * d0, p1 + ua * d1, p0 + ub * d0);
-    let mut n = (qa1 - qa0)
-        .cross(qb0 - qa0)
-        .unit()
-        .ok_or_else(|| Error::InvalidInput("a fillet with no width".into()))?;
-    if n.dot(p0 - qa0) < 0.0 {
-        n = -n;
-    }
-    let corner_side = half_space(s, qa0, n)?;
-    let tool = boolean::twins::difference_in(ctx, &corner_side, &cone)?;
+    let tool = boolean::twins::difference_in(ctx, &wedge, &cone)?;
     boolean::twins::difference_in(ctx, s, &tool)
+}
+
+/// The part of the half-space through the two contact lines on the inside of both walls,
+/// stopped at the faces at the ends of `e`. Only this wedge can lose material to the round.
+fn variable_wedge(ctx: &Ctx, s: &Brep, e: EdgeId, feet: [Point3; 2], n: Vec3) -> Result<Brep> {
+    let x = s.edge(e);
+    let (a, b) = (s.vertex(x.start).point, s.vertex(x.end).point);
+    let mid = (a + b) * 0.5;
+    let faces = fit::faces_of(s, e)?;
+    let mut wedge = half_space(s, feet[0], n)?;
+    for f in faces {
+        let (p, outward) = plane_of(s, f)?;
+        wedge = boolean::twins::intersection_in(ctx, &wedge, &half_space(s, p, -outward)?)?;
+    }
+    let mut trim_to_body = false;
+    for v in [x.start, x.end] {
+        if let Ok((p, keep, _)) = ends::end_plane(s, v, faces, mid) {
+            wedge = boolean::twins::intersection_in(ctx, &wedge, &half_space(s, p, keep)?)?;
+        } else {
+            trim_to_body = true;
+        }
+    }
+    if !trim_to_body {
+        return Ok(wedge);
+    }
+    // A curved face or several planes at an end: let the body trim the wedge and keep only the
+    // pieces on this edge and on the contact lines abreast of it. One that meets the edge's line
+    // again past an end has run on under a post or a slot, where no round goes.
+    let cut = boolean::twins::intersection_in(ctx, &wedge, s)?;
+    let mut kept: Option<Brep> = None;
+    for id in cut.solid_ids() {
+        for (part, _) in boolean::outer_parts(&cut, id)? {
+            let holds =
+                |&p: &Point3| measure::edge_at(&part, p).is_some_and(|(_, d)| d <= tol::LINEAR);
+            if ![mid, feet[0], feet[1]].iter().any(holds) {
+                continue;
+            }
+            let runs_on = part.vertex_ids().any(|v| {
+                let p = part.vertex(v).point;
+                (p - a).cross(b - a).norm() <= tol::LINEAR * a.dist(b)
+                    && p.dist(mid) > 0.5 * a.dist(b) + tol::LINEAR
+            });
+            if runs_on {
+                return Err(Error::Unsupported(
+                    "a variable fillet whose cut runs on past the end of its edge".into(),
+                ));
+            }
+            kept = Some(match kept {
+                Some(k) => boolean::twins::union_in(ctx, &k, &part)?,
+                None => part,
+            });
+        }
+    }
+    kept.ok_or_else(|| Error::Unsupported("a variable fillet with no wedge on its edge".into()))
 }
 
 /// `s` with each of `edges` rounded at its own radius, each edge with its tangent chain. Where
