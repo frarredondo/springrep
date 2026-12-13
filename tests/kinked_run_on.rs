@@ -236,3 +236,23 @@ fn a_round_wider_than_the_chord_runs_on_to_the_near_side_of_the_plane() {
     let got = measure::volume(&body) - measure::volume(&out);
     assert!((got - want).abs() < 1e-6, "removed {got}, want {want}");
 }
+
+#[test]
+fn a_straight_bevel_reaches_the_wall_after_a_short_hollow() {
+    let frame = |x, y| Frame::WORLD.translated(Vec3::new(x, y, 0.0));
+    let block = primitive::block(&frame(-20.0, 0.0), Vec3::new(27.0, 30.0, 10.0), "b").unwrap();
+    let hole = primitive::cylinder(&frame(7.0, -24.0), 25.0, 10.0, "h").unwrap();
+    let body = boolean::difference(&block, &hole).unwrap();
+    let edge = measure::edge_at(&body, Point3::new(-10.0, 0.0, 10.0))
+        .unwrap()
+        .0;
+    let d = 1.25;
+    let out = chamfer_edges(&body, &[edge], d, "c").unwrap();
+
+    // The hollow takes √(25² − y²) from the 27 mm run at height y above its centre,
+    // from y = 24 to 25. The bevel there is 24 + d − y deep.
+    let area = (625.0 * (7.0_f64 / 25.0).asin() - 24.0 * 7.0) / 2.0;
+    let want = 27.0 * d * d / 2.0 - (24.0 + d) * area + 7.0_f64.powi(3) / 3.0;
+    let got = measure::volume(&body) - measure::volume(&out);
+    assert!((got - want).abs() < 1e-6, "removed {got}, want {want}");
+}
