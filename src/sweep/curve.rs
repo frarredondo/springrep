@@ -766,6 +766,34 @@ mod tests {
     }
 
     #[test]
+    fn a_scaled_square_must_stay_short_of_the_centre_of_curvature() {
+        let square = Profile::rect(Vec2::ZERO, 4.0, 4.0);
+        let arc = rising_arc(10.0);
+        let sweep = |scale| {
+            let opts = SweepOptions::default().scale(scale);
+            along_curve_with(&square, &Frame::WORLD, &arc, (0.0, PI / 2.0), &opts, "sw")
+        };
+        let k = 4.99;
+        let want = 16.0 * (10.0 * PI / 2.0) * (1.0 + k + k * k) / 3.0;
+        assert!((measure::volume(&sweep(k).unwrap()) - want).abs() < tol::LINEAR);
+        assert!(matches!(sweep(6.0), Err(Error::Unsupported(_))));
+    }
+
+    #[test]
+    fn a_disc_along_a_spline_must_stay_short_of_the_centre_of_curvature() {
+        let disc = Profile::circle(Vec2::ZERO, 2.0);
+        let bend = path(&[
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 4.0],
+            [0.0, 0.0, 5.0],
+            [0.3, 0.0, 5.3],
+            [3.0, 0.0, 5.3],
+        ]);
+        let r = along_curve(&disc, &Frame::WORLD, &bend, (0.0, 1.0), 1e-3, "sw");
+        assert!(matches!(r, Err(Error::Unsupported(_))));
+    }
+
+    #[test]
     fn an_offset_section_scales_about_the_path_point() {
         let square = Profile::rect(Vec2::new(4.0, 0.0), 2.0, 2.0);
         let path = Curve::Line(Line {
