@@ -1,11 +1,13 @@
 use springrep::{
     Error, Result,
     blend::*,
+    boolean::difference,
     codec,
     math::{Frame, Vec2, Vec3},
     measure, primitive,
-    profile::Profile,
+    profile::{NamedSegment, Profile},
     sweep::extrude,
+    tol,
     topo::Brep,
 };
 use std::f64::consts::{FRAC_PI_4, PI};
@@ -95,6 +97,143 @@ fn defaults_give_the_closed_volumes_and_the_shaped_builders_solids() {
     }
 }
 
+#[test]
+fn a_zero_chain_angle_stops_at_a_one_degree_kink() {
+    // The straight rim runs into a circular one whose tangent turns inward by 1°.
+    let kink = 1.0_f64.to_radians();
+    let joint = Vec2::new(kink.sin(), -kink.cos()) * 10.;
+    let start = Vec2::new(-20., joint.y);
+    let back = Vec2::new(-20., 0.);
+    let plate = Profile::outline(vec![
+        NamedSegment::line(start, joint, "v_min"),
+        NamedSegment::arc(Vec2::ZERO, 10., kink - PI / 2., PI / 2. - kink, "arc"),
+        NamedSegment::line(Vec2::new(10., 0.), back, "back"),
+        NamedSegment::line(back, start, "left"),
+    ]);
+    let b = extrude(&plate, &Frame::WORLD, 10., "b").unwrap();
+    let first = [-10., 0.1].map(|x| Vec3::new(x, joint.y, 10.));
+    let next = Vec3::new(6., -8., 10.);
+    let e = measure::edge_at(&b, first[0]).unwrap().0;
+    let top = measure::face_at(&b, Vec3::new(0., -2., 10.)).unwrap().0;
+    let (names, ids) = (Edges::Names(&[PAIR]), Edges::Ids(&[e]));
+    let on = Edges::OnFace(&[e], top);
+    let d = ChamferSize::Distance(0.1);
+    let two = ChamferSize::Two(0.1, 0.08);
+    let angled = ChamferSize::DistanceAngle {
+        distance: 0.1,
+        angle: FRAC_PI_4,
+    };
+    for angle in [PI / 36., 0.] {
+        let f = FilletOptions::default().chain_angle(angle);
+        let c = ChamferOptions::default().chain_angle(angle);
+        let round = |edges| fillet_with(&b, edges, Radius::Constant(0.1), &f, "f");
+        let bevel = |edges, size| chamfer_with(&b, edges, size, &c, "c");
+        for out in [
+            round(names),
+            round(ids),
+            bevel(names, d),
+            bevel(ids, d),
+            bevel(names, two),
+            bevel(on, two),
+            bevel(on, angled),
+        ] {
+            let out = out.unwrap();
+            let remains = |p| measure::edge_at(&out, p).unwrap().1 <= tol::LINEAR;
+            assert!(!first.into_iter().any(remains));
+            assert_eq!(remains(next), angle == 0.);
+        }
+    }
+}
+
+#[test]
+fn a_chain_resumed_after_a_cut_still_stops_at_a_kink() {
+    // The upright's bevel takes the whole 0.2 picked beside the lug. Its chain continues
+    // straight to x = 0, then turns by about 4.6°.
+    let p = Vec2::new;
+    let rim = [
+        p(-8., 0.),
+        p(10., 0.),
+        p(10., 9.2),
+        p(0., 10.),
+        p(-3.8, 10.),
+        p(-4., 10.),
+        p(-4., 14.),
+        p(-8., 14.),
+    ];
+    let b = extrude(&Profile::polygon(&rim, &["wall"]), &Frame::WORLD, 10., "b").unwrap();
+    let ids = [(-3.9, 10.), (-4., 5.)]
+        .map(|(x, z)| measure::edge_at(&b, Vec3::new(x, 10., z)).unwrap().0);
+    let zero = ChamferOptions::default().chain_angle(0.);
+    let out = chamfer_with(&b, Edges::Ids(&ids), ChamferSize::Distance(0.2), &zero, "c").unwrap();
+    let sharp = |x, y| measure::edge_at(&out, Vec3::new(x, y, 10.)).unwrap().1 <= tol::LINEAR;
+    assert!(!sharp(-2., 10.));
+    assert!(sharp(5., 9.6));
+}
+
+#[test]
+fn a_rim_past_a_kink_takes_only_the_index_that_reaches_it() {
+    // A notch parts the front rim, so both picks lie between the same two faces. The second runs
+    // on past an 8° turn.
+    let rim = [(-10., 0.), (10., 0.), (20., 1.4), (20., 20.), (-10., 20.)];
+    let rim = rim.map(|(x, y)| Vec2::new(x, y));
+    let b = extrude(&Profile::polygon(&rim, &["wall"]), &Frame::WORLD, 10., "b").unwrap();
+    let notch = Frame::WORLD.translated(Vec3::new(-1., -1., 7.));
+    let notch = primitive::block(&notch, Vec3::new(2., 4., 5.), "n").unwrap();
+    let b = difference(&b, &notch).unwrap();
+    let ids = [-5., 5.].map(|x| measure::edge_at(&b, Vec3::new(x, 0., 10.)).unwrap().0);
+    let wide = ChamferOptions::default().chain_angle(PI / 18.);
+    let out = chamfer_with(&b, Edges::Ids(&ids), ChamferSize::Distance(0.2), &wide, "c").unwrap();
+    let past = measure::face_at(&out, Vec3::new(15., 0.8, 9.9)).unwrap().0;
+    let names: Vec<_> = out.face(past).names.iter().map(|n| n.to_string()).collect();
+    assert_eq!(names, ["c.bevel_1"]);
+}
+
+#[test]
+fn a_zero_chain_angle_keeps_a_tangent_chain() {
+    // Turned, so that rounding leaves the tangent joint's angle a little off zero.
+    let turned = Frame::from_axis(Vec3::ZERO, Vec3::new(1., 2., 3.)).unwrap();
+    let b = primitive::block(&turned, Vec3::new(10., 10., 10.), "b").unwrap();
+    let b = fillet(&b, &[("b.v_min", "b.u_min")], 3., "join").unwrap();
+    let zero = FilletOptions::default().chain_angle(0.);
+    let (names, r) = (Edges::Names(&[PAIR]), Radius::Constant(1.));
+    same(
+        fillet_with(&b, names, r, &zero, "f"),
+        fillet_named(&b, &[PAIR], 1., "f"),
+    );
+}
+
+#[test]
+fn sections_match_their_builders_to_the_bit() {
+    let b = block();
+    let ids = &[measure::edge_at(&b, Vec3::new(5., 0., 10.)).unwrap().0];
+    for edges in [Edges::Names(&[PAIR]), Edges::Ids(ids)] {
+        let round = |section| {
+            let options = FilletOptions::default().section(section);
+            fillet_with(&b, edges, Radius::Constant(1.), &options, "f")
+        };
+        same(
+            round(FilletSection::Conic {
+                rho: 0.4,
+                measure: Measure::Straight,
+            }),
+            fillet_conic(&b, ids, 1., 0.4, "f"),
+        );
+        same(
+            round(FilletSection::CurvatureContinuous { center: 0.9 }),
+            fillet_g2(&b, ids, 1., 0.9, "f"),
+        );
+        let ctrl = vec![Vec2::new(1., 0.), Vec2::ZERO, Vec2::new(0., 1.)];
+        let weights = vec![1., 0.8, 1.];
+        same(
+            round(FilletSection::Given {
+                ctrl: ctrl.clone(),
+                weights: weights.clone(),
+            }),
+            fillet_section(&b, ids, 1., &ctrl, &weights, "f"),
+        );
+    }
+}
+
 fn variable() -> Radius<'static> {
     Radius::Variable {
         from: Vec3::ZERO,
@@ -115,10 +254,8 @@ fn unbuilt_settings_are_named() {
     let b = block();
     let edges = Edges::Names(&[PAIR]);
     let f = FilletOptions::default;
-    let conic = FilletSection::Conic {
-        rho: 0.5,
-        measure: Measure::Straight,
-    };
+    let r = Radius::Constant(1.);
+    let ask = |edges, radius, options: &FilletOptions| fillet_with(&b, edges, radius, options, "f");
     for (name, options) in [
         ("rim_other", f().rim_other(RimOther::Extend)),
         ("rim_same", f().rim_same(RimSame::Shrink)),
@@ -127,26 +264,25 @@ fn unbuilt_settings_are_named() {
         ("order", f().order(Order::OddLast)),
         ("end", f().end(FilletEnd::Blend)),
         ("keep", f().keep(vec![Vec3::new(5., 5., 0.)])),
-        ("chain_angle", f().chain_angle(0.)),
-        ("section", f().section(conic.clone())),
-        ("chain_angle", f().section(conic).chain_angle(PI / 18.)),
     ] {
-        unsupported(
-            fillet_with(&b, edges, Radius::Constant(1.), &options, "f"),
-            name,
-        );
+        unsupported(ask(edges, r, &options), name);
     }
     let e = measure::edge_at(&b, Vec3::new(5., 0., 10.)).unwrap().0;
-    let law = f().law(Law::Cubic);
-    unsupported(
-        fillet_with(&b, Edges::Ids(&[e]), variable(), &law, "f"),
-        "law",
-    );
+    let ids = Edges::Ids(&[e]);
+    let conic = |measure| f().section(FilletSection::Conic { rho: 0.5, measure });
+    let section = conic(Measure::Straight);
+    unsupported(ask(ids, variable(), &section), "section");
+    unsupported(ask(ids, r, &section.clone().chain_angle(0.)), "chain_angle");
+    unsupported(ask(ids, r, &section.end(FilletEnd::Blend)), "end");
+    unsupported(ask(ids, r, &conic(Measure::AlongFace)), "measure");
+    for radius in [variable(), Radius::PerEdge(&[1.])] {
+        unsupported(ask(ids, radius, &f().chain_angle(0.)), "chain_angle");
+    }
+    unsupported(ask(ids, variable(), &f().law(Law::Cubic)), "law");
     let c = ChamferOptions::default;
     for (name, options) in [
         ("corner", c().corner(Corner::Flat)),
         ("measure", c().measure(Measure::AlongFace)),
-        ("chain_angle", c().chain_angle(PI / 18.)),
     ] {
         unsupported(
             chamfer_with(&b, edges, ChamferSize::Distance(1.), &options, "f"),
@@ -341,5 +477,8 @@ fn a_chain_is_judged_at_the_angle_asked_for() {
     let got = ask(ChamferOptions::default());
     assert!(matches!(got, Err(Error::InvalidInput(_))), "{got:?}");
     let wide = ChamferOptions::default().chain_angle(PI / 18.);
-    unsupported(ask(wide), "chain_angle");
+    unsupported(ask(wide.clone().corner(Corner::Flat)), "corner");
+    let out = ask(wide).unwrap();
+    let rim = Vec3::new(on_next.x, on_next.y, 10.);
+    assert!(measure::edge_at(&out, rim).unwrap().1 > tol::LINEAR);
 }
