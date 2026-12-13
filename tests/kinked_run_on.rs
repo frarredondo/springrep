@@ -14,12 +14,14 @@
 use std::f64::consts::PI;
 
 use springrep::{
-    blend::fillet_edges,
-    check,
-    math::{Frame, Point3, Vec2},
-    measure,
+    Error,
+    blend::{chamfer_edges, fillet_edges},
+    boolean, check,
+    math::{Frame, Point3, Vec2, Vec3},
+    measure, primitive,
     profile::{NamedSegment, Profile},
     sweep::extrude,
+    topo::Brep,
 };
 
 /// Composite Simpson's rule over `[a, b]`.
@@ -107,4 +109,105 @@ fn a_round_run_on_past_an_inward_kink_is_cut_only_by_the_small_wall_past_it() {
             .count();
         assert_eq!(rounds, 1, "r {r}: the round in one piece");
     }
+}
+
+/// A straight rim up to the origin, then an arc turning through the rest of a right angle.
+fn line_and_arc(kink: f64) -> Brep {
+    let c = Vec2::new(-kink.sin(), kink.cos()) * 5.0;
+    let left = Vec2::new(-20.0, 0.0);
+    let back = Vec2::new(left.x, c.y);
+    let start = kink - PI / 2.0;
+    let profile = Profile::outline(vec![
+        NamedSegment::line(left, Vec2::ZERO, "line"),
+        NamedSegment::arc(c, 5.0, start, -start, "arc"),
+        NamedSegment::line(c + Vec2::new(5.0, 0.0), back, "back"),
+        NamedSegment::line(back, left, "left"),
+    ]);
+    extrude(&profile, &Frame::WORLD, 10.0, "p").unwrap()
+}
+
+#[test]
+fn a_bevel_wider_than_the_chord_runs_on_to_the_near_side_of_the_cylinder() {
+    let kink = 6.0_f64.to_radians();
+    let plate = line_and_arc(kink);
+    let p = Point3::new(-0.5, 0.0, 10.0);
+    let edge = measure::edge_at(&plate, p).unwrap().0;
+    let d = 1.5;
+    let out = chamfer_edges(&plate, &[edge], d, "c").unwrap();
+
+    // At u below the circle's centre the bevel is u − b deep and runs from x = −20
+    // to the right side of the circle. Integrate (u − b)√(25 − u²) from b to h.
+    let h = 5.0 * kink.cos();
+    let b = h - d;
+    let integral = |u: f64| {
+        let x = (25.0 - u * u).sqrt();
+        -x.powi(3) / 3.0 - b * (u * x + 25.0 * (u / 5.0).asin()) / 2.0
+    };
+    let want = (20.0 - 5.0 * kink.sin()) * d * d / 2.0 + integral(h) - integral(b);
+    let got = measure::volume(&plate) - measure::volume(&out);
+    assert!((got - want).abs() < 1e-6, "removed {got}, want {want}");
+}
+
+#[test]
+fn a_round_refuses_to_leave_the_arc_sharp_past_the_straight_walls_plane() {
+    let kink = -6.0_f64.to_radians();
+    let plate = line_and_arc(kink);
+    let p = Point3::new(-10.0 * kink.sin(), 0.0, 10.0);
+    let edge = measure::edge_at(&plate, p).unwrap().0;
+    assert!(matches!(
+        fillet_edges(&plate, &[edge], 0.5, "f"),
+        Err(Error::Unsupported(_))
+    ));
+}
+
+#[test]
+fn a_bevel_stops_on_a_tapered_hole() {
+    // A hole through the block's front rim, its radius 5 at the top and 4 at the bottom.
+    let block = primitive::block(&Frame::WORLD, Vec3::new(20.0, 10.0, 10.0), "b").unwrap();
+    let axis = Frame::WORLD.translated(Vec3::new(20.0, 0.0, 0.0));
+    let hole = primitive::cone(&axis, 4.0, 5.0, 10.0, "h").unwrap();
+    let plate = boolean::difference(&block, &hole).unwrap();
+    let p = Point3::new(5.0, 0.0, 10.0);
+    let edge = measure::edge_at(&plate, p).unwrap().0;
+    let out = chamfer_edges(&plate, &[edge], 1.0, "c").unwrap();
+
+    // At w below the top the bevel is b = 1 − w wide and runs up to the circle of radius r.
+    let want = simpson(
+        |w| {
+            let (b, r) = (1.0 - w, 5.0 - 0.1 * w);
+            20.0 * b - (b * (r * r - b * b).sqrt() + r * r * (b / r).asin()) / 2.0
+        },
+        0.0,
+        1.0,
+    );
+    let got = measure::volume(&plate) - measure::volume(&out);
+    assert!((got - want).abs() < 1e-6, "removed {got}, want {want}");
+}
+
+#[test]
+fn a_round_wider_than_the_chord_runs_on_to_the_near_side_of_the_plane() {
+    // The rim of a hole shaped as the plate. The arc's round runs on to the straight wall's plane,
+    // which crosses the arc again 2·5·sin 6° from the corner.
+    let kink = -6.0_f64.to_radians();
+    let slab = Frame::WORLD.translated(Vec3::new(-40.0, -20.0, 0.0));
+    let slab = primitive::block(&slab, Vec3::new(60.0, 40.0, 10.0), "s").unwrap();
+    let body = boolean::difference(&slab, &line_and_arc(kink)).unwrap();
+    let p = Point3::new(-10.0 * kink.sin(), 0.0, 10.0);
+    let edge = measure::edge_at(&body, p).unwrap().0;
+    let r = 3.0_f64;
+    let out = fillet_edges(&body, &[edge], r, "f").unwrap();
+
+    // At u outside the arc the round is r − √(2ru − u²) deep, and the circle of radius 5 + u runs
+    // from the far end's plane, through the arc's centre, to the straight wall's. Integrated in u = t².
+    let want = simpson(
+        |t| {
+            let u = t * t;
+            let (deep, rho) = (r - (2.0 * r * u - u * u).max(0.0).sqrt(), 5.0 + u);
+            deep * rho * (PI - (5.0 * kink.cos() / rho).asin()) * 2.0 * t
+        },
+        0.0,
+        r.sqrt(),
+    );
+    let got = measure::volume(&body) - measure::volume(&out);
+    assert!((got - want).abs() < 1e-6, "removed {got}, want {want}");
 }
