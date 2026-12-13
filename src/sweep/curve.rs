@@ -1,13 +1,14 @@
 //! A planar profile swept along a space curve, with its axes fixed or carried by the curve's
-//! rotation-minimizing frame (`N′ = −(T′·N) T`, no turn about `T`). Twist and scale vary evenly
-//! with arc length.
+//! rotation-minimizing frame (`N′ = −(T′·N) T`, no turn about `T`) or Frenet frame. Twist and
+//! scale vary evenly with arc length.
 //!
-//! The frame is carried along by double reflection (W. Wang, B. Jüttler, D. Zheng and Y. Liu,
+//! Minimal uses double reflection (W. Wang, B. Jüttler, D. Zheng and Y. Liu,
 //! "Computation of rotation minimizing frames", ACM Transactions on Graphics 27(1), 2008) in
 //! steps fine enough to be exact to rounding. Each fitted side face is a rational B-spline whose
 //! columns are cubics through each profile control point's track at stations along the path; the
 //! stations double until every column stays within a tenth of the tolerance of its track between them.
 
+use super::frenet;
 use super::helix::{Helix, Motion, Seg, assemble, helix};
 use crate::{
     Error, Result,
@@ -90,15 +91,14 @@ fn arc(c: &Curve, a: f64, b: f64) -> f64 {
         .sum()
 }
 
-/// The frames at `us`, carried from `r0` at the path's start, the twist reaching `twist` at the
-/// path's `length`.
+/// The frames at `us`, with the full twist at the path's `length`.
 pub(crate) fn stations(
     path: &Curve,
     us: &[f64],
     r0: Vec3,
-    twist: f64,
+    options: &SweepOptions,
     length: f64,
-) -> Vec<Station> {
+) -> Result<Vec<Station>> {
     let tangent = |u: f64| path.d1(u).1.unit().unwrap_or(Vec3::Z);
     let (mut x, mut t) = (path.eval(us[0]), tangent(us[0]));
     let mut r = (r0 - t * r0.dot(t)).unit().unwrap_or(r0);
@@ -112,15 +112,20 @@ pub(crate) fn stations(
             if b == a {
                 continue;
             }
-            let (x1, t1) = (path.eval(b), tangent(b));
-            r = reflect(x, t, r, x1, t1).unit().unwrap_or(r);
+            if options.frame != FrameMode::Frenet {
+                let (x1, t1) = (path.eval(b), tangent(b));
+                r = reflect(x, t, r, x1, t1).unit().unwrap_or(r);
+                (x, t) = (x1, t1);
+            }
             s += arc(path, a, b);
-            (x, t) = (x1, t1);
         }
         last = u;
+        if options.frame == FrameMode::Frenet {
+            (x, t, r) = frenet::frame(path, u, length)?;
+        }
         let n2 = t.cross(r);
         let phi = if length > 0.0 {
-            twist * s / length
+            options.twist * s / length
         } else {
             0.0
         };
@@ -133,7 +138,7 @@ pub(crate) fn stations(
             along: s,
         });
     }
-    out
+    Ok(out)
 }
 
 /// The length of `path` over `[u0, u1]` where it runs straight: a line, or a spline whose control
@@ -161,6 +166,10 @@ pub enum FrameMode {
     Minimal,
     /// Keep the axes fixed as the profile translates and scales. A twist is invalid.
     Fixed,
+    /// Follow the principal normal and binormal at the sketch's starting angle to them.
+    /// Returns [`Error::InvalidInput`] if curvature times path length is at or below
+    /// [`tol::ANGULAR`] anywhere on the range.
+    Frenet,
 }
 
 /// How [`along_curve_with`] carries the profile. The default is [`FrameMode::Minimal`] with
@@ -237,8 +246,8 @@ pub fn along_curve(
 
 /// Sweeps `profile` on `sketch` along `path` over `range`. The sketch keeps its placement in the
 /// starting frame and may lie anywhere unless its plane contains the start tangent's direction.
-/// An untwisted circular path at unit scale in [`FrameMode::Minimal`] whose axis lies in the
-/// sketch's plane gives [`revolve`]'s solid.
+/// An untwisted circular path at unit scale in [`FrameMode::Minimal`] or [`FrameMode::Frenet`] whose
+/// axis lies in the sketch's plane gives [`revolve`]'s solid.
 pub fn along_curve_with(
     profile: &Profile,
     sketch: &Frame,
@@ -266,7 +275,8 @@ pub fn along_curve_with(
     let square = sketch.z.cross(t0).norm() <= tol::ANGULAR;
     // A sketch at the start, square to the path, is placed on the path's own frame.
     let on_start = mode == FrameMode::Minimal && square && start.dist(sketch.origin) <= tol::LINEAR;
-    if scale == 1.0
+    if mode != FrameMode::Frenet
+        && scale == 1.0
         && sketch.z.dot(t0) > 0.0
         && square
         && let Some(length) = straight(path, u0, u1)
@@ -284,7 +294,7 @@ pub fn along_curve_with(
         };
         return helix(profile, &placed, &motion, twist.abs(), feature);
     }
-    if mode == FrameMode::Minimal
+    if mode != FrameMode::Fixed
         && scale == 1.0
         && twist.abs() <= tol::ANGULAR
         && let Curve::Circle(circle) = path
@@ -301,6 +311,12 @@ pub fn along_curve_with(
         );
     }
     let length = arc_length(path, u0, u1);
+    let mut breaks = vec![u0];
+    breaks.extend(path.breakpoints(u0, u1));
+    breaks.push(u1);
+    if mode == FrameMode::Frenet {
+        frenet::check(path, &breaks, length)?;
+    }
     let mut profile = profile.normalized_apart()?;
     // Loops run counter-clockwise about the motion, and the start cap's frame faces along it.
     let frame = if sketch.z.dot(t0) < 0.0 {
@@ -333,13 +349,13 @@ pub fn along_curve_with(
         })
         .collect::<Result<_>>()?;
     let axes = |s: &Station| match mode {
-        FrameMode::Minimal => s.frame(),
+        FrameMode::Minimal | FrameMode::Frenet => s.frame(),
         FrameMode::Fixed => Frame {
             origin: s.at,
             ..Frame::WORLD
         },
     };
-    let first = axes(&stations(path, &[u0], sketch.x, twist, length)[0]);
+    let first = axes(&stations(path, &[u0], sketch.x, options, length)?[0]);
     let local = |p| {
         let l = first.to_local(p);
         if on_start { Vec3 { z: 0.0, ..l } } else { l }
@@ -352,9 +368,6 @@ pub fn along_curve_with(
     // Stations double until every control point's column follows its track between them. Each
     // path span has its own run of them: the frame's second derivative jumps where the path's
     // third does, which one cubic across a breakpoint follows only at second order.
-    let mut breaks = vec![u0];
-    breaks.extend(path.breakpoints(u0, u1));
-    breaks.push(u1);
     let spans = breaks.len() - 1;
     let place = |s: &Station, p: Vec3| {
         let k = 1.0 + (scale - 1.0) * (s.along / length);
@@ -370,7 +383,7 @@ pub fn along_curve_with(
             })
             .collect();
         fine.push(u1);
-        let all = stations(path, &fine, sketch.x, twist, length);
+        let all = stations(path, &fine, sketch.x, options, length)?;
         let us: Vec<f64> = fine.iter().step_by(2).copied().collect();
         let frames: Vec<Station> = all.iter().step_by(2).copied().collect();
         let across = interpolation_pieces(&us, per)?;
@@ -601,6 +614,129 @@ mod tests {
                 along_curve(&profile, &sketch, path, range, twist, "sw").unwrap()
             );
         }
+    }
+
+    #[test]
+    fn a_frenet_sweep_follows_the_normal_and_binormal_in_either_knot_unit() {
+        // 10(t, t², t³) starts with N = Y and B = Z. At t = 1, B ∝ (3, −3, 1), N = B × T.
+        let square = Profile::rect(Vec2::ZERO, 1.0, 1.0);
+        let sketch = Frame::new(Vec3::ZERO, Vec3::X, Vec3::Y).unwrap();
+        let end = Vec3::new(10.0, 10.0, 10.0);
+        let controls = vec![
+            Vec3::ZERO,
+            Vec3::X * (10.0 / 3.0),
+            Vec3::new(20.0, 10.0, 0.0) / 3.0,
+            end,
+        ];
+        let n = Vec3::new(-11.0, -8.0, 9.0) / 266f64.sqrt();
+        let b = Vec3::new(3.0, -3.0, 1.0) / 19f64.sqrt();
+        for top in [1.0, 1e6] {
+            let knots = [[0.0; 4], [top; 4]].concat();
+            let c = Curve::BSpline(BSpline::new(3, knots, controls.clone()).unwrap());
+            let opts = SweepOptions::default().frame(FrameMode::Frenet);
+            let frenet = along_curve_with(&square, &sketch, &c, (0.0, top), &opts, "sw").unwrap();
+            let corners = || frenet.vertex_ids().map(|v| frenet.vertex(v).point);
+            for d in [n + b, n - b, b - n, -n - b] {
+                assert!(corners().any(|p| p.dist(end + d * 0.5) < 1e-14));
+            }
+            let length = arc_length(&c, 0.0, top);
+            assert!((measure::volume(&frenet) - length).abs() < tol::LINEAR);
+        }
+    }
+
+    // The blossom of (20t, k(t − a)³, h(t − a)²) on the given knots.
+    fn cubic(a: f64, k: f64, h: f64, inner: &[f64]) -> Curve {
+        let knots = [&[0.0; 4], inner, &[1.0; 4]].concat();
+        let ctrl = knots[1..knots.len() - 1]
+            .windows(3)
+            .map(|w| {
+                let (u, v, s) = (w[0] - a, w[1] - a, w[2] - a);
+                Vec3::new(
+                    20.0 * w.iter().sum::<f64>() / 3.0,
+                    k * u * v * s,
+                    h * (u * v + v * s + s * u) / 3.0,
+                )
+            })
+            .collect();
+        Curve::BSpline(BSpline::new(3, knots, ctrl).unwrap())
+    }
+
+    #[test]
+    fn a_frenet_sweep_refuses_zero_curvature_anywhere_on_the_range() {
+        let opts = SweepOptions::default().frame(FrameMode::Frenet);
+        let section = Profile::rect(Vec2::ZERO, 0.04, 0.02);
+        let refuse = |c: Curve| {
+            let (p, t) = c.d1(0.0);
+            let sketch = Frame::new(p, t, Vec3::Z.cross(t)).unwrap();
+            let r = along_curve_with(&section, &sketch, &c, (0.0, 1.0), &opts, "sw");
+            assert!(matches!(r, Err(Error::InvalidInput(_))), "{c:?}");
+        };
+        refuse(Curve::Line(Line {
+            origin: Vec3::ZERO,
+            dir: Vec3::X,
+        }));
+        refuse(path(&[
+            [0.0, 5.0, 0.0],
+            [5.0, 0.0, 0.0],
+            [10.0, 0.0, 0.0],
+            [15.0, 0.0, 0.0],
+            [20.0, 0.0, 0.0],
+        ]));
+        for a in [0.0, 1.0, 1.0 / 3.0] {
+            refuse(cubic(a, 5.0, 0.0, &[]));
+        }
+        refuse(cubic(1.0 / 3.0, 1e5, 0.0, &[]));
+        refuse(cubic(0.5, 5.0, tol::ANGULAR, &[]));
+
+        // y = u⁴ − 6h²u², u = t − a. Its second derivative vanishes at a ± h.
+        let a = 17.0 / 32.0;
+        for h in [0.0, 1.0 / 64.0] {
+            let ctrl = (0..=4)
+                .map(|i| {
+                    let [u, v, s, t] = [0, 1, 2, 3].map(|j| f64::from(j < i) - a);
+                    let y = u * v * s * t - h * h * (u * v + u * s + u * t + v * s + v * t + s * t);
+                    Vec3::new(5.0 * i as f64, y, 0.0)
+                })
+                .collect();
+            let knots = [[0.0; 5], [1.0; 5]].concat();
+            refuse(Curve::Nurbs(Box::new(
+                crate::geom::NurbsCurve::new(4, knots, ctrl, None).unwrap(),
+            )));
+        }
+    }
+
+    #[test]
+    fn a_frenet_sweep_gives_area_times_length_through_sharp_turns_and_a_seam() {
+        let opts = SweepOptions::default().frame(FrameMode::Frenet);
+        let check = |c: Curve, range: (f64, f64), w, h| {
+            let (p, t) = c.d1(range.0);
+            let sketch = Frame::new(p, t, Vec3::Z).unwrap();
+            let section = Profile::rect(Vec2::ZERO, w, h);
+            let solid = along_curve_with(&section, &sketch, &c, range, &opts, "sw").unwrap();
+            let want = w * h * arc_length(&c, range.0, range.1);
+            assert!((measure::volume(&solid) - want).abs() < tol::LINEAR);
+        };
+        let arc = Circle {
+            frame: Frame::WORLD,
+            radius: 500.0,
+        };
+        check(Curve::Circle(arc), (0.0, 2.0 * PI), 2.0, 2.0);
+        let ring = (0..8)
+            .map(|i| {
+                let (s, c) = (i as f64 * PI / 4.0).sin_cos();
+                Vec3::new(20.0 * c, 20.0 * s, 0.0)
+            })
+            .collect::<Vec<_>>();
+        let seam = BSpline::periodic_uniform(3, &ring).unwrap();
+        check(Curve::BSpline(seam), (7.65, 8.25), 1.0, 1.0);
+        let a = 0.5 + 1.0 / 2048.0;
+        let mut knots = vec![a];
+        for j in 0..10 {
+            let d = 2f64.powi(j) / 2048.0;
+            knots.extend([a - d, a + d]);
+        }
+        knots.sort_by(f64::total_cmp);
+        check(cubic(a, 5.0, 0.007, &knots), (0.0, 1.0), 0.04, 0.02);
     }
 
     #[test]

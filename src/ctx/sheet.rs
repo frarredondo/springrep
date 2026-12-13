@@ -21,6 +21,12 @@ pub fn from_faces(ctx: &Ctx, s: &Brep, faces: &[FaceId]) -> Result<Brep> {
     ctx.finish(crate::sheet::from_faces(s, faces))
 }
 
+/// [`crate::sheet::from_faces_of`], under `ctx`.
+pub fn from_faces_of(ctx: &Ctx, faces: &[(&Brep, FaceId)], tolerance: Option<f64>) -> Result<Brep> {
+    ctx.poll()?;
+    ctx.finish(crate::sheet::from_faces_of(faces, tolerance))
+}
+
 /// [`crate::sheet::flipped`], under `ctx`.
 pub fn flipped(ctx: &Ctx, sheet: &Brep) -> Result<Brep> {
     ctx.poll()?;

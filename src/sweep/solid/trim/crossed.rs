@@ -149,6 +149,7 @@ pub(in crate::sweep::solid) fn crossed(
     // A spline surface that passes near itself has sheets the nearest point along an edge does
     // not follow: the edge's roots on every sheet, each proved.
     let mut jobs: Vec<Search> = Vec::new();
+    let mut lying: BTreeSet<(usize, usize)> = BTreeSet::new();
     for &k in &used {
         let pg = &pieces[k];
         let Some(curve) = pg.curve.as_deref() else {
@@ -170,6 +171,12 @@ pub(in crate::sweep::solid) fn crossed(
                 || !overlap(&bb, &boxes[j])
                 || along_side
             {
+                continue;
+            }
+            // An edge that lies along the surface, where the search for roots settles nothing,
+            // meets the face where it crosses the face's boundary (below).
+            if pierce::along(curve, pg.range, n) {
+                lying.insert((k, j));
                 continue;
             }
             jobs.push(Search {
@@ -194,7 +201,7 @@ pub(in crate::sweep::solid) fn crossed(
             };
             let mut all = Some(Vec::new());
             for &r in job.ranges {
-                match (pierce::pierce(job.curve, r, job.surface, &over), &mut all) {
+                match (pierce::roots_in(job.curve, r, job.surface, &over), &mut all) {
                     (Some(hits), Some(list)) => {
                         list.extend(hits.into_iter().map(|x| (x.t, Some(x.uv))))
                     }
@@ -250,10 +257,11 @@ pub(in crate::sweep::solid) fn crossed(
             let found = match found {
                 Some(found) => found,
                 None => {
-                    let hits = csi::curve_surface(&curve, pg.range, s);
                     // An edge lying in the surface meets the face where it crosses the face's
                     // boundary.
-                    let ts = if hits.on_surface {
+                    let hits =
+                        (!lying.contains(&(k, j))).then(|| csi::curve_surface(&curve, pg.range, s));
+                    let ts = if hits.as_ref().is_none_or(|h| h.on_surface) {
                         let (inside, at) = in_surface(&curve, pg.range, dom);
                         if inside {
                             return Err(Error::Unsupported(
@@ -262,7 +270,7 @@ pub(in crate::sweep::solid) fn crossed(
                         }
                         at
                     } else {
-                        hits.ts
+                        hits.map(|h| h.ts).unwrap_or_default()
                     };
                     ts.into_iter().map(|t| (t, None)).collect()
                 }
@@ -1710,7 +1718,19 @@ fn split_at_thirds(
     let mut met: HashMap<(usize, usize), Vec<f64>> = jobs
         .iter()
         .map(|&(i, c, curve, range, surface)| {
-            ((i, c), csi::curve_surface(curve, range, surface).ts)
+            // The roots proved, where the search reads the pair and settles it; where the
+            // stretch lies along the surface it does not, and is not asked.
+            let proved = match surface {
+                Surface::Nurbs(n) if !pierce::along(curve, range, n) => {
+                    pierce::roots(curve, range, n)
+                }
+                _ => None,
+            };
+            let ts = match proved {
+                Some(found) => found.into_iter().map(|x| x.t).collect(),
+                None => csi::curve_surface(curve, range, surface).ts,
+            };
+            ((i, c), ts)
         })
         .collect();
     let mut found: Vec<Vec<(f64, usize)>> = Vec::with_capacity(stretches.len());

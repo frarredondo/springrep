@@ -1286,67 +1286,71 @@ fn the_house_s_corners_round_up_between_its_eaves_where_those_cross_past_them() 
     assert_on_corner_balls(&b, "corner");
 }
 
-#[test]
-fn a_corner_round_up_between_eaves_rolled_onto_the_rim_is_refused() {
-    // With the rims rounded first the eaves roll onto the rim's rounds, fitted surfaces that
-    // cross past each corner of the house. Rolling the corner's ball on up between them, as it
-    // rolls between the eaves' cylinders, is three rounds of two sizes meeting where two are
-    // fitted, which is not built. A fitted round's contact edge on its wall leaves the corner's
-    // vertex along the two surfaces' own tangent, so the crease is taken as the corner's edge
-    // run on, as between the cylinders; but where the two fitted eaves cross, their crease
-    // meets the walls' edge at a vertex a few microns loose, and no ball is rolled along a
-    // chain on a body with local tolerances near it. The round is refused there. A crossing
-    // lies only a little over the tolerance, by an amount the platform's maths library moves.
-    // Where the one at a back corner closes within it, the crease's curve is drawn in to its
-    // vertex there, turning sharply over its last few microns, and the ball's sections square
-    // to it fold there: a limit of those sections, not of the round, so the refusal is that
-    // the round is not built, not that it is past a limit. Either way the round is refused,
-    // naming the back corner it dies out at. A rim a hair wider (1e-8) closes that crossing on
-    // every platform.
-    for rim in [RIM, RIM + 1e-8] {
-        let body = on_deck_rimmed(Some(rim));
-        let eaves = fillet_edges(&body, &eave_edges(&body), R, "eave").unwrap();
-        assert!(eaves.has_tolerances());
-        let edges: Vec<EdgeId> = corner_edges(&eaves).iter().map(|c| c.0).collect();
-        assert_eq!(edges.len(), 4);
-        let err = fillet_edges(&eaves, &edges, CORNER, "corner").unwrap_err();
-        let why = err.to_string();
-        assert!(matches!(err, Error::Unsupported(_)), "{rim}: {why}");
-        assert!(
-            why.contains("on a body with local tolerances") || why.contains("at (-8.203"),
-            "{rim}: {why}"
-        );
+/// Every edge of `eaves` ends on its vertex, within the vertex's tolerance, and runs into it along
+/// the way it was going: at each end the tangent is the one a thousandth of its length in, to the
+/// turn a smooth curve makes over that.
+fn assert_creases_smooth_to_their_ends(eaves: &Brep, rim: f64) {
+    for e in eaves.edge_ids() {
+        let x = eaves.edge(e);
+        let Some(c) = &x.curve else { continue };
+        let (a, b) = x.range;
+        let tangent = |t: f64| c.d1(t).1.unit().unwrap();
+        for (end, v, into) in [(a, x.start, b - a), (b, x.end, a - b)] {
+            let gap = c.eval(end).dist(eaves.vertex(v).point);
+            assert!(
+                gap <= eaves.vertex_tolerance(v),
+                "{rim}: {e:?} ends {gap:e} from its vertex"
+            );
+            let inner = tangent(end + 1e-3 * into);
+            for k in [1e-9, 1e-7, 1e-5] {
+                let turn = tangent(end + k * into).dot(inner).clamp(-1.0, 1.0).acos();
+                assert!(turn < 1e-2, "{rim}: {e:?} turns {turn} toward its end");
+            }
+        }
     }
 }
 
+/// Rolling the corner's ball up between `eaves` is refused, naming the back corner it dies out
+/// at or the local tolerances near it.
+fn assert_corner_round_up_refused(eaves: &Brep, rim: f64) {
+    assert!(eaves.has_tolerances());
+    let edges: Vec<EdgeId> = corner_edges(eaves).iter().map(|c| c.0).collect();
+    assert_eq!(edges.len(), 4);
+    let err = fillet_edges(eaves, &edges, CORNER, "corner").unwrap_err();
+    let why = err.to_string();
+    assert!(matches!(err, Error::Unsupported(_)), "{rim}: {why}");
+    assert!(
+        why.contains("on a body with local tolerances") || why.contains("at (-8.203"),
+        "{rim}: {why}"
+    );
+}
+
 #[test]
-fn eaves_rolled_onto_the_rim_leave_creases_smooth_to_their_ends() {
-    // Where two fitted eaves cross past a back corner of the house, their surfaces close on
-    // tangency toward the vertex the crease ends at, and a point on both is found only across a
-    // band microns wide. The crease's curve still ends on its vertex, within the vertex's
-    // tolerance, and runs into it along the way it was going: at each end of every edge the
-    // tangent is the one a thousandth of its length in, to the turn a smooth curve makes over
-    // that. A rim a hair wider (1e-8) walks the crease to stall short of its vertex there.
+fn eaves_rolled_onto_the_rim_end_their_creases_smoothly_and_refuse_a_corner_round_between() {
+    // With the rims rounded first the eaves roll onto the rim's rounds, fitted surfaces that
+    // cross past each corner of the house. Where two of them cross past a back corner, their
+    // surfaces close on tangency toward the vertex the crease ends at, and a point on both is
+    // found only across a band microns wide; the crease's curve still ends on its vertex and
+    // runs smoothly into it. A crossing lies only a little over the tolerance, by an amount the
+    // platform's maths library moves; a rim a hair wider (1e-8) closes it on every platform, and
+    // walks the crease to stall short of its vertex there. Each eaved body is built once and
+    // checked both ways.
+    //
+    // Rolling the corner's ball on up between the eaves, as it rolls between the eaves'
+    // cylinders, is three rounds of two sizes meeting where two are fitted, which is not built.
+    // A fitted round's contact edge on its wall leaves the corner's vertex along the two
+    // surfaces' own tangent, so the crease is taken as the corner's edge run on, as between the
+    // cylinders; but where the two fitted eaves cross, their crease meets the walls' edge at a
+    // vertex a few microns loose, and no ball is rolled along a chain on a body with local
+    // tolerances near it. Where the crossing at a back corner closes within the tolerance, the
+    // ball dies out there where its two contacts close on each other, microns off the crease's
+    // end, and the sections are fitted up to it; the contact then changes face inside a segment,
+    // which is not followed, so the refusal is that the round is not built, not that it is past
+    // a limit. Either way the round is refused, naming the back corner it dies out at.
     for rim in [RIM, RIM + 1e-8] {
         let body = on_deck_rimmed(Some(rim));
         let eaves = fillet_edges(&body, &eave_edges(&body), R, "eave").unwrap();
-        for e in eaves.edge_ids() {
-            let x = eaves.edge(e);
-            let Some(c) = &x.curve else { continue };
-            let (a, b) = x.range;
-            let tangent = |t: f64| c.d1(t).1.unit().unwrap();
-            for (end, v, into) in [(a, x.start, b - a), (b, x.end, a - b)] {
-                let gap = c.eval(end).dist(eaves.vertex(v).point);
-                assert!(
-                    gap <= eaves.vertex_tolerance(v),
-                    "{rim}: {e:?} ends {gap:e} from its vertex"
-                );
-                let inner = tangent(end + 1e-3 * into);
-                for k in [1e-9, 1e-7, 1e-5] {
-                    let turn = tangent(end + k * into).dot(inner).clamp(-1.0, 1.0).acos();
-                    assert!(turn < 1e-2, "{rim}: {e:?} turns {turn} toward its end");
-                }
-            }
-        }
+        assert_creases_smooth_to_their_ends(&eaves, rim);
+        assert_corner_round_up_refused(&eaves, rim);
     }
 }

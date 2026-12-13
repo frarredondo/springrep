@@ -813,6 +813,13 @@ struct Vanish {
     /// normal is the chain's tangent less this lean, in full at the end and none at the link's
     /// other end ([`Roll::frame`]).
     lean: Vec3,
+    /// How far the end's plane, so turned, stands off the end's center, along its normal. The
+    /// edge's curve ends at the vertex only to its tolerance, and the faces touch off the
+    /// vertex's own point where it carries one ([`Roll::dying`]): through the curve's end, the
+    /// plane would hold no ball the faces touch at its one point, and the sections would close
+    /// on none. So along the end link the plane's point is moved this far along its normal, in
+    /// full at the end and none at the link's other end, as the lean is taken.
+    shift: Vec3,
     span: f64,
 }
 
@@ -1431,8 +1438,9 @@ impl Roll<'_> {
     }
 
     /// The chain's point and unit tangent at `at`, and the link it lies on: along the end link of
-    /// an end where the blend dies out, the tangent less its lean there ([`Vanish`]). Within a
-    /// [`Chord`], the chord's.
+    /// an end where the blend dies out, the tangent less its lean there and the point moved by
+    /// its shift ([`Vanish`]); a chain of one link dying out at both ends takes each end's, each
+    /// in full at its own end and none at the other. Within a [`Chord`], the chord's.
     fn frame(&self, at: Place) -> Result<(Point3, Vec3, usize)> {
         if let Some(found) = self.chord_at(at) {
             return Ok(found);
@@ -1446,19 +1454,26 @@ impl Roll<'_> {
         };
         let raw = self.raw_of(at);
         let end_link = |w: usize| if w == 0 { 0 } else { self.links.len() - 1 };
+        let (mut p, mut along) = (p, along);
+        let mut turned = false;
         for (w, end) in self.vanish.iter().enumerate() {
             if let Some(end) = end
                 && i == end_link(w)
             {
                 let near = 1.0 - (raw - end.s).abs() / end.span;
                 if near > 0.0 {
-                    let Some(along) = (along - end.lean * near).unit() else {
-                        return unsupported("on an edge with no tangent");
-                    };
-                    return Ok((p, along, i));
+                    along -= end.lean * near;
+                    p += end.shift * near;
+                    turned = true;
                 }
             }
         }
+        if !turned {
+            return Ok((p, along, i));
+        }
+        let Some(along) = along.unit() else {
+            return unsupported("on an edge with no tangent");
+        };
         Ok((p, along, i))
     }
 
@@ -5896,7 +5911,7 @@ fn rolled(
         let li = if w == 0 { 0 } else { n - 1 };
         let link = &roll.links[li];
         let nrm = outward(body, link.faces[0], point);
-        let (_, along) = roll.on_link(li, if w == 0 { 0.0 } else { link.len })?;
+        let (end, along) = roll.on_link(li, if w == 0 { 0.0 } else { link.len })?;
         // At a vertex that carries a tolerance the faces touch a little way off the vertex's
         // own point: the blend dies out where the ball's two contacts close on each other.
         let reach = body.vertex_tolerance(vertex);
@@ -5906,12 +5921,17 @@ fn rolled(
             }
             _ => (point, nrm, point + nrm * (roll.side * roll.radius)),
         };
+        let lean = nrm * along.dot(nrm);
+        let Some(square) = (along - lean).unit() else {
+            return unsupported("on an edge with no tangent");
+        };
         roll.vanish[w] = Some(Vanish {
             s: if w == 0 { 0.0 } else { total },
             vertex,
             point,
             centre,
-            lean: nrm * along.dot(nrm),
+            lean,
+            shift: square * (centre - end).dot(square),
             span: link.len,
         });
     }
@@ -9132,5 +9152,124 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A block that keeps, past x = 0, only what lies outside two cylinders of radius 5 standing
+    /// on that plane, about x = 5 along z and along y, the two tangent to each other and to the
+    /// plane at the origin; the block runs on to x = `far`. Their edge ends at the origin, and at
+    /// x = 10, where they are tangent again, where `far` passes it: a quarter ellipse to the
+    /// block's end at x = 5, or half of one between the two points. The edge, found at its
+    /// point at x = 5 − 5/√2.
+    fn crossed(far: f64) -> (Brep, EdgeId) {
+        use crate::{
+            boolean::difference,
+            math::Vec2,
+            profile::{NamedSegment, Profile},
+            sweep::extrude,
+        };
+        let a = 5.0;
+        let line = |p: (f64, f64), q: (f64, f64), name: &str| {
+            NamedSegment::line(Vec2::new(p.0, p.1), Vec2::new(q.0, q.1), name)
+        };
+        let frame = |o: Vec3, z: Vec3| Frame::new(o, z, Vec3::X).unwrap();
+        let block = extrude(
+            &Profile::outline(vec![
+                line((-6.0, -12.0), (far, -12.0), "side"),
+                line((far, -12.0), (far, 6.0), "end"),
+                line((far, 6.0), (-6.0, 6.0), "side"),
+                line((-6.0, 6.0), (-6.0, -12.0), "side"),
+            ]),
+            &frame(Vec3::new(0.0, 0.0, -6.0), Vec3::Z),
+            18.0,
+            "block",
+        )
+        .unwrap();
+        let w = extrude(
+            &Profile::outline(vec![
+                NamedSegment::arc(Vec2::new(a, 0.0), a, PI, PI, "w"),
+                line((2.0 * a, 0.0), (2.0 * a, 8.0), "cut"),
+                line((2.0 * a, 8.0), (0.0, 8.0), "cut"),
+                line((0.0, 8.0), (0.0, 0.0), "cut"),
+            ]),
+            &frame(Vec3::new(0.0, 0.0, -8.0), Vec3::Z),
+            22.0,
+            "w",
+        )
+        .unwrap();
+        let t = extrude(
+            &Profile::outline(vec![
+                NamedSegment::arc(Vec2::new(a, 0.0), a, PI, -PI, "t"),
+                line((2.0 * a, 0.0), (2.0 * a, -8.0), "cut"),
+                line((2.0 * a, -8.0), (0.0, -8.0), "cut"),
+                line((0.0, -8.0), (0.0, 0.0), "cut"),
+            ]),
+            &frame(Vec3::new(0.0, 8.0, 0.0), -Vec3::Y),
+            22.0,
+            "t",
+        )
+        .unwrap();
+        let body = difference(&difference(&block, &w).unwrap(), &t).unwrap();
+        let (s, c) = (1.25 * PI).sin_cos();
+        let (edge, d) = measure::edge_at(&body, Point3::new(a + a * c, a * s, -a * s)).unwrap();
+        assert!(d < 1e-9);
+        (body, edge)
+    }
+
+    /// `body` with `edge`'s curve made to stop 2e-6 short of each of `points` it ends at, as a
+    /// boolean leaves a curve at a vertex it carries a tolerance on, and that vertex given the
+    /// tolerance.
+    fn stopped_short(body: &Brep, edge: EdgeId, points: &[Point3]) -> Brep {
+        let mut out = body.clone();
+        let x = out.edge(edge).clone();
+        let curve = x.curve.clone().unwrap();
+        let (mut lo, mut hi) = x.range;
+        for &q in points {
+            let step = |t: f64| 2e-6 / curve.d1(t).1.norm();
+            if curve.eval(x.range.0).dist(q) < 1e-9 {
+                assert!(out.vertex(x.start).point.dist(q) < 1e-9);
+                lo += step(x.range.0);
+                out.set_vertex_tolerance(x.start, 1e-5);
+            } else {
+                assert!(curve.eval(x.range.1).dist(q) < 1e-9);
+                assert!(out.vertex(x.end).point.dist(q) < 1e-9);
+                hi -= step(x.range.1);
+                out.set_vertex_tolerance(x.end, 1e-5);
+            }
+        }
+        out.recurve_edge(edge, curve, (lo, hi));
+        out
+    }
+
+    #[test]
+    fn a_round_dying_out_where_its_edge_stops_short_of_the_point_closes_on_the_point() {
+        // The crossed cylinders' quarter ellipse, its round dying out at the origin where the two
+        // faces touch, its curve then stopped short there: the faces still touch at the origin,
+        // where the ball's contacts close, and the round closes there, taking what it took
+        // before. Through the curve's end the sections' planes would hold no ball touching the
+        // faces at one point, and no fit would close on the end.
+        let (body, edge) = crossed(5.0);
+        let r = 2.0;
+        let whole = crate::blend::fillet_edges(&body, &[edge], r, "round").unwrap();
+        let short = stopped_short(&body, edge, &[Point3::ZERO]);
+        let shorted = crate::blend::fillet_edges(&short, &[edge], r, "round").unwrap();
+        let taken = |b: &Brep| measure::volume(&body) - measure::volume(b);
+        let (want, got) = (taken(&whole), taken(&shorted));
+        assert!((got - want).abs() <= 1e-9 * want, "{got} against {want}");
+    }
+
+    #[test]
+    fn a_round_of_one_edge_dying_out_at_both_ends_closes_on_both_points() {
+        // The crossed cylinders run on to x = 10, where they touch again: their one edge, half an
+        // ellipse, dies out at both ends, each end's planes turned and moved toward its own
+        // point. Stopped short at both ends, the round closes on both points, taking what it took
+        // before.
+        let (body, edge) = crossed(16.0);
+        let r = 2.0;
+        let whole = crate::blend::fillet_edges(&body, &[edge], r, "round").unwrap();
+        let short = stopped_short(&body, edge, &[Point3::ZERO, Point3::new(10.0, 0.0, 0.0)]);
+        let shorted = crate::blend::fillet_edges(&short, &[edge], r, "round").unwrap();
+        let taken = |b: &Brep| measure::volume(&body) - measure::volume(b);
+        let (want, got) = (taken(&whole), taken(&shorted));
+        assert!((got - want).abs() <= 1e-9 * want, "{got} against {want}");
     }
 }

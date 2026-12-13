@@ -16,7 +16,7 @@ use crate::{
     boolean,
     ctx::Ctx,
     edit::{
-        near::{ball, group_slab_of, slab_groups, slab_of},
+        near::{ball, clipped, group_slab_of, slab_groups, slab_of},
         tweak::planes_or_faces,
     },
     error::{Error, Result},
@@ -24,7 +24,10 @@ use crate::{
     loft::rail::{Hom, hom, interpolation_pieces, point},
     math::{Frame, Point3, Vec2, Vec3},
     pick::{concave_edges, convex_edges},
-    profile::{NamedSegment, Profile},
+    profile::{
+        NamedSegment, Profile,
+        region::{Op, Region},
+    },
     sew::{Piece, Span, join_caps, sew, simplest},
     sweep::{extrude, revolve},
     tol,
@@ -308,18 +311,67 @@ impl Mitres {
 /// an extrusion ([`slab_of`]), sewn from the face, its fitted offset and the walls its edges sweep
 /// on a surface of revolution, a ruled surface or a B-spline surface ([`sewn_slab`]).
 fn face_slab(sheet: &Brep, f: FaceId, d: f64, feature: &str) -> Result<Brep> {
-    let mut out = match &sheet.face(f).surface {
+    let face = sheet.face(f);
+    let surface = &face.surface;
+    let coedges = || face.loops.iter().flat_map(|&lp| &sheet.lp(lp).coedges);
+    let closed = coedges().all(|&c| faces_of(sheet, sheet.coedge(c).edge) == Some((f, f)));
+    if let Surface::Torus(t) = surface
+        && !face.reversed
+        && !closed
+        && t.minor < t.major
+    {
+        // Part of a torus misses the far side's sweep past the axis, so it is refused there. A
+        // point at ρ moves out to R + (ρ − R)(r + d)/r, nearest at the inner equator or else at a
+        // bounding parallel.
+        let inner = surface.eval(0.0, PI);
+        let nearest = if matches!(
+            boolean::face_domain(sheet, f).locate(inner),
+            boolean::domain::Where::Outside
+        ) {
+            coedges()
+                .filter_map(|&c| match &sheet.edge(sheet.coedge(c).edge).curve {
+                    Some(Curve::Circle(c)) if c.frame.z.cross(t.frame.z).norm() <= tol::ANGULAR => {
+                        Some(c.radius)
+                    }
+                    _ => None,
+                })
+                .fold(f64::INFINITY, f64::min)
+        } else {
+            t.major - t.minor
+        };
+        if t.major + (nearest - t.major) * (t.minor + d) / t.minor < -tol::LINEAR {
+            return unsupported("the slab of part of a torus carried past its axis");
+        }
+    }
+    let folded = closed
+        && matches!(surface, Surface::Torus(t)
+        if !face.reversed && t.minor < t.major && d > 2.0 * (t.major - t.minor) + tol::LINEAR);
+    let mut out = match surface {
+        Surface::Torus(t) if folded => {
+            // Past the bore's diameter the reflected sweep reaches inside the original tube.
+            // Its inner disc lies wholly across the axis, so only its outer disc adds material.
+            let c = Vec2::new(t.major, 0.0);
+            let r = t.minor + d;
+            let disc = |p, radius| Region::of(&Profile::circle(p, 2.0 * radius));
+            let ring = disc(c, r)?.combine(&disc(c, t.minor)?, Op::Cut)?;
+            let profiles = clipped(&ring.combine(&disc(-c, r)?, Op::Add)?)?;
+            let [profile] = profiles.as_slice() else {
+                return unsupported("a folded torus slab with more than one profile");
+            };
+            let frame = t.frame;
+            let plane = Frame::new(frame.origin, -frame.y, frame.x)?;
+            revolve(profile, &plane, frame.origin, frame.z, TAU, feature)?
+        }
         Surface::Revolution(_) | Surface::Ruled(_) | Surface::Nurbs(_) => {
             sewn_slab(sheet, f, d, feature)?
         }
         _ => slab_of(&Ctx::NONE, sheet, f, d, feature)?,
     };
-    let surface = &sheet.face(f).surface;
     let side: BTreeSet<FaceName> = std::iter::once(FaceName::new(feature, "side")).collect();
     for g in out.face_ids().collect::<Vec<_>>() {
         let names = if boolean::same_domain(&out.face(g).surface, surface) {
             std::iter::once(on_sheet(f)).collect()
-        } else if far_side(&out, g, sheet, f, d) {
+        } else if folded || far_side(&out, g, sheet, f, d) {
             sheet.face(f).names.clone()
         } else {
             side.clone()

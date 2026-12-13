@@ -11,10 +11,10 @@ use crate::{
     math::{Frame, Vec2, Vec3},
     measure,
     pick::faces_named,
-    primitive::{block, cylinder, sphere},
+    primitive::{block, cylinder, sphere, spindle_torus, torus},
     profile::{NamedSegment, Profile, Segment},
     sheet,
-    sweep::extrude,
+    sweep::{extrude, revolve},
     tol,
     topo::{Brep, FaceId, FaceName},
 };
@@ -67,6 +67,102 @@ fn faces_apart_are_shells_apart_and_a_face_is_taken_once() {
         Err(Error::InvalidInput(_))
     ));
     assert!(matches!(from_faces(&b, &[]), Err(Error::InvalidInput(_))));
+}
+
+fn cube(x: f64, z: f64) -> Brep {
+    block(&at(x, 0.0, z), Vec3::new(10.0, 10.0, 10.0), "b").unwrap()
+}
+
+fn counts(s: &Brep) -> (usize, usize, usize) {
+    (s.face_count(), s.edge_ids().count(), s.shell_ids().count())
+}
+
+#[test]
+fn from_faces_of_joins_a_floor_and_a_wall_and_turns_the_wall_if_needed() {
+    let base = cube(0.0, 0.0);
+    let floor = named(&base, &["b.end"])[0];
+    let (slabs, bar) = (2.0 * 10.0 * 10.0, 1.0 * 1.0 * 10.0);
+    for (x, side, turn) in [(10.0, "b.u_min", false), (0.0, "b.u_max", true)] {
+        let upper = cube(x, 10.0);
+        let wall = named(&upper, &[side])[0];
+        let s = from_faces_of(&[(&base, floor), (&upper, wall)], None).unwrap();
+        assert_eq!(counts(&s), (2, 7, 1));
+        assert_eq!(
+            s.face(s.face_ids().last().unwrap()).reversed,
+            upper.face(wall).reversed ^ turn
+        );
+        let front = thicken(&s, 1.0, 0.0, Corners::Sharp, "t").unwrap();
+        close(measure::volume(&front), slabs - bar);
+        if !turn {
+            let back = thicken(&s, 0.0, 1.0, Corners::Sharp, "t").unwrap();
+            close(measure::volume(&back), slabs + bar);
+        }
+    }
+}
+
+#[test]
+fn from_faces_of_joins_a_disc_and_a_cylinder_into_a_cup() {
+    let a = cylinder(&Frame::WORLD, 5.0, 10.0, "a").unwrap();
+    let b = cylinder(&at(0.0, 0.0, 10.0), 5.0, 10.0, "b").unwrap();
+    let faces = [
+        (&a, named(&a, &["a.end"])[0]),
+        (&b, named(&b, &["b.side"])[0]),
+    ];
+    let cup = from_faces_of(&faces, None).unwrap();
+    let solid = thicken(&cup, 1.0, 0.0, Corners::Sharp, "t").unwrap();
+    close(
+        measure::volume(&solid),
+        PI * (5.0 * 5.0 * 10.0 - 4.0 * 4.0 * 9.0),
+    );
+
+    let frame = Frame::new(Vec3::Z * 10.0, Vec3::Z, Vec3::Y).unwrap();
+    let turned = cylinder(&frame, 5.0, 10.0, "b").unwrap();
+    let side = named(&turned, &["b.side"])[0];
+    let apart = from_faces_of(&[faces[0], (&turned, side)], None).unwrap();
+    assert_eq!(apart.shell_ids().count(), 2);
+}
+
+#[test]
+fn from_faces_of_one_body_is_from_faces() {
+    let b = cube(0.0, 0.0);
+    let fs = named(&b, &["b.end", "b.u_max"]);
+    let s = from_faces_of(&[(&b, fs[0]), (&b, fs[1])], None).unwrap();
+    assert!(s == from_faces(&b, &fs).unwrap());
+}
+
+#[test]
+fn from_faces_of_joins_tops_within_tolerance() {
+    let a = cube(0.0, 0.0);
+    let top = named(&a, &["b.end"])[0];
+    let join = |x, tolerance| from_faces_of(&[(&a, top), (&cube(x, 0.0), top)], tolerance);
+    let x = 10.0 + 1e-6;
+    assert_eq!(counts(&join(x, None).unwrap()), (2, 8, 2));
+    let joined = join(x, Some(1e-5)).unwrap();
+    assert_eq!(counts(&joined), (2, 7, 1));
+    let e = joined
+        .edge_ids()
+        .find(|&e| joined.edge_uses(e).len() == 2)
+        .unwrap();
+    assert_eq!(joined.edge_tolerance(e), x - 10.0);
+    for v in [joined.edge(e).start, joined.edge(e).end] {
+        assert_eq!(joined.vertex_tolerance(v), x - 10.0);
+    }
+    let err = thicken(&joined, 1.0, 0.0, Corners::Sharp, "t").unwrap_err();
+    assert!(matches!(err, Error::Unsupported(_)), "{err}");
+}
+
+#[test]
+fn from_faces_of_refuses_no_face_a_repeat_and_three_faces_on_an_edge() {
+    let (a, b, c) = (cube(0.0, 0.0), cube(10.0, 0.0), cube(0.0, 10.0));
+    let top = named(&a, &["b.end"])[0];
+    let side = named(&c, &["b.u_max"])[0];
+    let faces = [(&a, top), (&b, top), (&c, side)];
+    for fs in [&[][..], &[faces[0]; 2], &faces] {
+        assert!(matches!(
+            from_faces_of(fs, None),
+            Err(Error::InvalidInput(_))
+        ));
+    }
 }
 
 #[test]
@@ -452,6 +548,18 @@ fn a_cylinder_and_a_half_one_thickened_are_tubes() {
     close(measure::volume(&pipe), PI * 10.0 * (25.0 - 9.0) / 2.0);
 }
 
+#[test]
+fn a_cylinder_thickened_inward_past_the_opposite_wall() {
+    let can = cylinder(&Frame::WORLD, 2.0, 6.0, "can").unwrap();
+    let side = from_faces(&can, &named(&can, &["can.side"])).unwrap();
+    let out = thicken(&side, 0.0, 5.0, Corners::Sharp, "t").unwrap();
+    let radius = 5.0 - 2.0;
+    close(measure::volume(&out), PI * radius * radius * 6.0);
+    let capped = from_faces(&can, &named(&can, &["can.side", "can.end"])).unwrap();
+    let got = thicken(&capped, 0.0, 5.0, Corners::Sharp, "t");
+    assert!(matches!(got, Err(Error::Unsupported(_))), "{got:?}");
+}
+
 // The natural cubic through four points at chord lengths. By symmetry its two inner second
 // derivatives are opposites, so the first is 6 times the change of chord slope over the length.
 #[test]
@@ -496,11 +604,89 @@ fn a_tube_swept_along_a_spline_thickens_either_way() {
 }
 
 #[test]
+fn a_torus_thickened_inward_past_the_opposite_wall() {
+    let ring = torus(&Frame::WORLD, 8.0, 2.0, "ring").unwrap();
+    let skin = from_faces(&ring, &named(&ring, &["ring.tube"])).unwrap();
+    let out = thicken(&skin, 0.0, 5.0, Corners::Sharp, "t").unwrap();
+    let radius = 5.0 - 2.0;
+    close(measure::volume(&out), TAU * 8.0 * PI * radius * radius);
+    let spindle = spindle_torus(&Frame::WORLD, 3.0, 4.0, "ring").unwrap();
+    let skin = from_faces(&spindle, &named(&spindle, &["ring.tube"])).unwrap();
+    let got = thicken(&skin, 0.0, 5.0, Corners::Sharp, "t");
+    assert!(matches!(got, Err(Error::Unsupported(_))), "{got:?}");
+}
+
+#[test]
 fn a_sphere_thickened_both_ways_is_a_shell() {
     let ball = sphere(&Frame::WORLD, 5.0, "ball").unwrap();
     let skin = from_faces(&ball, &named(&ball, &["ball.skin"])).unwrap();
     let out = thicken(&skin, 1.0, 1.0, Corners::Sharp, "t").unwrap();
     close(measure::volume(&out), 4.0 * PI / 3.0 * (216.0 - 64.0));
+}
+
+#[test]
+fn a_trimmed_torus_thickens_over_all_three_quadrants() {
+    let frame = Frame::new(Vec3::ZERO, Vec3::Z, -Vec3::Y).unwrap();
+    let cut = block(&at(-20.0, 0.0, 0.0), Vec3::new(40.0, 20.0, 30.0), "cut").unwrap();
+    // The spindle's tube ends at the dimples, where its meridian circle meets the axis.
+    let dimple = (-0.75f64).acos();
+    let spindle = 2.0
+        * PI
+        * (3.0 * dimple * (16.0 - 3.8f64.powi(2))
+            + 2.0 * dimple.sin() * (64.0 - 3.8f64.powi(3)) / 3.0);
+    for (whole, front, back, shell) in [
+        (
+            torus(&frame, 8.0, 2.0, "ring").unwrap(),
+            0.2,
+            0.0,
+            2.0 * PI * PI * 8.0 * (2.2f64.powi(2) - 4.0),
+        ),
+        (
+            spindle_torus(&frame, 3.0, 4.0, "ring").unwrap(),
+            0.0,
+            0.2,
+            spindle,
+        ),
+    ] {
+        let part = crate::boolean::difference(&whole, &cut).unwrap();
+        let sheet = from_faces(&part, &named(&part, &["ring.tube"])).unwrap();
+        let out = thicken(&sheet, front, back, Corners::Sharp, "t").unwrap();
+        close(measure::volume(&out), 0.75 * shell);
+    }
+}
+
+#[test]
+fn a_torus_thickened_past_its_axis_keeps_the_reflected_sweep() {
+    let (major, inner, outer) = (2.1, 2.0, 2.5);
+    let ring = torus(&Frame::WORLD, major, inner, "ring").unwrap();
+    let sheet = from_faces(&ring, &named(&ring, &["ring.tube"])).unwrap();
+    let out = thicken(&sheet, outer - inner, 0.0, Corners::Sharp, "t").unwrap();
+
+    // Volume swept by the part of the disc centred at c to the right of x:
+    // 4π ∫ from x to c + r of ρ √(r² − (ρ − c)²) dρ.
+    let cap = |c: f64, r: f64, x: f64| {
+        let u = x - c;
+        let h = (r * r - u * u).sqrt();
+        4.0 * PI * (c * (r * r * (u / r).acos() - u * h) / 2.0 + h.powi(3) / 3.0)
+    };
+    // The inner circle meets the reflected outer circle at x. Only the part of the
+    // inner disc to the right of x and outside the reflected disc stays empty.
+    let x = (outer * outer - inner * inner) / (4.0 * major);
+    let want = cap(major, outer, 0.0) - cap(major, inner, x) + cap(-major, outer, x);
+    close(measure::volume(&out), want);
+
+    // The tube's inner half alone misses the reflected sweep, so it is refused.
+    let c = Vec2::new(major, 0.0);
+    let up = Vec2::new(0.0, inner);
+    let half = Profile::outline(vec![
+        NamedSegment::arc(c, inner, PI / 2.0, PI, "band"),
+        NamedSegment::line(c - up, c + up, "chord"),
+    ]);
+    let plane = Frame::new(Vec3::ZERO, -Vec3::Y, Vec3::X).unwrap();
+    let solid = revolve(&half, &plane, Vec3::ZERO, Vec3::Z, TAU, "half").unwrap();
+    let band = from_faces(&solid, &named(&solid, &["half.band"])).unwrap();
+    let refused = thicken(&band, outer - inner, 0.0, Corners::Sharp, "t");
+    assert!(matches!(refused, Err(Error::Unsupported(_))), "{refused:?}");
 }
 
 #[test]

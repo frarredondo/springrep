@@ -12,7 +12,11 @@
 
 use super::fold::{Iv, boxed, cut as curve_cut, inverse};
 use crate::{
-    geom::{Bezier, Curve, NurbsSurface, nets::partial},
+    geom::{
+        Bezier, Curve, NurbsSurface,
+        nets::{cut as net_cut, partial},
+    },
+    hash::HashMap,
     math::{Aabb, Point3, Vec2, Vec3},
     tol,
 };
@@ -68,29 +72,54 @@ impl Arc<'_> {
                 let steps: Vec<Vec3> = pts.windows(2).map(|w| (w[1] - w[0]) * k).collect();
                 boxed(std::iter::once(steps.as_slice()))
             }
-            Arc::Conic(c, (a, b)) => {
-                let q = std::f64::consts::FRAC_PI_2;
-                let about = match c {
-                    Curve::Circle(ci) => {
-                        let mut ci = ci.clone();
-                        ci.frame.origin = Vec3::ZERO;
-                        Curve::Circle(ci)
-                    }
-                    Curve::Ellipse(e) => {
-                        let mut e = e.clone();
-                        e.frame.origin = Vec3::ZERO;
-                        Curve::Ellipse(e)
-                    }
-                    _ => unreachable!("a conic stretch is a circle's or an ellipse's"),
-                };
-                let bb = about.bbox(a + q, b + q);
-                [
-                    Iv(bb.min.x, bb.max.x),
-                    Iv(bb.min.y, bb.max.y),
-                    Iv(bb.min.z, bb.max.z),
-                ]
-            }
+            Arc::Conic(..) => self.turned(std::f64::consts::FRAC_PI_2),
         }
+    }
+
+    /// Bounds on the stretch's second derivative: a polynomial's from its second differences; a
+    /// conic's is the conic about the origin half a turn on.
+    fn bends(&self) -> [Iv; 3] {
+        match self {
+            Arc::Poly(pts, (a, b)) => {
+                if pts.len() < 3 {
+                    return [Iv(0.0, 0.0); 3];
+                }
+                let n = (pts.len() - 1) as f64;
+                let k = n * (n - 1.0) / ((b - a) * (b - a));
+                let steps: Vec<Vec3> = pts
+                    .windows(3)
+                    .map(|w| (w[2] - w[1] * 2.0 + w[0]) * k)
+                    .collect();
+                boxed(std::iter::once(steps.as_slice()))
+            }
+            Arc::Conic(..) => self.turned(std::f64::consts::PI),
+        }
+    }
+
+    /// The box of a conic stretch about the origin, `by` further round.
+    fn turned(&self, by: f64) -> [Iv; 3] {
+        let Arc::Conic(c, (a, b)) = self else {
+            unreachable!("a conic stretch");
+        };
+        let about = match c {
+            Curve::Circle(ci) => {
+                let mut ci = ci.clone();
+                ci.frame.origin = Vec3::ZERO;
+                Curve::Circle(ci)
+            }
+            Curve::Ellipse(e) => {
+                let mut e = e.clone();
+                e.frame.origin = Vec3::ZERO;
+                Curve::Ellipse(e)
+            }
+            _ => unreachable!("a conic stretch is a circle's or an ellipse's"),
+        };
+        let bb = about.bbox(a + by, b + by);
+        [
+            Iv(bb.min.x, bb.max.x),
+            Iv(bb.min.y, bb.max.y),
+            Iv(bb.min.z, bb.max.z),
+        ]
     }
 
     fn halves(&self) -> [Self; 2] {
@@ -165,6 +194,7 @@ enum Verdict {
 /// along the curve; `None` where the curve or the surface is not one the search reads (a
 /// rational surface, a curve neither polynomial nor a conic) or it runs past its budget, as
 /// where the curve lies along the surface.
+#[cfg(test)]
 pub(crate) fn pierce(
     c: &Curve,
     range: (f64, f64),
@@ -181,6 +211,174 @@ pub(crate) fn pierce(
 /// come down to all along such a stretch.
 pub(crate) fn roots(c: &Curve, range: (f64, f64), s: &NurbsSurface) -> Option<Vec<Pierce>> {
     search(c, range, s, &|_| true, false)
+}
+
+/// [`roots`] over the patches of `s` that `keep` holds.
+pub(crate) fn roots_in(
+    c: &Curve,
+    range: (f64, f64),
+    s: &NurbsSurface,
+    keep: &dyn Fn(&Bezier) -> bool,
+) -> Option<Vec<Pierce>> {
+    search(c, range, s, keep, false)
+}
+
+/// Whether `c` over `range` is proved to keep within the tolerance of `s` all along: `false`
+/// where it does not, and where that is not proved.
+///
+/// A stretch of the curve from `a` to `b` has a point of the surface found near each end, at
+/// `p` and `q` of its parameters. Against the surface's curve along the straight way from `p` to
+/// `q`, `D(t) = C(t) − S(p + (q − p)(t − a)/(b − a))`, the stretch is no farther from the
+/// surface than `|D|`, which from the nearer end grows no faster than `|D′|` is bounded, by the
+/// mean value theorem: by the bounds of `C′` over the stretch and of `S_u` and `S_v` over the
+/// box of `p` and `q`. Where the curve lies along the surface those bounds close on zero as the
+/// stretch is halved, the distance bound with the square of its length, but with the curvatures
+/// of the curve and of the surface's each counted whole. Where the way from `p` to `q` keeps to
+/// one patch, `D` is no farther from the line through its values at the two ends than an eighth
+/// of the stretch's length squared times a bound of `|D″|`, as an interpolant's error is
+/// (Davis, "Interpolation and Approximation", 1963, §3.1): there the two curvatures are taken
+/// from each other, and what is left is small where the curve lies along the surface. A stretch
+/// neither bound settles is halved, down to one within a quarter of the tolerance of a point.
+pub(crate) fn along(c: &Curve, range: (f64, f64), s: &NurbsSurface) -> bool {
+    if s.weights().is_some() {
+        return false;
+    }
+    let Some(arcs) = arcs(c, range) else {
+        return false;
+    };
+    let gap = |t: f64, uv: Vec2| c.eval(t).dist(s.eval(uv.x, uv.y));
+    let Some(first) = arcs.first() else {
+        return false;
+    };
+    // Each stretch is settled before the next is looked at, from the point of the surface the
+    // last ended at: a curve that leaves the surface is found out where it first does.
+    let mut from = s.project(c.eval(first.range().0));
+    let mut count = 0;
+    for arc in arcs {
+        let (a, b) = arc.range();
+        if gap(a, from) > tol::LINEAR {
+            return false;
+        }
+        let to = s.project_near(c.eval(b), from);
+        if !along_arc(c, s, arc, (from, to), &mut count) {
+            return false;
+        }
+        from = to;
+    }
+    true
+}
+
+/// [`along`] for one stretch of the curve, with the surface's points found near its two ends.
+fn along_arc(c: &Curve, s: &NurbsSurface, arc: Arc, feet: (Vec2, Vec2), count: &mut usize) -> bool {
+    let gap = |t: f64, uv: Vec2| c.eval(t).dist(s.eval(uv.x, uv.y));
+    let beziers = s.beziers();
+    // The nets of the first and second derivatives of each patch come to, and with each stretch
+    // the patches its box of the surface's parameters meets, which are among its parent's.
+    let mut nets: HashMap<usize, [(usize, usize, Vec<Vec3>); 5]> = HashMap::default();
+    let mut stack = vec![(arc, feet.0, feet.1, (0..beziers.len()).collect::<Vec<_>>())];
+    while let Some((arc, p, q, within)) = stack.pop() {
+        *count += 1;
+        if *count > BUDGET {
+            return false;
+        }
+        let (a, b) = arc.range();
+        let ends = gap(a, p).max(gap(b, q));
+        if ends > tol::LINEAR {
+            return false;
+        }
+        let dc = arc.slopes();
+        // How far the stretch reaches from end to end at most.
+        let reach = (b - a)
+            * dc.iter()
+                .map(|x| x.0.abs().max(x.1.abs()).powi(2))
+                .sum::<f64>()
+                .sqrt();
+        let (lo, hi) = (
+            Vec2::new(p.x.min(q.x), p.y.min(q.y)),
+            Vec2::new(p.x.max(q.x), p.y.max(q.y)),
+        );
+        let within: Vec<usize> = within
+            .into_iter()
+            .filter(|&k| {
+                let b = &beziers[k];
+                b.lo.x <= hi.x && lo.x <= b.hi.x && b.lo.y <= hi.y && lo.y <= b.hi.y
+            })
+            .collect();
+        if within.is_empty() {
+            return false;
+        }
+        // Each derivative's bounds over the box: `S_u`, `S_v`, `S_uu`, `S_uv` and `S_vv`.
+        let mut cuts: [Vec<Vec<Vec3>>; 5] = Default::default();
+        for &k in &within {
+            let b = &beziers[k];
+            let local = |x: f64, a: f64, z: f64| ((x - a) / (z - a)).clamp(0.0, 1.0);
+            let su = (local(lo.x, b.lo.x, b.hi.x), local(hi.x, b.lo.x, b.hi.x));
+            let sv = (local(lo.y, b.lo.y, b.hi.y), local(hi.y, b.lo.y, b.hi.y));
+            let of = nets.entry(k).or_insert_with(|| {
+                [(1, 0), (0, 1), (2, 0), (1, 1), (0, 2)].map(|(i, j)| partial(b, i, j))
+            });
+            for (cut, (rows, cols, net)) in cuts.iter_mut().zip(of.iter()) {
+                cut.push(net_cut(*rows, *cols, net, su, sv));
+            }
+        }
+        // A derivative past the patch's degree has no net, and is nothing.
+        let over = |w: usize| {
+            if cuts[w].iter().all(Vec::is_empty) {
+                [Iv(0.0, 0.0); 3]
+            } else {
+                boxed(cuts[w].iter().map(Vec::as_slice))
+            }
+        };
+        let (qu, qv) = (over(0), over(1));
+        // The bound of `|D′|`, from each coordinate's value farthest from zero.
+        let (ku, kv) = ((q.x - p.x) / (b - a), (q.y - p.y) / (b - a));
+        let scaled = |x: Iv, k: f64| Iv((x.0 * k).min(x.1 * k), (x.0 * k).max(x.1 * k));
+        let rate = (0..3)
+            .map(|k| {
+                let (u, v) = (scaled(qu[k], ku), scaled(qv[k], kv));
+                let (least, most) = (dc[k].0 - u.1 - v.1, dc[k].1 - u.0 - v.0);
+                least.abs().max(most.abs()).powi(2)
+            })
+            .sum::<f64>()
+            .sqrt();
+        // No point of the stretch is farther along it from the nearer end than half its reach.
+        let bound = ends + 0.5 * ((b - a) * rate).min(reach);
+        if bound * (1.0 + 64.0 * f64::EPSILON) <= tol::LINEAR {
+            continue;
+        }
+        // Within one patch `D` has a second derivative all along:
+        // `C″ − (S_uu·u′² + 2·S_uv·u′·v′ + S_vv·v′²)`.
+        if within.len() == 1 {
+            let (ddc, quu, quv, qvv) = (arc.bends(), over(2), over(3), over(4));
+            let bend = (0..3)
+                .map(|k| {
+                    let terms = [
+                        scaled(quu[k], ku * ku),
+                        scaled(quv[k], 2.0 * ku * kv),
+                        scaled(qvv[k], kv * kv),
+                    ];
+                    let (least, most) = terms
+                        .iter()
+                        .fold((ddc[k].0, ddc[k].1), |(l, m), x| (l - x.1, m - x.0));
+                    least.abs().max(most.abs()).powi(2)
+                })
+                .sum::<f64>()
+                .sqrt();
+            let bound = ends + 0.125 * (b - a) * (b - a) * bend;
+            if bound * (1.0 + 64.0 * f64::EPSILON) <= tol::LINEAR {
+                continue;
+            }
+        }
+        if reach <= 0.25 * tol::LINEAR {
+            return false;
+        }
+        let m = 0.5 * (a + b);
+        let at = s.project_near(c.eval(m), (p + q) * 0.5);
+        let [first, second] = arc.halves();
+        stack.push((first, p, at, within.clone()));
+        stack.push((second, at, q, within));
+    }
+    true
 }
 
 fn search(
@@ -741,5 +939,132 @@ mod tests {
             (found[0].uv - Vec2::new(0.0, 0.5)).norm() <= 1e-9,
             "{found:?}"
         );
+    }
+
+    /// A dome of one biquadratic patch, and its control points.
+    fn dome() -> (NurbsSurface, impl Fn(usize, usize) -> Vec3) {
+        let heights = [[0.0, 0.5, 0.1], [0.4, 1.2, 0.6], [0.1, 0.7, 0.0]];
+        let at =
+            move |i: usize, j: usize| Vec3::new(i as f64 + 0.2 * j as f64, j as f64, heights[i][j]);
+        let ctrl = (0..3).flat_map(|i| (0..3).map(move |j| at(i, j))).collect();
+        let knots = vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+        let s = NurbsSurface::new((2, 2), (knots.clone(), knots), (3, 3), ctrl, None).unwrap();
+        (s, at)
+    }
+
+    /// The dome's curve at v = 1/2, each of its points a quarter, a half and a quarter of a
+    /// row's three, raised to a cubic with its two inner points moved by `bump` and `−bump`:
+    /// the curve moved by `6·bump·t(t − ½)(t − 1)`, which leaves it where it was at its ends
+    /// and its middle and moves it by 0.29 of `bump` at most between.
+    fn mid_line(bump: Vec3) -> Curve {
+        use crate::geom::BSpline;
+        let (_, at) = dome();
+        let p: Vec<Vec3> = (0..3)
+            .map(|i| at(i, 0) * 0.25 + at(i, 1) * 0.5 + at(i, 2) * 0.25)
+            .collect();
+        let pts = vec![
+            p[0],
+            (p[0] + p[1] * 2.0) * (1.0 / 3.0) + bump,
+            (p[1] * 2.0 + p[2]) * (1.0 / 3.0) - bump,
+            p[2],
+        ];
+        let knots = vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
+        Curve::BSpline(BSpline::new(3, knots, pts).unwrap())
+    }
+
+    #[test]
+    fn a_parameter_line_of_a_surface_lies_along_it() {
+        let (s, _) = dome();
+        assert!(along(&mid_line(Vec3::ZERO), (0.0, 1.0), &s));
+        assert!(along(&mid_line(Vec3::ZERO), (0.2, 0.7), &s));
+    }
+
+    #[test]
+    fn a_curve_on_a_surface_at_its_ends_and_middle_that_leaves_it_between_does_not_lie_along_it() {
+        let (s, _) = dome();
+        let c = mid_line(Vec3::new(0.0, 0.0, 1e-4));
+        for t in [0.0, 0.5, 1.0] {
+            let p = c.eval(t);
+            let uv = s.project(p);
+            assert!(p.dist(s.eval(uv.x, uv.y)) <= 1e-12, "{t}");
+        }
+        assert!(!along(&c, (0.0, 1.0), &s));
+    }
+
+    #[test]
+    fn a_curve_within_the_tolerance_of_a_surface_lies_along_it_and_one_beyond_it_does_not() {
+        let (s, _) = dome();
+        // Off by three hundredths of the tolerance at most, then by three times it.
+        assert!(along(&mid_line(Vec3::new(0.0, 0.0, 1e-8)), (0.0, 1.0), &s));
+        assert!(!along(&mid_line(Vec3::new(0.0, 0.0, 1e-6)), (0.0, 1.0), &s));
+    }
+
+    /// A roof: the planes `z = x` and `z = 2 − x` over `y ∈ [0, 1]`, from the eaves at `x = 0`
+    /// and `x = 2` to the ridge they meet along at `x = 1`.
+    fn roof() -> NurbsSurface {
+        let mut ctrl = Vec::new();
+        for (x, z) in [(0.0, 0.0), (1.0, 1.0), (2.0, 0.0)] {
+            for y in [0.0, 1.0] {
+                ctrl.push(Point3::new(x, y, z));
+            }
+        }
+        let knots = (vec![0.0, 0.0, 0.5, 1.0, 1.0], vec![0.0, 0.0, 1.0, 1.0]);
+        NurbsSurface::new((1, 1), knots, (3, 2), ctrl, None).unwrap()
+    }
+
+    #[test]
+    fn a_line_through_a_slope_s_plane_past_its_eave_has_no_root() {
+        let roof = roof();
+        // Through the plane `z = x` at `x = −0.2`, past the eave: the roof's nearest point is
+        // on the eave from both sides of the plane, and the side of it the line is on changes.
+        let (past, len) =
+            Line::through(Point3::new(-0.2, 0.5, -1.0), Point3::new(-0.2, 0.5, 1.0)).unwrap();
+        let found = roots(&Curve::Line(past), (0.0, len), &roof).expect("a search that ends");
+        assert!(found.is_empty(), "{found:?}");
+        // Through the slope itself.
+        let (through, len) =
+            Line::through(Point3::new(0.2, 0.5, -1.0), Point3::new(0.2, 0.5, 1.0)).unwrap();
+        let found = roots(&Curve::Line(through), (0.0, len), &roof).expect("a search that ends");
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!((found[0].t - 1.2).abs() <= 1e-12, "{found:?}");
+    }
+
+    #[test]
+    fn a_line_under_a_ridge_from_one_of_its_slopes_to_the_other_does_not_lie_along_it() {
+        // The roof has no second derivative across its ridge.
+        let roof = roof();
+        // On the roof at both ends, half a unit under the ridge between.
+        let (under, len) =
+            Line::through(Point3::new(0.5, 0.5, 0.5), Point3::new(1.5, 0.5, 0.5)).unwrap();
+        assert!(!along(&Curve::Line(under), (0.0, len), &roof));
+        // Up one slope, short of the ridge.
+        let (up, len) =
+            Line::through(Point3::new(0.1, 0.2, 0.1), Point3::new(0.9, 0.7, 0.9)).unwrap();
+        assert!(along(&Curve::Line(up), (0.0, len), &roof));
+    }
+
+    #[test]
+    fn a_line_through_a_surface_does_not_lie_along_it() {
+        let (s, _) = dome();
+        let p = s.eval(0.5, 0.5);
+        let (line, len) = Line::through(p - Vec3::Z, p + Vec3::Z).unwrap();
+        let c = Curve::Line(line);
+        assert!(!along(&c, (0.0, len), &s));
+        // From the surface on.
+        assert!(!along(&c, (0.5 * len, len), &s));
+    }
+
+    #[test]
+    fn the_roots_on_the_patches_asked_for_are_the_only_ones_found() {
+        let s = folded();
+        let (line, len) =
+            Line::through(Point3::new(0.4, 0.5, -0.01), Point3::new(0.6, 0.5, 0.01)).unwrap();
+        let c = Curve::Line(line);
+        let all = roots(&c, (0.0, len), &s).expect("a search that ends");
+        assert_eq!(all.len(), 2, "{all:?}");
+        // The lower sheet is the patches before the fold in u.
+        let low = roots_in(&c, (0.0, len), &s, &|b| b.hi.x <= 0.5).expect("a search that ends");
+        assert_eq!(low.len(), 1, "{low:?}");
+        assert!((low[0].t - all[0].t).abs() <= 1e-12, "{low:?} {all:?}");
     }
 }
