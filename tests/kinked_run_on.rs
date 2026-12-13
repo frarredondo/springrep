@@ -35,6 +35,31 @@ fn simpson(f: impl Fn(f64) -> f64, a: f64, b: f64) -> f64 {
 }
 
 #[test]
+fn a_straight_blend_refuses_to_run_past_a_hollow_its_section_misses() {
+    use springrep::{blend::chamfer_edges, boolean::difference, primitive};
+    let frame = |x, y| Frame::WORLD.translated(Point3::new(x, y, -10.0));
+    let block = primitive::block(&frame(-20.0, 0.0), Point3::new(60.0, 30.0, 10.0), "b").unwrap();
+    let a = 6.0_f64.to_radians();
+    let at = frame(15.0 * a.sin(), -15.0 * a.cos());
+
+    // At the rim each hole's radius is 15 and it reaches only 15(1 − cos 6°) mm into the block.
+    // Neither 1 mm strip ends on its wall.
+    for hole in [
+        primitive::cylinder(&at, 15.0, 20.0, "h"),
+        primitive::cone(&at, 16.0, 14.0, 20.0, "h"),
+    ] {
+        let body = difference(&block, &hole.unwrap()).unwrap();
+        let (rim, _) = measure::edge_at(&body, Point3::new(-10.0, 0.0, 0.0)).unwrap();
+        for blend in [chamfer_edges, fillet_edges] {
+            assert!(matches!(
+                blend(&body, &[rim], 1.0, "f"),
+                Err(springrep::Error::Unsupported(_))
+            ));
+        }
+    }
+}
+
+#[test]
 fn a_round_run_on_past_an_inward_kink_is_cut_only_by_the_small_wall_past_it() {
     let (big, small, h) = (30.0_f64, 6.0_f64, 10.0);
     let (start, turn, sweep) = (-PI / 9.0, PI / 9.0, 5.0 * PI / 18.0);
