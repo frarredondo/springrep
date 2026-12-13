@@ -9,6 +9,7 @@ use springrep::{
     math::{Frame, Point3, Vec2, Vec3},
     measure,
     pick::edges_named,
+    primitive,
     profile::{NamedSegment, Profile},
     sweep::{extrude, revolve},
     topo::{Brep, EdgeId, FaceName},
@@ -178,13 +179,17 @@ fn each_rim_of_a_half_torus_takes_its_own_index() {
     }
 }
 
+/// A lug flush with the top parts the block's back ridge into two rims.
+fn with_lug(block: &Brep, x: f64, width: f64) -> Brep {
+    let lug = Profile::rect(Vec2::new(x, 10.0), width, 8.0);
+    let base = Frame::WORLD.translated(Vec3::Z * 5.0);
+    union(block, &extrude(&lug, &base, 5.0, "lug").unwrap()).unwrap()
+}
+
 #[test]
 fn a_rim_keeps_its_indices_after_a_concave_cut_takes_a_piece_of_it() {
-    // A lug flush with the top parts the ridge into two rims. Its concave upright is cut first and
-    // takes the 0.3 of the ridge between the lug and the join.
-    let lug = Profile::rect(Vec2::new(7.7, 10.0), 4.0, 8.0);
-    let base = Frame::WORLD.translated(Vec3::Z * 5.0);
-    let b = union(&split_ridge(), &extrude(&lug, &base, 5.0, "lug").unwrap()).unwrap();
+    // The concave upright takes the 0.3 of the ridge between the lug and the join.
+    let b = with_lug(&split_ridge(), 7.7, 4.0);
     let edge = |x, z| measure::edge_at(&b, Vec3::new(x, 10.0, z)).unwrap().0;
     let edges = [(9.85, 10.0), (9.7, 7.0), (20.0, 10.0), (0.0, 10.0)].map(|(x, z)| edge(x, z));
     let out = chamfer_edges(&b, &edges, 0.5, "c").unwrap();
@@ -193,4 +198,91 @@ fn a_rim_keeps_its_indices_after_a_concave_cut_takes_a_piece_of_it() {
         let own = own.iter().map(|i| FaceName::new("c", format!("bevel_{i}")));
         assert_eq!(out.face(f).names, own.collect());
     }
+}
+
+#[test]
+fn an_unpicked_rim_stays_sharp_when_a_cut_takes_its_midpoint() {
+    // The left upright takes 0.5 of the 0.8 rim. Only the 15 on the right was picked.
+    let b = with_lug(&block_and_edge().0, -7.1, 4.2);
+    let edges = [(0.0, 10.0), (-9.2, 7.0), (-5.0, 7.0)]
+        .map(|(x, z)| measure::edge_at(&b, Vec3::new(x, 10.0, z)).unwrap().0);
+    let out = chamfer_edges(&b, &edges, 0.5, "c").unwrap();
+    // Each upright adds a triangle 5 tall. At width w the top cut takes 14.5w − w²/2.
+    let want = 4084.0 + (10.0 - 14.5) * 0.125 + 0.5_f64.powi(3) / 6.0;
+    assert!((measure::volume(&out) - want).abs() < 1e-9 * want);
+}
+
+#[test]
+fn a_chain_is_chamfered_even_when_the_picked_edge_is_gone() {
+    let b = with_lug(&split_ridge(), 7.7, 4.0);
+    let edges = [(9.85, 10.0), (9.7, 7.0)]
+        .map(|(x, z)| measure::edge_at(&b, Vec3::new(x, 10.0, z)).unwrap().0);
+    let out = chamfer_edges(&b, &edges, 0.5, "c").unwrap();
+    // The upright takes the picked 0.3. At width w the top cut takes (20.3 − 0.5)w − w²/2.
+    let want = 8080.0 + (5.0 - 19.8) * 0.125 + 0.5_f64.powi(3) / 6.0;
+    assert!((measure::volume(&out) - want).abs() < 1e-9 * want);
+}
+
+#[test]
+fn a_chain_is_chamfered_on_another_face_when_the_picked_edge_is_gone() {
+    // The back wall turns by 1 in 20 at x = 0. The upright takes the 0.5 before the turn.
+    let (slope, long) = (0.05, 100.25_f64.sqrt());
+    let outline = [
+        (-10., -10.),
+        (10., -10.),
+        (10., 9.5),
+        (0., 10.),
+        (-10., 10.),
+    ];
+    let outline = Profile::polygon(
+        &outline.map(|(x, y)| Vec2::new(x, y)),
+        &["front", "right", "turned", "back", "left"],
+    );
+    let block = extrude(&outline, &Frame::WORLD, 10.0, "block").unwrap();
+    let lug = Profile::rect(Vec2::new(-2.5, 10.0), 4.0, 8.0);
+    let b = union(&block, &extrude(&lug, &Frame::WORLD, 10.0, "lug").unwrap()).unwrap();
+    let edges = [(-0.25, 10.0), (-0.5, 5.0)]
+        .map(|(x, z)| measure::edge_at(&b, Vec3::new(x, 10.0, z)).unwrap().0);
+    let out = chamfer_edges(&b, &edges, 0.5, "c").unwrap();
+    // At width w the top cut runs from x + y = 10 to x = 10, along the turned wall.
+    let shorter = (1.0 + slope) / (1.0 - slope) - slope;
+    let want = 4135.0 + (10.0 - long) * 0.125 + shorter * 0.5_f64.powi(3) / 6.0;
+    assert!((measure::volume(&out) - want).abs() < 1e-9 * want);
+}
+
+#[test]
+fn a_picked_edge_is_chamfered_when_a_cut_makes_it_longer() {
+    // A rib 2 wide and 1 tall along a plate. The bevel beside it fills the rib's side and widens
+    // its top, and the edge across its end, from 2 to 5.
+    let plate = primitive::block(&Frame::WORLD, Vec3::new(40.0, 40.0, 10.0), "plate").unwrap();
+    let base = Frame::WORLD.translated(Vec3::X * 20.0);
+    let rib = primitive::block(&base, Vec3::new(2.0, 40.0, 11.0), "rib").unwrap();
+    let b = union(&plate, &rib).unwrap();
+    let edges = [(22.0, 20.0, 10.0), (21.0, 0.0, 11.0), (30.0, 40.0, 10.0)]
+        .map(|(x, y, z)| measure::edge_at(&b, Vec3::new(x, y, z)).unwrap().0);
+    let out = chamfer_edges(&b, &edges, 4.0, "c").unwrap();
+    // The bevel adds 3.5 × 40. The cuts across it take 5 and 14 of 4 × 4 / 2, and what one runs
+    // on by at the bevel's slope the other stops short by.
+    let want = 16080.0 + 3.5 * 40.0 - (5.0 + 14.0) * 8.0;
+    assert!((measure::volume(&out) - want).abs() < 1e-9 * want);
+}
+
+#[test]
+fn a_rim_made_by_filling_a_wall_stays_sharp() {
+    // The lug reaches the right end of the rib. Filling the wall beside it makes a new rim
+    // from x = 20 to 22, on the same two faces as the picked rim from 0 to 13.
+    let block = |x, y, z, size, name| {
+        primitive::block(&Frame::WORLD.translated(Vec3::new(x, y, z)), size, name).unwrap()
+    };
+    let plate = block(0., 0., 0., Vec3::new(40., 40., 10.), "plate");
+    let rib = block(0., 0., 0., Vec3::new(20., 40., 11.), "rib");
+    let lug = block(13., -6., 5., Vec3::new(7., 11., 6.), "lug");
+    let b = union(&union(&plate, &rib).unwrap(), &lug).unwrap();
+    let edges = [(20., 10., 10.), (5., 0., 11.), (25., 40., 10.)]
+        .map(|(x, y, z)| measure::edge_at(&b, Vec3::new(x, y, z)).unwrap().0);
+    let out = chamfer_edges(&b, &edges, 3.0, "c").unwrap();
+    // The fill adds 2.5 × 40. The back bevel starts at x = 23 and loses one more mm on
+    // average to the slope. The front bevel stops at the lug.
+    let want = 16800.0 + 7.0 * 6.0 * 6.0 + 2.5 * 40.0 - (16.0 + 13.0) * 4.5;
+    assert!((measure::volume(&out) - want).abs() < 1e-9 * want);
 }

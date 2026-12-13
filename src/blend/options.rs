@@ -1,6 +1,6 @@
 //! Selections, sizes and settings for edge blends.
 
-use super::{CHAIN_ANGLE, EdgeName, Picked, rolling, shaped, twins};
+use super::{CHAIN_ANGLE, EdgeName, Picked, Skip, rolling, shaped, twins};
 use crate::{
     Error, Result,
     ctx::Ctx,
@@ -321,7 +321,7 @@ impl Edges<'_> {
     /// The edges selected, before following their chains.
     fn selected(self, body: &Brep) -> Result<Vec<Picked>> {
         let ids = match self {
-            Self::Names(pairs) => return super::named(body, pairs, &[], true),
+            Self::Names(pairs) => return super::named(body, pairs, &Skip::default(), true),
             Self::Ids(ids) | Self::OnFace(ids, _) => ids,
         };
         let pick = |(i, &edge): (usize, &EdgeId)| {
