@@ -98,7 +98,7 @@ use crate::hash::HashMap;
 use std::collections::{BTreeMap, BTreeSet};
 use std::f64::consts::{PI, TAU};
 
-use super::{Picked, Spine, outward, run};
+use super::{Fallback, Picked, Spine, outward, run};
 
 mod piece;
 #[cfg(test)]
@@ -483,7 +483,7 @@ enum Past {
 pub(super) enum Shape {
     /// The rolling ball of `radius`: its centre `radius` from both side surfaces, its arc between
     /// its feet on them (Choi and Ju 1989).
-    Ball { radius: f64 },
+    Ball { radius: f64, fallback: Fallback },
     /// The circle tangent to both sides' traces in the plane square to the chain: its centre the
     /// radius from each trace within that plane, its arc between its feet on the traces. Where the
     /// ball's feet lie in that plane, as on a rim between a plane and a wall standing square to
@@ -506,7 +506,7 @@ impl Shape {
     fn sizes(&self, f: f64) -> [f64; 2] {
         let at = |x: [f64; 2]| x[0] + (x[1] - x[0]) * f;
         match *self {
-            Shape::Ball { radius } => [radius; 2],
+            Shape::Ball { radius, .. } => [radius; 2],
             Shape::Circle { radius } => [at(radius); 2],
             Shape::Bevel { setback } => [at(setback[0]), at(setback[1])],
             Shape::Angled { distance, .. } => [distance; 2],
@@ -528,7 +528,7 @@ impl Shape {
     /// is its side 0's.
     fn reach(&self) -> f64 {
         match *self {
-            Shape::Ball { radius } => radius,
+            Shape::Ball { radius, .. } => radius,
             Shape::Circle { radius } => radius[0].max(radius[1]),
             Shape::Bevel { setback } => setback.iter().flatten().fold(0.0, |m, &x| m.max(x)),
             Shape::Angled { distance, .. } => distance,
@@ -5356,7 +5356,10 @@ pub(super) fn solid(
     spines: &[Spine],
     spec: &tool::Spec,
 ) -> Result<Brep> {
-    let shape = Shape::Ball { radius };
+    let shape = Shape::Ball {
+        radius,
+        fallback: Fallback::Cut,
+    };
     let made = |past: Past| {
         swept_past(
             ctx,
@@ -5422,22 +5425,22 @@ fn swept_past(
     #[cfg(not(test))]
     let join = past == Past::Curve;
     let join = join && shape.ball() && square.is_none_or(|s| s.join);
-    // Whether a side's contact has a rim to ride ([`Rim`]), and whether an end's sections could
-    // be taken along a chord ([`Chord`]), as the first attempt finds.
-    let rimmed = std::cell::Cell::new(false);
+    // None without a rim, otherwise whether any attempt fitted the sections riding it.
+    // Failure to sew those sections does not make the ride impossible.
+    let ride_fits = std::cell::Cell::new(None);
     let chordable = std::cell::Cell::new(false);
     let mut attempt = |ride: bool, chord: bool| {
         let roll_by = |spine: bool, join: bool, chord: bool, joined: &mut bool| {
             rolled(
                 ctx, body, picked, shape, from, names, spine, join, joined, spines, past, square,
-                false, ride, &rimmed, chord, &chordable,
+                false, ride, &ride_fits, chord, &chordable,
             )
         };
         let roll = |spine: bool, join: bool, joined: &mut bool| roll_by(spine, join, chord, joined);
         let limited = |join: bool, joined: &mut bool| {
             rolled(
                 ctx, body, picked, shape, from, names, false, join, joined, spines, past, square,
-                true, ride, &rimmed, chord, &chordable,
+                true, ride, &ride_fits, chord, &chordable,
             )
         };
         roll(false, join, &mut joined)
@@ -5491,8 +5494,19 @@ fn swept_past(
     // on its face's surface run on past the rim, and the faces beyond trim the blend.
     attempt(true, false)
         .or_else(|e| {
-            if e == Error::Canceled || !rimmed.get() {
+            let Some(fits) = ride_fits.get() else {
                 return Err(e);
+            };
+            if e == Error::Canceled {
+                return Err(e);
+            }
+            if let Shape::Ball { fallback, .. } = shape
+                && fallback == Fallback::Refuse
+            {
+                if fits {
+                    return Err(e);
+                }
+                return crate::error::invalid("fallback: the ball cannot ride the rim");
             }
             attempt(false, false)
         })
@@ -5605,7 +5619,7 @@ fn rolled(
     square: Option<&tool::Spec>,
     limits: bool,
     ride: bool,
-    rimmed: &std::cell::Cell<bool>,
+    ride_fits: &std::cell::Cell<Option<bool>>,
     chord: bool,
     chordable: &std::cell::Cell<bool>,
 ) -> Result<Brep> {
@@ -5870,8 +5884,8 @@ fn rolled(
             }
         }
     }
-    if ride {
-        rimmed.set(!rims.is_empty());
+    if ride && !rims.is_empty() && ride_fits.get().is_none() {
+        ride_fits.set(Some(false));
     }
     let mut roll = Roll {
         body,
@@ -6682,6 +6696,9 @@ fn rolled(
             Some(whole) => segments.push(whole),
             None => segments.extend(pieces),
         }
+    }
+    if ride && !roll.rims.is_empty() {
+        ride_fits.set(Some(true));
     }
     // A cut at a chain vertex the blend does not run on through, or halfway to an end it dies out
     // at, is made for the blend's parameter, which changes there, and for nothing in the faces:
@@ -8118,6 +8135,13 @@ fn picked_alone(body: &Brep, e: EdgeId, first: Option<FaceId>) -> Result<Picked>
             "a variable blend on a closed edge, which has no end for its sizes to start from"
                 .into(),
         ));
+    }
+    picked_edge(body, e, first)
+}
+
+pub(super) fn picked_edge(body: &Brep, e: EdgeId, first: Option<FaceId>) -> Result<Picked> {
+    if e.index() >= body.edge_ids().count() {
+        return crate::error::invalid("no such edge to blend");
     }
     let &[c0, c1] = body.edge_uses(e) else {
         return Err(Error::InvalidInput(

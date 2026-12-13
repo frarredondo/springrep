@@ -2,7 +2,7 @@
 //! [`Stage::Blending`](crate::ctx::Stage::Blending), and runs its rolling-ball fits and booleans
 //! under the same context without progress of their own.
 
-use super::EdgeName;
+use super::{ChamferOptions, ChamferSize, EdgeName, Edges, FilletOptions, Radius};
 use crate::{
     Result,
     ctx::{Ctx, Stage},
@@ -18,10 +18,7 @@ pub fn chamfer(
     distance: f64,
     feature: &str,
 ) -> Result<Brep> {
-    ctx.poll()?;
-    ctx.enter(Stage::Blending, None);
-    let inner = ctx.clone_without_progress();
-    ctx.finish(super::chamfer_in(&inner, body, pairs, distance, feature))
+    chamfer_named(ctx, body, &super::by_surface(pairs), distance, feature)
 }
 
 /// [`crate::blend::chamfer_named`], under `ctx`.
@@ -32,12 +29,14 @@ pub fn chamfer_named(
     distance: f64,
     feature: &str,
 ) -> Result<Brep> {
-    ctx.poll()?;
-    ctx.enter(Stage::Blending, None);
-    let inner = ctx.clone_without_progress();
-    ctx.finish(super::chamfer_named_in(
-        &inner, body, pairs, distance, feature,
-    ))
+    chamfer_with(
+        ctx,
+        body,
+        Edges::Names(pairs),
+        ChamferSize::Distance(distance),
+        &ChamferOptions::default(),
+        feature,
+    )
 }
 
 /// [`crate::blend::chamfer_two_named`], under `ctx`.
@@ -65,10 +64,7 @@ pub fn fillet(
     radius: f64,
     feature: &str,
 ) -> Result<Brep> {
-    ctx.poll()?;
-    ctx.enter(Stage::Blending, None);
-    let inner = ctx.clone_without_progress();
-    ctx.finish(super::fillet_in(&inner, body, pairs, radius, feature))
+    fillet_named(ctx, body, &super::by_surface(pairs), radius, feature)
 }
 
 /// [`crate::blend::fillet_edges`], under `ctx`.
@@ -79,10 +75,14 @@ pub fn fillet_edges(
     radius: f64,
     feature: &str,
 ) -> Result<Brep> {
-    ctx.poll()?;
-    ctx.enter(Stage::Blending, None);
-    let inner = ctx.clone_without_progress();
-    ctx.finish(super::fillet_edges_in(&inner, body, edges, radius, feature))
+    fillet_with(
+        ctx,
+        body,
+        Edges::Ids(edges),
+        Radius::Constant(radius),
+        &FilletOptions::default(),
+        feature,
+    )
 }
 
 /// [`crate::blend::chamfer_edges`], under `ctx`.
@@ -93,12 +93,14 @@ pub fn chamfer_edges(
     distance: f64,
     feature: &str,
 ) -> Result<Brep> {
-    ctx.poll()?;
-    ctx.enter(Stage::Blending, None);
-    let inner = ctx.clone_without_progress();
-    ctx.finish(super::chamfer_edges_in(
-        &inner, body, edges, distance, feature,
-    ))
+    chamfer_with(
+        ctx,
+        body,
+        Edges::Ids(edges),
+        ChamferSize::Distance(distance),
+        &ChamferOptions::default(),
+        feature,
+    )
 }
 
 /// [`crate::blend::chamfer_two_edges`], under `ctx`.
@@ -151,10 +153,14 @@ pub fn fillet_named(
     radius: f64,
     feature: &str,
 ) -> Result<Brep> {
-    ctx.poll()?;
-    ctx.enter(Stage::Blending, None);
-    let inner = ctx.clone_without_progress();
-    ctx.finish(super::fillet_named_in(&inner, body, pairs, radius, feature))
+    fillet_with(
+        ctx,
+        body,
+        Edges::Names(pairs),
+        Radius::Constant(radius),
+        &FilletOptions::default(),
+        feature,
+    )
 }
 
 /// [`crate::blend::fillet_conic`], under `ctx`.
@@ -380,5 +386,39 @@ pub fn chamfer_variable(
     let inner = ctx.clone_without_progress();
     ctx.finish(super::shaped::chamfer_variable_in(
         &inner, s, e, from, first, on_first, on_other, feature,
+    ))
+}
+
+/// [`crate::blend::fillet_with`], under `ctx`.
+pub fn fillet_with(
+    ctx: &Ctx,
+    body: &Brep,
+    edges: Edges,
+    radius: Radius,
+    options: &FilletOptions,
+    feature: &str,
+) -> Result<Brep> {
+    ctx.poll()?;
+    ctx.enter(Stage::Blending, None);
+    let inner = ctx.clone_without_progress();
+    ctx.finish(super::options::fillet_in(
+        &inner, body, edges, radius, options, feature,
+    ))
+}
+
+/// [`crate::blend::chamfer_with`], under `ctx`.
+pub fn chamfer_with(
+    ctx: &Ctx,
+    body: &Brep,
+    edges: Edges,
+    size: ChamferSize,
+    options: &ChamferOptions,
+    feature: &str,
+) -> Result<Brep> {
+    ctx.poll()?;
+    ctx.enter(Stage::Blending, None);
+    let inner = ctx.clone_without_progress();
+    ctx.finish(super::options::chamfer_in(
+        &inner, body, edges, size, options, feature,
     ))
 }

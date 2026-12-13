@@ -1,4 +1,5 @@
-//! Chamfers and fillets on solid edges. Each comes three ways: `fillet` and `chamfer` pick every
+//! Chamfers and fillets on solid edges. [`fillet_with`] and [`chamfer_with`] take settings and
+//! select by name or id. With the default settings, `fillet` and `chamfer` pick every
 //! edge where the surfaces of two named faces meet; the `_named` forms take [`EdgeName`]s, which
 //! can also pick only where the faces carrying the names meet; the `_edges` forms take the edges
 //! themselves. The shaped blends (`shaped`) take edges or faces.
@@ -54,6 +55,8 @@
 //! tolerance of the one asked for, at which the balls' centres are one point. Three or more
 //! chamfers close with the plane through the points where their contact lines cross.
 
+mod options;
+pub use options::*;
 pub(crate) mod shaped;
 
 pub use shaped::{
@@ -143,16 +146,6 @@ pub fn chamfer(body: &Brep, pairs: &[(&str, &str)], distance: f64, feature: &str
     twins::chamfer(&Ctx::NONE, body, pairs, distance, feature)
 }
 
-fn chamfer_in(
-    ctx: &Ctx,
-    body: &Brep,
-    pairs: &[(&str, &str)],
-    distance: f64,
-    feature: &str,
-) -> Result<Brep> {
-    chamfer_named_in(ctx, body, &by_surface(pairs), distance, feature)
-}
-
 /// [`chamfer`] of the edges `pairs` name.
 pub fn chamfer_named(
     body: &Brep,
@@ -216,16 +209,6 @@ fn chamfer_two_named_in(
 /// operation; the round faces are `<feature>.round_<i>` and a vertex blend `<feature>.corner`.
 pub fn fillet(body: &Brep, pairs: &[(&str, &str)], radius: f64, feature: &str) -> Result<Brep> {
     twins::fillet(&Ctx::NONE, body, pairs, radius, feature)
-}
-
-fn fillet_in(
-    ctx: &Ctx,
-    body: &Brep,
-    pairs: &[(&str, &str)],
-    radius: f64,
-    feature: &str,
-) -> Result<Brep> {
-    fillet_named_in(ctx, body, &by_surface(pairs), radius, feature)
 }
 
 /// [`fillet`] of `edges` themselves, each between two faces. Every face keeps its names.
@@ -1255,7 +1238,10 @@ fn blend_settled(
                 })
                 .collect();
             let shape = match kind {
-                Kind::Fillet { radius } => rolling::Shape::Ball { radius },
+                Kind::Fillet { radius } => rolling::Shape::Ball {
+                    radius,
+                    fallback: Fallback::Cut,
+                },
                 Kind::Chamfer { setback } => rolling::Shape::Bevel {
                     setback: setback.map(|d| [d; 2]),
                 },

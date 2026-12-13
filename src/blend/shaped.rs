@@ -1068,7 +1068,7 @@ pub(in crate::blend) fn fillet_section_in(
 }
 
 /// `Err` naming what is wrong with a section [`fillet_section`] is given.
-fn given_section(setback: f64, ctrl: &[Vec2], weights: &[f64]) -> Result<()> {
+pub(super) fn given_section(setback: f64, ctrl: &[Vec2], weights: &[f64]) -> Result<()> {
     let refuse = |why: &str| {
         Err(Error::InvalidInput(format!(
             "a fillet's given section {why}"
