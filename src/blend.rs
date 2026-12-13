@@ -953,34 +953,31 @@ fn blend_with(
             }
         }
     }
-    if sense.values().any(|s| s[0] && s[1]) {
+    let make = |body: &Brep, edges| {
+        blend_picked(ctx, body, pairs, skip, edges, kind, feature, swing, spines)
+    };
+    let made = if sense.values().any(|s| s[0] && s[1]) {
         let concave: Vec<Picked> = picked
             .iter()
             .zip(&convex)
             .filter(|(_, c)| **c == Some(false))
             .map(|(pk, _)| pk.clone())
             .collect();
-        let made = blend_picked(
-            ctx, body, pairs, skip, concave, kind, feature, swing, spines,
-        )
-        .and_then(|out| {
+        make(body, concave).and_then(|out| {
             let again = pick(&out, pairs, skip, false)?;
-            blend_picked(ctx, &out, pairs, skip, again, kind, feature, swing, spines)
-        });
-        return made.map_err(|e| too_big(body, &picked, kind, e));
+            make(&out, again)
+        })
+    } else {
+        make(body, picked.clone())
+    };
+    let out = made.map_err(|e| too_big(body, &picked, kind, e))?;
+    // A wall that trims a piece at its end can meet it again along the picked edge.
+    if picked.iter().any(|pk| remains(body, pk.edge, &out)) {
+        return Err(Error::Unsupported(
+            "a blend that leaves part of a picked edge sharp".into(),
+        ));
     }
-    blend_picked(
-        ctx,
-        body,
-        pairs,
-        skip,
-        picked.clone(),
-        kind,
-        feature,
-        swing,
-        spines,
-    )
-    .map_err(|e| too_big(body, &picked, kind, e))
+    Ok(out)
 }
 
 /// A fillet's refusal `e` as what it is where the ball is too big for a face it must roll on
@@ -4603,29 +4600,39 @@ fn free_end(body: &Brep, pk: &Picked, o: &Outline, v: VertexId) -> Result<End> {
     if matches!(body.face(*f).surface, Surface::Plane(_)) && parallel(n, along) {
         return Ok(End::Exact);
     }
+    // A step along the edge can cross the face's surface a second time. Where the edge crosses
+    // the face, its tangent at the vertex tells which side to keep.
     let q = inward_point(body, pk.edge, v, o.radius);
-    let clip = match &body.face(*f).surface {
+    let crosses = along.dot(n).abs() > tol::TANGENT;
+    let inward = if crosses { along } else { q - at };
+    let keep = if inward.dot(n) >= 0.0 { n } else { -n };
+    let mut clip = match &body.face(*f).surface {
         // The face's own plane, not one through the vertex, which lies on it only to tolerance:
         // the trimmed end must coincide with the face it stops on.
-        Surface::Plane(p) => {
-            let keep = if (q - at).dot(n) >= 0.0 { n } else { -n };
-            Clip::Plane {
-                origin: p.frame.origin,
-                keep,
-            }
-        }
+        Surface::Plane(p) => Clip::Plane {
+            origin: p.frame.origin,
+            keep,
+        },
         Surface::Cylinder(c) => about(c.frame, c.radius, 0.0, q),
         Surface::Cone(c) => about(c.frame, c.radius, c.half_angle.tan(), q),
         _ if run::convex(body, pk.coedges[0]) == Some(true)
             && bends_away(body, *f, at, n, along, o) =>
         {
-            Clip::Plane {
-                origin: at,
-                keep: if (q - at).dot(n) >= 0.0 { n } else { -n },
-            }
+            Clip::Plane { origin: at, keep }
         }
         _ => return unsupported(),
     };
+    if let Clip::About {
+        origin,
+        axis,
+        inside,
+        ..
+    } = &mut clip
+        && crosses
+    {
+        let rel = at - *origin;
+        *inside = keep.dot(rel - *axis * rel.dot(*axis)) < 0.0;
+    }
     Ok(End::Trim(clip))
 }
 
