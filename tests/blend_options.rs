@@ -538,6 +538,132 @@ const ANGLED: ChamferSize = ChamferSize::DistanceAngle {
     angle: FRAC_PI_4,
 };
 
+fn split_wall_roof(rise: f64) -> Brep {
+    use springrep::sew::{Piece, Span, sew};
+
+    let section = [(0, 0), (5, 0), (10, 0), (10, 10), (5, 10), (0, 10)];
+    let point = |i: usize| {
+        let (x, z) = section[i % 6];
+        let z = z as f64 + if i % 6 == 3 { rise } else { 0. };
+        Vec3::new(x as f64, if i < 6 { 0. } else { 8. }, z)
+    };
+    let face = |ids: &[usize]| {
+        let rim = ids
+            .iter()
+            .zip(ids.iter().cycle().skip(1))
+            .map(|(&i, &j)| Span::line(point(i), point(j)).unwrap())
+            .collect();
+        Piece::planar(vec![rim], "wall").unwrap()
+    };
+    let pieces = [
+        face(&[0, 1, 4, 5]),
+        face(&[1, 2, 3, 4]),
+        face(&[11, 10, 9, 8, 6]),
+        face(&[0, 6, 8, 2, 1]),
+        face(&[2, 8, 9, 3]),
+        face(&[3, 9, 10, 4]),
+        face(&[4, 10, 11, 5]),
+        face(&[5, 11, 6, 0]),
+    ];
+    sew(&pieces, 0., "b").unwrap()
+}
+
+#[test]
+fn a_split_wall_sets_the_side_at_any_turn() {
+    // The rims turn by 22° and by 4°, within the default chain angle.
+    for rise in [2., 0.35] {
+        let b = split_wall_roof(rise);
+        let rim = measure::edge_at(&b, Vec3::new(2., 0., 10.)).unwrap().0;
+        let [left, right] = [2., 8.].map(|x| measure::face_at(&b, Vec3::new(x, 0., 5.)).unwrap().0);
+        let d = rise / 4.;
+        let angled = ChamferSize::DistanceAngle {
+            distance: d,
+            angle: FRAC_PI_4,
+        };
+        for opts in chain_angles() {
+            let bevel =
+                |face, size| chamfer_with(&b, Edges::OnFace(&[rim], face), size, &opts, "c");
+            for size in [ChamferSize::Two(d, d), angled] {
+                let out = bevel(right, size).unwrap();
+                // At depth s the slope ends the strip at x = 5 − 5s/rise. The integral of
+                // (5 − 5s/rise)(d − s) from 0 to d = rise/4 is 5d²/2 − 5d²/24.
+                check_bevels(&out, 800. + 20. * rise - 55. / 24. * d * d, 1);
+            }
+            let two = ChamferSize::Two(d, 2. * d);
+            same(bevel(right, two), bevel(left, two));
+            same(
+                bevel(right, two),
+                chamfer_two_edges(&b, rim, right, d, 2. * d, "c"),
+            );
+            same(
+                bevel(right, angled),
+                chamfer_distance_angle(&b, rim, right, d, FRAC_PI_4, "c"),
+            );
+        }
+    }
+}
+
+fn chain_angles() -> [ChamferOptions; 2] {
+    [
+        ChamferOptions::default(),
+        ChamferOptions::default().chain_angle(0.),
+    ]
+}
+
+#[test]
+fn a_split_wall_needs_one_surface() {
+    use springrep::{boolean, profile::Segment};
+
+    let refused = |b: &Brep, rim, wall| {
+        let e = measure::edge_at(b, rim).unwrap().0;
+        let first = measure::face_at(b, wall).unwrap().0;
+        let on = Edges::OnFace(&[e], first);
+        for opts in chain_angles() {
+            for size in [ChamferSize::Two(1., 2.), ANGLED] {
+                let got = chamfer_with(b, on, size, &opts, "c");
+                assert!(matches!(got, Err(Error::InvalidInput(_))), "{got:?}");
+            }
+        }
+    };
+    for wall in [Vec3::new(5., 10., 5.), Vec3::new(0., 5., 5.)] {
+        refused(&block(), Vec3::new(5., 0., 10.), wall);
+    }
+
+    let p = Vec2::new;
+    let bezier = |ctrl: Vec<Vec2>| Segment::Bezier {
+        weights: vec![1.; ctrl.len()],
+        ctrl,
+    };
+    let arc = |y, sweep| NamedSegment::arc(p(15., y), 15. - y, PI / 2., sweep, "arc").segment;
+    // y = 0.01x² + c x³ on either side of 0, specified by its far end (x,y).
+    let o = Vec2::ZERO;
+    let cubic = |x, y| bezier(vec![o, p(x / 3., 0.), p(2. * x / 3., 1. / 3.), p(x, y)]);
+    // The two halves of the quartic with poles (0,0), (−8,0), (0,16), (8,0), (0,0).
+    let half = |x| bezier(vec![o, p(x, 0.), p(x, 4.), p(x / 2., 6.), p(0., 6.)]);
+    for (mut left, right) in [
+        (arc(4.95, PI / 2.), arc(5., -PI / 2.)),
+        (cubic(-10., 0.85), cubic(10., 2.)),
+        (half(-4.), half(4.)),
+    ] {
+        let (a, b, x) = (left.at(0.5), right.at(0.5), left.start().x);
+        let (l, r) = (left.end(), right.end());
+        left.reverse();
+        let mut sides = vec![
+            NamedSegment::new(left, "left"),
+            NamedSegment::new(right, "right"),
+        ];
+        if l != r {
+            let (u, v) = (p(r.x, -5.), p(l.x, -5.));
+            sides.extend([(r, u), (u, v), (v, l)].map(|(a, b)| NamedSegment::line(a, b, "base")));
+        }
+        let body = extrude(&Profile::outline(sides), &Frame::WORLD, 10., "b").unwrap();
+        // Slope the right roof so the tangent walls' rims are on different chains.
+        let (body, _) =
+            boolean::split(&body, Vec3::new(x, 0., 10.), Vec3::new(-0.3, 0., -1.)).unwrap();
+        refused(&body, Vec3::new(a.x, a.y, 10.), Vec3::new(b.x, b.y, 5.));
+    }
+}
+
 #[test]
 fn four_edges_on_a_sloping_top_have_three_second_distances() {
     let b = xz(
