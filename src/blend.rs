@@ -2730,9 +2730,9 @@ fn stretches_joined(parts: &[crate::geom::BSpline]) -> Result<crate::geom::BSpli
         knots.extend(
             k[degree + 1..k.len() - degree - 1]
                 .iter()
-                .map(|t| at + (t - d0) / scale),
+                .map(|t| at + (t - d0) * scale),
         );
-        at += (d1 - d0) / scale;
+        at += (d1 - d0) * scale;
         knots.extend(std::iter::repeat_n(at, degree));
         let c = part.control_points();
         // The joint: where the stretch before ends and this one starts, a hair apart where each
