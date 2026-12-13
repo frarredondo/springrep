@@ -1355,7 +1355,7 @@ pub(in crate::blend) fn fillet_radii_in(
     Ok(named_made(fillet_radii_raw(ctx, s, edges)?, feature))
 }
 
-fn fillet_radii_raw(ctx: &Ctx, s: &Brep, edges: &[(EdgeId, f64)]) -> Result<Brep> {
+pub(super) fn check_radii(s: &Brep, edges: &[(EdgeId, f64)]) -> Result<()> {
     // Where rounds of different radii meet, each runs its radius along the other's edge.
     let length = |e: EdgeId| {
         let x = s.edge(e);
@@ -1375,6 +1375,11 @@ fn fillet_radii_raw(ctx: &Ctx, s: &Brep, edges: &[(EdgeId, f64)]) -> Result<Brep
             }
         }
     }
+    Ok(())
+}
+
+fn fillet_radii_raw(ctx: &Ctx, s: &Brep, edges: &[(EdgeId, f64)]) -> Result<Brep> {
+    check_radii(s, edges)?;
     if let Ok(Some(smooth)) = uneven::rounded(s, edges) {
         return Ok(smooth);
     }
@@ -1596,6 +1601,27 @@ fn fillet_setback_raw(
     )
 }
 
+pub(super) fn setback_corner(
+    s: &Brep,
+    edges: &[EdgeId],
+    setbacks: &[f64],
+) -> Result<crate::topo::VertexId> {
+    let ends = |e: EdgeId| [s.edge(e).start, s.edge(e).end];
+    let corner = ends(edges[0])
+        .into_iter()
+        .find(|v| edges[1..].iter().all(|&e| ends(e).contains(v)))
+        .ok_or_else(|| Error::InvalidInput("the edges do not meet at one corner".into()))?;
+    for (&e, &setback) in edges.iter().zip(setbacks) {
+        let x = s.edge(e);
+        if s.vertex(x.start).point.dist(s.vertex(x.end).point) <= setback + tol::LINEAR {
+            return Err(Error::InvalidInput(
+                "an edge shorter than the corner's setback".into(),
+            ));
+        }
+    }
+    Ok(corner)
+}
+
 /// The corner the three `edges` of `s` meet at, square between flat faces and each edge longer
 /// than `setback`, itself more than `radius`: the corner, and each face's direction into the
 /// solid.
@@ -1615,11 +1641,7 @@ fn square_corner(
             "a corner set back no further than its radius".into(),
         ));
     }
-    let ends = |e: EdgeId| [s.edge(e).start, s.edge(e).end];
-    let corner = ends(edges[0])
-        .into_iter()
-        .find(|v| edges[1..].iter().all(|&e| ends(e).contains(v)))
-        .ok_or_else(|| Error::InvalidInput("the edges do not meet at one corner".into()))?;
+    let corner = setback_corner(s, edges, &[setback; 3])?;
     let mut normals: Vec<Vec3> = Vec::new();
     for co in s.coedge_ids() {
         let c = s.coedge(co);
@@ -1643,14 +1665,6 @@ fn square_corner(
         return Err(Error::Unsupported(
             "a set-back corner whose faces are not square".into(),
         ));
-    }
-    for &e in edges {
-        let x = s.edge(e);
-        if s.vertex(x.start).point.dist(s.vertex(x.end).point) <= setback + tol::LINEAR {
-            return Err(Error::InvalidInput(
-                "an edge shorter than the corner's setback".into(),
-            ));
-        }
     }
     Ok((
         s.vertex(corner).point,

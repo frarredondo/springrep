@@ -1,6 +1,6 @@
 //! Selections, sizes and settings for edge blends.
 
-use super::{CHAIN_ANGLE, EdgeName, Picked, shaped, twins};
+use super::{CHAIN_ANGLE, EdgeName, Picked, rolling, shaped, twins};
 use crate::{
     Error, Result,
     ctx::Ctx,
@@ -15,7 +15,9 @@ use std::f64::consts::PI;
 #[derive(Clone, Copy, Debug)]
 #[non_exhaustive]
 pub enum Edges<'a> {
+    /// Select by pairs of face names.
     Names(&'a [EdgeName<'a>]),
+    /// Select the edges themselves.
     Ids(&'a [EdgeId]),
     /// Ids with the face a two-distance or angled chamfer is measured from.
     OnFace(&'a [EdgeId], FaceId),
@@ -25,73 +27,166 @@ pub enum Edges<'a> {
 #[derive(Clone, Copy, Debug)]
 #[non_exhaustive]
 pub enum Radius<'a> {
+    /// Use one size along all selected edges.
     Constant(f64),
-    /// One edge, starting at the end nearest `from`, as in [`super::fillet_variable`].
+    /// The chain of one edge, starting at the end nearest `from`, as in
+    /// [`super::fillet_variable`]. A closed chain needs equal radii.
     Variable {
         from: Point3,
         r_from: f64,
         r_to: f64,
     },
-    /// One radius per edge, as in [`super::fillet_radii`].
+    /// One radius per edge, as in [`super::fillet_radii`]. Each name must pick one edge.
     PerEdge(&'a [f64]),
     /// One setback per edge. [`super::fillet_setback`] builds equal setbacks.
-    Setback {
-        radius: f64,
-        setbacks: &'a [f64],
-    },
+    Setback { radius: f64, setbacks: &'a [f64] },
 }
 
 /// The first distance is on [`EdgeName::a`] or the face in [`Edges::OnFace`].
 #[derive(Clone, Copy, Debug)]
 #[non_exhaustive]
 pub enum ChamferSize {
+    /// Set back the same distance on both faces.
     Distance(f64),
+    /// Set back the first distance on the first face and the second on the other.
     Two(f64, f64),
     /// The angle in radians, as in [`super::chamfer_distance_angle`].
-    DistanceAngle {
-        distance: f64,
-        angle: f64,
-    },
+    DistanceAngle { distance: f64, angle: f64 },
 }
 
 macro_rules! setting {
-    ($name:ident, $default:ident $(, $value:ident)*) => {
+    ($(#[$doc:meta])* $name:ident { $($variants:tt)* }) => {
+        $(#[$doc])*
         #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
         #[non_exhaustive]
-        pub enum $name { #[default] $default, $($value),* }
+        pub enum $name { $($variants)* }
     };
 }
 
-setting!(RimOther, Ride, Extend, Shrink);
-setting!(RimSame, Cut, Shrink);
-setting!(Fallback, Cut, Refuse);
-setting!(OntoOther, Roll);
-setting!(OntoSame, Trim, Roll);
-setting!(Order, OddFirst, OddLast);
-setting!(FilletEnd, Cap, Blend);
-setting!(Law, Linear, Cubic);
-setting!(Corner, Either, Point, Flat);
-setting!(Measure, Straight, AlongFace);
+setting! {
+    /// How a round meets an unnamed sharp edge of the opposite convexity.
+    RimOther {
+        /// The ball touches the edge at full radius.
+        #[default]
+        Ride,
+        /// Extend the contact face and limit the round to its side of the face beyond.
+        Extend,
+        /// Reduce the radius so the contact follows the edge.
+        Shrink,
+    }
+}
+
+setting! {
+    /// How a round meets an unnamed sharp edge of the same convexity.
+    RimSame {
+        /// Run on at full radius and cut the round by the faces it meets.
+        #[default]
+        Cut,
+        /// Reduce the radius so the contact follows the edge.
+        Shrink,
+    }
+}
+
+setting! {
+    /// What to do where the ball cannot ride a rim or shrink to it.
+    Fallback {
+        /// Run on at full radius and cut the round by the faces it meets.
+        #[default]
+        Cut,
+        /// Refuse the input.
+        Refuse,
+    }
+}
+
+setting! {
+    /// How a contact crosses a smooth edge onto a flat face or one curving the other way.
+    OntoOther {
+        /// Roll onto the face without a crease.
+        #[default]
+        Roll,
+    }
+}
+
+setting! {
+    /// How a contact crosses a smooth edge onto a face curving the same way.
+    OntoSame {
+        /// Keep the radius and trim the round against the face along a crease.
+        #[default]
+        Trim,
+        /// Roll onto the face, refusing a ball larger than its radius of curvature.
+        Roll,
+    }
+}
+
+setting! {
+    /// Which round goes first at a vertex where one selected edge differs in convexity.
+    Order {
+        /// Round the odd edge first.
+        #[default]
+        OddFirst,
+        /// Round the odd edge last.
+        OddLast,
+    }
+}
+
+setting! {
+    /// How a round ends at a vertex with one selected edge.
+    FilletEnd {
+        /// Run on and cut the round by the end face.
+        #[default]
+        Cap,
+        /// Close the end with a vertex blend.
+        Blend,
+    }
+}
+
+setting! {
+    /// How the radius varies with the fraction `t` of the chain's length from the starting end.
+    Law {
+        /// Interpolate the two radii linearly in `t`.
+        #[default]
+        Linear,
+        /// Interpolate the two radii at `3t² − 2t³`, with zero slope at both ends.
+        Cubic,
+    }
+}
+
+setting! {
+    /// How three or more chamfers meet at a corner.
+    Corner {
+        /// Accept either a point or a flat.
+        #[default]
+        Either,
+        /// Run the bevel planes on to the point where they meet.
+        Point,
+        /// Cut three bevels by the plane through the three crossings of their contact lines.
+        Flat,
+    }
+}
+
+setting! {
+    /// How a chamfer distance or conic setback is measured in the plane square to the edge.
+    Measure {
+        /// Take the straight distance from the edge to the contact.
+        #[default]
+        Straight,
+        /// Follow the face from the edge to the contact.
+        AlongFace,
+    }
+}
 
 /// The section across a fillet. Only a circular section takes the other fillet settings.
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 pub enum FilletSection {
+    /// The round has a circular section.
     Circular,
     /// As in [`super::fillet_conic`], with the measure of the setback.
-    Conic {
-        rho: f64,
-        measure: Measure,
-    },
+    Conic { rho: f64, measure: Measure },
     /// As in [`super::fillet_g2`].
-    CurvatureContinuous {
-        center: f64,
-    },
+    CurvatureContinuous { center: f64 },
     /// As in [`super::fillet_section`].
-    Given {
-        ctrl: Vec<Vec2>,
-        weights: Vec<f64>,
-    },
+    Given { ctrl: Vec<Vec2>, weights: Vec<f64> },
 }
 
 /// Settings for [`fillet_with`]. Defaults give [`super::fillet`].
@@ -140,7 +235,7 @@ impl Default for FilletOptions {
 }
 
 /// Settings for [`chamfer_with`]. Defaults give [`super::chamfer`].
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 pub struct ChamferOptions {
     /// Maximum turn along a chain, in radians, from 0 to π/18.
@@ -223,20 +318,38 @@ pub fn chamfer_with(
 }
 
 impl Edges<'_> {
+    /// The edges selected, before following their chains.
     fn selected(self, body: &Brep) -> Result<Vec<Picked>> {
-        match self {
-            Self::Names(pairs) => super::pick(body, pairs, &[], true),
-            Self::Ids(ids) => {
-                let (apart, names, skip) = super::apart_names(body, ids)?;
-                let pairs: Vec<_> = names
-                    .iter()
-                    .map(|(a, b)| EdgeName { a, b, exact: true })
-                    .collect();
-                super::pick(&apart, &pairs, &skip, true)
+        let ids = match self {
+            Self::Names(pairs) => return super::named(body, pairs, &[], true),
+            Self::Ids(ids) | Self::OnFace(ids, _) => ids,
+        };
+        let pick = |(i, &edge): (usize, &EdgeId)| {
+            let uses = if edge.index() < body.edge_ids().count() {
+                body.edge_uses(edge)
+            } else {
+                &[]
+            };
+            let &[a, b] = uses else {
+                return invalid("a blended edge must lie between two faces");
+            };
+            let faces = [body.coedge_face(a), body.coedge_face(b)];
+            if faces[0] == faces[1] {
+                return invalid("a blended edge must lie between two faces");
             }
-            Self::OnFace(..) => invalid("a first face is for an asymmetric chamfer"),
-        }
+            Ok(Picked {
+                edge,
+                faces,
+                coedges: [a, b],
+                pairs: [i].into(),
+            })
+        };
+        ids.iter().enumerate().map(pick).collect()
     }
+}
+
+fn positive(d: f64) -> bool {
+    d.is_finite() && d > tol::LINEAR
 }
 
 fn check_angle(angle: f64) -> Result<()> {
@@ -246,8 +359,54 @@ fn check_angle(angle: f64) -> Result<()> {
     Ok(())
 }
 
-fn positive(d: f64) -> bool {
-    d.is_finite() && d > tol::LINEAR
+fn check_radius(radius: Radius) -> Result<()> {
+    let fits = match radius {
+        Radius::Constant(r) => positive(r),
+        Radius::Variable { from, r_from, r_to } => {
+            if !from.is_finite() {
+                return invalid("a variable fillet starts nearest a finite point");
+            }
+            positive(r_from) && positive(r_to)
+        }
+        Radius::PerEdge([]) | Radius::Setback { setbacks: [], .. } => {
+            return invalid("a fillet needs one size per edge");
+        }
+        Radius::PerEdge(radii) => radii.iter().copied().all(positive),
+        Radius::Setback { radius, setbacks } => {
+            if setbacks.iter().any(|&s| !s.is_finite() || s <= radius) {
+                return invalid("a corner must be set back further than its radius");
+            }
+            positive(radius)
+        }
+    };
+    if !fits {
+        return invalid("a blend's size must be positive");
+    }
+    Ok(())
+}
+
+fn check_section(section: &FilletSection) -> Result<()> {
+    match section {
+        FilletSection::Conic { rho, .. } if !(*rho > 0. && *rho < 1.) => {
+            invalid("a conic's rho lies between 0 and 1")
+        }
+        FilletSection::CurvatureContinuous { center } if !positive(*center) => {
+            invalid("a G2 fillet's center radius must be positive")
+        }
+        // Control points are in units of the setback, which `check_radius` has checked.
+        FilletSection::Given { ctrl, weights } => shaped::given_section(1.0, ctrl, weights),
+        _ => Ok(()),
+    }
+}
+
+fn check_keep(body: &Brep, picked: &[Picked], keep: &[Point3]) -> Result<()> {
+    for &point in keep {
+        let free = |(f, d)| d <= tol::LINEAR && !picked.iter().any(|pk| pk.faces.contains(&f));
+        if !point.is_finite() || !crate::measure::face_at(body, point).is_some_and(free) {
+            return invalid("keep needs a point on a face without a selected edge");
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn fillet_in(
@@ -260,90 +419,64 @@ pub(super) fn fillet_in(
 ) -> Result<Brep> {
     use Radius::*;
     check_angle(options.chain_angle)?;
-    let size = match radius {
-        Constant(r) => r,
-        Variable { from, r_from, r_to } => {
-            if !from.is_finite() || !positive(r_to) {
-                return invalid("a variable fillet needs a finite point and positive radii");
-            }
-            r_from
-        }
-        PerEdge(rs) => {
-            if !rs.iter().copied().all(positive) {
-                return invalid("a fillet's radii must be positive");
-            }
-            *rs.first()
-                .ok_or_else(|| Error::InvalidInput("no radii".into()))?
-        }
-        Setback { radius, setbacks } => {
-            if setbacks.iter().any(|&s| !s.is_finite() || s <= radius) {
-                return invalid("a corner must be set back further than its radius");
-            }
-            radius
-        }
-    };
-    if !positive(size) {
-        return invalid("a blend's size must be positive");
-    }
-    if let (Variable { .. } | PerEdge(_) | Setback { .. }, Edges::Names(_)) = (radius, edges) {
-        return Err(Error::Unsupported(
-            "a radius that varies, on edges given by name".into(),
-        ));
-    }
-    match &options.section {
-        FilletSection::Conic { rho, .. } if !(*rho > 0. && *rho < 1.) => {
-            return invalid("a conic's rho lies between 0 and 1");
-        }
-        FilletSection::CurvatureContinuous { center } if !positive(*center) => {
-            return invalid("a G2 fillet's center radius must be positive");
-        }
-        FilletSection::Given { ctrl, weights } => shaped::given_section(size, ctrl, weights)?,
-        _ => {}
-    }
-    if options.section == FilletSection::Circular && !options.keep.is_empty() {
-        let picked = edges.selected(body)?;
-        for &point in &options.keep {
-            if !point.is_finite()
-                || !crate::measure::face_at(body, point).is_some_and(|(f, d)| {
-                    d <= tol::LINEAR && !picked.iter().any(|pk| pk.faces.contains(&f))
-                })
-            {
-                return invalid("keep needs a point on a face without a selected edge");
-            }
-        }
-    }
-    options.check_settings()?;
-    if let Constant(r) = radius {
-        return match edges {
-            Edges::Names(names) => super::fillet_named_in(ctx, body, names, r, feature),
-            Edges::Ids(ids) => super::fillet_edges_in(ctx, body, ids, r, feature),
-            Edges::OnFace(..) => invalid("a fillet takes no first face"),
-        };
-    }
-    let Edges::Ids(ids) = edges else {
+    check_radius(radius)?;
+    check_section(&options.section)?;
+    if let Edges::OnFace(..) = edges {
         return invalid("a fillet takes no first face");
+    }
+    let picked = match radius {
+        // The build picks these edges itself, so pick them here only if a setting stops it.
+        Constant(_) if options.check_settings().is_ok() => Vec::new(),
+        _ => edges.selected(body)?,
     };
+    let ids: Vec<EdgeId> = picked.iter().map(|pk| pk.edge).collect();
+    let one_each = |sizes: &[f64]| {
+        // A name that picks several edges, or an edge two names pick, leaves its size in doubt.
+        let paired = (0..).zip(&picked).all(|(i, pk)| pk.pairs == [i].into());
+        if sizes.len() != ids.len() || !paired {
+            return invalid("a fillet needs one size per edge");
+        }
+        Ok(())
+    };
+    let with =
+        |radii: &[f64]| -> Vec<_> { ids.iter().copied().zip(radii.iter().copied()).collect() };
     match radius {
-        Variable { from, r_from, r_to } => {
-            let &[e] = ids else {
+        Constant(_) => {}
+        Variable { r_from, r_to, .. } => {
+            if ids.len() != 1 {
                 return invalid("a variable fillet takes one edge");
-            };
-            shaped::fillet_variable_in(ctx, body, e, from, r_from, r_to, feature)
-        }
-        PerEdge(rs) if ids.len() == rs.len() => {
-            let pairs: Vec<_> = ids.iter().copied().zip(rs.iter().copied()).collect();
-            shaped::fillet_radii_in(ctx, body, &pairs, feature)
-        }
-        Setback { radius, setbacks } if ids.len() == setbacks.len() => {
-            let Some(&s) = setbacks.first() else {
-                return invalid("no setbacks");
-            };
-            if setbacks.iter().any(|&d| d != s) {
-                return unsupported("unequal setbacks");
             }
-            shaped::fillet_setback_in(ctx, body, ids, radius, s, feature)
+            let chain = super::run_on(body, picked.clone(), options.chain_angle);
+            if (r_from - r_to).abs() > tol::LINEAR && rolling::closed(body, &chain) {
+                return invalid("a variable fillet on a closed chain needs equal radii");
+            }
         }
-        _ => invalid("a fillet needs one size per edge"),
+        PerEdge(radii) => {
+            one_each(radii)?;
+            shaped::check_radii(body, &with(radii))?;
+        }
+        Setback { setbacks, .. } => {
+            one_each(setbacks)?;
+            shaped::setback_corner(body, &ids, setbacks)?;
+        }
+    }
+    check_keep(body, &picked, &options.keep)?;
+    options.check_settings()?;
+    match (radius, edges) {
+        (Constant(r), Edges::Names(pairs)) => super::fillet_named_in(ctx, body, pairs, r, feature),
+        (Constant(r), Edges::Ids(ids) | Edges::OnFace(ids, _)) => {
+            super::fillet_edges_in(ctx, body, ids, r, feature)
+        }
+        (Variable { from, r_from, r_to }, _) => {
+            shaped::fillet_variable_in(ctx, body, ids[0], from, r_from, r_to, feature)
+        }
+        (PerEdge(radii), _) => shaped::fillet_radii_in(ctx, body, &with(radii), feature),
+        (Setback { radius, setbacks }, _) => {
+            if setbacks.iter().any(|&s| s != setbacks[0]) {
+                return Err(Error::Unsupported("unequal setbacks".into()));
+            }
+            shaped::fillet_setback_in(ctx, body, &ids, radius, setbacks[0], feature)
+        }
     }
 }
 
@@ -365,10 +498,38 @@ pub(super) fn chamfer_in(
         Two(a, b) if positive(a) && positive(b) => {}
         _ => return invalid("a blend's size must be positive"),
     }
+    match (edges, size) {
+        (Edges::OnFace(..), Distance(_)) => {
+            return invalid("a symmetric chamfer takes no first face");
+        }
+        (Edges::Ids(_), Two(..) | DistanceAngle { .. }) => {
+            return invalid("an asymmetric chamfer needs a first face");
+        }
+        (Edges::OnFace([], _), _) | (Edges::Names([]), DistanceAngle { .. }) => {
+            return invalid("no edges to chamfer");
+        }
+        _ => {}
+    }
+    let picked = match (edges, size) {
+        // The build picks these edges itself, so pick them here only if a setting stops it.
+        (Edges::Names(_) | Edges::Ids(_), Distance(_) | Two(..))
+            if options.check_settings().is_ok() =>
+        {
+            Vec::new()
+        }
+        _ => edges.selected(body)?,
+    };
+    if let Edges::OnFace(_, first) = edges {
+        for pk in &picked {
+            let chain = super::run_on(body, vec![pk.clone()], options.chain_angle);
+            if !chain.iter().any(|pk| pk.faces.contains(&first)) {
+                return invalid("the first face must lie beside the chamfer's chain");
+            }
+        }
+    }
     options.check_settings()?;
     match (edges, size) {
         (Edges::Names(pairs), Distance(d)) => super::chamfer_named_in(ctx, body, pairs, d, feature),
-        (Edges::Ids(ids), Distance(d)) => super::chamfer_edges_in(ctx, body, ids, d, feature),
         (Edges::Names(pairs), Two(a, b)) => {
             super::chamfer_two_named_in(ctx, body, pairs, a, b, feature)
         }
@@ -378,12 +539,13 @@ pub(super) fn chamfer_in(
         (Edges::OnFace([e], first), DistanceAngle { distance, angle }) => {
             super::chamfer_distance_angle_in(ctx, body, *e, first, distance, angle, feature)
         }
-        (Edges::OnFace(..), Distance(_)) => invalid("a symmetric chamfer takes no first face"),
-        (Edges::Ids(_), _) => invalid("an asymmetric chamfer needs a first face"),
-        (Edges::OnFace([], _), _) => invalid("no edges to chamfer"),
-        (Edges::Names(_), _) => Err(Error::Unsupported(
-            "a distance and angle on edges given by name".into(),
+        (Edges::Ids(ids), Distance(d)) => super::chamfer_edges_in(ctx, body, ids, d, feature),
+        (Edges::Names(_), DistanceAngle { distance, angle }) if picked.len() == 1 => {
+            let Picked { edge, faces, .. } = picked[0];
+            super::chamfer_distance_angle_in(ctx, body, edge, faces[0], distance, angle, feature)
+        }
+        _ => Err(Error::Unsupported(
+            "an asymmetric chamfer on several edges".into(),
         )),
-        (Edges::OnFace(..), _) => unsupported("an asymmetric chamfer on several edges"),
     }
 }

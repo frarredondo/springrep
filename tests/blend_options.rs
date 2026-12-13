@@ -2,8 +2,10 @@ use springrep::{
     Error, Result,
     blend::*,
     codec,
-    math::{Frame, Vec3},
+    math::{Frame, Vec2, Vec3},
     measure, primitive,
+    profile::Profile,
+    sweep::extrude,
     topo::Brep,
 };
 use std::f64::consts::{FRAC_PI_4, PI};
@@ -45,11 +47,11 @@ fn defaults_give_the_closed_volumes_and_the_shaped_builders_solids() {
         assert!((volume - (1000. - 10. * (1. - FRAC_PI_4))).abs() < 1e-9);
         let volume = measure::volume(&bevel(edges, d).unwrap());
         assert!((volume - 995.).abs() < 1e-9);
+        same(
+            round(edges, variable()),
+            fillet_variable(&b, e, Vec3::ZERO, 1., 2., "f"),
+        );
     }
-    same(
-        round(names, variable()),
-        fillet_variable(&b, e, Vec3::ZERO, 1., 2., "f"),
-    );
     same(
         bevel(names, ChamferSize::Two(1., 2.)),
         chamfer_two_named(&b, &[PAIR], 1., 2., "f"),
@@ -58,36 +60,39 @@ fn defaults_give_the_closed_volumes_and_the_shaped_builders_solids() {
         bevel(on, ChamferSize::Two(1., 2.)),
         chamfer_two_edges(&b, e, first, 1., 2., "f"),
     );
-    same(
-        bevel(
-            on,
-            ChamferSize::DistanceAngle {
-                distance: 1.,
-                angle: FRAC_PI_4,
-            },
-        ),
-        chamfer_distance_angle(&b, e, first, 1., FRAC_PI_4, "f"),
-    );
-    same(
-        round(ids, variable()),
-        fillet_variable(&b, e, Vec3::ZERO, 1., 2., "f"),
-    );
+    let angled = ChamferSize::DistanceAngle {
+        distance: 1.,
+        angle: 0.5,
+    };
+    for edges in [on, names] {
+        same(
+            bevel(edges, angled),
+            chamfer_distance_angle(&b, e, first, 1., 0.5, "f"),
+        );
+    }
     let corner = [e, at(Vec3::new(0., 5., 10.)), at(Vec3::new(0., 0., 5.))];
-    let edges = Edges::Ids(&corner);
-    same(
-        round(edges, Radius::PerEdge(&[1., 2., 3.])),
-        fillet_radii(&b, &[(e, 1.), (corner[1], 2.), (corner[2], 3.)], "f"),
-    );
-    same(
-        round(
-            edges,
-            Radius::Setback {
-                radius: 1.,
-                setbacks: &[3.; 3],
-            },
-        ),
-        fillet_setback(&b, &corner, 1., 3., "f"),
-    );
+    let by_name = [
+        ("b.end", "b.v_min"),
+        ("b.end", "b.u_min"),
+        ("b.v_min", "b.u_min"),
+    ]
+    .map(|(a, b)| EdgeName { a, b, exact: false });
+    for edges in [Edges::Ids(&corner), Edges::Names(&by_name)] {
+        same(
+            round(edges, Radius::PerEdge(&[1., 2., 3.])),
+            fillet_radii(&b, &[(e, 1.), (corner[1], 2.), (corner[2], 3.)], "f"),
+        );
+        same(
+            round(
+                edges,
+                Radius::Setback {
+                    radius: 1.,
+                    setbacks: &[3.; 3],
+                },
+            ),
+            fillet_setback(&b, &corner, 1., 3., "f"),
+        );
+    }
 }
 
 fn variable() -> Radius<'static> {
@@ -161,6 +166,8 @@ fn invalid_inputs_take_precedence() {
     let wrong = measure::face_at(&b, Vec3::new(5., 5., 0.)).unwrap().0;
     let ids = Edges::Ids(&[e]);
     let two = Edges::Ids(&[e, other]);
+    let corner = Edges::Ids(&[e, other, at(Vec3::new(0., 0., 5.))]);
+    let apart = Edges::Ids(&[e, other, at(Vec3::new(10., 10., 5.))]);
     let on = Edges::OnFace(&[e], first);
     let missing = Edges::Names(&[EdgeName {
         b: "missing",
@@ -214,6 +221,9 @@ fn invalid_inputs_take_precedence() {
         ),
         (two, Radius::PerEdge(&[1., -1.]), f()),
         (ids, setback(&[1.]), f()),
+        (two, Radius::PerEdge(&[11., 1.]), f()),
+        (corner, setback(&[3., 3., 10.]), f()),
+        (apart, setback(&[3.; 3]), f()),
         (edges, variable(), f().section(conic.clone())),
         (
             edges,
@@ -309,4 +319,27 @@ fn a_closed_rim_needs_equal_radii_even_with_an_unbuilt_law() {
         fillet_with(&b, edges, equal, &FilletOptions::default(), "f"),
         fillet_edges(&b, &[e], 1., "f"),
     );
+}
+
+#[test]
+fn a_chain_is_judged_at_the_angle_asked_for() {
+    // The front rim turns by 7° into the next, past the default chain angle and within 10°.
+    let (sin, cos) = 7f64.to_radians().sin_cos();
+    let points = [(0., 0.), (10., 0.), (10. + 10. * cos, 10. * sin), (0., 20.)];
+    let outline = Profile::polygon(
+        &points.map(|(x, y)| Vec2::new(x, y)),
+        &["front", "next", "back", "left"],
+    );
+    let b = extrude(&outline, &Frame::WORLD, 10., "b").unwrap();
+    let e = measure::edge_at(&b, Vec3::new(5., 0., 10.)).unwrap().0;
+    let on_next = Vec3::new(10. + 5. * cos, 5. * sin, 5.);
+    let next = measure::face_at(&b, on_next).unwrap().0;
+    let ask = |options| {
+        let size = ChamferSize::Two(1., 2.);
+        chamfer_with(&b, Edges::OnFace(&[e], next), size, &options, "c")
+    };
+    let got = ask(ChamferOptions::default());
+    assert!(matches!(got, Err(Error::InvalidInput(_))), "{got:?}");
+    let wide = ChamferOptions::default().chain_angle(PI / 18.);
+    unsupported(ask(wide), "chain_angle");
 }

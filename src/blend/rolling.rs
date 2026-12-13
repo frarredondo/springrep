@@ -8153,7 +8153,16 @@ pub(in crate::blend) fn round_section_along(
 /// The edges of the chain [`round_variable_along`] rounds from the edge `e`: `e` and every edge it
 /// runs on into, as [`fillet`](super::fillet) follows them.
 pub(in crate::blend) fn variable_chain(body: &Brep, e: EdgeId) -> Result<Vec<Picked>> {
-    Ok(super::run_on(body, vec![picked_alone(body, e, None)?]))
+    Ok(super::run_on(
+        body,
+        vec![picked_alone(body, e, None)?],
+        super::CHAIN_ANGLE,
+    ))
+}
+
+/// Whether the chain `picked` closes on itself.
+pub(in crate::blend) fn closed(body: &Brep, picked: &[Picked]) -> bool {
+    chain(body, picked).is_some_and(|(_, closed)| closed)
 }
 
 /// `body` with the chain `picked` rounded by a rolling ball whose radius runs evenly with length
@@ -8178,8 +8187,7 @@ pub(in crate::blend) fn round_variable_along(
             "a fillet's radii must be positive".into(),
         ));
     }
-    let closed = chain(body, &picked).is_some_and(|(_, closed)| closed);
-    if closed && (radius[0] - radius[1]).abs() > tol::LINEAR {
+    if closed(body, &picked) && (radius[0] - radius[1]).abs() > tol::LINEAR {
         return Err(Error::InvalidInput(format!(
             "a variable fillet on a closed chain, which has no end for its radius to run from \
              {} to {} between",

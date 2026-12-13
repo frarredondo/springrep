@@ -2873,6 +2873,11 @@ pub(crate) fn picked_edges(body: &Brep, pair: &EdgeName) -> Result<Vec<EdgeId>> 
 /// whole chain of each edge it names, tangent or kinked that slightly. An edge two pairs pick is
 /// blended once and carries both pairs' names.
 fn pick(body: &Brep, pairs: &[EdgeName], skip: &[Point3], strict: bool) -> Result<Vec<Picked>> {
+    Ok(run_on(body, named(body, pairs, skip, strict)?, CHAIN_ANGLE))
+}
+
+/// The edges named directly, before following their chains. A variable radius needs one such edge.
+fn named(body: &Brep, pairs: &[EdgeName], skip: &[Point3], strict: bool) -> Result<Vec<Picked>> {
     let skipped = |e: EdgeId| {
         let edge = body.edge(e);
         edge.curve.as_ref().is_some_and(|c| {
@@ -2968,12 +2973,12 @@ fn pick(body: &Brep, pairs: &[EdgeName], skip: &[Point3], strict: bool) -> Resul
         )));
     }
 
-    Ok(run_on(body, out))
+    Ok(out)
 }
 
-/// `picked`, then every edge a picked one runs on into within [`CHAIN_ANGLE`], over a face the
+/// `picked`, then every edge a picked one runs on into within `chain_angle`, over a face the
 /// two share and with the same convexity, each carrying the pairs of the edge it runs on from.
-fn run_on(body: &Brep, mut out: Vec<Picked>) -> Vec<Picked> {
+fn run_on(body: &Brep, mut out: Vec<Picked>, chain_angle: f64) -> Vec<Picked> {
     let mut uses: HashMap<EdgeId, Vec<CoedgeId>> = HashMap::default();
     for c in body.coedge_ids() {
         uses.entry(body.coedge(c).edge).or_default().push(c);
@@ -3008,7 +3013,7 @@ fn run_on(body: &Brep, mut out: Vec<Picked>) -> Vec<Picked> {
             };
             let p = body.vertex(v).point;
             let convex = run::convex(body, pk.coedges[0]);
-            // The edge that runs on here: one that leaves within `CHAIN_ANGLE` of the way the
+            // The edge that runs on here: one that leaves within `chain_angle` of the way the
             // picked edge arrives, the nearest where several do.
             let mut next: Option<(f64, Picked)> = None;
             for &e in at_vertex.get(&v).into_iter().flatten() {
@@ -3022,7 +3027,7 @@ fn run_on(body: &Brep, mut out: Vec<Picked>) -> Vec<Picked> {
                     continue;
                 };
                 let turn = d.dot(-d2).clamp(-1.0, 1.0).acos();
-                if turn > CHAIN_ANGLE {
+                if turn > chain_angle {
                     continue;
                 }
                 // The face it shares keeps its place. Where it runs straight on, the other must
