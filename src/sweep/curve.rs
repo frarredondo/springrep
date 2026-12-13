@@ -576,6 +576,34 @@ mod tests {
     }
 
     #[test]
+    fn default_options_give_exactly_the_same_solid_as_along_curve() {
+        let profile = Profile::rect(Vec2::new(0.3, -0.2), 1.0, 0.8);
+        let spline = path(&[
+            [5.0, 5.0, 0.0],
+            [5.0, 7.0, 3.0],
+            [6.0, 8.0, 6.0],
+            [4.0, 10.0, 9.0],
+            [3.0, 11.0, 13.0],
+        ]);
+        let (start, tangent) = spline.d1(0.0);
+        let offset = Frame::new(start + Vec3::Z * (tol::LINEAR / 2.0), tangent, Vec3::X).unwrap();
+        let arc = rising_arc(10.0);
+        let reversed = Frame::new(Vec3::ZERO, -Vec3::Z, Vec3::X).unwrap();
+        let opts = SweepOptions::default();
+        for (path, sketch, twist, options) in [
+            (&spline, offset, 0.0, opts),
+            (&arc, reversed, 0.5, opts.twist(0.5)),
+            (&arc, Frame::WORLD, 0.0, opts),
+        ] {
+            let range = (0.0, 1.0);
+            assert_eq!(
+                along_curve_with(&profile, &sketch, path, range, &options, "sw").unwrap(),
+                along_curve(&profile, &sketch, path, range, twist, "sw").unwrap()
+            );
+        }
+    }
+
+    #[test]
     fn a_fixed_section_sweeps_its_area_times_the_rise() {
         let square = Profile::rect(Vec2::ZERO, 2.0, 2.0);
         let path = rising_arc(10.0);
