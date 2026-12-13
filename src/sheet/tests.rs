@@ -272,6 +272,24 @@ fn offset_joins_moved_faces_on_one_surface() {
 }
 
 #[test]
+fn offset_keeps_tangent_walls_joined() {
+    let p = Vec2::new;
+    let profile = Profile::outline(vec![
+        NamedSegment::line(Vec2::ZERO, p(10.0, 0.0), "bottom"),
+        NamedSegment::line(p(10.0, 0.0), p(10.0, 8.0), "right"),
+        NamedSegment::arc(p(8.0, 8.0), 2.0, 0.0, PI / 2.0, "arc"),
+        NamedSegment::line(p(8.0, 10.0), p(0.0, 10.0), "top"),
+        NamedSegment::line(p(0.0, 10.0), Vec2::ZERO, "left"),
+    ]);
+    let b = extrude(&profile, &Frame::WORLD, 5.0, "b").unwrap();
+    let walls = from_faces(&b, &named(&b, &["b.right", "b.arc", "b.top"])).unwrap();
+    let out = offset(&walls, 1.0, "o").unwrap();
+    assert_eq!(out.shell_ids().count(), 1);
+    assert!(faces_named(&out, "o.round").is_empty());
+    close(measure::area(&out), 5.0 * (2.0 * 8.0 + 3.0 * PI / 2.0));
+}
+
+#[test]
 fn offset_of_loft_walls_with_straight_spline_creases() {
     let sections = [0.0, 5.0, 10.0]
         .map(|z| Section::new(Profile::rect(Vec2::ZERO, 10.0, 10.0), at(0.0, 0.0, z)));
