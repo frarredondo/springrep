@@ -1,6 +1,6 @@
 //! Selections, sizes and settings for edge blends.
 
-use super::{CHAIN_ANGLE, EdgeName, Picked, Skip, rolling, shaped, twins};
+use super::{CHAIN_ANGLE, EdgeName, Kind, Pairs, Picked, Skip, rolling, shaped, twins};
 use crate::{
     Error, Result,
     ctx::Ctx,
@@ -417,16 +417,25 @@ pub(super) fn fillet_in(
     options: &FilletOptions,
     feature: &str,
 ) -> Result<Brep> {
+    use FilletSection::*;
     use Radius::*;
-    check_angle(options.chain_angle)?;
+    let chain_angle = options.chain_angle;
+    check_angle(chain_angle)?;
     check_radius(radius)?;
     check_section(&options.section)?;
     if let Edges::OnFace(..) = edges {
         return invalid("a fillet takes no first face");
     }
-    let picked = match radius {
+    // What the build takes goes back to its default, so `check_settings` finds only the rest.
+    let mut unbuilt = options.clone();
+    match (radius, &options.section) {
+        (Constant(_), Circular) => unbuilt.chain_angle = CHAIN_ANGLE,
+        (Constant(_), _) => unbuilt.section = Circular,
+        _ => {}
+    }
+    let picked = match (radius, &options.section) {
         // The build picks these edges itself, so pick them here only if a setting stops it.
-        Constant(_) if options.check_settings().is_ok() => Vec::new(),
+        (Constant(_), Circular) if unbuilt.check_settings().is_ok() => Vec::new(),
         _ => edges.selected(body)?,
     };
     let ids: Vec<EdgeId> = picked.iter().map(|pk| pk.edge).collect();
@@ -446,7 +455,7 @@ pub(super) fn fillet_in(
             if ids.len() != 1 {
                 return invalid("a variable fillet takes one edge");
             }
-            let chain = super::run_on(body, picked.clone(), options.chain_angle);
+            let chain = super::run_on(body, picked.clone(), chain_angle);
             if (r_from - r_to).abs() > tol::LINEAR && rolling::closed(body, &chain) {
                 return invalid("a variable fillet on a closed chain needs equal radii");
             }
@@ -461,11 +470,28 @@ pub(super) fn fillet_in(
         }
     }
     check_keep(body, &picked, &options.keep)?;
-    options.check_settings()?;
-    match (radius, edges) {
-        (Constant(r), Edges::Names(pairs)) => super::fillet_named_in(ctx, body, pairs, r, feature),
-        (Constant(r), Edges::Ids(ids) | Edges::OnFace(ids, _)) => {
-            super::fillet_edges_in(ctx, body, ids, r, feature)
+    unbuilt.check_settings()?;
+    match (radius, &options.section) {
+        (Constant(r), Circular) => match edges {
+            Edges::Names(pairs) => {
+                super::fillet_named_in(ctx, body, Pairs(pairs, chain_angle), r, feature)
+            }
+            Edges::Ids(ids) | Edges::OnFace(ids, _) => {
+                let kind = Kind::Fillet { radius: r };
+                super::blend_edges(ctx, body, ids, chain_angle, kind, feature)
+            }
+        },
+        (Constant(_), Conic { measure, .. }) if *measure != Measure::Straight => {
+            unsupported("measure")
+        }
+        (Constant(r), Conic { rho, .. }) => {
+            shaped::fillet_conic_in(ctx, body, &ids, r, *rho, feature)
+        }
+        (Constant(r), CurvatureContinuous { center }) => {
+            shaped::fillet_g2_in(ctx, body, &ids, r, *center, feature)
+        }
+        (Constant(r), Given { ctrl, weights }) => {
+            shaped::fillet_section_in(ctx, body, &ids, r, ctrl, weights, feature)
         }
         (Variable { from, r_from, r_to }, _) => {
             shaped::fillet_variable_in(ctx, body, ids[0], from, r_from, r_to, feature)
@@ -489,7 +515,8 @@ pub(super) fn chamfer_in(
     feature: &str,
 ) -> Result<Brep> {
     use ChamferSize::*;
-    check_angle(options.chain_angle)?;
+    let chain_angle = options.chain_angle;
+    check_angle(chain_angle)?;
     match size {
         DistanceAngle { angle, .. } if !(angle > tol::ANGULAR && angle < PI - tol::ANGULAR) => {
             return invalid("a chamfer's angle must lie strictly between 0 and a half turn");
@@ -510,10 +537,11 @@ pub(super) fn chamfer_in(
         }
         _ => {}
     }
+    let unbuilt = options.clone().chain_angle(CHAIN_ANGLE);
     let picked = match (edges, size) {
         // The build picks these edges itself, so pick them here only if a setting stops it.
         (Edges::Names(_) | Edges::Ids(_), Distance(_) | Two(..))
-            if options.check_settings().is_ok() =>
+            if unbuilt.check_settings().is_ok() =>
         {
             Vec::new()
         }
@@ -521,28 +549,43 @@ pub(super) fn chamfer_in(
     };
     if let Edges::OnFace(_, first) = edges {
         for pk in &picked {
-            let chain = super::run_on(body, vec![pk.clone()], options.chain_angle);
+            let chain = super::run_on(body, vec![pk.clone()], chain_angle);
             if !chain.iter().any(|pk| pk.faces.contains(&first)) {
                 return invalid("the first face must lie beside the chamfer's chain");
             }
         }
     }
-    options.check_settings()?;
+    unbuilt.check_settings()?;
     match (edges, size) {
-        (Edges::Names(pairs), Distance(d)) => super::chamfer_named_in(ctx, body, pairs, d, feature),
+        (Edges::Names(pairs), Distance(d)) => {
+            super::chamfer_named_in(ctx, body, Pairs(pairs, chain_angle), d, feature)
+        }
         (Edges::Names(pairs), Two(a, b)) => {
-            super::chamfer_two_named_in(ctx, body, pairs, a, b, feature)
+            super::chamfer_two_named_in(ctx, body, Pairs(pairs, chain_angle), a, b, feature)
         }
         (Edges::OnFace([e], first), Two(a, b)) => {
-            super::chamfer_two_edges_in(ctx, body, *e, first, a, b, feature)
+            super::chamfer_two_edges_in(ctx, body, *e, first, a, b, chain_angle, feature)
         }
-        (Edges::OnFace([e], first), DistanceAngle { distance, angle }) => {
-            super::chamfer_distance_angle_in(ctx, body, *e, first, distance, angle, feature)
+        (Edges::Ids(ids), Distance(d)) => {
+            let kind = Kind::Chamfer { setback: [d; 2] };
+            super::blend_edges(ctx, body, ids, chain_angle, kind, feature)
         }
-        (Edges::Ids(ids), Distance(d)) => super::chamfer_edges_in(ctx, body, ids, d, feature),
-        (Edges::Names(_), DistanceAngle { distance, angle }) if picked.len() == 1 => {
+        (_, DistanceAngle { distance, angle }) if picked.len() == 1 => {
             let Picked { edge, faces, .. } = picked[0];
-            super::chamfer_distance_angle_in(ctx, body, edge, faces[0], distance, angle, feature)
+            let first = match edges {
+                Edges::OnFace(_, first) => first,
+                _ => faces[0],
+            };
+            super::chamfer_distance_angle_in(
+                ctx,
+                body,
+                edge,
+                first,
+                distance,
+                angle,
+                chain_angle,
+                feature,
+            )
         }
         _ => Err(Error::Unsupported(
             "an asymmetric chamfer on several edges".into(),

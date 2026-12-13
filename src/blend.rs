@@ -4,10 +4,10 @@
 //! can also pick only where the faces carrying the names meet; the `_edges` forms take the edges
 //! themselves. The shaped blends (`shaped`) take edges or faces.
 //!
-//! Every form runs on from each edge it is given into every edge that continues it within 5° (the
-//! chain angle), over a face the two share and with the same convexity, and so round the whole
-//! chain: tangent, or kinked that slightly. At such a kink the two pieces meet as at the corner of
-//! two edges named together.
+//! Every form runs on from each edge it is given into every edge that continues it within the chain
+//! angle (5° by default), over a face the two share and with the same convexity, and so round the
+//! whole chain: tangent, or kinked that slightly. At such a kink the two pieces meet as at the
+//! corner of two edges named together.
 //!
 //! A blend's material is the region between the edge and the blend face: a prism along a straight
 //! edge, or a ring (whole or a sector) about a circular one, of the cross-section that the two
@@ -159,7 +159,7 @@ pub fn chamfer_named(
 fn chamfer_named_in(
     ctx: &Ctx,
     body: &Brep,
-    pairs: &[EdgeName],
+    pairs: Pairs,
     distance: f64,
     feature: &str,
 ) -> Result<Brep> {
@@ -189,7 +189,7 @@ pub fn chamfer_two_named(
 fn chamfer_two_named_in(
     ctx: &Ctx,
     body: &Brep,
-    pairs: &[EdgeName],
+    pairs: Pairs,
     along_a: f64,
     along_b: f64,
     feature: &str,
@@ -224,23 +224,8 @@ fn fillet_edges_in(
     radius: f64,
     feature: &str,
 ) -> Result<Brep> {
-    let (apart, names, skip) = apart_names(body, edges)?;
-    let pairs: Vec<EdgeName> = names
-        .iter()
-        .map(|(a, b)| EdgeName { a, b, exact: true })
-        .collect();
-    let out = blend_with(
-        ctx,
-        &apart,
-        &pairs,
-        &skip,
-        Kind::Fillet { radius },
-        feature,
-        true,
-        &[],
-    )
-    .map_err(|e| own_error(body, e))?;
-    Ok(own_names(body, out))
+    let kind = Kind::Fillet { radius };
+    blend_edges(ctx, body, edges, CHAIN_ANGLE, kind, feature)
 }
 
 /// [`chamfer`] of `edges` themselves, each between two faces, set back `distance` on both.
@@ -256,15 +241,27 @@ fn chamfer_edges_in(
     distance: f64,
     feature: &str,
 ) -> Result<Brep> {
-    let (apart, names, skip) = apart_names(body, edges)?;
-    let pairs: Vec<EdgeName> = names
-        .iter()
-        .map(|(a, b)| EdgeName { a, b, exact: true })
-        .collect();
     let kind = Kind::Chamfer {
         setback: [distance; 2],
     };
-    let out = blend_with(ctx, &apart, &pairs, &skip, kind, feature, true, &[])
+    blend_edges(ctx, body, edges, CHAIN_ANGLE, kind, feature)
+}
+
+fn blend_edges(
+    ctx: &Ctx,
+    body: &Brep,
+    edges: &[EdgeId],
+    chain_angle: f64,
+    kind: Kind,
+    feature: &str,
+) -> Result<Brep> {
+    let (apart, names, skip) = apart_names(body, edges)?;
+    let names: Vec<EdgeName> = names
+        .iter()
+        .map(|(a, b)| EdgeName { a, b, exact: true })
+        .collect();
+    let pairs = Pairs(&names, chain_angle);
+    let out = blend_with(ctx, &apart, pairs, &skip, kind, feature, true, &[])
         .map_err(|e| own_error(body, e))?;
     Ok(own_names(body, out))
 }
@@ -290,6 +287,7 @@ pub fn chamfer_two_edges(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn chamfer_two_edges_in(
     ctx: &Ctx,
     body: &Brep,
@@ -297,22 +295,23 @@ fn chamfer_two_edges_in(
     first: FaceId,
     along_first: f64,
     along_other: f64,
+    chain_angle: f64,
     feature: &str,
 ) -> Result<Brep> {
     let (apart, names, skip) = apart_names(body, std::slice::from_ref(&edge))?;
     let (a, b) = &names[0];
-    let Some(first_is_a) = chain_side(&apart, a, b, first, &skip)? else {
+    let Some(first_is_a) = chain_side(&apart, a, b, first, &skip, chain_angle)? else {
         return invalid(
             "the face a chamfer's first distance lies on must be one of the edge's, or one \
              beside the tangent chain it runs round",
         );
     };
     let (a, b) = if first_is_a { (a, b) } else { (b, a) };
-    let pair = EdgeName { a, b, exact: true };
+    let pairs = Pairs(&[EdgeName { a, b, exact: true }], chain_angle);
     let kind = Kind::Chamfer {
         setback: [along_first, along_other],
     };
-    let out = blend_with(ctx, &apart, &[pair], &skip, kind, feature, true, &[])
+    let out = blend_with(ctx, &apart, pairs, &skip, kind, feature, true, &[])
         .map_err(|e| own_error(body, e))?;
     Ok(own_names(body, out))
 }
@@ -323,12 +322,20 @@ fn chamfer_two_edges_in(
 /// edge runs round too; `Some(false)` on `b`'s; `None` where it lies beside no edge of the chain.
 /// A chain keeps the faces on each side in order as it runs on ([`pick`]): along an ellipse's rim
 /// the top is on one side throughout, and the quarters of the wall below it in turn on the other.
-fn chain_side(apart: &Brep, a: &str, b: &str, first: FaceId, skip: &Skip) -> Result<Option<bool>> {
+fn chain_side(
+    apart: &Brep,
+    a: &str,
+    b: &str,
+    first: FaceId,
+    skip: &Skip,
+    chain_angle: f64,
+) -> Result<Option<bool>> {
     let on = format!("{APART}.f{}", first.index());
     if on == a || on == b {
         return Ok(Some(on == a));
     }
-    let picked = pick(apart, &[EdgeName { a, b, exact: true }], skip, true)?;
+    let pairs = Pairs(&[EdgeName { a, b, exact: true }], chain_angle);
+    let picked = pick(apart, pairs, skip, true)?;
     Ok(picked.iter().find_map(|pk| {
         let side = |k: usize| has_name(apart, pk.faces[k], &on);
         if side(0) {
@@ -359,6 +366,7 @@ pub fn chamfer_distance_angle(
     twins::chamfer_distance_angle(&Ctx::NONE, body, edge, first, distance, angle, feature)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn chamfer_distance_angle_in(
     ctx: &Ctx,
     body: &Brep,
@@ -366,6 +374,7 @@ fn chamfer_distance_angle_in(
     first: FaceId,
     distance: f64,
     angle: f64,
+    chain_angle: f64,
     feature: &str,
 ) -> Result<Brep> {
     if !(angle > tol::ANGULAR && angle < PI - tol::ANGULAR) {
@@ -373,15 +382,15 @@ fn chamfer_distance_angle_in(
     }
     let (apart, names, skip) = apart_names(body, std::slice::from_ref(&edge))?;
     let (a, b) = &names[0];
-    let Some(first_is_a) = chain_side(&apart, a, b, first, &skip)? else {
+    let Some(first_is_a) = chain_side(&apart, a, b, first, &skip, chain_angle)? else {
         return invalid(
             "the face a chamfer's distance lies on must be one of the edge's, or one beside the \
              tangent chain it runs round",
         );
     };
     let (a, b) = if first_is_a { (a, b) } else { (b, a) };
-    let pair = EdgeName { a, b, exact: true };
-    let picked = pick(&apart, &[pair], &skip, true).map_err(|e| own_error(body, e))?;
+    let pairs = Pairs(&[EdgeName { a, b, exact: true }], chain_angle);
+    let picked = pick(&apart, pairs, &skip, true).map_err(|e| own_error(body, e))?;
     // A chain no constant section sweeps takes the bevel at the angle in each plane square to it,
     // as [`blend_settled`] sends it to the rolling ball's machinery.
     if rolling_forced()
@@ -418,7 +427,7 @@ fn chamfer_distance_angle_in(
     let kind = Kind::Chamfer {
         setback: [distance, other],
     };
-    let out = blend_with(ctx, &apart, &[pair], &skip, kind, feature, true, &[])
+    let out = blend_with(ctx, &apart, pairs, &skip, kind, feature, true, &[])
         .map_err(|e| own_error(body, e))?;
     Ok(own_names(body, out))
 }
@@ -517,7 +526,7 @@ pub(crate) fn fillet_edges_mitred_about(
     let out = blend_with(
         ctx,
         &apart,
-        &pairs,
+        Pairs(&pairs, CHAIN_ANGLE),
         &skip,
         Kind::Fillet { radius },
         feature,
@@ -784,12 +793,16 @@ pub fn fillet_named(body: &Brep, pairs: &[EdgeName], radius: f64, feature: &str)
 fn fillet_named_in(
     ctx: &Ctx,
     body: &Brep,
-    pairs: &[EdgeName],
+    pairs: Pairs,
     radius: f64,
     feature: &str,
 ) -> Result<Brep> {
     blend(ctx, body, pairs, Kind::Fillet { radius }, feature)
 }
+
+/// The names that select the edges and the maximum turn along their chains.
+#[derive(Clone, Copy)]
+struct Pairs<'a>(&'a [EdgeName<'a>], f64);
 
 /// A picked edge: `faces[k]` is the face `coedges[k]` belongs to, `faces[0]` the one carrying the
 /// first name of the pairs in `pairs`. An edge reached only by following a tangent chain carries
@@ -947,13 +960,7 @@ enum Clip {
     },
 }
 
-pub(crate) fn blend(
-    ctx: &Ctx,
-    body: &Brep,
-    pairs: &[EdgeName],
-    kind: Kind,
-    feature: &str,
-) -> Result<Brep> {
+fn blend(ctx: &Ctx, body: &Brep, pairs: Pairs, kind: Kind, feature: &str) -> Result<Brep> {
     blend_with(ctx, body, pairs, &Skip::default(), kind, feature, true, &[])
 }
 
@@ -963,7 +970,7 @@ pub(crate) fn blend(
 fn blend_with(
     ctx: &Ctx,
     body: &Brep,
-    pairs: &[EdgeName],
+    pairs: Pairs,
     skip: &Skip,
     kind: Kind,
     feature: &str,
@@ -1054,7 +1061,7 @@ fn too_big(body: &Brep, picked: &[Picked], kind: Kind, e: Error) -> Error {
 fn blend_picked(
     ctx: &Ctx,
     body: &Brep,
-    pairs: &[EdgeName],
+    pairs: Pairs,
     skip: &Skip,
     picked: Vec<Picked>,
     kind: Kind,
@@ -1132,7 +1139,7 @@ fn remains(body: &Brep, e: EdgeId, out: &Brep) -> bool {
 fn blend_settled(
     ctx: &Ctx,
     body: &Brep,
-    pairs: &[EdgeName],
+    pairs: Pairs,
     skip: &Skip,
     picked: Vec<Picked>,
     kind: Kind,
@@ -2943,17 +2950,23 @@ pub(crate) fn has_name(body: &Brep, f: FaceId, name: &str) -> bool {
 }
 
 pub(crate) fn picked_edges(body: &Brep, pair: &EdgeName) -> Result<Vec<EdgeId>> {
-    Ok(pick(body, &[*pair], &Skip::default(), true)?
+    let pairs = Pairs(&[*pair], CHAIN_ANGLE);
+    Ok(pick(body, pairs, &Skip::default(), true)?
         .into_iter()
         .map(|pk| pk.edge)
         .collect())
 }
 
 /// Every edge each pair names, in edge order, then every edge a picked one runs on into within
-/// [`CHAIN_ANGLE`], over a face the two share and with the same convexity: a blend runs round the
+/// `chain_angle`, over a face the two share and with the same convexity: a blend runs round the
 /// whole chain of each edge it names, tangent or kinked that slightly. An edge two pairs pick is
 /// blended once and carries both pairs' names.
-fn pick(body: &Brep, pairs: &[EdgeName], skip: &Skip, strict: bool) -> Result<Vec<Picked>> {
+fn pick(
+    body: &Brep,
+    Pairs(pairs, chain_angle): Pairs,
+    skip: &Skip,
+    strict: bool,
+) -> Result<Vec<Picked>> {
     let picked = named(body, pairs, skip, strict)?;
     // Keep the order and sides the pairs picked. Only where several indices name the same
     // two faces do we need to follow the picks separately to tell whose rim each piece is.
@@ -2962,11 +2975,11 @@ fn pick(body: &Brep, pairs: &[EdgeName], skip: &Skip, strict: bool) -> Result<Ve
     for pk in picked.iter().filter(shared) {
         let mut seed = pk.clone();
         seed.pairs = skip.own(body, pk.edge);
-        for link in run_on(body, vec![seed], CHAIN_ANGLE) {
+        for link in run_on(body, vec![seed], chain_angle) {
             reached.entry(link.edge).or_default().extend(link.pairs);
         }
     }
-    let mut out = run_on(body, picked, CHAIN_ANGLE);
+    let mut out = run_on(body, picked, chain_angle);
     for pk in &mut out {
         if let Some(indices) = reached.get(&pk.edge)
             && !pk.pairs.is_disjoint(indices)
@@ -2979,7 +2992,7 @@ fn pick(body: &Brep, pairs: &[EdgeName], skip: &Skip, strict: bool) -> Result<Ve
         return Ok(out);
     }
     out.extend(missed);
-    Ok(run_on(body, out, CHAIN_ANGLE))
+    Ok(run_on(body, out, chain_angle))
 }
 
 /// The edges named directly, before following their chains. A variable radius needs one such edge.
@@ -3127,7 +3140,7 @@ fn run_on(body: &Brep, mut out: Vec<Picked>, chain_angle: f64) -> Vec<Picked> {
                     continue;
                 };
                 let turn = d.dot(-d2).clamp(-1.0, 1.0).acos();
-                if turn > chain_angle {
+                if turn > chain_angle && !tangent(d, -d2) {
                     continue;
                 }
                 // The face it shares keeps its place. Where it runs straight on, the other must
@@ -3174,8 +3187,9 @@ fn run_on(body: &Brep, mut out: Vec<Picked>, chain_angle: f64) -> Vec<Picked> {
 }
 
 /// The most an edge may turn from the way the last edge of a blend's chain arrives and still run
-/// on in the chain, 5° (π/36). An edge that turns by more ends the chain there; one that turns by
-/// less but not at all meets the last at a kink, where the corner is the one the two make named.
+/// on in the chain unless the options say otherwise, 5° (π/36). An edge that turns by more ends the
+/// chain there; one that turns by less but not at all meets the last at a kink, where the corner is
+/// the one the two make named.
 pub(crate) const CHAIN_ANGLE: f64 = std::f64::consts::PI / 36.0;
 
 /// Whether two unit directions agree within the tangency tolerance.
@@ -7533,8 +7547,8 @@ mod tests {
             "box",
         )
         .unwrap();
-        let pairs = by_surface(&[("box.end", "box.v_min")]);
-        let picked = pick(&body, &pairs, &Skip::default(), true).unwrap();
+        let pairs = Pairs(&by_surface(&[("box.end", "box.v_min")]), CHAIN_ANGLE);
+        let picked = pick(&body, pairs, &Skip::default(), true).unwrap();
         let s = section(&body, &picked[0]).unwrap();
         let o = outline(&s, Kind::Fillet { radius: 5.0 }).unwrap();
         let tool = piece(&s, &o, [End::Exact; 2], "f").unwrap();
