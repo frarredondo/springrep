@@ -6940,9 +6940,38 @@ fn rolled(
         }
     }
 
+    // Where a contact crosses a seam at the seam's far end, and no edge but a degenerate one meets
+    // the seam there, as at a sphere's pole where its face closes, the seam lies wholly under the
+    // strip and goes, and the contact runs through that end's vertex. Where another edge meets the
+    // seam there, as a hole's rim the seam ends on, the contact touches that edge too, and that is
+    // not built here.
+    let mut seam_ends: Vec<VertexId> = Vec::new();
+    for i in 0..inner {
+        for (k, &crossed) in crossing[i].iter().enumerate() {
+            if let (Some(j), Some(t)) = (&roll.joints[i][k], crossed)
+                && j.seam
+            {
+                let x = body.edge(j.edge);
+                let far = if x.start == vertices[i] {
+                    x.end
+                } else {
+                    x.start
+                };
+                let p = roll.section(t, None)?.contact[k];
+                let lone = body
+                    .edge_ids()
+                    .filter(|&d| d != j.edge && body.edge(d).curve.is_some())
+                    .all(|d| body.edge(d).start != far && body.edge(d).end != far);
+                if lone && p.dist(body.vertex(far).point) <= tol::LINEAR {
+                    seam_ends.push(far);
+                }
+            }
+        }
+    }
     // Vertices on each segment's corners and on the trims, shared by position.
     // A vertex where the blend dies out, or where a trim ends on an end face's corner, stays, and
-    // its contacts end on it; so does a rim's, which a riding contact runs through.
+    // its contacts end on it; so does a rim's, which a riding contact runs through, and a seam's
+    // far end a contact crosses the seam at.
     let mut pool: Vec<VertexId> = trim_corners
         .values()
         .copied()
@@ -6952,6 +6981,7 @@ fn rolled(
                 .iter()
                 .flat_map(|r| [body.edge(r.edge).start, body.edge(r.edge).end]),
         )
+        .chain(seam_ends.iter().copied())
         .filter_map(|w| vmap[w.index()])
         .collect();
     let mut vertex_at = |out: &mut Brep, p: Point3| -> VertexId {
@@ -7424,8 +7454,13 @@ fn rolled(
                             .all(|&c| taken(body.coedge(c).edge))
                     })
                 });
+                // A seam the contact crosses at its far end, as at a sphere's pole, has its face
+                // on both sides: it goes, and the face closes over where it was. A seam cut back
+                // to its end for any other reason, as where the contact runs into a hole the seam
+                // ends on, is refused like any other edge.
+                let seam = matches!(body.edge_uses(e), &[a, b] if body.coedge_face(a) == body.coedge_face(b));
                 if let Some((p, w)) = other
-                    && faces_go
+                    && (faces_go || seam && seam_ends.contains(&w))
                     && p.dist(body.vertex(w).point) <= tol::LINEAR
                 {
                     dropped_edges.insert(e);
@@ -7477,6 +7512,17 @@ fn rolled(
             let seed = match *hint {
                 Some(h) => face.surface.project_near(start, h),
                 None => face.surface.project(start),
+            };
+            // At a pole the surface's parameter round it says nothing of where the edge leaves,
+            // and the coedge before, come to the pole, nothing of which turn: the edge lies
+            // within one period of the face between the seam's crossings, so it takes that from
+            // its own first step, in the surface's own period.
+            let (_, su, sv) = face.surface.d1(seed.x, seed.y);
+            let seed = if su.norm().min(sv.norm()) <= tol::LINEAR {
+                let first = face.surface.project(curve.eval(ta + (tb - ta) / 32.0));
+                face.surface.project_near(start, first)
+            } else {
+                seed
             };
             let mut uv = seed;
             for q in 1..=32 {
