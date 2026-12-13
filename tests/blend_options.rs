@@ -1,7 +1,7 @@
 use springrep::{
     Error, Result,
     blend::*,
-    boolean::difference,
+    boolean::{difference, split, union},
     codec,
     math::{Frame, Vec2, Vec3},
     measure, primitive,
@@ -478,7 +478,199 @@ fn a_chain_is_judged_at_the_angle_asked_for() {
     assert!(matches!(got, Err(Error::InvalidInput(_))), "{got:?}");
     let wide = ChamferOptions::default().chain_angle(PI / 18.);
     unsupported(ask(wide.clone().corner(Corner::Flat)), "corner");
-    let out = ask(wide).unwrap();
+    let out = ask(wide.clone()).unwrap();
     let rim = Vec3::new(on_next.x, on_next.y, 10.);
     assert!(measure::edge_at(&out, rim).unwrap().1 > tol::LINEAR);
+
+    let bottom = measure::edge_at(&b, Vec3::new(on_next.x, on_next.y, 0.))
+        .unwrap()
+        .0;
+    let both = Edges::OnFace(&[bottom, e], next);
+    let batch = |options| chamfer_with(&b, both, ChamferSize::Two(1., 2.), &options, "c");
+    let along = ChamferOptions::default().measure(Measure::AlongFace);
+    assert!(matches!(batch(along.clone()), Err(Error::InvalidInput(_))));
+    unsupported(batch(along.chain_angle(PI / 18.)), "measure");
+    let out = batch(wide).unwrap();
+    for z in [1., 9.] {
+        assert!(measure::edge_at(&out, Vec3::new(5., 0., z)).unwrap().1 <= tol::LINEAR);
+    }
+}
+
+fn check_bevels(out: &Brep, volume: f64, count: usize) {
+    assert!((measure::volume(out) - volume).abs() < 1e-9 * volume);
+    let names = out.name_counts();
+    for i in 0..count {
+        assert_eq!(names.get(&format!("c.bevel_{i}")), Some(&1), "{names:?}");
+    }
+}
+
+#[test]
+fn a_short_diagonal_is_picked_before_either_neighbour_can_take_it() {
+    let points = [(0., 0.), (10., 0.), (10., 9.8), (9.8, 10.), (0., 10.)];
+    let plan = Profile::polygon(&points.map(|(x, y)| Vec2::new(x, y)), &["side"]);
+    let b = extrude(&plan, &Frame::WORLD, 10., "b").unwrap();
+    let top = measure::face_at(&b, Vec3::new(5., 5., 10.)).unwrap().0;
+    let ids = [(10., 5.), (9.9, 9.9), (5., 10.)]
+        .map(|(x, y)| measure::edge_at(&b, Vec3::new(x, y, 10.)).unwrap().0);
+    let on = Edges::OnFace(&ids, top);
+    let out = chamfer_with(
+        &b,
+        on,
+        ChamferSize::Two(1., 2.),
+        &ChamferOptions::default(),
+        "c",
+    )
+    .unwrap();
+    // Above the first 8, integrate (10 − i)² less half the square of the clip's leg
+    // max(0, 0.2 − (2 − √2)i) as the inset i goes from 0 to 1 in height 2.
+    let clip = 0.2_f64.powi(3) / (3. * (2. - 2_f64.sqrt()));
+    check_bevels(&out, 8. * 99.98 + 2. * (90. + 1. / 3.) - clip, 3);
+}
+
+fn xz(points: &[(f64, f64)], names: &[&str]) -> Brep {
+    let points: Vec<_> = points.iter().map(|&(x, z)| Vec2::new(x, z)).collect();
+    let frame = Frame::new(Vec3::ZERO, -Vec3::Y, Vec3::X).unwrap();
+    extrude(&Profile::polygon(&points, names), &frame, 10., "b").unwrap()
+}
+
+const ANGLED: ChamferSize = ChamferSize::DistanceAngle {
+    distance: 1.,
+    angle: FRAC_PI_4,
+};
+
+#[test]
+fn four_edges_on_a_sloping_top_have_three_second_distances() {
+    let b = xz(
+        &[(0., 0.), (20., 0.), (20., 5.), (0., 10.)],
+        &["base", "low", "top", "high"],
+    );
+    let top = measure::face_at(&b, Vec3::new(10., -5., 7.5)).unwrap().0;
+    let ids = [
+        (10., 0., 7.5),
+        (20., -5., 5.),
+        (10., -10., 7.5),
+        (0., -5., 10.),
+    ]
+    .map(|(x, y, z)| measure::edge_at(&b, Vec3::new(x, y, z)).unwrap().0);
+    let names = ["b.start", "b.low", "b.end", "b.high"].map(|b| EdgeName {
+        a: "b.top",
+        b,
+        exact: true,
+    });
+    let bevel = |edges: Edges, size| chamfer_with(&b, edges, size, &ChamferOptions::default(), "c");
+    for edges in [Edges::OnFace(&ids, top), Edges::Names(&names)] {
+        let out = bevel(edges, ANGLED).unwrap();
+        // At depth t normal to the top the two long cuts leave width 10 − 2(1 − t)₊.
+        // The end cuts take that width times (1 − 5t/4)₊ and (1 − 3t/4)₊.
+        // Integrating to 4/5 and 4/3 gives 256/75 and 71/12.
+        check_bevels(&out, 1500. - 425_f64.sqrt() - 256. / 75. - 71. / 12., 4);
+    }
+    for e in ids {
+        let on = Edges::OnFace(&[e], top);
+        same(
+            bevel(on, ANGLED),
+            chamfer_distance_angle(&b, e, top, 1., FRAC_PI_4, "c"),
+        );
+        same(
+            bevel(on, ChamferSize::Two(1., 2.)),
+            chamfer_two_edges(&b, e, top, 1., 2., "c"),
+        );
+    }
+}
+
+#[test]
+fn unequal_reaches_cannot_be_intersected_across_a_concave_edge() {
+    let b = xz(
+        &[
+            (0., 0.),
+            (20., 0.),
+            (20., 3.),
+            (10., 5.),
+            (10., 10.),
+            (0., 10.),
+        ],
+        &["wall"],
+    );
+    let bevel = |b: &Brep, ids: [(f64, f64); 2], first| {
+        let ids = ids.map(|(x, z)| measure::edge_at(b, Vec3::new(x, -5., z)).unwrap().0);
+        let first = measure::face_at(b, first).unwrap().0;
+        let on = Edges::OnFace(&ids, first);
+        chamfer_with(b, on, ANGLED, &ChamferOptions::default(), "c")
+    };
+    // The lower bevel adds 10 × 1.25/2 on the 1 in 5 slope. Intersection loses it.
+    let riser = Vec3::new(10., -5., 7.);
+    unsupported(bevel(&b, [(10., 5.), (10., 10.)], riser), "concave");
+    // Cut alone on a leaning front, each bevel stops at the other's wall. Together they must
+    // also take the corner between them.
+    let origin = Vec3::new(0., -5., 0.);
+    let b = split(&b, origin, Vec3::new(0.1, 1., 0.)).unwrap().1;
+    let front = Vec3::new(5., -5.5, 5.);
+    unsupported(bevel(&b, [(15., 4.), (10., 7.)], front), "concave");
+    // Both bevels are 1 wide on a top only 1.5 wide.
+    let b = xz(&[(0., 0.), (1.5, 0.), (1.5, 10.), (0., 9.9)], &["wall"]);
+    let top = Vec3::new(0.75, -5., 9.95);
+    unsupported(bevel(&b, [(0., 9.9), (1.5, 10.)], top), "overlap");
+}
+
+#[test]
+fn each_edge_sets_its_own_side_and_its_chains_second_distance() {
+    let top_of = |b: &Brep, p| measure::face_at(b, p).unwrap().0;
+    let removed = |b: &Brep, points: &[Vec3], first, size| {
+        let ids: Vec<_> = points
+            .iter()
+            .map(|&p| measure::edge_at(b, p).unwrap().0)
+            .collect();
+        let on = Edges::OnFace(&ids, first);
+        let out = chamfer_with(b, on, size, &ChamferOptions::default(), "c").unwrap();
+        measure::volume(b) - measure::volume(&out)
+    };
+    let check = |b: &Brep, points: [Vec3; 2], first, size| {
+        let apart = points.map(|p| removed(b, &[p], first, size));
+        let both = removed(b, &points, first, size);
+        assert!(
+            (both - apart[0] - apart[1]).abs() < 1e-9,
+            "{both} {apart:?}"
+        );
+    };
+    // The front turns twice by 3° under a top sloping both ways.
+    let y = 10. * 3_f64.to_radians().tan();
+    let points = [
+        (-10., y),
+        (0., 0.),
+        (10., 0.),
+        (20., y),
+        (20., 20.),
+        (-10., 20.),
+    ];
+    let plan = Profile::polygon(&points.map(|(x, y)| Vec2::new(x, y)), &["side"]);
+    let b = extrude(&plan, &Frame::WORLD, 20., "b").unwrap();
+    let b = split(&b, Vec3::Z * 10., Vec3::new(-0.2, -0.2, 1.))
+        .unwrap()
+        .1;
+    let top = top_of(&b, Vec3::new(0., 10., 12.));
+    let a = Vec3::new(-5., y / 2., 9. + y / 10.);
+    let z = Vec3::new(15., y / 2., 13. + y / 10.);
+    check(&b, [a, Vec3::new(0., 20., 14.)], top, ANGLED);
+    // Both picks reach the middle piece in one step. Reversing them must keep its bevel.
+    let cut = |ends: [Vec3; 2]| removed(&b, &ends, top, ANGLED);
+    assert!((cut([a, z]) - cut([z, a])).abs() < 1e-9);
+
+    // From the notch, the top's rim rounds the corner to the left wall on the front's side,
+    // and the front's rim runs under the block to the same wall on the top's side.
+    let at = |z| Frame::WORLD.translated(Vec3::Z * z);
+    let half = |z| primitive::block(&at(z), Vec3::new(30., 10., 5.), "b").unwrap();
+    let round = |b: &Brep, pairs: &[(&str, &str)], f| fillet(b, pairs, 2., f).unwrap();
+    let b = union(&round(&half(5.), &[("b.v_min", "b.u_min")], "r"), &half(0.)).unwrap();
+    let under = [
+        ("b.end", "b.u_max"),
+        ("b.u_max", "b.start"),
+        ("b.start", "b.u_min"),
+    ];
+    let b = round(&b, &under, "s");
+    let notch = at(5.).translated(Vec3::new(13., -1., 0.));
+    let notch = primitive::block(&notch, Vec3::new(4., 4., 9.), "n").unwrap();
+    let b = difference(&b, &notch).unwrap();
+    let ends = [8., 22.].map(|x| Vec3::new(x, 0., 10.));
+    let left = top_of(&b, Vec3::new(0., 6., 5.));
+    check(&b, ends, left, ChamferSize::Two(0.5, 1.));
 }
