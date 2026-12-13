@@ -9,9 +9,9 @@ use springrep::{
     math::{Frame, Point3, Vec2, Vec3},
     measure,
     pick::edges_named,
-    profile::Profile,
-    sweep::extrude,
-    topo::{Brep, EdgeId},
+    profile::{NamedSegment, Profile},
+    sweep::{extrude, revolve},
+    topo::{Brep, EdgeId, FaceName},
 };
 
 /// A 20 × 20 block 10 tall, and its one edge between the `u_max` and `v_max` sides.
@@ -124,21 +124,73 @@ fn edges_along(b: &Brep, on: Point3, dir: Vec3) -> Vec<EdgeId> {
         .collect()
 }
 
-#[test]
-fn a_fillet_of_one_half_of_a_split_edge_rounds_the_whole_of_it() {
-    // A 20 × 20 block 10 tall joined to its mirror image across its x = 10 side: the union's top
-    // and back faces each span both, and the edge between them stays two edges, split at the join.
+/// A 20 × 20 block 10 tall joined to its mirror image across its x = 10 side: the union's top and
+/// back faces each span both, and the edge between them stays two edges, split at the join.
+fn split_ridge() -> Brep {
     let (left, _) = block_and_edge();
     let mut right = left.clone();
     let mirror = [[-1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
     right
         .transform_similar(mirror, Vec3::new(20.0, 0.0, 0.0))
         .unwrap();
-    let b = union(&left, &right).unwrap();
+    union(&left, &right).unwrap()
+}
+
+#[test]
+fn a_fillet_of_one_half_of_a_split_edge_rounds_the_whole_of_it() {
+    let b = split_ridge();
     let ridge = edges_along(&b, Point3::new(0.0, 10.0, 10.0), Vec3::X);
     assert_eq!(ridge.len(), 2, "the model's edge is split in two");
     let out = fillet_edges(&b, &ridge[..1], 2.0, "f").unwrap();
     // The 2 × 2 square less a quarter disc of radius 2 goes along the whole 40 of the edge.
     let want = 8000.0 - 40.0 * (4.0 - PI);
     assert!((measure::volume(&out) - want).abs() < 1e-9 * want);
+}
+
+#[test]
+fn each_rim_of_a_half_torus_takes_its_own_index() {
+    let half = Profile::outline(vec![
+        NamedSegment::arc(Vec2::new(5.0, 0.0), 2.0, 0.0, PI, "arc"),
+        NamedSegment::line(Vec2::new(3.0, 0.0), Vec2::new(7.0, 0.0), "base"),
+    ]);
+    let xz = Frame::new(Vec3::ZERO, -Vec3::Y, Vec3::X).unwrap();
+    let b = revolve(&half, &xz, Vec3::ZERO, Vec3::Z, 2.0 * PI, "t").unwrap();
+    let rim = |r| measure::edge_at(&b, Vec3::new(0.0, r, 0.0)).unwrap().0;
+    let (inner, outer) = (rim(3.0), rim(7.0));
+    for edges in [[inner, outer], [outer, inner], [inner, inner]] {
+        for (out, feature, name) in [
+            (chamfer_edges(&b, &edges, 0.2, "c").unwrap(), "c", "bevel"),
+            (fillet_edges(&b, &edges, 0.2, "f").unwrap(), "f", "round"),
+        ] {
+            for (i, edge) in edges.into_iter().enumerate() {
+                let label = FaceName::new(feature, format!("{name}_{i}"));
+                let faces: Vec<_> = out
+                    .face_ids()
+                    .filter(|&f| out.face(f).names.contains(&label))
+                    .collect();
+                assert_eq!(faces.len(), 1, "{label}");
+                assert_eq!(
+                    measure::face_bbox(&out, faces[0]).max.x < 5.0,
+                    edge == inner
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_rim_keeps_its_indices_after_a_concave_cut_takes_a_piece_of_it() {
+    // A lug flush with the top parts the ridge into two rims. Its concave upright is cut first and
+    // takes the 0.3 of the ridge between the lug and the join.
+    let lug = Profile::rect(Vec2::new(7.7, 10.0), 4.0, 8.0);
+    let base = Frame::WORLD.translated(Vec3::Z * 5.0);
+    let b = union(&split_ridge(), &extrude(&lug, &base, 5.0, "lug").unwrap()).unwrap();
+    let edge = |x, z| measure::edge_at(&b, Vec3::new(x, 10.0, z)).unwrap().0;
+    let edges = [(9.85, 10.0), (9.7, 7.0), (20.0, 10.0), (0.0, 10.0)].map(|(x, z)| edge(x, z));
+    let out = chamfer_edges(&b, &edges, 0.5, "c").unwrap();
+    for (x, own) in [(20.0, vec![0, 2]), (0.0, vec![3])] {
+        let f = measure::face_at(&out, Vec3::new(x, 9.75, 9.75)).unwrap().0;
+        let own = own.iter().map(|i| FaceName::new("c", format!("bevel_{i}")));
+        assert_eq!(out.face(f).names, own.collect());
+    }
 }
