@@ -510,7 +510,7 @@ revolution has no caps. The rules every operation follows:
 - **Merged faces carry the union.** When same-domain faces merge, the result carries every name of
   every face merged into it.
 - **Blend faces are named by their operation.** A chamfer or fillet face is `<op>.bevel_<i>` or
-  `<op>.round_<i>` for the edge pair `i`, and a vertex blend `<op>.corner`.
+  `<op>.round_<i>` for pair `i` or edge `edges[i]`, and a vertex blend `<op>.corner`.
 - A face the result loses simply disappears; nothing is renamed to fill its place.
 - **A reshaped face keeps its names.** A face a later operation trims, holes, tilts (a draft) or
   moves along its normal keeps every name it had; an outward shell's inside is the modelled faces
@@ -1145,7 +1145,9 @@ pairs pick is blended once, its face named for both. An exact pair takes only th
 carrying the two names themselves meet, not every face on their surfaces: where a boss's underside
 lies on the block's top plane, the pair of the boss's side and the underside picks the convex edge
 below the boss and not the concave one where the side stands on the block. The forms that take edges
-themselves pick only those: another edge between the same two faces (a bore's other rim) is left.
+themselves pick only those: another edge between the same two faces (a bore's other rim) is left, or
+picked too takes its own index. An edge given twice takes both indices, as do two edges between the
+same two faces on one chain.
 
 Where concave and convex picked edges meet at a vertex (other than at a saddle, below), the concave
 ones are blended first, and the convex ones are picked again on the result, where they run on round

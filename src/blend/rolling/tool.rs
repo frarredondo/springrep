@@ -1413,7 +1413,7 @@ mod tests {
             b: "p.arc",
             exact: false,
         };
-        let chain = pick(&body, &[pair], &[], true).unwrap();
+        let chain = pick(&body, &[pair], &Default::default(), true).unwrap();
         assert_eq!(chain.len(), 1);
         let keep = (0..2)
             .find(|&k| matches!(body.face(chain[0].faces[k]).surface, Surface::Plane(_)))
@@ -1459,7 +1459,7 @@ mod tests {
     /// `run` past both its ends, its side on whichever of the two is a plane.
     fn piece_along(body: &crate::topo::Brep, a: &str, b: &str, ball: f64, run: f64) -> Brep {
         let pair = EdgeName { a, b, exact: false };
-        let chain = pick(body, &[pair], &[], true).unwrap();
+        let chain = pick(body, &[pair], &Default::default(), true).unwrap();
         assert_eq!(chain.len(), 1);
         let keep = (0..2)
             .find(|&k| matches!(body.face(chain[0].faces[k]).surface, Surface::Plane(_)))
@@ -1575,7 +1575,7 @@ mod tests {
             b: "lens.b",
             exact: false,
         };
-        let chain = pick(&body, &[pair], &[], true).unwrap();
+        let chain = pick(&body, &[pair], &Default::default(), true).unwrap();
         assert!(!chain.is_empty());
         let spec = Spec {
             run: 1.0,

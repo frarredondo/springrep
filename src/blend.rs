@@ -100,7 +100,9 @@ use crate::{
     math::{Frame, Point3, Vec2, Vec3},
     profile::{NamedSegment, Profile, ProfileLoop, Segment},
     sweep, tol,
-    topo::{Brep, CoedgeId, CoedgeSpec, EdgeId, FaceId, FaceName, Facts, OnFace, PCurve, VertexId},
+    topo::{
+        Brep, CoedgeId, CoedgeSpec, Edge, EdgeId, FaceId, FaceName, Facts, OnFace, PCurve, VertexId,
+    },
 };
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -212,6 +214,7 @@ pub fn fillet(body: &Brep, pairs: &[(&str, &str)], radius: f64, feature: &str) -
 }
 
 /// [`fillet`] of `edges` themselves, each between two faces. Every face keeps its names.
+/// The rounds of `edges[i]` and its chain, up to another pick's, are `<feature>.round_<i>`.
 pub fn fillet_edges(body: &Brep, edges: &[EdgeId], radius: f64, feature: &str) -> Result<Brep> {
     twins::fillet_edges(&Ctx::NONE, body, edges, radius, feature)
 }
@@ -243,6 +246,7 @@ fn fillet_edges_in(
 }
 
 /// [`chamfer`] of `edges` themselves, each between two faces, set back `distance` on both.
+/// The bevels of `edges[i]` and its chain, up to another pick's, are `<feature>.bevel_<i>`.
 pub fn chamfer_edges(body: &Brep, edges: &[EdgeId], distance: f64, feature: &str) -> Result<Brep> {
     twins::chamfer_edges(&Ctx::NONE, body, edges, distance, feature)
 }
@@ -321,13 +325,7 @@ fn chamfer_two_edges_in(
 /// edge runs round too; `Some(false)` on `b`'s; `None` where it lies beside no edge of the chain.
 /// A chain keeps the faces on each side in order as it runs on ([`pick`]): along an ellipse's rim
 /// the top is on one side throughout, and the quarters of the wall below it in turn on the other.
-fn chain_side(
-    apart: &Brep,
-    a: &str,
-    b: &str,
-    first: FaceId,
-    skip: &[Point3],
-) -> Result<Option<bool>> {
+fn chain_side(apart: &Brep, a: &str, b: &str, first: FaceId, skip: &Skip) -> Result<Option<bool>> {
     let on = format!("{APART}.f{}", first.index());
     if on == a || on == b {
         return Ok(Some(on == a));
@@ -609,13 +607,18 @@ fn own_error(body: &Brep, e: Error) -> Error {
     }
 }
 
-/// A body with its faces named apart, the pair of names of each edge to blend, and a point on each
-/// edge those names pick that is not to be blended.
-type Apart = (Brep, Vec<(String, String)>, Vec<Point3>);
+/// What the pairs of temporary face names alone cannot tell: a point on each edge to leave out,
+/// and the indices of each edge picked, where several picks lie between the same faces.
+#[derive(Default)]
+struct Skip<'a> {
+    points: Vec<Point3>,
+    seeds: Vec<(&'a Edge, BTreeSet<usize>)>,
+}
 
-/// `body` with its faces named apart, the pair of names of each of `edges`, and a point on each
-/// other edge between the same two faces (a bore's other rim), which the names would also pick.
-fn apart_names(body: &Brep, edges: &[EdgeId]) -> Result<Apart> {
+type Apart<'a> = (Brep, Vec<(String, String)>, Skip<'a>);
+
+/// `body` with its faces named apart, each edge's pair of names and which other edges to skip.
+fn apart_names<'a>(body: &'a Brep, edges: &[EdgeId]) -> Result<Apart<'a>> {
     let mut apart = body.clone();
     let name = |f: FaceId| format!("{APART}.f{}", f.index());
     for f in body.face_ids() {
@@ -698,7 +701,7 @@ fn apart_names(body: &Brep, edges: &[EdgeId]) -> Result<Apart> {
             .collect()
     };
     let wanted: Vec<BTreeSet<FaceId>> = edges.iter().map(|&e| faces_of(e)).collect();
-    let skip = body
+    let points = body
         .edge_ids()
         .filter(|e| !edges.contains(e) && wanted.contains(&faces_of(*e)))
         .filter_map(|e| {
@@ -707,7 +710,11 @@ fn apart_names(body: &Brep, edges: &[EdgeId]) -> Result<Apart> {
             Some(c.eval(0.5 * (edge.range.0 + edge.range.1)))
         })
         .collect();
-    Ok((apart, names, skip))
+    let seeds = (0..)
+        .zip(edges)
+        .map(|(i, &e)| (body.edge(e), [i].into()))
+        .collect();
+    Ok((apart, names, Skip { points, seeds }))
 }
 
 /// [`fillet`] of the edges `pairs` name.
@@ -888,17 +895,17 @@ pub(crate) fn blend(
     kind: Kind,
     feature: &str,
 ) -> Result<Brep> {
-    blend_with(ctx, body, pairs, &[], kind, feature, true, &[])
+    blend_with(ctx, body, pairs, &Skip::default(), kind, feature, true, &[])
 }
 
 /// [`blend`], the ball's swing round concave edges between its rounds put back where `swing`, and
-/// no edge through a point of `skip` picked by the pairs' names.
+/// edges picked by id distinguished even when picked again.
 #[allow(clippy::too_many_arguments)]
 fn blend_with(
     ctx: &Ctx,
     body: &Brep,
     pairs: &[EdgeName],
-    skip: &[Point3],
+    skip: &Skip,
     kind: Kind,
     feature: &str,
     swing: bool,
@@ -912,6 +919,15 @@ fn blend_with(
         return invalid("a blend's size must be positive");
     }
     let picked = pick(body, pairs, skip, true)?;
+    // Later picks go by the indices each edge has now: a cut can take the whole of `edges[i]` and
+    // leave the rest of its chain.
+    let indexed = |pk: &Picked| (body.edge(pk.edge), pk.pairs.clone());
+    let seeds = match skip.seeds[..] {
+        [] => Vec::new(),
+        _ => picked.iter().map(indexed).collect(),
+    };
+    let points = skip.points.clone();
+    let skip = &Skip { points, seeds };
     // Concave and convex edges meeting at a vertex: the concave ones are blended first, and the
     // convex ones then run on round the rounds those leave, as a tangent chain picked again.
     let convex: Vec<Option<bool>> = picked
@@ -988,7 +1004,7 @@ fn blend_picked(
     ctx: &Ctx,
     body: &Brep,
     pairs: &[EdgeName],
-    skip: &[Point3],
+    skip: &Skip,
     picked: Vec<Picked>,
     kind: Kind,
     feature: &str,
@@ -1066,7 +1082,7 @@ fn blend_settled(
     ctx: &Ctx,
     body: &Brep,
     pairs: &[EdgeName],
-    skip: &[Point3],
+    skip: &Skip,
     picked: Vec<Picked>,
     kind: Kind,
     feature: &str,
@@ -2876,7 +2892,7 @@ pub(crate) fn has_name(body: &Brep, f: FaceId, name: &str) -> bool {
 }
 
 pub(crate) fn picked_edges(body: &Brep, pair: &EdgeName) -> Result<Vec<EdgeId>> {
-    Ok(pick(body, &[*pair], &[], true)?
+    Ok(pick(body, &[*pair], &Skip::default(), true)?
         .into_iter()
         .map(|pk| pk.edge)
         .collect())
@@ -2886,8 +2902,45 @@ pub(crate) fn picked_edges(body: &Brep, pair: &EdgeName) -> Result<Vec<EdgeId>> 
 /// [`CHAIN_ANGLE`], over a face the two share and with the same convexity: a blend runs round the
 /// whole chain of each edge it names, tangent or kinked that slightly. An edge two pairs pick is
 /// blended once and carries both pairs' names.
-fn pick(body: &Brep, pairs: &[EdgeName], skip: &[Point3], strict: bool) -> Result<Vec<Picked>> {
-    Ok(run_on(body, named(body, pairs, skip, strict)?, CHAIN_ANGLE))
+fn pick(body: &Brep, pairs: &[EdgeName], skip: &Skip, strict: bool) -> Result<Vec<Picked>> {
+    let picked = named(body, pairs, &skip.points, strict)?;
+    // Keep the order and sides the pairs picked. Only where several indices name the same
+    // two faces do we need to follow the picks separately to tell whose rim each piece is.
+    if skip.seeds.is_empty() || picked.iter().all(|pk| pk.pairs.len() == 1) {
+        return Ok(run_on(body, picked, CHAIN_ANGLE));
+    }
+    let mut reached: HashMap<EdgeId, BTreeSet<usize>> = HashMap::default();
+    for pk in picked.iter().filter(|pk| pk.pairs.len() > 1) {
+        let mut seed = pk.clone();
+        let edge = body.edge(pk.edge);
+        seed.pairs.retain(|i| {
+            let mut seeds = skip.seeds.iter();
+            seeds.any(|(was, own)| own.contains(i) && remains_of(edge, was))
+        });
+        for link in run_on(body, vec![seed], CHAIN_ANGLE) {
+            reached.entry(link.edge).or_default().extend(link.pairs);
+        }
+    }
+    let mut out = run_on(body, picked, CHAIN_ANGLE);
+    for pk in &mut out {
+        if let Some(indices) = reached.get(&pk.edge)
+            && !pk.pairs.is_disjoint(indices)
+        {
+            pk.pairs.retain(|i| indices.contains(i));
+        }
+    }
+    Ok(out)
+}
+
+/// A cut can shorten an edge and change its id. Test a point of the remaining stretch
+/// against the original edge, whose own midpoint the cut may have taken.
+fn remains_of(edge: &Edge, original: &Edge) -> bool {
+    let (Some(c), Some(old)) = (&edge.curve, &original.curve) else {
+        return false;
+    };
+    let q = c.eval(0.5 * (edge.range.0 + edge.range.1));
+    let t = old.project(q, original.range.0, original.range.1);
+    old.eval(t).dist(q) <= tol::LINEAR
 }
 
 /// The edges named directly, before following their chains. A variable radius needs one such edge.
@@ -7421,7 +7474,8 @@ mod tests {
             "box",
         )
         .unwrap();
-        let picked = pick(&body, &by_surface(&[("box.end", "box.v_min")]), &[], true).unwrap();
+        let pairs = by_surface(&[("box.end", "box.v_min")]);
+        let picked = pick(&body, &pairs, &Skip::default(), true).unwrap();
         let s = section(&body, &picked[0]).unwrap();
         let o = outline(&s, Kind::Fillet { radius: 5.0 }).unwrap();
         let tool = piece(&s, &o, [End::Exact; 2], "f").unwrap();
