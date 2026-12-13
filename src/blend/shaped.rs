@@ -1119,14 +1119,20 @@ fn given_section(setback: f64, ctrl: &[Vec2], weights: &[f64]) -> Result<()> {
     Ok(())
 }
 
-/// `s` with the straight convex edge `e` between two planes rounded by rolling a ball along it,
-/// whose radius runs evenly with length along the edge, from `r_from` at the end nearest `from` to
-/// `r_to` at the other. The balls' centres run along a line, their radius growing evenly along
-/// it, so their envelope is a right circular cone about that line, tangent to each plane along the
-/// line of the balls' feet: the corner wedge less that cone is cut away. Where the radius varies,
-/// the round's section square to the edge is not a circle; [`fillet_variable_section`] makes the
-/// round whose sections are. Only a convex edge is rounded: a concave one is refused, as is a ball
-/// whose feet leave a face.
+/// `s` with the chain of the edge `e` rounded by rolling a ball along it, whose radius runs evenly
+/// with length along the chain, from `r_from` at the end nearest `from` to `r_to` at the other.
+/// The chain is the one a fillet rounds: the edge and every edge it runs on into. Each ball stands
+/// abreast of the point of the chain that sizes it, its centre in the plane square to the chain
+/// there, the radius from both faces, and touches each face at the foot of its centre. A closed
+/// chain has no end for the radius to run between: its radii must be equal, and its round is the
+/// fillet's.
+///
+/// On a straight convex edge between two planes that runs on into no other, the balls' centres run
+/// along a line, their radius growing evenly along it, so their envelope is a right circular cone
+/// about that line, tangent to each plane along the line of the balls' feet: the corner wedge less
+/// that cone is cut away. Elsewhere the balls' arcs between their feet are swept along the chain
+/// and fitted. Where the radius varies, the round's section square to the edge is not a circle;
+/// [`fillet_variable_section`] makes the round whose sections are.
 pub fn fillet_variable(
     s: &Brep,
     e: EdgeId,
@@ -1159,6 +1165,26 @@ pub(in crate::blend) fn fillet_variable_in(
             )));
         }
         return crate::blend::fillet_edges_in(ctx, s, &[e], r_from, feature);
+    }
+    // On a straight convex edge between two planes that runs on into no other, the balls'
+    // envelope is a cone, made exactly. Elsewhere the ball rolls, standing abreast of the point of
+    // the chain that sizes it, as it does on that edge too.
+    let plane =
+        |c: crate::topo::CoedgeId| matches!(s.face(s.coedge_face(c)).surface, Surface::Plane(_));
+    let chain = crate::blend::rolling::variable_chain(s, e)?;
+    let cone = matches!(x.curve, Some(Curve::Line(_)))
+        && s.edge_uses(e).iter().all(|&c| plane(c))
+        && variable::convex(s, e).unwrap_or(false)
+        && chain.len() == 1;
+    if !cone {
+        return crate::blend::rolling::round_variable_along(
+            ctx,
+            s,
+            chain,
+            from,
+            [r_from, r_to],
+            feature,
+        );
     }
     Ok(named_made(
         fillet_variable_raw(ctx, s, e, from, r_from, r_to)?,

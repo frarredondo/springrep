@@ -257,6 +257,42 @@ pub(crate) fn band(a: &Surface, b: &Surface, q: Point3, dir: Vec3) -> f64 {
     (2.0 * tol::LINEAR / (2.0 * gap / (h * h))).sqrt()
 }
 
+/// How deep the surfaces pass through each other beside `q`, a point of a curve along `dir` where
+/// they meet without crossing; `None` where they cross there. The gap is read a step `h` off the
+/// curve each way, as [`band`] reads it.
+///
+/// Surfaces that cross at more than the tangent angle are more than [`tol::TANGENT`]` · h` apart
+/// on both sides, `a` under `b` on one and over it on the other. Where the gap on one side is
+/// within that, the surfaces are tangent there as seen from `q`, though their normals at `q`
+/// itself, a little off the curve of contact, may differ by more: a round leaves the wall it is
+/// tangent to along a line, lies in it to rounding on one side and bends away on the other, and
+/// a trace of the two runs wherever beside that line rounding puts it. The depth there is nil.
+///
+/// Where `a` is on one side of `b` both ways, the two are tangent along a curve near `q` and
+/// rounding has sunk one into the other: they cross along two curves either side of it and
+/// nowhere pass through each other by more than the sliver between is deep. The gap across is
+/// read as the parabola through its three values, nil at `q`: with the gaps `g₊` and `g₋` it
+/// bends by `κ = (g₊ + g₋)/h²`, is least `d = (g₋ − g₊)/(2κh)` from `q`, and is `κd²/2` deep.
+pub(crate) fn dip(a: &Surface, b: &Surface, q: Point3, dir: Vec3) -> Option<f64> {
+    let ua = a.project(q);
+    let across = a.normal(ua.x, ua.y).cross(dir).unit()?;
+    let h = 1e-3;
+    let gap = |side: f64| {
+        let w = a.project(q + across * (side * h));
+        csi::signed_distance(b, a.eval(w.x, w.y))
+    };
+    let (up, down) = (gap(1.0), gap(-1.0));
+    if up.abs().min(down.abs()) <= tol::TANGENT * h {
+        return Some(0.0);
+    }
+    if up * down < 0.0 {
+        return None;
+    }
+    let bend = (up + down) / (h * h);
+    let least = (down - up) / (2.0 * bend * h);
+    Some(0.5 * bend.abs() * least * least)
+}
+
 /// How far from `p`, a point of both surfaces where they are tangent and cross, a point within the
 /// tolerance of both can lie in every direction: `√(2·tol/|λ|)` for the gap form's eigenvalue `λ`
 /// of largest size. Two branches of their intersection cross there, and a trace of either passes
@@ -375,6 +411,53 @@ mod tests {
         let t = touch_at(&plane, &sphere, Vec3::new(0.0, 0.0, 2.0)).expect("a point touch");
         let want = (4.0 * tol::LINEAR).sqrt();
         assert!((t.reach - want).abs() <= 1e-4 * want, "{}", t.reach);
+    }
+
+    #[test]
+    fn a_cylinder_sunk_into_a_plane_dips_as_deep_as_it_is_sunk() {
+        // The cylinder of radius 1 about y, its axis 1 − ε over the plane z = 0, crosses the
+        // plane along x = ±√(2ε − ε²) and is ε deep between. Sunk by less than the step the gap
+        // is read at reaches, both crossings are the edges of one sliver; sunk deeper, or tilted
+        // through the plane, the cylinder changes sides across each crossing.
+        let plane = Surface::Plane(Plane {
+            frame: Frame::from_axis(Vec3::ZERO, Vec3::Z).unwrap(),
+        });
+        for sunk in [1e-13, 1e-10, 1e-8] {
+            let c = cyl([0.0, 0.0, 1.0 - sunk], [0.0, 1.0, 0.0], 1.0);
+            let x = (2.0 * sunk - sunk * sunk).sqrt();
+            for (s, t) in [(&c, &plane), (&plane, &c)] {
+                let got = dip(s, t, Vec3::new(x, 0.3, 0.0), Vec3::Y).expect("a sliver");
+                assert!((got - sunk).abs() <= 1e-5 * sunk, "{sunk}: {got}");
+            }
+        }
+        let deep = 1e-5_f64;
+        let c = cyl([0.0, 0.0, 1.0 - deep], [0.0, 1.0, 0.0], 1.0);
+        let x = (2.0 * deep - deep * deep).sqrt();
+        assert!(dip(&c, &plane, Vec3::new(x, 0.3, 0.0), Vec3::Y).is_none());
+        let through = cyl([0.0, 0.0, 0.0], [0.0, 1.0, 0.0], 1.0);
+        assert!(dip(&through, &plane, Vec3::new(1.0, 0.3, 0.0), Vec3::Y).is_none());
+    }
+
+    #[test]
+    fn planes_crossing_within_the_tangent_angle_do_not_pass_through_each_other() {
+        // Two planes through the y axis at an angle θ are θ·h apart a step h off it: tangent
+        // along it where θ is within the tangent angle, and crossing there where it is not.
+        let flat = Surface::Plane(Plane {
+            frame: Frame::from_axis(Vec3::ZERO, Vec3::Z).unwrap(),
+        });
+        let tilted = |angle: f64| {
+            let n = Vec3::new(angle.sin(), 0.0, angle.cos());
+            Surface::Plane(Plane {
+                frame: Frame::from_axis(Vec3::ZERO, n).unwrap(),
+            })
+        };
+        let q = Vec3::new(0.0, 0.3, 0.0);
+        assert_eq!(
+            dip(&flat, &tilted(0.5 * tol::TANGENT), q, Vec3::Y),
+            Some(0.0)
+        );
+        assert_eq!(dip(&flat, &tilted(2.0 * tol::TANGENT), q, Vec3::Y), None);
+        assert_eq!(dip(&flat, &tilted(0.1), q, Vec3::Y), None);
     }
 
     #[test]

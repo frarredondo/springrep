@@ -178,6 +178,34 @@ fn a_chamfer_round_a_quarter_disc_turns_from_a_spline_into_straight_edges() {
 }
 
 #[test]
+fn a_chamfer_named_by_the_spline_cannot_leave_the_straight_rim_sharp() {
+    // The straight rim turns 4° into the spline, within the 5° chain angle.
+    let (s, c) = 4.0_f64.to_radians().sin_cos();
+    let start = Vec2::new(-20.0 * c, 20.0 * s);
+    let p = [(0.0, 0.0), (8.0, 0.0), (16.0, -0.8), (23.92, -2.4)].map(|(x, y)| Vec2::new(x, y));
+    let back = start + Vec2::new(s, c) * 15.0;
+    let right = p[3] + Vec2::new(0.2, 0.99) * 15.0;
+    let spline = Segment::Bezier {
+        ctrl: p.to_vec(),
+        weights: vec![1.0; 4],
+    };
+    let profile = Profile::outline(vec![
+        NamedSegment::line(start, p[0], "line"),
+        NamedSegment::new(spline, "spline"),
+        NamedSegment::line(p[3], right, "right"),
+        NamedSegment::line(right, back, "back"),
+        NamedSegment::line(back, start, "left"),
+    ]);
+    let plate = extrude(&profile, &Frame::WORLD, PRISM_HEIGHT, "plate").unwrap();
+    // The bottom rim leaves the second pass an edge to pick, which is not the straight rim.
+    let pairs = [("plate.end", "plate.spline"), ("plate.start", "plate.back")];
+    for pairs in [&pairs[..1], &pairs] {
+        let bevel = chamfer(&plate, pairs, 0.2, "bevel");
+        assert!(matches!(bevel, Err(Error::Unsupported(_))), "{pairs:?}");
+    }
+}
+
+#[test]
 fn chamfers_refuse_three_edges_at_a_spline_corner_and_a_wall_that_bows_forward() {
     let body = quarter(10.0, rational_wall(10.0, 10.0));
     let mut edges = RIM.to_vec();

@@ -11,7 +11,10 @@
 //! radius varies along the chain sweeps the circle tangent to both traces in that plane
 //! ([`Shape::Circle`]); a chamfer's distances may vary too, each evenly with length along an open
 //! chain. Neither is a ball's: their contacts are not their nearest points on the faces, and their
-//! sections stand square to the chain, cut at each vertex. Across, a bevel is a line, of degree 1;
+//! sections stand square to the chain, cut at each vertex. A ball's radius may vary too, evenly
+//! with length along an open chain ([`Shape::Ball`]): each ball stands abreast of the point of the
+//! chain that sizes it, its centre in the plane square to the chain there, and touches each face
+//! at the foot of its centre, which may lie off that plane. Across, a bevel is a line, of degree 1;
 //! along, it is fitted as the ball's arcs are. Where a section reaches past the chain's centre of
 //! curvature, the sections fold back over the ones before them, and the blend is refused
 //! ([`Roll::folds`]).
@@ -481,9 +484,14 @@ enum Past {
 /// from and 1 at the other, or are the same all along.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum Shape {
-    /// The rolling ball of `radius`: its centre `radius` from both side surfaces, its arc between
-    /// its feet on them (Choi and Ju 1989).
-    Ball { radius: f64 },
+    /// The rolling ball, its radius running evenly with length along the chain from `radius[0]`
+    /// where the sizes start to `radius[1]`: its centre the radius from both side surfaces, its
+    /// arc between its feet on them (Choi and Ju 1989). Where the radius varies, the ball a point
+    /// of the chain sizes stands abreast of that point, its centre in the plane square to the
+    /// chain there: the plane open-literature variable blends guide their sections by, which
+    /// holds on any faces, as no pairing of a ball with the point of the chain it rolls past by
+    /// the faces' own parameters does.
+    Ball { radius: [f64; 2] },
     /// The circle tangent to both sides' traces in the plane square to the chain: its centre the
     /// radius from each trace within that plane, its arc between its feet on the traces. Where the
     /// ball's feet lie in that plane, as on a rim between a plane and a wall standing square to
@@ -506,8 +514,7 @@ impl Shape {
     fn sizes(&self, f: f64) -> [f64; 2] {
         let at = |x: [f64; 2]| x[0] + (x[1] - x[0]) * f;
         match *self {
-            Shape::Ball { radius } => [radius; 2],
-            Shape::Circle { radius } => [at(radius); 2],
+            Shape::Ball { radius } | Shape::Circle { radius } => [at(radius); 2],
             Shape::Bevel { setback } => [at(setback[0]), at(setback[1])],
             Shape::Angled { distance, .. } => [distance; 2],
         }
@@ -516,8 +523,7 @@ impl Shape {
     /// Whether the sizes vary along the chain.
     fn varies(&self) -> bool {
         match *self {
-            Shape::Ball { .. } => false,
-            Shape::Circle { radius } => radius[0] != radius[1],
+            Shape::Ball { radius } | Shape::Circle { radius } => radius[0] != radius[1],
             Shape::Bevel { setback } => setback.iter().any(|x| x[0] != x[1]),
             Shape::Angled { .. } => false,
         }
@@ -528,8 +534,7 @@ impl Shape {
     /// is its side 0's.
     fn reach(&self) -> f64 {
         match *self {
-            Shape::Ball { radius } => radius,
-            Shape::Circle { radius } => radius[0].max(radius[1]),
+            Shape::Ball { radius } | Shape::Circle { radius } => radius[0].max(radius[1]),
             Shape::Bevel { setback } => setback.iter().flatten().fold(0.0, |m, &x| m.max(x)),
             Shape::Angled { distance, .. } => distance,
         }
@@ -537,6 +542,11 @@ impl Shape {
 
     fn ball(&self) -> bool {
         matches!(self, Shape::Ball { .. })
+    }
+
+    /// Whether the section is a ball of one radius all along the chain.
+    fn steady_ball(&self) -> bool {
+        self.ball() && !self.varies()
     }
 }
 
@@ -705,6 +715,24 @@ impl Stretch {
             .partition_point(|p| p.p1 < s)
             .min(self.panels.len() - 1);
         self.panels[k].length_at(s)
+    }
+
+    /// How fast the path's length grows with raw `s` there: its panel's speed series, and beyond
+    /// the panels the end rate the length runs on at.
+    fn speed_at(&self, s: f64) -> f64 {
+        let (first, last) = (&self.panels[0], &self.panels[self.panels.len() - 1]);
+        if s < first.p0 {
+            return clenshaw(&first.speed, -1.0);
+        }
+        if s > last.p1 {
+            return clenshaw(&last.speed, 1.0);
+        }
+        let k = self
+            .panels
+            .partition_point(|p| p.p1 < s)
+            .min(self.panels.len() - 1);
+        let p = &self.panels[k];
+        clenshaw(&p.speed, p.x(s).clamp(-1.0, 1.0))
     }
 
     /// The link and raw `s` at the path's length `l`, the inverse of [`Stretch::length`].
@@ -920,7 +948,7 @@ impl Ring {
 /// one axis, run round it by angle, with the same two faces, each a plane square to the axis or a
 /// cylinder, cone, sphere, torus or surface of revolution about it; `None` otherwise.
 fn ring_of(roll: &Roll) -> Option<Ring> {
-    if !roll.shape.ball() || roll.spine || !roll.closed || roll.exact.is_some() {
+    if !roll.shape.steady_ball() || roll.spine || !roll.closed || roll.exact.is_some() {
         return None;
     }
     let faces = roll.links[0].faces;
@@ -1028,7 +1056,11 @@ fn ring_of(roll: &Roll) -> Option<Ring> {
 /// `1 + r·κ`, never less. The extrusion's contact is `±m` all along, never nothing, so which side
 /// it is on is the same everywhere, and is read at the chain's middle. `None` otherwise.
 fn exact_spine(roll: &Roll) -> Option<Pipe> {
-    if !roll.shape.ball() || roll.spines.is_empty() || roll.side > 0.0 || roll.links.is_empty() {
+    if !roll.shape.steady_ball()
+        || roll.spines.is_empty()
+        || roll.side > 0.0
+        || roll.links.is_empty()
+    {
         return None;
     }
     let named = |e: EdgeId| {
@@ -1276,14 +1308,12 @@ impl Roll<'_> {
         let turn = (dde - t * dde.dot(t)) / rate;
         let (_, na, _) = self.foot(i, 0, sec.centre);
         let (_, nb, _) = self.foot(i, 1, sec.centre);
-        let Some(path) = na.cross(nb).unit() else {
-            return unsupported("whose faces are parallel");
-        };
-        let lean = path.dot(t);
-        if lean.abs() <= 1e-9 {
-            return unsupported("whose centres' path runs square to the chain");
-        }
-        Ok(((rate - (sec.centre - e).dot(turn)) / lean).abs())
+        // The centre stays the radius from both faces, on the side `side` of each, so it moves
+        // along each normal as `side·r′` does. It stays in the plane square to the chain, which
+        // moves along the chain at `rate` and turns by `turn`.
+        let dr = self.side * self.radius_rate(Place::On(at.0, at.1));
+        let ahead = rate - (sec.centre - e).dot(turn);
+        Ok(centre_rate(t, ahead, [na, nb], dr)?.norm())
     }
 
     /// The chain's speed `|e′|` in raw `s` and the turn `T′` of its unit tangent at `at`, as
@@ -1875,8 +1905,8 @@ impl Roll<'_> {
         faces: [FaceId; 2],
         point: Point3,
         nrm: Vec3,
+        r: f64,
     ) -> Option<(Point3, Vec3, Point3)> {
-        let r = self.radius;
         let u = nrm.any_perpendicular().unit()?;
         let v = nrm.cross(u);
         let miss = |c: Point3| -> [f64; 4] {
@@ -2282,7 +2312,7 @@ impl Roll<'_> {
                 centre: end.centre,
                 contact: [end.point; 2],
                 face: self.links[i].faces,
-                radius: Some(self.radius),
+                radius: Some(self.radius_at(at)?),
                 feet: None,
             });
         }
@@ -2305,12 +2335,13 @@ impl Roll<'_> {
     /// [`Roll::section_at`] seeks it away from an end where the blend dies out.
     fn ball(&self, at: Place, guess: Option<Guess>) -> Result<Section> {
         let (e, _, i) = self.frame(at)?;
+        let r = self.radius_at(at)?;
         // The centre of the ball in the wedge of the two faces' tangent planes at the edge, `r`
         // from both: `(na + nb)·r/(1 + na·nb)` off it.
         let wedge = || {
             let na = outward(self.body, self.links[i].faces[0], e);
             let nb = outward(self.body, self.links[i].faces[1], e);
-            let k = self.side * self.radius / (1.0 + na.dot(nb)).max(1e-3);
+            let k = self.side * r / (1.0 + na.dot(nb)).max(1e-3);
             e + (na + nb) * k
         };
         // Run on past an open chain's end where the caller asks, the ball rolls on the end
@@ -2472,7 +2503,7 @@ impl Roll<'_> {
     /// [`Roll::pivoted`] with side `k`'s contact on face `f`.
     fn pivoted_on(&self, at: Place, k: usize, f: FaceId, guess: Point3) -> Result<Section> {
         let (e, along, i) = self.frame(at)?;
-        let r = self.radius;
+        let r = self.radius_at(at)?;
         let surface = self.surface(f);
         let reversed = self.body.face(f).reversed;
         // Start from the point of the face toward the chain from the guessed centre, so the
@@ -2585,6 +2616,7 @@ impl Roll<'_> {
         faces: Option<[FaceId; 2]>,
     ) -> Result<Option<Section>> {
         let (e, along, i) = self.frame(at)?;
+        let r = self.radius_at(at)?;
         let mut c = guess.centre;
         let search = |k: usize, q: Point3| match faces {
             Some(f) => {
@@ -2648,7 +2680,7 @@ impl Roll<'_> {
                 (sa.0, sa.1, sb.0, sb.1)
             };
             let row = if self.path_square(at) {
-                let h = 1e-6 * (1.0 + self.radius);
+                let h = 1e-6 * (1.0 + r);
                 let d = |v: Vec3| {
                     (off_plane(c + v * h, face, uv, carried)
                         - off_plane(c - v * h, face, uv, carried))
@@ -2659,8 +2691,8 @@ impl Roll<'_> {
                 along
             };
             let f = [
-                (c - pa).dot(na) - self.side * self.radius,
-                (c - pb).dot(nb) - self.side * self.radius,
+                (c - pa).dot(na) - self.side * r,
+                (c - pb).dot(nb) - self.side * r,
                 third(c, face, uv, carried),
             ];
             let Some(step) = solve3([na, nb, row], f) else {
@@ -2668,7 +2700,7 @@ impl Roll<'_> {
             };
             fresh = false;
             c -= step;
-            carried = carried || step.norm() <= 1e-3 * self.radius;
+            carried = carried || step.norm() <= 1e-3 * r;
             if step.norm() <= 1e-3 * tol::LINEAR {
                 // Settled where the feet sought over the faces are the ones carried on.
                 let (a, na, fa, _) = search(0, c);
@@ -2682,21 +2714,21 @@ impl Roll<'_> {
                     return Ok(None);
                 }
                 let misses = [
-                    (c - a).dot(na) - self.side * self.radius,
-                    (c - b).dot(nb) - self.side * self.radius,
+                    (c - a).dot(na) - self.side * r,
+                    (c - b).dot(nb) - self.side * r,
                     third(c, face, uv, true),
                 ];
                 if misses.iter().any(|x| x.abs() > SETTLED) {
                     return Ok(None);
                 }
-                if a.dist(e) > 10.0 * self.radius || b.dist(e) > 10.0 * self.radius {
+                if a.dist(e) > 10.0 * r || b.dist(e) > 10.0 * r {
                     return Ok(None);
                 }
                 return Ok(Some(Section {
                     centre: c,
                     contact: [a, b],
                     face: [fa, fb],
-                    radius: Some(self.radius),
+                    radius: Some(r),
                     feet: Some(uv),
                 }));
             }
@@ -2712,6 +2744,7 @@ impl Roll<'_> {
         faces: Option<[FaceId; 2]>,
     ) -> Result<Section> {
         let (e, along, i) = self.frame(at)?;
+        let r = self.radius_at(at)?;
         let found = |k: usize, q: Point3| match faces {
             Some(f) => {
                 let (p, n, uv) = self.foot_on_at(f[k], q);
@@ -2740,8 +2773,8 @@ impl Roll<'_> {
         // Each condition's miss at `q`, a distance: from each side, and from the plane.
         let misses = |q: Point3, na: Vec3, pa: Point3, nb: Vec3, pb: Point3| {
             [
-                (q - pa).dot(na) - self.side * self.radius,
-                (q - pb).dot(nb) - self.side * self.radius,
+                (q - pa).dot(na) - self.side * r,
+                (q - pb).dot(nb) - self.side * r,
                 third(q),
             ]
         };
@@ -2751,7 +2784,7 @@ impl Roll<'_> {
             // The plane's direction turns with the centre, so its row is the gradient of the
             // distance from the plane, by central differences.
             let row = if self.path_square(at) {
-                let h = 1e-6 * (1.0 + self.radius);
+                let h = 1e-6 * (1.0 + r);
                 let d = |v: Vec3| (off_plane(c + v * h) - off_plane(c - v * h)) / (2.0 * h);
                 Vec3::new(d(Vec3::X), d(Vec3::Y), d(Vec3::Z))
             } else {
@@ -2773,14 +2806,14 @@ impl Roll<'_> {
                 if misses(c, na, a, nb, b).iter().any(|x| x.abs() > SETTLED) {
                     return unsupported("whose ball's centre does not settle");
                 }
-                if a.dist(e) > 10.0 * self.radius || b.dist(e) > 10.0 * self.radius {
+                if a.dist(e) > 10.0 * r || b.dist(e) > 10.0 * r {
                     return unsupported("whose ball leaves the edge");
                 }
                 return Ok(Section {
                     centre: c,
                     contact: [a, b],
                     face: [fa, fb],
-                    radius: Some(self.radius),
+                    radius: Some(r),
                     feet: Some([ua, ub]),
                 });
             }
@@ -2867,6 +2900,28 @@ impl Roll<'_> {
             return unsupported("whose size runs out before its section reaches its end face");
         }
         Ok(d)
+    }
+
+    /// The ball's radius at `at`: where it varies, the one the length along the chain sizes there.
+    fn radius_at(&self, at: Place) -> Result<f64> {
+        if self.shape.varies() {
+            Ok(self.sizes(at)?[0])
+        } else {
+            Ok(self.radius)
+        }
+    }
+
+    /// How fast the ball's radius changes with raw `s` at `at`: its change over the chain's length,
+    /// times how fast the length the sizes run with grows there, past the chain's ends as on it,
+    /// against the way the sizes run.
+    fn radius_rate(&self, at: Place) -> f64 {
+        match (&self.shape, &self.along) {
+            (Shape::Ball { radius }, Some(a)) => {
+                let d = (radius[1] - radius[0]) * a.length.speed_at(self.raw_of(at)) / a.total;
+                if a.flip { -d } else { d }
+            }
+            _ => 0.0,
+        }
     }
 
     /// The point of face `f`'s surface in the plane square to the chain at `e`, its unit tangent
@@ -3824,6 +3879,22 @@ fn halve(mut lo: f64, mut hi: f64, glo: f64, g: impl Fn(f64) -> Result<f64>) -> 
 }
 
 /// `x` with `[r0; r1; r2]·x = f`, or `None` when the rows are dependent.
+/// How fast a ball's centre moves where it moves `ahead` along the chain's unit tangent `t` and
+/// `dr` along each of its contact normals `n`: along their cross product, the path a centre of
+/// one radius keeps to, and by `dr` times `m`, which meets each normal at 1 and lies square to
+/// that path.
+fn centre_rate(t: Vec3, ahead: f64, n: [Vec3; 2], dr: f64) -> Result<Vec3> {
+    let Some(path) = n[0].cross(n[1]).unit() else {
+        return unsupported("whose faces are parallel");
+    };
+    let lean = path.dot(t);
+    if lean.abs() <= 1e-9 {
+        return unsupported("whose centres' path runs square to the chain");
+    }
+    let m = (n[0] + n[1]) * (1.0 / (1.0 + n[0].dot(n[1])).max(1e-12));
+    Ok(path * ((ahead - dr * m.dot(t)) / lean) + m * dr)
+}
+
 fn solve3(r: [Vec3; 3], f: [f64; 3]) -> Option<Vec3> {
     let det = r[0].dot(r[1].cross(r[2]));
     if det.abs() <= 1e-12 {
@@ -4016,7 +4087,9 @@ fn fit_or_slow(roll: &Roll, a: f64, b: f64, hasty: bool) -> Result<Option<Segmen
         // leaves the face tangent there to the ball it ends on ([`tangent_rows`]), and held in
         // place of the section next to the end, which the fit is then measured at as well.
         let mut slopes: [Option<Vec<Vec3>>; 2] = [None, None];
-        if roll.shape.ball() && across == 3 {
+        // The slopes that leave the face tangent to the end's ball rest on a ball of one radius,
+        // whose centre moves square to its arc's plane ([`tangent_rows`]).
+        if roll.shape.steady_ball() && across == 3 {
             for (k, i) in [0, n].into_iter().enumerate() {
                 let own: Vec<Vec3> = free.iter().map(|c| c.eval_ders(params[i], 1)[1]).collect();
                 if !dies_at[k] {
@@ -4098,7 +4171,7 @@ fn fit_or_slow(roll: &Roll, a: f64, b: f64, hasty: bool) -> Result<Option<Segmen
                 let miss = if dies_out {
                     let (_, along, _) = roll.frame(roll.place_in(link, t))?;
                     let slide = (p - q).dot(along).abs();
-                    let off = (p.dist(s.centre) - roll.radius).abs();
+                    let off = (p.dist(s.centre) - s.radius.unwrap_or(roll.radius)).abs();
                     if slide > tol::LINEAR { slide } else { off }
                 } else {
                     p.dist(q)
@@ -5289,7 +5362,8 @@ pub(super) fn swept(
     spines: &[Spine],
 ) -> Result<Brep> {
     let what = match shape {
-        Shape::Ball { .. } => None,
+        Shape::Ball { radius } if radius[0] == radius[1] => None,
+        Shape::Ball { .. } => Some("a rolling-ball fillet of varying radius"),
         Shape::Circle { .. } => Some("a round of varying radius along a curved edge"),
         Shape::Bevel { .. } | Shape::Angled { .. } => Some("a chamfer along a curved edge"),
     };
@@ -5356,7 +5430,9 @@ pub(super) fn solid(
     spines: &[Spine],
     spec: &tool::Spec,
 ) -> Result<Brep> {
-    let shape = Shape::Ball { radius };
+    let shape = Shape::Ball {
+        radius: [radius; 2],
+    };
     let made = |past: Past| {
         swept_past(
             ctx,
@@ -5613,6 +5689,11 @@ fn rolled(
     if picked.iter().any(|pk| body.edge(pk.edge).curve.is_none()) {
         return unsupported("on a degenerate edge");
     }
+    // A ball whose radius varies stands abreast of the point of the chain that sizes it
+    // ([`Shape::Ball`]): square to the centres' path it would stand abreast of none.
+    if spine && shape.ball() && shape.varies() {
+        return unsupported("whose radius varies, its sections square to the centres' path");
+    }
     let Some((links, closed)) = chain(body, picked) else {
         return unsupported("on edges that do not run on from one to the next");
     };
@@ -5627,9 +5708,9 @@ fn rolled(
     }
     // Where an open chain's faces come to touch at its end, a ball's contacts close on the edge
     // there and its section shrinks to a point: the blend dies out there ([`Vanish`]). Only a
-    // ball of one radius, its sections square to the chain, is so built: a circle's radius may
-    // vary, and square to the centres' path the plane is the faces' normals' cross product, which
-    // is nothing there.
+    // ball, its sections square to the chain, is so built: a circle's section is no ball's, and
+    // square to the centres' path the plane is the faces' normals' cross product, which is
+    // nothing there.
     let mut vanishing: [Option<VertexId>; 2] = [None, None];
     if !closed && matches!(shape, Shape::Ball { .. } | Shape::Circle { .. }) {
         let ends = [
@@ -5649,7 +5730,7 @@ fn rolled(
                 return unsupported(&format!(
                     "whose faces become tangent where its chain ends, at ({:.6}, {:.6}, {:.6}): \
                      its section would shrink to nothing there, and a blend that dies out to a \
-                     point is built only by a ball of one radius square to the chain",
+                     point is built only by a ball square to the chain",
                     at.x, at.y, at.z
                 ));
             }
@@ -5911,6 +5992,9 @@ fn rolled(
         vanish: [None, None],
         own_past: square.is_some_and(|s| s.own_past),
     };
+    // The length the sizes run with, read from the chain's own curves: a varying ball dies out
+    // at its end's radius.
+    roll.along = along_of(&roll, from)?;
     for (w, v) in vanishing.into_iter().enumerate() {
         let Some(vertex) = v else {
             continue;
@@ -5923,11 +6007,12 @@ fn rolled(
         // At a vertex that carries a tolerance the faces touch a little way off the vertex's
         // own point: the blend dies out where the ball's two contacts close on each other.
         let reach = body.vertex_tolerance(vertex);
-        let (point, nrm, centre) = match roll.dying(link.faces, point, nrm) {
+        let r = roll.radius_at(Place::Raw(if w == 0 { 0.0 } else { total }))?;
+        let (point, nrm, centre) = match roll.dying(link.faces, point, nrm, r) {
             Some(found) if reach > tol::LINEAR && found.0.dist(point) <= reach + tol::LINEAR => {
                 found
             }
-            _ => (point, nrm, point + nrm * (roll.side * roll.radius)),
+            _ => (point, nrm, point + nrm * (roll.side * r)),
         };
         let lean = nrm * along.dot(nrm);
         let Some(square) = (along - lean).unit() else {
@@ -5945,7 +6030,6 @@ fn rolled(
     }
     roll.exact = exact_spine(&roll);
     roll.ring = ring_of(&roll);
-    roll.along = along_of(&roll, from)?;
     // An angled bevel reaches on side 1 as far as the faces' angle takes it: the farthest of its
     // sections at even steps along the chain, which serves as the section's scale.
     if let Shape::Angled { .. } = shape {
@@ -7866,7 +7950,7 @@ fn rolled(
             };
             let sphere = Surface::Sphere(Sphere {
                 frame: Frame::new(mid.centre, z, x)?,
-                radius: roll.radius,
+                radius: mid.radius.unwrap_or(roll.radius),
             });
             let coedges: Vec<CoedgeId> = out
                 .face(bf)
@@ -8060,6 +8144,54 @@ pub(in crate::blend) fn round_section_along(
         body,
         &[picked],
         Shape::Circle { radius },
+        Some(from),
+        &names,
+        &[],
+    )
+}
+
+/// The edges of the chain [`round_variable_along`] rounds from the edge `e`: `e` and every edge it
+/// runs on into, as [`fillet`](super::fillet) follows them.
+pub(in crate::blend) fn variable_chain(body: &Brep, e: EdgeId) -> Result<Vec<Picked>> {
+    Ok(super::run_on(body, vec![picked_alone(body, e, None)?]))
+}
+
+/// `body` with the chain `picked` rounded by a rolling ball whose radius runs evenly with length
+/// along the chain, from `radius[0]` at its end nearest `from` to `radius[1]` at the other
+/// ([`Shape::Ball`]): the chain [`variable_chain`] finds, the one [`fillet`](super::fillet)
+/// rounds. Each ball stands abreast of the point of the chain that sizes it, its centre in the
+/// plane square to the chain there, and touches each face at the foot of its centre. The round's
+/// faces are `<feature>.round`.
+///
+/// A closed chain has no end to start from: its radii must be equal, and its round is the
+/// fillet's. A radius of 0 is refused.
+pub(in crate::blend) fn round_variable_along(
+    ctx: &Ctx,
+    body: &Brep,
+    picked: Vec<Picked>,
+    from: Point3,
+    radius: [f64; 2],
+    feature: &str,
+) -> Result<Brep> {
+    if !radius.iter().all(|r| r.is_finite() && *r > tol::LINEAR) {
+        return Err(Error::InvalidInput(
+            "a fillet's radii must be positive".into(),
+        ));
+    }
+    let closed = chain(body, &picked).is_some_and(|(_, closed)| closed);
+    if closed && (radius[0] - radius[1]).abs() > tol::LINEAR {
+        return Err(Error::InvalidInput(format!(
+            "a variable fillet on a closed chain, which has no end for its radius to run from \
+             {} to {} between",
+            radius[0], radius[1]
+        )));
+    }
+    let names = vec![BTreeSet::from([FaceName::new(feature, "round")]); picked.len()];
+    swept(
+        ctx,
+        body,
+        &picked,
+        Shape::Ball { radius },
         Some(from),
         &names,
         &[],
@@ -9268,6 +9400,125 @@ mod tests {
         let taken = |b: &Brep| measure::volume(&body) - measure::volume(b);
         let (want, got) = (taken(&whole), taken(&shorted));
         assert!((got - want).abs() <= 1e-9 * want, "{got} against {want}");
+    }
+
+    #[test]
+    fn a_varying_balls_centre_moves_along_both_normals_as_its_radius_does() {
+        // The centre's velocity meets each contact normal at the rate its distance from that
+        // face changes, `side·r′`, and the chain's tangent at the rate the plane square to the
+        // chain carries it: three conditions, solved here outright. The normals lean along the
+        // chain, as where the feet leave that plane, so `m` has a part along the tangent, and the
+        // sign of `dr` tells.
+        let t = Vec3::new(0.3, 0.9, -0.2).unit().unwrap();
+        let na = Vec3::new(0.8, -0.1, 0.5).unit().unwrap();
+        let nb = Vec3::new(-0.2, -0.3, 0.9).unit().unwrap();
+        let ahead = 1.7;
+        for dr in [0.0, 0.4, -0.4] {
+            let got = centre_rate(t, ahead, [na, nb], dr).unwrap();
+            let want = solve3([na, nb, t], [dr, dr, ahead]).unwrap();
+            assert!(got.dist(want) <= 1e-12, "{dr}: {got:?} against {want:?}");
+        }
+    }
+
+    #[test]
+    fn a_ball_whose_radius_runs_along_a_bent_edge_stands_abreast_of_the_point_that_sizes_it() {
+        // The crossed cylinders' quarter ellipse P(θ) = (A + A cos θ, A sin θ, −A sin θ), θ from
+        // π at the origin, where the faces touch and the round dies out, to 3π/2, rounded from 1
+        // there to 2 at its other end. There the balls' feet leave the plane square to the edge.
+        // Each point q of the round's contact with w is the foot of a ball whose centre stands r
+        // off w, away from its axis, so at q + r·ν, and r off t, so A + r from t's axis: that
+        // fixes r. The centre lies in the plane square to the edge at one point P(θ), and that
+        // point must size the ball: r = r(L(θ)), L the edge's length from the origin, by
+        // Simpson's rule on its speed A·√(sin²θ + 2cos²θ).
+        let (body, edge) = crossed(5.0);
+        let a = 5.0;
+        let (r0, r1) = (1.0, 2.0);
+        let out = crate::blend::fillet_variable(&body, edge, Point3::ZERO, r0, r1, "v").unwrap();
+        assert!(
+            crate::check::check(&out).is_empty(),
+            "{:?}",
+            crate::check::check(&out)
+        );
+        let speed = |t: f64| a * (t.sin().powi(2) + 2.0 * t.cos().powi(2)).sqrt();
+        let length = |t: f64| {
+            let n = 2000;
+            let h = (t - PI) / n as f64;
+            let sum: f64 = (0..=n)
+                .map(|i| {
+                    let w = if i == 0 || i == n {
+                        1.0
+                    } else if i % 2 == 1 {
+                        4.0
+                    } else {
+                        2.0
+                    };
+                    w * speed(PI + h * i as f64)
+                })
+                .sum();
+            sum * h / 3.0
+        };
+        let total = length(1.5 * PI);
+        let sized = |t: f64| r0 + (r1 - r0) * length(t) / total;
+        let edge_at = |t: f64| Point3::new(a + a * t.cos(), a * t.sin(), -a * t.sin());
+        let tangent = |t: f64| Vec3::new(-t.sin(), t.cos(), -t.cos());
+        let bisect = |f: &dyn Fn(f64) -> f64, mut lo: f64, mut hi: f64| {
+            assert!(f(lo) * f(hi) <= 0.0, "no root between {lo} and {hi}");
+            for _ in 0..100 {
+                let mid = 0.5 * (lo + hi);
+                if f(lo) * f(mid) <= 0.0 {
+                    hi = mid;
+                } else {
+                    lo = mid;
+                }
+            }
+            0.5 * (lo + hi)
+        };
+        let named = |f: crate::topo::FaceId, feature: &str| {
+            out.face(f).names.iter().any(|n| n.feature == feature)
+        };
+        let mut seen = 0;
+        for e in out.edge_ids() {
+            let faces: Vec<_> = out
+                .edge_uses(e)
+                .iter()
+                .map(|&c| out.coedge_face(c))
+                .collect();
+            if !(faces.iter().any(|&f| named(f, "v")) && faces.iter().any(|&f| named(f, "w"))) {
+                continue;
+            }
+            let x = out.edge(e);
+            let curve = x.curve.as_ref().unwrap();
+            for k in 1..10 {
+                let q = curve.eval(x.range.0 + (x.range.1 - x.range.0) * k as f64 / 10.0);
+                let Some(nu) = Vec3::new(q.x - a, q.y, 0.0).unit() else {
+                    continue;
+                };
+                let centre = |r: f64| q + nu * r;
+                let off_t = |r: f64| {
+                    let c = centre(r);
+                    ((c.x - a).powi(2) + c.z.powi(2)).sqrt() - a - r
+                };
+                let r = bisect(&off_t, 0.5, 3.0);
+                let c = centre(r);
+                let around = (q.y).atan2(q.x - a).rem_euclid(TAU);
+                let abreast = |t: f64| (c - edge_at(t)).dot(tangent(t));
+                let t = bisect(
+                    &abreast,
+                    (around - 0.4).max(PI),
+                    (around + 0.4).min(1.5 * PI),
+                );
+                assert!(
+                    (r - sized(t)).abs() <= 1e-6,
+                    "at {q:?}: {r} against {}",
+                    sized(t)
+                );
+                seen += 1;
+            }
+        }
+        assert!(
+            seen >= 9,
+            "the round's contact with w sampled at {seen} points"
+        );
     }
 
     #[test]
