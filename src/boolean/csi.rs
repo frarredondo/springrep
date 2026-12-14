@@ -496,6 +496,26 @@ fn numeric_hits(c: &Curve, range: (f64, f64), s: &Surface, boxes: &mut CurveBoxe
     }
 }
 
+/// Where the curve, over `range`, meets a spline surface, every meeting proved and no sample
+/// deciding anything: the curve proved to lie along the surface, or the places it meets it,
+/// each stretch it lies along the surface for from an end of the range given by its two ends.
+/// `None` where the search by halving does not read the pair or does not settle it.
+pub(crate) fn proved_curve_surface(c: &Curve, range: (f64, f64), s: &Surface) -> Option<Hits> {
+    let Surface::Nurbs(ns) = s else {
+        return None;
+    };
+    Some(match super::pierce::meetings_from_ends(c, range, ns)? {
+        super::pierce::Whole::Along => Hits {
+            ts: Vec::new(),
+            on_surface: true,
+        },
+        super::pierce::Whole::At(found) => Hits {
+            ts: found.into_iter().map(|x| x.t).collect(),
+            on_surface: false,
+        },
+    })
+}
+
 /// Where the curve, over `range`, meets the surface.
 pub(crate) fn curve_surface(c: &Curve, range: (f64, f64), s: &Surface) -> Hits {
     curve_surface_in(c, range, s, &mut CurveBoxes::default())
