@@ -33,6 +33,9 @@ pub(super) struct Beyond {
     pub dropped: Vec<EdgeId>,
     /// Surfaces of the faces past the end, other than the one at its vertex, that trim the piece.
     pub extra: Vec<Clip>,
+    /// How far past the end the piece must run to reach `extra`, where its own wall ends only
+    /// part of the strip; 0 elsewhere.
+    pub run: f64,
     /// Whether the face past the short edge rises off the end face, away from the piece: the
     /// piece stops on the end face beneath it, and the vertex where they meet stays, so `gone`
     /// does not say what sewing would need.
@@ -186,6 +189,60 @@ pub(super) fn bend(body: &Brep, c: CoedgeId, size: Option<f64>) -> Option<bool> 
     let turned = bend.abs() > tol::TANGENT * m.norm()
         || size.is_some_and(|r| bend.abs() * r > tol::LINEAR * m.norm());
     turned.then_some(bend < 0.0)
+}
+
+/// Where along the edge `e` its two faces come flush and its convexity flips: the parameters
+/// inside its range at which the bend across it, the one [`bend`] reads, changes sign, each
+/// between two samples where it is clear of the tangent tolerance on both sides, found by
+/// halving. The samples run evenly from end to end, the ends included, so a flip is found
+/// wherever along the edge it lies; two flips between neighbouring samples are not, which bounds
+/// how short a stretch of the other convexity it sees, a sixty-fourth of the edge. An edge between
+/// faces tangent all along, or flush only at an end, has none.
+pub(super) fn flips(body: &Brep, e: EdgeId) -> Vec<f64> {
+    let &[c, o] = body.edge_uses(e) else {
+        return Vec::new();
+    };
+    let edge = body.edge(e);
+    let Some(curve) = edge.curve.as_ref() else {
+        return Vec::new();
+    };
+    let (fa, fb) = (body.coedge_face(c), body.coedge_face(o));
+    // The bend at `t`, as a fraction of the turn it could be: positive one way, negative the
+    // other, and within the tangent tolerance of nothing where the faces lie flush.
+    let bend = |t: f64| {
+        let (p, d) = curve.d1(t);
+        let along = if body.coedge(c).reversed { -d } else { d };
+        let m = outward(body, fa, p).cross(along);
+        m.dot(outward(body, fb, p)) / m.norm().max(1e-300)
+    };
+    let (t0, t1) = edge.range;
+    let steps = 64;
+    let at = |i: usize| t0 + (t1 - t0) * i as f64 / steps as f64;
+    let mut out = Vec::new();
+    let mut last: Option<(f64, f64)> = None;
+    for i in 0..=steps {
+        let t = at(i);
+        let b = bend(t);
+        if b.abs() <= tol::TANGENT {
+            continue;
+        }
+        if let Some((tp, bp)) = last
+            && bp.signum() != b.signum()
+        {
+            let (mut lo, mut hi) = (tp, t);
+            for _ in 0..100 {
+                let mid = 0.5 * (lo + hi);
+                if bend(mid).signum() == bp.signum() {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            out.push(0.5 * (lo + hi));
+        }
+        last = Some((t, b));
+    }
+    out
 }
 
 /// Whether the face `onto`, across the smooth edge `edge` from a face a blend's contact lies

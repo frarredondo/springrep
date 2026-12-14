@@ -240,32 +240,127 @@ pub(crate) fn roots_in(
 /// from each other, and what is left is small where the curve lies along the surface. A stretch
 /// neither bound settles is halved, down to one within a quarter of the tolerance of a point.
 pub(crate) fn along(c: &Curve, range: (f64, f64), s: &NurbsSurface) -> bool {
+    let a = range.0.min(range.1);
+    along_from(c, range, s, s.project(c.eval(a))).is_some()
+}
+
+/// [`along`], from the point of the surface at `from` of its parameters, found near the curve's
+/// point at the lesser end of `range`: the parameters of one near its point at the other end,
+/// where the curve is proved to lie along the surface between.
+fn along_from(c: &Curve, range: (f64, f64), s: &NurbsSurface, mut from: Vec2) -> Option<Vec2> {
     if s.weights().is_some() {
-        return false;
+        return None;
     }
-    let Some(arcs) = arcs(c, range) else {
-        return false;
-    };
+    let arcs = arcs(c, range)?;
+    if arcs.is_empty() {
+        return None;
+    }
     let gap = |t: f64, uv: Vec2| c.eval(t).dist(s.eval(uv.x, uv.y));
-    let Some(first) = arcs.first() else {
-        return false;
-    };
     // Each stretch is settled before the next is looked at, from the point of the surface the
     // last ended at: a curve that leaves the surface is found out where it first does.
-    let mut from = s.project(c.eval(first.range().0));
     let mut count = 0;
     for arc in arcs {
         let (a, b) = arc.range();
         if gap(a, from) > tol::LINEAR {
-            return false;
+            return None;
         }
         let to = s.project_near(c.eval(b), from);
         if !along_arc(c, s, arc, (from, to), &mut count) {
-            return false;
+            return None;
         }
         from = to;
     }
-    true
+    Some(from)
+}
+
+/// How a curve meets a surface over the whole of both.
+#[derive(Debug)]
+pub(crate) enum Whole {
+    /// The curve lies along the surface from end to end.
+    Along,
+    /// At these places, in order along the curve.
+    At(Vec<Pierce>),
+}
+
+/// How `c` over `range` meets `s`, as [`pierce`] finds it over the whole of `s`, where the
+/// curve may end on the surface and leave it at a shallow angle, or touching it: it then keeps
+/// within the tolerance of the surface for a stretch from that end, which the search would
+/// halve down to the tolerance all along. The stretch from each end that is proved to lie along
+/// the surface ([`along`]) is a meeting at each of its own two ends, and the search is made
+/// over the rest.
+pub(crate) fn meetings_from_ends(c: &Curve, range: (f64, f64), s: &NurbsSurface) -> Option<Whole> {
+    let (a, b) = (range.0.min(range.1), range.0.max(range.1));
+    if s.weights().is_some() {
+        return None;
+    }
+    if a.is_nan() || b.is_nan() || b <= a {
+        return Some(Whole::At(Vec::new()));
+    }
+    arcs(c, (a, b))?;
+    // The surface's point at an end, where the curve is within the tolerance of it there.
+    let on = |t: f64| {
+        let uv = s.project(c.eval(t));
+        (c.eval(t).dist(s.eval(uv.x, uv.y)) <= tol::LINEAR).then_some(uv)
+    };
+    let (foot0, foot1) = (on(a), on(b));
+    let x0 = foot0.map_or(a, |uv| lead(c, s, a, b, uv));
+    if x0 >= b {
+        return Some(Whole::Along);
+    }
+    let x1 = foot1.map_or(b, |uv| lead(c, s, b, x0, uv));
+    if x1 <= x0 {
+        return Some(Whole::Along);
+    }
+    let mut hits = search(c, (x0, x1), s, &|_| true, true)?;
+    // A touch the curve reaches from a proved stretch without leaving the surface is that
+    // stretch's meeting; a root is a meeting of its own.
+    for (x, foot, end) in [(x0, foot0, a), (x1, foot1, b)] {
+        // An end on the surface with no stretch proved from it is in the search's range.
+        let Some(uv) = foot.filter(|_| x != end) else {
+            continue;
+        };
+        hits.retain(|h| h.through || !(h.t == x || along(c, (x, h.t), s)));
+        // The stretch's two ends, each unless a root is found there.
+        for (t, uv) in [(end, uv), (x, s.project_near(c.eval(x), uv))] {
+            let p = c.eval(t);
+            if !hits.iter().any(|h| c.eval(h.t).dist(p) <= tol::LINEAR) {
+                hits.push(Pierce {
+                    t,
+                    uv,
+                    through: false,
+                });
+            }
+        }
+    }
+    hits.sort_by(|p, q| p.t.total_cmp(&q.t));
+    Some(Whole::At(hits))
+}
+
+/// How far from `from` toward `to` the curve is proved to lie along the surface ([`along`]),
+/// from the surface's point at `foot` of its parameters, within the tolerance of the curve's at
+/// `from`: a stretch is added while it is proved to lie along the surface, and halved where it
+/// is not, down to the tolerance.
+fn lead(c: &Curve, s: &NurbsSurface, from: f64, to: f64, mut foot: Vec2) -> f64 {
+    let (mut x, mut h) = (from, to - from);
+    while x != to && h.abs() * c.d1(x).1.norm() > tol::LINEAR {
+        if (to - x).abs() < h.abs() {
+            h = to - x;
+        }
+        let y = if (to - x).abs() == h.abs() { to } else { x + h };
+        // The stretch is proved from its lesser end: on from the foot, or back to it from the
+        // surface's point found near the stretch's other end.
+        let proved = if y > x {
+            along_from(c, (x, y), s, foot)
+        } else {
+            let start = s.project_near(c.eval(y), foot);
+            along_from(c, (y, x), s, start).map(|_| start)
+        };
+        match proved {
+            Some(at) => (x, foot) = (y, at),
+            None => h *= 0.5,
+        }
+    }
+    x
 }
 
 /// [`along`] for one stretch of the curve, with the surface's points found near its two ends.
@@ -394,7 +489,10 @@ fn search(
     let beziers = s.beziers();
     let tree = s.patch_tree();
     let mut stack: Vec<(Arc, Bezier)> = Vec::new();
+    // Where the curve's pieces end: the range's ends, and its knots between.
+    let mut joins: Vec<f64> = Vec::new();
     for arc in arcs(c, range)? {
+        joins.extend([arc.range().0, arc.range().1]);
         let bb = arc.bbox();
         let pad = Vec3::new(tol::LINEAR, tol::LINEAR, tol::LINEAR);
         let mut near = Vec::new();
@@ -413,6 +511,9 @@ fn search(
     }
     let mut out: Vec<Pierce> = Vec::new();
     let mut count = 0;
+    let (start, end) = (range.0.min(range.1), range.0.max(range.1));
+    // The stretches about the touches found that are proved to lie along the surface.
+    let mut lying: Vec<(f64, f64)> = Vec::new();
     while let Some((arc, patch)) = stack.pop() {
         count += 1;
         if count > BUDGET {
@@ -471,7 +572,7 @@ fn search(
                 });
                 let found = match newton(c, s, x0, near) {
                     Some((t, uv)) => Pierce {
-                        t: t.clamp(ta, tb),
+                        t: t.clamp(start, end),
                         uv,
                         through: true,
                     },
@@ -482,6 +583,37 @@ fn search(
                         through: false,
                     },
                 };
+                // A stretch the curve lies along the surface for is searched in pairs no
+                // wider than a quarter of the tolerance, each counted: one longer than those
+                // the search has left would cover, it would not come to the end of. The
+                // stretch about a touch is proved in steps from it, each twice the last.
+                if touches && !lying.iter().any(|r| r.0 <= found.t && found.t <= r.1) {
+                    let step = 4.0 * tol::LINEAR / ct.norm().max(f64::MIN_POSITIVE);
+                    let reach = |to: f64| {
+                        let (mut x, mut foot, mut h) =
+                            (found.t, found.uv, step.copysign(to - found.t));
+                        while (to - x).abs() > h.abs() {
+                            let y = x + h;
+                            let proved = if y > x {
+                                along_from(c, (x, y), s, foot)
+                            } else {
+                                let from = s.project_near(c.eval(y), foot);
+                                along_from(c, (y, x), s, from).map(|_| from)
+                            };
+                            let Some(at) = proved else {
+                                break;
+                            };
+                            (x, foot, h) = (y, at, 2.0 * h);
+                        }
+                        x
+                    };
+                    let stretch = (reach(start), reach(end));
+                    lying.push((stretch.0.min(found.t - step), stretch.1.max(found.t + step)));
+                    let chord = c.eval(stretch.0).dist(c.eval(stretch.1));
+                    if chord > (BUDGET - count) as f64 * 0.25 * tol::LINEAR {
+                        return None;
+                    }
+                }
                 out.push(found);
             }
             continue;
@@ -580,6 +712,23 @@ fn search(
                 k.through && c.eval(k.t).dist(p) <= tol::LINEAR && same_sheet(s, k.uv, x.uv)
             }) {
                 kept.push(x);
+            }
+        }
+    }
+    // A root is known to the accuracy Newton's method is held to: one that near an end of the
+    // range or a knot of the curve, where the curve's point there is as near the surface, is
+    // at it. A curve cut where it meets a surface has an end or a knot on the surface.
+    let exact = 1e-3 * tol::LINEAR;
+    joins.extend([start, end]);
+    for x in &mut kept {
+        for &e in &joins {
+            let p = c.eval(e);
+            if x.through
+                && x.t != e
+                && c.eval(x.t).dist(p) <= exact
+                && s.eval(x.uv.x, x.uv.y).dist(p) <= exact
+            {
+                x.t = e;
             }
         }
     }
@@ -909,6 +1058,41 @@ mod tests {
             }
         }
     }
+    // The dome's curve at v = 1/2 bent up off it from its start, by a hundred thousandth of `t²`: it
+    // leaves the dome touching it, and keeps within the tolerance of it for a tenth of its
+    // length, which the search for every meeting halves down to the tolerance all along and
+    // does not end. Proved to lie along the dome from its start, that stretch is one meeting.
+    #[test]
+    fn a_curve_that_leaves_a_surface_touching_it_at_its_end_meets_it_once_there() {
+        use crate::geom::BSpline;
+        let (s, at) = dome();
+        let pts = (0..3)
+            .map(|i| {
+                let lift = Vec3::new(0.0, 0.0, if i == 2 { 1e-5 } else { 0.0 });
+                at(i, 0) * 0.25 + at(i, 1) * 0.5 + at(i, 2) * 0.25 + lift
+            })
+            .collect();
+        let knots = vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+        let c = Curve::BSpline(BSpline::new(2, knots, pts).unwrap());
+        assert!(pierce(&c, (0.0, 1.0), &s, &|_| true).is_none());
+        // It is a hundred thousandth of `t²` off the dome: within the tolerance to about `t = 0.1`.
+        for range in [(0.0, 1.0), (1.0, 0.0)] {
+            let found = places(meetings_from_ends(&c, range, &s));
+            assert_eq!(found.len(), 2, "{found:?}");
+            assert_eq!(found[0].t, 0.0, "{found:?}");
+            assert!(found[1].t > 0.05 && found[1].t < 0.2, "{found:?}");
+        }
+        // A line through the dome ends on it nowhere: its one meeting is the root.
+        let p = s.eval(0.5, 0.5);
+        let (line, len) = Line::through(p - Vec3::Z, p + Vec3::Z).unwrap();
+        let found = places(meetings_from_ends(&Curve::Line(line), (0.0, len), &s));
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(
+            found[0].through && (found[0].t - 0.5 * len).abs() <= tol::LINEAR,
+            "{found:?}"
+        );
+    }
+
     // A dome, one patch of degree 2 each way, and the curve along its middle swung up off it
     // about its start, to a ten thousandth above at its end: a curve that is on the surface where
     // it starts and leaves it at a shallow angle. The search for roots finds that one, and rules
@@ -973,6 +1157,26 @@ mod tests {
     }
 
     #[test]
+    fn a_curve_searched_from_a_hair_before_one_of_its_knots_has_its_root_found() {
+        use crate::geom::BSpline;
+        let (s, _) = dome();
+        // Down through the dome in two pieces that join at the knot 1/2, a unit above it.
+        let top = s.eval(0.5, 0.5);
+        let pts = (0..4).map(|k| top + Vec3::Z * (2.5 - k as f64)).collect();
+        let knots = vec![0.0, 0.0, 0.0, 0.5, 1.0, 1.0, 1.0];
+        let c = Curve::BSpline(BSpline::new(2, knots, pts).unwrap());
+        let whole = roots(&c, (0.0, 1.0), &s).expect("a search that ends");
+        assert_eq!(whole.len(), 1, "{whole:?}");
+        let found = roots(&c, (0.5 - 1e-13, 1.0), &s).expect("a search that ends");
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(
+            (found[0].t - whole[0].t).abs() <= 1e-12,
+            "{found:?} {whole:?}"
+        );
+        assert!(!along(&c, (0.5 - 1e-13, 0.5), &s));
+    }
+
+    #[test]
     fn a_parameter_line_of_a_surface_lies_along_it() {
         let (s, _) = dome();
         assert!(along(&mid_line(Vec3::ZERO), (0.0, 1.0), &s));
@@ -997,6 +1201,59 @@ mod tests {
         // Off by three hundredths of the tolerance at most, then by three times it.
         assert!(along(&mid_line(Vec3::new(0.0, 0.0, 1e-8)), (0.0, 1.0), &s));
         assert!(!along(&mid_line(Vec3::new(0.0, 0.0, 1e-6)), (0.0, 1.0), &s));
+    }
+
+    /// The places a search that ended found a curve to meet a surface it does not lie along.
+    fn places(found: Option<Whole>) -> Vec<Pierce> {
+        match found {
+            Some(Whole::At(found)) => found,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_curve_that_lies_along_a_surface_meets_it_along_the_whole_of_both() {
+        let (s, _) = dome();
+        let found = meetings_from_ends(&mid_line(Vec3::ZERO), (0.0, 1.0), &s);
+        assert!(matches!(found, Some(Whole::Along)), "{found:?}");
+    }
+
+    // The dome's curve at v = 1/2 lifted off it between a third and two thirds of the way
+    // along: it lies along the dome for a third of its length at each end, which the search for
+    // every meeting would halve down to the tolerance all along. Each is one meeting.
+    #[test]
+    fn a_curve_along_a_surface_at_both_ends_and_off_it_between_meets_it_at_each_end() {
+        use crate::geom::BSpline;
+        let (s, at) = dome();
+        let p: Vec<Vec3> = (0..3)
+            .map(|i| at(i, 0) * 0.25 + at(i, 1) * 0.5 + at(i, 2) * 0.25)
+            .collect();
+        let line = BSpline::new(2, vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0], p).unwrap();
+        // The same curve in three pieces, the middle one's inner points lifted.
+        let cut = line
+            .with_knot(1.0 / 3.0, 2)
+            .and_then(|c| c.with_knot(2.0 / 3.0, 2))
+            .unwrap();
+        let mut pts = cut.control_points().to_vec();
+        pts[3] += Vec3::Z * 0.01;
+        let c = Curve::BSpline(BSpline::new(2, cut.knots().to_vec(), pts).unwrap());
+        let found = places(meetings_from_ends(&c, (0.0, 1.0), &s));
+        let ts: Vec<f64> = found.iter().map(|x| x.t).collect();
+        assert_eq!(ts.len(), 4, "{found:?}");
+        assert_eq!((ts[0], ts[3]), (0.0, 1.0), "{found:?}");
+        assert!(
+            (ts[1] - 1.0 / 3.0).abs() <= 1e-4 && (ts[2] - 2.0 / 3.0).abs() <= 1e-4,
+            "{ts:?}"
+        );
+        // Lifted at its ends instead, it lies along the dome for the third between, which the
+        // search does not settle: it says so on the first touch it finds there, the stretch
+        // proved about it longer than the search could cover.
+        let mut pts = cut.control_points().to_vec();
+        for k in [0, 1, 5, 6] {
+            pts[k] += Vec3::Z * 0.01;
+        }
+        let c = Curve::BSpline(BSpline::new(2, cut.knots().to_vec(), pts).unwrap());
+        assert!(meetings_from_ends(&c, (0.0, 1.0), &s).is_none());
     }
 
     /// A roof: the planes `z = x` and `z = 2 − x` over `y ∈ [0, 1]`, from the eaves at `x = 0`

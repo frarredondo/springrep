@@ -20,6 +20,7 @@ pub enum Edges<'a> {
     /// Select the edges themselves.
     Ids(&'a [EdgeId]),
     /// Ids with the face a two-distance or angled chamfer is measured from.
+    /// The face must lie beside each edge or its chain.
     OnFace(&'a [EdgeId], FaceId),
 }
 
@@ -50,7 +51,9 @@ pub enum ChamferSize {
     Distance(f64),
     /// Set back the first distance on the first face and the second on the other.
     Two(f64, f64),
-    /// The angle in radians, as in [`super::chamfer_distance_angle`].
+    /// The angle in radians, as in [`super::chamfer_distance_angle`]. On constant sections
+    /// the nearest pick along the chain sets the second distance, the lower edge id breaking
+    /// ties. Unequal distances require convex edges and a convex corner where groups meet.
     DistanceAngle { distance: f64, angle: f64 },
 }
 
@@ -319,7 +322,7 @@ pub fn chamfer_with(
 
 impl Edges<'_> {
     /// The edges selected, before following their chains.
-    fn selected(self, body: &Brep) -> Result<Vec<Picked>> {
+    pub(super) fn selected(self, body: &Brep) -> Result<Vec<Picked>> {
         let ids = match self {
             Self::Names(pairs) => return super::named(body, pairs, &Skip::default(), true),
             Self::Ids(ids) | Self::OnFace(ids, _) => ids,
@@ -525,7 +528,8 @@ pub(super) fn chamfer_in(
         Two(a, b) if positive(a) && positive(b) => {}
         _ => return invalid("a blend's size must be positive"),
     }
-    match (edges, size) {
+    let unbuilt = options.clone().chain_angle(CHAIN_ANGLE);
+    let apart = match (edges, size) {
         (Edges::OnFace(..), Distance(_)) => {
             return invalid("a symmetric chamfer takes no first face");
         }
@@ -535,27 +539,25 @@ pub(super) fn chamfer_in(
         (Edges::OnFace([], _), _) | (Edges::Names([]), DistanceAngle { .. }) => {
             return invalid("no edges to chamfer");
         }
-        _ => {}
-    }
-    let unbuilt = options.clone().chain_angle(CHAIN_ANGLE);
-    let picked = match (edges, size) {
-        // The build picks these edges itself, so pick them here only if a setting stops it.
-        (Edges::Names(_) | Edges::Ids(_), Distance(_) | Two(..))
-            if unbuilt.check_settings().is_ok() =>
-        {
-            Vec::new()
-        }
-        _ => edges.selected(body)?,
-    };
-    if let Edges::OnFace(_, first) = edges {
-        for pk in &picked {
-            let chain = super::run_on(body, vec![pk.clone()], chain_angle);
-            if !chain.iter().any(|pk| pk.faces.contains(&first)) {
-                return invalid("the first face must lie beside the chamfer's chain");
+        (Edges::OnFace(ids, first), _) => Some(super::on_face(
+            body,
+            ids,
+            first,
+            chain_angle,
+            "the first face must lie beside the chamfer's chain",
+        )?),
+        _ => {
+            // Otherwise the build picks the edges itself unless a setting stops it.
+            if unbuilt != ChamferOptions::default() {
+                edges.selected(body)?;
             }
+            None
         }
-    }
+    };
     unbuilt.check_settings()?;
+    if let Some(apart) = apart {
+        return super::chamfer_apart(ctx, body, apart, size, chain_angle, feature);
+    }
     match (edges, size) {
         (Edges::Names(pairs), Distance(d)) => {
             super::chamfer_named_in(ctx, body, Pairs(pairs, chain_angle), d, feature)
@@ -563,32 +565,19 @@ pub(super) fn chamfer_in(
         (Edges::Names(pairs), Two(a, b)) => {
             super::chamfer_two_named_in(ctx, body, Pairs(pairs, chain_angle), a, b, feature)
         }
-        (Edges::OnFace([e], first), Two(a, b)) => {
-            super::chamfer_two_edges_in(ctx, body, *e, first, a, b, chain_angle, feature)
-        }
+        (Edges::Names(pairs), DistanceAngle { distance, angle }) => super::angled(
+            ctx,
+            body,
+            Pairs(pairs, chain_angle),
+            &Skip::default(),
+            distance,
+            angle,
+            feature,
+        ),
         (Edges::Ids(ids), Distance(d)) => {
             let kind = Kind::Chamfer { setback: [d; 2] };
             super::blend_edges(ctx, body, ids, chain_angle, kind, feature)
         }
-        (_, DistanceAngle { distance, angle }) if picked.len() == 1 => {
-            let Picked { edge, faces, .. } = picked[0];
-            let first = match edges {
-                Edges::OnFace(_, first) => first,
-                _ => faces[0],
-            };
-            super::chamfer_distance_angle_in(
-                ctx,
-                body,
-                edge,
-                first,
-                distance,
-                angle,
-                chain_angle,
-                feature,
-            )
-        }
-        _ => Err(Error::Unsupported(
-            "an asymmetric chamfer on several edges".into(),
-        )),
+        _ => invalid("an asymmetric chamfer needs a first face"),
     }
 }

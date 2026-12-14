@@ -2989,7 +2989,8 @@ fn edge_meets_face(
         let hits = match kept.iter().find(|k| k.0 == key && same(k.1)) {
             Some(k) => k.2.clone(),
             None => {
-                let hits = curve_surface_in(curve, range, s, boxes);
+                let hits = crate::boolean::csi::proved_curve_surface(curve, range, s)
+                    .unwrap_or_else(|| curve_surface_in(curve, range, s, boxes));
                 if spline.is_some() {
                     kept.push((key, y, hits.clone()));
                 }

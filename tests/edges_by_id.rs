@@ -3,7 +3,10 @@
 use std::f64::consts::PI;
 
 use springrep::{
-    blend::{EdgeName, chamfer_distances, chamfer_edges, fillet_conic, fillet_edges, fillet_radii},
+    blend::{
+        ChamferOptions, ChamferSize, EdgeName, Edges, chamfer_distances, chamfer_edges,
+        chamfer_with, fillet_conic, fillet_edges, fillet_radii,
+    },
     boolean::union,
     edit,
     math::{Frame, Point3, Vec2, Vec3},
@@ -158,8 +161,25 @@ fn each_rim_of_a_half_torus_takes_its_own_index() {
     let b = revolve(&half, &xz, Vec3::ZERO, Vec3::Z, 2.0 * PI, "t").unwrap();
     let rim = |r| measure::edge_at(&b, Vec3::new(0.0, r, 0.0)).unwrap().0;
     let (inner, outer) = (rim(3.0), rim(7.0));
+    let base = measure::face_at(&b, Vec3::new(5., 0., 0.)).unwrap().0;
     for edges in [[inner, outer], [outer, inner], [inner, inner]] {
+        let bevel = |size| {
+            chamfer_with(
+                &b,
+                Edges::OnFace(&edges, base),
+                size,
+                &ChamferOptions::default(),
+                "c",
+            )
+            .unwrap()
+        };
+        let angled = ChamferSize::DistanceAngle {
+            distance: 0.2,
+            angle: PI / 4.,
+        };
         for (out, feature, name) in [
+            (bevel(ChamferSize::Two(0.2, 0.3)), "c", "bevel"),
+            (bevel(angled), "c", "bevel"),
             (chamfer_edges(&b, &edges, 0.2, "c").unwrap(), "c", "bevel"),
             (fillet_edges(&b, &edges, 0.2, "f").unwrap(), "f", "round"),
         ] {
