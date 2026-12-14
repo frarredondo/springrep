@@ -3,9 +3,11 @@
 //!
 //! A face integral `∬ F du dv` over the trimmed parameter domain becomes a boundary integral by
 //! Green's theorem: `∮ G dv` with `G(u, v) = ∫ F(s, v) ds` from a fixed `u`, or `−∮ H du` with the
-//! inner integral along `v`. The inner integral runs along the parameter in which the integrand is
-//! a low-order polynomial or trigonometric polynomial, so a fixed Gauss rule is exact to rounding;
-//! the boundary integral is adaptive.
+//! inner integral along `v`. The inner integral runs along the parameter in which the flux and the
+//! moments are a low-order polynomial or trigonometric polynomial, so a fixed Gauss rule is exact
+//! to rounding for them. The area's integrand, `|su × sv|`, is neither on a spline or a ruled
+//! surface, nor along the curve a surface is turned from, and there the rule's pieces are halved
+//! until the area settles. The boundary integral is adaptive.
 
 mod sample;
 mod section;
@@ -74,6 +76,12 @@ fn inner_start(b: &Brep, f: FaceId) -> Option<(bool, f64, (f64, f64))> {
 
 /// `∫ F` along the inner parameter from `lo` to `to` at the other parameter `at`, by a Gauss rule
 /// of `order` on each smooth piece no longer than a turn, `F` given the point and `su × sv`.
+///
+/// The rule is exact to rounding for an integrand that is a polynomial or a trigonometric
+/// polynomial along the piece, as the flux and the moments are. The area's, `|su × sv|`, is
+/// neither on a spline, along a ruled surface's rulings or along the curve a surface is turned
+/// from, and there `settle` names it: its place in `F` and the tolerance, per unit of the other
+/// parameter, the integral is wanted to. Each piece is then settled to its share ([`settled`]).
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
 fn inner_rule<const K: usize>(
@@ -83,6 +91,7 @@ fn inner_rule<const K: usize>(
     order: usize,
     (lo, at, to): (f64, f64, f64),
     density: &dyn Fn(Point3, Vec3) -> [f64; K],
+    settle: Option<Settle<'_>>,
 ) -> [f64; K] {
     let (a, z) = (lo.min(to), lo.max(to));
     let bp = if inner_v {
@@ -113,6 +122,31 @@ fn inner_rule<const K: usize>(
         }
         _ => true,
     };
+    debug_assert!(settle.is_none_or(|st| st.tail.len() == order));
+    // The rule over `(x0, x1)`, and where an area is to be settled, what the last two Legendre
+    // coefficients of the polynomial through its values there add to the integral at most.
+    let rule = |x0: f64, x1: f64| -> ([f64; K], f64) {
+        let (m, h) = ((x0 + x1) * 0.5, (x1 - x0) * 0.5);
+        let mut sum = [0.0; K];
+        let mut last = [0.0; 2];
+        for (k, &(x, wt)) in gauss(order).iter().enumerate() {
+            let q = m + h * x;
+            let (p, su, sv) = match iso {
+                Some(line) => line.d1(q),
+                None if inner_v => s.d1(at, q),
+                None => s.d1(q, at),
+            };
+            let d = density(p, su.cross(sv));
+            for i in 0..K {
+                sum[i] += wt * h * d[i];
+            }
+            if let Some(st) = settle {
+                last[0] += st.tail[k][0] * d[st.area];
+                last[1] += st.tail[k][1] * d[st.area];
+            }
+        }
+        (sum, h * (last[0].abs() + last[1].abs()))
+    };
     let mut sum = [0.0; K];
     for piece in 0..=nb {
         let w = [cut(piece), cut(piece + 1)];
@@ -124,22 +158,92 @@ fn inner_rule<const K: usize>(
         for k in 0..n_chunks {
             let x0 = w[0] + (w[1] - w[0]) * k as f64 / n_chunks as f64;
             let x1 = w[0] + (w[1] - w[0]) * (k + 1) as f64 / n_chunks as f64;
-            let (m, h) = ((x0 + x1) * 0.5, (x1 - x0) * 0.5);
-            for &(x, wt) in gauss(order) {
-                let q = m + h * x;
-                let (p, su, sv) = match iso {
-                    Some(line) => line.d1(q),
-                    None if inner_v => s.d1(at, q),
-                    None => s.d1(q, at),
-                };
-                let d = density(p, su.cross(sv));
-                for i in 0..K {
-                    sum[i] += wt * h * d[i];
+            let whole = rule(x0, x1);
+            let part = match settle {
+                // Each piece has the share of the tolerance that it has of the way.
+                Some(st) if to != lo => {
+                    let tol = st.tol * ((x1 - x0) / (to - lo)).abs();
+                    settled(&rule, st.area, (x0, x1), whole, tol, 0)
                 }
+                _ => whole.0,
+            };
+            for i in 0..K {
+                sum[i] += part[i];
             }
         }
     }
     sum
+}
+
+/// What [`inner_rule`] settles: the area's place among the values, the tolerance per unit of the
+/// other parameter that it is wanted to, and [`tail_weights`] for the rule's order.
+#[derive(Clone, Copy)]
+struct Settle<'a> {
+    area: usize,
+    tol: f64,
+    tail: &'a [[f64; 2]],
+}
+
+/// For each point of the Gauss rule of `n` points, its weight `w` times `(2k + 1)·Pₖ` at it for
+/// `k` = `n − 2` and `n − 1`: summed against the values of `F` there, they give `2cₖ`, the
+/// coefficients of `Pₖ` in the polynomial of degree `n − 1` through those values, which is all
+/// the rule sees of `F` (`cₖ = (2k + 1)/2 ∫ F Pₖ` over `(−1, 1)`, and the rule is exact for that
+/// polynomial times `Pₖ`). `Pₖ` is by Bonnet's recursion, `kPₖ = (2k − 1)x Pₖ₋₁ − (k − 1)Pₖ₋₂`.
+fn tail_weights(n: usize) -> Vec<[f64; 2]> {
+    gauss(n)
+        .iter()
+        .map(|&(x, w)| {
+            let (mut below, mut at) = (1.0, x);
+            for k in 2..n {
+                let next = ((2 * k - 1) as f64 * x * at - (k - 1) as f64 * below) / k as f64;
+                (below, at) = (at, next);
+            }
+            [w * (2 * n - 3) as f64 * below, w * (2 * n - 1) as f64 * at]
+        })
+        .collect()
+}
+
+/// How many times over an adaptive rule halves a piece before it takes what it has: a piece is
+/// then a millionth of the one it began with.
+const DEEPEST: u32 = 20;
+
+/// `∫ F` over `(a, b)`, `whole` by `rule` over all of it, with its value at `area` settled to
+/// `tol`.
+///
+/// The `n` values of a Gauss rule fix the polynomial of degree `n − 1` through them, and the
+/// rule integrates `F` exactly where `F` is a polynomial of degree `2n − 1`. Written in Legendre
+/// polynomials, `F = Σ cₖ Pₖ`, the rule's error is that of the terms past `2n − 1`. Where `F` is
+/// analytic about the piece the coefficients fall geometrically, so where the last two the rule
+/// sees, `cₙ₋₂` and `cₙ₋₁`, add at most `tol` over the piece, `2h·(|cₙ₋₂| + |cₙ₋₁|)` with `h` its
+/// half-length, the terms past `2n − 1` add far less, and `whole` is taken as it is (Gonnet, "A
+/// review of error estimation in adaptive quadrature", ACM Computing Surveys 44, 2012, surveys
+/// such estimates). Beside a point where `su × sv` nearly vanishes those two stay large.
+///
+/// Otherwise the rule is taken on each half of the piece, and where the two halves' sum agrees
+/// with `whole`, that miss bounds the error of `whole` and, the rule's error falling fast as its
+/// piece shrinks, more than bounds the halves'. Their sum is taken, exact as `whole` is for the
+/// polynomials among the other values. Otherwise each half is settled to half of `tol`. Rounding
+/// is allowed for as [`adapt_k`] allows for it.
+fn settled<const K: usize>(
+    rule: &dyn Fn(f64, f64) -> ([f64; K], f64),
+    area: usize,
+    (a, b): (f64, f64),
+    (whole, tail): ([f64; K], f64),
+    tol: f64,
+    depth: u32,
+) -> [f64; K] {
+    let floor = ROUNDING * whole[area].abs();
+    if tail <= tol.max(floor) {
+        return whole;
+    }
+    let m = 0.5 * (a + b);
+    let (l, r) = (rule(a, m), rule(m, b));
+    if (l.0[area] + r.0[area] - whole[area]).abs() <= tol.max(floor) || depth >= DEEPEST {
+        return std::array::from_fn(|i| l.0[i] + r.0[i]);
+    }
+    let x = settled(rule, area, (a, m), l, 0.5 * tol, depth + 1);
+    let y = settled(rule, area, (m, b), r, 0.5 * tol, depth + 1);
+    std::array::from_fn(|i| x[i] + y[i])
 }
 
 /// `∬ F du dv` over the face's trimmed parameter domain, through Green's theorem, each value to
@@ -235,6 +339,17 @@ fn face_integrals_anew(
         24
     };
     let density = |p: Point3, n: Vec3| [n.norm(), (p - c).dot(n) / 3.0];
+    // A rough integral's area is not asked for, and its rule stays as it is.
+    let area_tol = rel.max(noise_floor(c, scale)) * scale * scale;
+    let tail = tail_weights(24);
+    let settle = |outer: f64| {
+        (rel <= EXACT).then_some(Settle {
+            area: 0,
+            tol: area_tol / outer,
+            tail: &tail,
+        })
+    };
+    let along = settle(v_span.1 - v_span.0).filter(|_| unsettled_area(s));
     let inner = |at: f64, to: f64| -> [f64; 2] {
         let h = to - lo;
         match (s, inner_v) {
@@ -284,7 +399,15 @@ fn face_integrals_anew(
             Surface::Nurbs(n) => Some(n.iso(inner_v, at)),
             _ => None,
         };
-        inner_rule(s, line.as_ref(), inner_v, order, (lo, at, to), &density)
+        inner_rule(
+            s,
+            line.as_ref(),
+            inner_v,
+            order,
+            (lo, at, to),
+            &density,
+            along,
+        )
     };
     // A cone, sphere or torus in closed form; a surface turned from any other curve by the rules
     // along `v`, and then `u`, that its moments take.
@@ -293,7 +416,9 @@ fn face_integrals_anew(
             let (su, cu) = u.sin_cos();
             axial(f, c, [1.0, cu, su, cu * cu, su * cu, su * su], j)
         }
-        None => inner_rule(s, None, true, 24, (pole, u, v), &density),
+        // Along the curve the surface is turned from, for a boundary that runs at most a turn
+        // round the axis.
+        None => inner_rule(s, None, true, 24, (pole, u, v), &density, settle(TAU)),
     };
     let corner = |pole: f64, u: f64, v: f64| match meridian_from(s, pole, v) {
         Some((f, j)) => axial(f, c, round_terms(lo, u), j),
@@ -596,6 +721,16 @@ fn moment_density(c: Point3, p: Point3, n: Vec3) -> [f64; 11] {
     ]
 }
 
+/// Where the area stands among [`moment_density`]'s values.
+const AREA: usize = 10;
+
+/// Whether the area's integrand along the surface's inner parameter is something a fixed rule is
+/// not exact for: `|su × sv|` on a spline, and along a ruled surface's rulings, where it is the
+/// root of a quadratic.
+fn unsettled_area(s: &Surface) -> bool {
+    matches!(s, Surface::Nurbs(_) | Surface::Ruled(_))
+}
+
 fn face_moments_anew(b: &Brep, f: FaceId, c: Point3, scale: f64) -> [f64; 11] {
     let s = &b.face(f).surface;
     let Some((inner_v, lo, v_span)) = inner_start(b, f) else {
@@ -608,6 +743,17 @@ fn face_moments_anew(b: &Brep, f: FaceId, c: Point3, scale: f64) -> [f64; 11] {
         24
     };
     let density = |p: Point3, n: Vec3| moment_density(c, p, n);
+    let (s3, s4, s5) = (scale.powi(3), scale.powi(4), scale.powi(5));
+    let rel = EXACT.max(noise_floor(c, scale));
+    let s2 = scale * scale;
+    let tol = [s3, s4, s4, s4, s5, s5, s5, s5, s5, s5, s2].map(|x| rel * x);
+    let tail = tail_weights(24);
+    let settle = |outer: f64| Settle {
+        area: AREA,
+        tol: tol[AREA] / outer,
+        tail: &tail,
+    };
+    let along = unsettled_area(s).then(|| settle(v_span.1 - v_span.0));
     let inner = |at: f64, to: f64| {
         match (s, inner_v) {
             (Surface::Plane(_), false) | (Surface::Extrusion(_), true) => {
@@ -627,12 +773,16 @@ fn face_moments_anew(b: &Brep, f: FaceId, c: Point3, scale: f64) -> [f64; 11] {
             Surface::Nurbs(n) => Some(n.iso(inner_v, at)),
             _ => None,
         };
-        inner_rule(s, line.as_ref(), inner_v, order, (lo, at, to), &density)
+        inner_rule(
+            s,
+            line.as_ref(),
+            inner_v,
+            order,
+            (lo, at, to),
+            &density,
+            along,
+        )
     };
-    let (s3, s4, s5) = (scale.powi(3), scale.powi(4), scale.powi(5));
-    let rel = EXACT.max(noise_floor(c, scale));
-    let s2 = scale * scale;
-    let tol = [s3, s4, s4, s4, s5, s5, s5, s5, s5, s5, s2].map(|x| rel * x);
     // From a pole a piece keeps to its own side of the poles' middle, so the integrands along
     // `v`, polynomials of degree five in `v` on a cone and trigonometric ones of degree five on a
     // sphere or torus, span at most about half a turn.
@@ -641,7 +791,9 @@ fn face_moments_anew(b: &Brep, f: FaceId, c: Point3, scale: f64) -> [f64; 11] {
         Surface::Revolution(_) => 24,
         _ => 16,
     };
-    let across = |pole, u, v| inner_rule(s, None, true, along_v, (pole, u, v), &density);
+    // As [`face_integrals_anew`] takes a turned surface from a pole.
+    let turned = matches!(s, Surface::Revolution(_)).then(|| settle(TAU));
+    let across = |pole, u, v| inner_rule(s, None, true, along_v, (pole, u, v), &density, turned);
     let corner = |pole, u, v| turn_rule(lo, u, 24, &|x| across(pole, x, v));
     let polar = Polar {
         poles: near_poles(s, v_span),
@@ -1561,9 +1713,11 @@ const ROUNDING: f64 = 64.0 * f64::EPSILON;
 const STALL: f64 = 0.75;
 
 /// The largest share of the size of an integrand's values that its noise is taken to reach. A face
-/// integral's boundary integrand is itself an inner integral, by a fixed rule on each knot span
-/// the inner parameter crosses, so it jumps by that rule's error, near 1e-8 of it on a fitted
-/// sheet's `|su × sv|`, each time the boundary crosses a knot.
+/// integral's boundary integrand is itself an inner integral. A rough one is by a fixed rule on
+/// each knot span the inner parameter crosses, with no halving, so it jumps by that rule's error
+/// on `|su × sv|` each time the boundary crosses a knot. An exact one is settled to the face's
+/// tolerance ([`settled`]), and jumps by no more than that. The rate of a projected parameter
+/// curve is noisy too, and [`ON_FOLD`] is sized by this.
 const NOISE: f64 = 1e-6;
 
 /// `∫ f` over `[a, b]` by a Kronrod rule where the Gauss rule inside it agrees to `tol`: the Gauss
@@ -1652,7 +1806,7 @@ fn adapt_k<const K: usize>(
         .fold(0.0, f64::max);
     // A miss larger than `NOISE` of the size of `f` is the rule's error, however slowly it shrinks.
     let small = (0..K).all(|i| (both[i] - whole[i]).abs() <= NOISE * (ls[i] + rs[i]));
-    if miss <= 1.0 || depth >= 20 || (small && miss >= STALL * last) {
+    if miss <= 1.0 || depth >= DEEPEST || (small && miss >= STALL * last) {
         return both;
     }
     let half = tol.map(|t| t * 0.5);
@@ -3370,8 +3524,8 @@ mod tests {
                     }
                     _ => round_moments(s, (lo, at, to), c).unwrap(),
                 };
-                let rule = inner_rule(s, None, *inner_v, *order, (lo, at, to), &density);
-                let size = inner_rule(s, None, *inner_v, *order, (lo, at, to), &sizes);
+                let rule = inner_rule(s, None, *inner_v, *order, (lo, at, to), &density, None);
+                let size = inner_rule(s, None, *inner_v, *order, (lo, at, to), &sizes, None);
                 for k in 0..11 {
                     assert!(
                         (closed[k] - rule[k]).abs() <= 1e-12 * size[k].abs().max(1e-300),
@@ -3413,7 +3567,7 @@ mod tests {
         for s in &surfaces {
             for (v, lo, to) in [(0.4, -1.0, 2.5), (-1.1, 0.3, -4.0), (2.0, 0.0, TAU)] {
                 let closed = round_axis(s, v, (lo, to), c).unwrap();
-                let rule = inner_rule(s, None, false, 24, (lo, v, to), &density);
+                let rule = inner_rule(s, None, false, 24, (lo, v, to), &density, None);
                 for k in 0..2 {
                     let scale = rule[k].abs().max(1.0);
                     assert!(
@@ -3476,7 +3630,7 @@ mod tests {
                     let (su, cu) = u.sin_cos();
                     let across = axial(f, c, [1.0, cu, su, cu * cu, su * cu, su * su], j);
                     let corner = axial(f, c, round_terms(lo, u), j);
-                    let rule = |u| inner_rule(s, None, true, 24, (pole, u, v), &density);
+                    let rule = |u| inner_rule(s, None, true, 24, (pole, u, v), &density, None);
                     let swept = turn_rule(lo, u, 24, &rule);
                     for (closed, rule) in [(across, rule(u)), (corner, swept)] {
                         for k in 0..2 {
@@ -3579,6 +3733,123 @@ mod tests {
         let (area, _) = face_integrals(&b, f, Point3::ZERO, 2.0, EXACT);
         let want = 2.0 * (13.0 * 13f64.sqrt() - 8.0) / 27.0;
         assert!((area - want).abs() < 1e-12, "{area} against {want}");
+    }
+
+    /// The strip a conic sweeps along z from 0 to 1, as one spline face: the conic of the control
+    /// points (−a, ½), (0, −½), (a, ½) with the weight `w` on the middle one, over v from −1 to
+    /// 1, and two spans along `u`, so that the inner integral runs along `v`, down the conic.
+    fn conic_strip(a: f64, w: f64) -> (Brep, FaceId) {
+        use crate::geom::{Curve, Line, NurbsCurve, NurbsSurface};
+        use crate::topo::{CoedgeSpec, PCurve};
+        let row = |u: f64| [(-a, 0.5), (0.0, -0.5), (a, 0.5)].map(|(x, y)| Point3::new(x, y, u));
+        let quadratic = vec![-1.0, -1.0, -1.0, 1.0, 1.0, 1.0];
+        let net: Vec<Point3> = [0.0, 0.5, 1.0].into_iter().flat_map(row).collect();
+        let surface = NurbsSurface::new(
+            (1, 2),
+            (vec![0.0, 0.0, 0.5, 1.0, 1.0], quadratic.clone()),
+            (3, 3),
+            net,
+            Some([1.0, w, 1.0].repeat(3)),
+        )
+        .unwrap();
+        let mut b = Brep::new();
+        let [p, q, r, s] = [(0.0, 0), (1.0, 0), (1.0, 2), (0.0, 2)].map(|(u, k)| row(u)[k]);
+        let [vp, vq, vr, vs] = [p, q, r, s].map(|x| b.add_vertex(x));
+        let line = |from: Point3, dir: Vec3| Curve::Line(Line { origin: from, dir });
+        let conic = |u: f64| {
+            let weights = Some(vec![1.0, w, 1.0]);
+            let c = NurbsCurve::new(2, quadratic.clone(), row(u).to_vec(), weights).unwrap();
+            Curve::Nurbs(Box::new(c))
+        };
+        let e0 = b.add_edge(line(p, Vec3::Z), (0.0, 1.0), vp, vq);
+        let e1 = b.add_edge(conic(1.0), (-1.0, 1.0), vq, vr);
+        let e2 = b.add_edge(line(r, -Vec3::Z), (0.0, 1.0), vr, vs);
+        let e3 = b.add_edge(conic(0.0), (-1.0, 1.0), vp, vs);
+        let f = b.add_face(Surface::Nurbs(Box::new(surface)), false, []);
+        let spec = |edge, reversed, origin: (f64, f64), dir: (f64, f64)| CoedgeSpec {
+            edge,
+            reversed,
+            pcurve: PCurve::Affine {
+                origin: Vec2::new(origin.0, origin.1),
+                dir: Vec2::new(dir.0, dir.1),
+            },
+        };
+        b.add_loop(
+            f,
+            vec![
+                spec(e0, false, (0.0, -1.0), (1.0, 0.0)),
+                spec(e1, false, (1.0, 0.0), (0.0, 1.0)),
+                spec(e2, false, (1.0, 1.0), (-1.0, 0.0)),
+                spec(e3, true, (0.0, 0.0), (0.0, 1.0)),
+            ],
+        );
+        (b, f)
+    }
+
+    /// The strip's area by both passes that give one, about a point and to a size of its own.
+    fn strip_areas(b: &Brep, f: FaceId) -> [f64; 2] {
+        let c = Point3::new(0.0, 0.0, 0.5);
+        let (area, _) = face_integrals(b, f, c, 2.0, EXACT);
+        [area, face_moments_anew(b, f, c, 2.0)[AREA]]
+    }
+
+    #[test]
+    fn a_spline_face_whose_normal_nearly_vanishes_has_its_closed_form_area() {
+        // Without a weight the conic is the parabola (a·v, v²/2), whose speed is √(a² + v²): it
+        // comes within a of nothing at its tip, where a rule of 24 points over the span is off in
+        // the fourth digit. The strip is 1 long, so its area is the parabola's length,
+        // ∫ √(a² + v²) dv over (−1, 1) = √(1 + a²) + a²·asinh(1/a).
+        let a = 1.0 / 16.0;
+        let (b, f) = conic_strip(a, 1.0);
+        let want = (1.0 + a * a).sqrt() + a * a * (1.0 / a).asinh();
+        for area in strip_areas(&b, f) {
+            assert!((area - want).abs() < 1e-12 * want, "{area} against {want}");
+        }
+    }
+
+    #[test]
+    fn a_rational_spline_face_has_the_area_a_fine_rule_gives() {
+        // With a weight of ¼ the conic is an arc of an ellipse, whose length has no closed form.
+        // The strip is 1 long, so its area is that length: the speed of the conic, from its
+        // homogeneous form, by the rule of 24 points on equal pieces, twice as many each time
+        // until the sum no longer moves.
+        let (a, w) = (1.0 / 16.0, 0.25);
+        let (b, f) = conic_strip(a, w);
+        let speed = |v: f64| {
+            let t = 0.5 * (v + 1.0);
+            // The Bernstein polynomials in t and their rates in v.
+            let n = [(1.0 - t) * (1.0 - t), 2.0 * t * (1.0 - t), t * t];
+            let dn = [t - 1.0, 1.0 - 2.0 * t, t];
+            let ctrl = [(-a, 0.5, 1.0), (0.0, -0.5, w), (a, 0.5, 1.0)];
+            let sum = |n: [f64; 3], of: &dyn Fn((f64, f64, f64)) -> f64| {
+                (0..3).map(|i| n[i] * ctrl[i].2 * of(ctrl[i])).sum::<f64>()
+            };
+            let (x, y, h) = (sum(n, &|p| p.0), sum(n, &|p| p.1), sum(n, &|_| 1.0));
+            let (dx, dy, dh) = (sum(dn, &|p| p.0), sum(dn, &|p| p.1), sum(dn, &|_| 1.0));
+            ((dx * h - x * dh) / (h * h)).hypot((dy * h - y * dh) / (h * h))
+        };
+        let length = |pieces: usize| -> f64 {
+            let h = 1.0 / pieces as f64;
+            (0..pieces)
+                .flat_map(|k| gauss(24).iter().map(move |&(x, wt)| (k, x, wt)))
+                .map(|(k, x, wt)| wt * h * speed(-1.0 + h * (2 * k + 1) as f64 + h * x))
+                .sum()
+        };
+        let mut want = length(1);
+        let mut pieces = 1;
+        loop {
+            pieces *= 2;
+            let next = length(pieces);
+            let moved = (next - want).abs();
+            want = next;
+            if moved <= 1e-14 * want {
+                break;
+            }
+            assert!(pieces < 1 << 12, "the test's own rule does not settle");
+        }
+        for area in strip_areas(&b, f) {
+            assert!((area - want).abs() < 1e-10 * want, "{area} against {want}");
+        }
     }
 
     /// `k` prisms 5 tall side by side, each on the regular 48-gon of circumradius 3 drawn as a
