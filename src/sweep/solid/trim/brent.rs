@@ -7,7 +7,7 @@
 /// of zero (a zero counts as negative): a point with a sign change within `4ε|x| + tol` of it,
 /// or an exact zero. Inverse quadratic interpolation or a secant step where it stays inside the
 /// bracket and shrinks it fast enough, else a bisection.
-pub(super) fn root(
+pub(in crate::sweep::solid) fn root(
     f: &mut dyn FnMut(f64) -> f64,
     (mut a, mut fa): (f64, f64),
     (mut b, mut fb): (f64, f64),

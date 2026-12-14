@@ -23,6 +23,7 @@ use crate::hash::HashMap;
 use std::rc::Rc;
 
 use super::cut::{self, Cut};
+use super::funnel::{self, Funnel};
 use super::motion::{Motion, Twist};
 use super::trim;
 use crate::{
@@ -34,7 +35,7 @@ use crate::{
     },
     ctx::Ctx as Run,
     geom::{Curve, Surface},
-    math::{Point3, Transform, Vec3},
+    math::{Point3, Transform, Vec2, Vec3},
     measure, tol,
     topo::{Brep, CoedgeId, EdgeId, FaceId},
 };
@@ -49,7 +50,7 @@ pub(super) fn sweep(run: &Run, body: &Brep, motion: &Motion, feature: &str) -> R
     // and their faces are trimmed together; where that fails, the spans' sweeps are united.
     if !stills(body, motion).is_empty() {
         run.poll()?;
-        if let Ok(swept) = trimmed(body, motion, feature) {
+        if let Ok(swept) = trimmed(run, body, motion, feature) {
             return Ok(swept);
         }
         run.poll()?;
@@ -60,7 +61,7 @@ pub(super) fn sweep(run: &Run, body: &Brep, motion: &Motion, feature: &str) -> R
 /// [`trimmed`], whatever the union of the spans' sweeps would give.
 #[cfg(test)]
 pub(super) fn sweep_trimmed(body: &Brep, motion: &Motion, feature: &str) -> Result<Brep> {
-    trimmed(body, motion, feature)
+    trimmed(&Run::NONE, body, motion, feature)
 }
 
 /// [`by_spans`], whatever the trim of the whole motion would give.
@@ -103,7 +104,7 @@ fn by_spans(run: &Run, body: &Brep, motion: &Motion, feature: &str) -> Result<Br
 /// such a place only those the motion holds bound the sweep, where it carried them outward until
 /// then: a point inside any other is passed through by the body, since the motion carries the
 /// face across it.
-fn trimmed(body: &Brep, motion: &Motion, feature: &str) -> Result<Brep> {
+fn trimmed(run: &Run, body: &Brep, motion: &Motion, feature: &str) -> Result<Brep> {
     let mut stops = vec![0.0];
     stops.extend(stills(body, motion));
     stops.push(1.0);
@@ -117,7 +118,7 @@ fn trimmed(body: &Brep, motion: &Motion, feature: &str) -> Result<Brep> {
             held: (i > 0 || ends.0, i < last || ends.1),
         };
         let start = spans.last().map(|c| c.cut1.clone());
-        let mut ctx = Ctx::new(body, motion, span, start.as_ref())?;
+        let mut ctx = Ctx::new(run, body, motion, span, start.as_ref())?;
         ctx.laterals(feature)?;
         spans.push(ctx);
     }
@@ -319,7 +320,7 @@ fn within(
     whole: Span,
     depth: usize,
 ) -> Result<Brep> {
-    let mut ctx = Ctx::new(body, motion, whole, None)?;
+    let mut ctx = Ctx::new(run, body, motion, whole, None)?;
     ctx.laterals(feature)?;
     // A face that folds back on itself cannot bound the whole: what the faces moving outward
     // sweep is united instead.
@@ -393,6 +394,69 @@ struct Face {
     out: f64,
     dom: Domain,
     still: bool,
+    /// Where the face's grazing curves have no closed form, its funnel over the span, every
+    /// sheet of it monotone along the parameter `along` (0 for `u`, 1 for `v`): the curves are
+    /// then that parameter as a function of the other one and τ.
+    graph: Option<Graph>,
+}
+
+/// A face's funnel over a span as the graph of one parameter, `along`, over the other and τ.
+struct Graph {
+    along: usize,
+    funnel: Funnel,
+}
+
+/// The funnel of a moving face whose grazing curves have no closed form: a spline face, or an
+/// extrusion of a spline whose curves are not graphs over its curve's parameter. A graph over `u`
+/// is taken where the funnel is one, else one over `v`; a face whose curve turns back along both
+/// is refused.
+fn graph_of(
+    run: &Run,
+    surface: &Surface,
+    uv: (Vec2, Vec2),
+    motion: &Motion,
+    span: (f64, f64),
+) -> Result<Option<Graph>> {
+    let bounded = funnel::bounded(motion, span);
+    let first = match surface {
+        Surface::Plane(_) | Surface::Cylinder(_) | Surface::Cone(_) | Surface::Torus(_) => {
+            return Ok(None);
+        }
+        // Under a motion whose velocity the funnel cannot bound, as one along a path, an
+        // extrusion keeps its closed form; a spline face, which has none, is refused below.
+        Surface::Extrusion(_) if !bounded || funnel::spline_form(surface, uv).is_none() => {
+            return Ok(None);
+        }
+        // An extrusion's rate is affine along its rulings, so where the curves are graphs over
+        // its curve's parameter their closed form reads them.
+        Surface::Extrusion(_) => match funnel::solve_along(run, surface, uv, motion, span, 1) {
+            Ok(_) => return Ok(None),
+            Err(Error::Unsupported(why)) => why,
+            Err(e) => return Err(e),
+        },
+        Surface::Nurbs(_) => match funnel::solve_along(run, surface, uv, motion, span, 1) {
+            Ok(funnel) => return Ok(Some(Graph { along: 1, funnel })),
+            Err(Error::Unsupported(why)) => why,
+            Err(e) => return Err(e),
+        },
+        _ => {
+            return Err(Error::Unsupported(format!(
+                "a sweep along a motion whose velocity changes on the body, of a {} face",
+                surface.kind()
+            )));
+        }
+    };
+    match funnel::solve_along(run, surface, uv, motion, span, 0) {
+        Ok(funnel) => Ok(Some(Graph { along: 0, funnel })),
+        // An extrusion whose curves turn back both ways is left to its closed form.
+        Err(Error::Unsupported(_)) if matches!(surface, Surface::Extrusion(_)) => Ok(None),
+        Err(Error::Unsupported(_)) => Err(Error::Unsupported(format!(
+            "a sweep along a motion whose velocity changes on the body, of a {} face whose \
+             grazing curves turn back along both its parameters: {first}",
+            surface.kind()
+        ))),
+        Err(e) => Err(e),
+    }
 }
 
 /// An edge of the body: its curve and ends, and each of its coedges with its face's index.
@@ -615,6 +679,7 @@ impl<'a> Ctx<'a> {
     /// two are cut along the same curves, and a face the motion holds there is carried outward
     /// after it just where it was not before.
     fn new(
+        run: &Run,
         body: &'a Brep,
         motion: &'a Motion,
         whole: Span,
@@ -634,26 +699,19 @@ impl<'a> Ctx<'a> {
                     .iter()
                     .all(|(p, nn)| nn.dot(tw.at(*p)).abs() <= 1e-9 * speed.max(1e-300))
             });
-            let closed = matches!(
-                face.surface,
-                Surface::Plane(_)
-                    | Surface::Cylinder(_)
-                    | Surface::Cone(_)
-                    | Surface::Extrusion(_)
-                    | Surface::Torus(_)
-            );
-            if !still && !closed {
-                return Err(Error::Unsupported(format!(
-                    "a sweep along a motion whose velocity changes on the body, of a {} face",
-                    face.surface.kind()
-                )));
-            }
+            let dom = face_domain(body, f);
+            let graph = if still {
+                None
+            } else {
+                graph_of(run, &face.surface, (dom.lo, dom.hi), motion, span)?
+            };
             faces.push(Face {
                 id: f,
                 surface: face.surface.clone(),
                 out: if face.reversed { -1.0 } else { 1.0 },
-                dom: face_domain(body, f),
+                dom,
                 still,
+                graph,
             });
         }
         let index: HashMap<FaceId, usize> =

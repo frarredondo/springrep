@@ -8,6 +8,7 @@
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
 use super::Ctx;
+use crate::sweep::solid::funnel;
 use crate::sweep::solid::motion::Twist;
 use crate::{
     Error, Result,
@@ -79,6 +80,14 @@ enum Kind {
     Across {
         minus: bool,
     },
+    /// Where the face has a [`Graph`](super::Graph), the parameter `along` solved inside its
+    /// sheets that rise along it where `rising` and fall where not, the coordinate the other.
+    /// Each sheet proves the rate monotone along `along` over its box, so where it changes sign
+    /// between the box's two sides it has the one zero between, found to rounding.
+    Solved {
+        along: usize,
+        rising: bool,
+    },
 }
 
 /// Whether the grazing curves of face `f`, a cylinder or cone, run nearly along its rulings: over
@@ -136,17 +145,26 @@ impl<'c, 'a> CharMap<'c, 'a> {
             end(ctx.bounds.held.0, span.0, len),
             end(ctx.bounds.held.1, span.1, -len),
         ];
-        let kinds = match face.surface {
-            Surface::Plane(_) => vec![Kind::Line],
-            Surface::Cylinder(_) | Surface::Cone(_) if steep(ctx, f) => {
-                vec![Kind::Across { minus: false }, Kind::Across { minus: true }]
+        let kinds = match (&face.graph, &face.surface) {
+            (Some(g), _) => {
+                if ends.iter().any(Option::is_some) {
+                    return Err(Error::Unsupported(
+                        "a sweep along a motion whose velocity changes on the body, of a face \
+                         with no closed-form grazing curve that moves within its own surface at \
+                         an end of a span"
+                            .into(),
+                    ));
+                }
+                [true, false]
+                    .into_iter()
+                    .filter(|&r| g.funnel.sheets.iter().any(|s| s.rising == r))
+                    .map(|rising| Kind::Solved {
+                        along: g.along,
+                        rising,
+                    })
+                    .collect()
             }
-            Surface::Cylinder(_) | Surface::Cone(_) | Surface::Extrusion(_) => vec![Kind::Linear],
-            Surface::Torus(_) => vec![
-                Kind::Harmonic { half: false },
-                Kind::Harmonic { half: true },
-            ],
-            _ => Vec::new(),
+            (None, surface) => CharMap::closed_kinds(ctx, f, surface),
         };
         let maps: Vec<CharMap> = kinds
             .into_iter()
@@ -160,7 +178,7 @@ impl<'c, 'a> CharMap<'c, 'a> {
             .collect();
         if let Some(m) = maps.first()
             && matches!(m.kind, Kind::Harmonic { .. })
-            && m.meridian()
+            && m.meridian()?
         {
             return Err(Error::Unsupported(
                 "a sweep along a motion whose velocity changes on the body, of a torus that grazes \
@@ -171,6 +189,22 @@ impl<'c, 'a> CharMap<'c, 'a> {
         Ok(maps)
     }
 
+    /// The kinds of the closed-form curves of face `f`, on `surface`.
+    fn closed_kinds(ctx: &Ctx, f: usize, surface: &Surface) -> Vec<Kind> {
+        match surface {
+            Surface::Plane(_) => vec![Kind::Line],
+            Surface::Cylinder(_) | Surface::Cone(_) if steep(ctx, f) => {
+                vec![Kind::Across { minus: false }, Kind::Across { minus: true }]
+            }
+            Surface::Cylinder(_) | Surface::Cone(_) | Surface::Extrusion(_) => vec![Kind::Linear],
+            Surface::Torus(_) => vec![
+                Kind::Harmonic { half: false },
+                Kind::Harmonic { half: true },
+            ],
+            _ => Vec::new(),
+        }
+    }
+
     /// The torus rate's coefficients `(a, b)` at `u` at `tau`.
     fn coefficients(&self, tau: f64, u: f64) -> Vec2 {
         Vec2::new(
@@ -179,38 +213,22 @@ impl<'c, 'a> CharMap<'c, 'a> {
         )
     }
 
-    /// Whether the coefficients wind round zero in some cell of a grid over the span and the face's
-    /// `u`: the place where they vanish together.
-    fn meridian(&self) -> bool {
-        let (n, m) = (128, 64);
-        let dom = &self.ctx.faces[self.face].dom;
-        let (lo, hi) = (dom.lo.x, dom.hi.x);
+    /// Whether the face grazes along a whole meridian over the span, at an end of it too, proved
+    /// as [`funnel::meridians`] does.
+    fn meridian(&self) -> Result<bool> {
+        let face = &self.ctx.faces[self.face];
+        let Surface::Torus(t) = &face.surface else {
+            return Ok(false);
+        };
         let span = self.ctx.span;
-        let angle = |i: usize, j: usize| {
-            let tau = span.0 + (span.1 - span.0) * i as f64 / n as f64;
-            let u = lo + (hi - lo) * j as f64 / m as f64;
-            let c = self.coefficients(tau, u);
-            c.y.atan2(c.x)
-        };
-        let turn = |a: f64, b: f64| {
-            let d = (b - a).rem_euclid(TAU);
-            if d > PI { d - TAU } else { d }
-        };
-        let grid: Vec<Vec<f64>> = (0..=n)
-            .map(|i| (0..=m).map(|j| angle(i, j)).collect())
-            .collect();
-        (0..n).any(|i| {
-            (0..m).any(|j| {
-                let ring = [
-                    grid[i][j],
-                    grid[i + 1][j],
-                    grid[i + 1][j + 1],
-                    grid[i][j + 1],
-                ];
-                let total: f64 = (0..4).map(|k| turn(ring[k], ring[(k + 1) % 4])).sum();
-                total.abs() > PI
-            })
-        })
+        let found = funnel::meridians(
+            &crate::ctx::Ctx::NONE,
+            t,
+            (face.dom.lo.x, face.dom.hi.x),
+            self.ctx.motion,
+            span,
+        )?;
+        Ok(!found.is_empty())
     }
 
     fn surface(&self) -> &Surface {
@@ -225,6 +243,8 @@ impl<'c, 'a> CharMap<'c, 'a> {
             Kind::Line => None,
             Kind::Linear | Kind::Harmonic { .. } => self.surface().u_period(),
             Kind::Across { .. } => self.surface().v_period(),
+            Kind::Solved { along: 1, .. } => self.surface().u_period(),
+            Kind::Solved { .. } => self.surface().v_period(),
         }?;
         ((hi - lo - p).abs() <= 1e-9 * p).then_some(p)
     }
@@ -303,7 +323,88 @@ impl<'c, 'a> CharMap<'c, 'a> {
                 let u = self.across(tau, x)?;
                 Some(Vec2::new(if minus { u.1 } else { u.0 }, x))
             }
+            Kind::Solved { along, rising } => self.solved(tau, x, along, rising),
         }
+    }
+
+    /// The sign of the rate's slope along `along` at the face's point `uv` at `tau`, as a sheet
+    /// that holds the point proves it, else as the slope there reads.
+    fn slope(&self, tau: f64, uv: Vec2, along: usize) -> Option<f64> {
+        let g = self.ctx.faces[self.face].graph.as_ref()?;
+        let p = [uv.x, uv.y, tau];
+        if let Some(sh) =
+            g.funnel.sheets.iter().find(|sh| {
+                sh.along == along && (0..3).all(|k| sh.lo[k] <= p[k] && p[k] <= sh.hi[k])
+            })
+        {
+            return Some(if sh.rising { 1.0 } else { -1.0 });
+        }
+        let h = 1e-6;
+        let step = if along == 0 {
+            Vec2::new(h, 0.0)
+        } else {
+            Vec2::new(0.0, h)
+        };
+        Some(self.rate(tau, uv + step) - self.rate(tau, uv - step))
+            .map(|d| d * self.ctx.faces[self.face].out)
+    }
+
+    /// The curve's point at `x` at `tau` where the face's graph gives it ([`Kind::Solved`]): the
+    /// one zero of the rate along `along` in a sheet that holds `x` and `tau` and changes sign
+    /// across it, rising or falling as `rising` says. `None` where no sheet holds one, or where
+    /// two sheets hold different ones.
+    fn solved(&self, tau: f64, x: f64, along: usize, rising: bool) -> Option<Vec2> {
+        let g = self.ctx.faces[self.face].graph.as_ref()?;
+        let other = 1 - along;
+        let s = self.surface();
+        let tw = self.ctx.motion.body_twist(tau);
+        let at = |y: f64| {
+            if along == 0 {
+                Vec2::new(y, x)
+            } else {
+                Vec2::new(x, y)
+            }
+        };
+        let rate = |y: f64| {
+            let uv = at(y);
+            s.normal(uv.x, uv.y).dot(tw.at(s.eval(uv.x, uv.y)))
+        };
+        let mut found: Option<f64> = None;
+        for sh in &g.funnel.sheets {
+            if sh.along != along
+                || sh.rising != rising
+                || x < sh.lo[other]
+                || x > sh.hi[other]
+                || tau < sh.lo[2]
+                || tau > sh.hi[2]
+            {
+                continue;
+            }
+            let (a, b) = (sh.lo[along], sh.hi[along]);
+            let (fa, fb) = (rate(a), rate(b));
+            let brackets = if rising {
+                fa <= 0.0 && fb >= 0.0
+            } else {
+                fa >= 0.0 && fb <= 0.0
+            };
+            if !brackets {
+                continue;
+            }
+            let y = if fa == 0.0 {
+                a
+            } else if fb == 0.0 {
+                b
+            } else {
+                crate::sweep::solid::trim::brent::root(&mut |y| rate(y), (a, fa), (b, fb), 0.0)
+            };
+            match found {
+                None => found = Some(y),
+                // The same zero, on the side two sheets share.
+                Some(f) if (f - y).abs() <= 16.0 * f64::EPSILON * (b - a + f.abs()) => {}
+                Some(_) => return None,
+            }
+        }
+        found.map(at)
     }
 
     /// At `v`, the two `u` the rate `a cos u + b sin u + c` of a cylinder or cone vanishes at.
@@ -379,6 +480,7 @@ impl<'c, 'a> CharMap<'c, 'a> {
                 let (mid, off) = (Jet::atan2(b, a), (-c / r).acos());
                 Some((if minus { mid - off } else { mid + off }, xj))
             }
+            Kind::Solved { .. } => None,
         }
     }
 
@@ -402,6 +504,9 @@ impl<'c, 'a> CharMap<'c, 'a> {
                 let (mine, other) = if minus { (m, p) } else { (p, m) };
                 gap(uv.x, mine) <= gap(uv.x, other)
             }),
+            Kind::Solved { along, rising } => self
+                .slope(tau, uv, along)
+                .is_some_and(|d| (d > 0.0) == rising),
             _ => true,
         }
     }
@@ -419,8 +524,8 @@ impl<'c, 'a> CharMap<'c, 'a> {
                 let (foot, dir) = self.line(tau)?;
                 Some((uv - foot).dot(dir))
             }
-            Kind::Linear | Kind::Harmonic { .. } => Some(uv.x),
-            Kind::Across { .. } => Some(uv.y),
+            Kind::Linear | Kind::Harmonic { .. } | Kind::Solved { along: 1, .. } => Some(uv.x),
+            Kind::Across { .. } | Kind::Solved { .. } => Some(uv.y),
         }
     }
 
@@ -431,11 +536,11 @@ impl<'c, 'a> CharMap<'c, 'a> {
                 let s = 2.0 * self.ctx.size.max(1.0);
                 (-s, s)
             }
-            Kind::Linear | Kind::Harmonic { .. } => {
+            Kind::Linear | Kind::Harmonic { .. } | Kind::Solved { along: 1, .. } => {
                 let dom = &self.ctx.faces[self.face].dom;
                 (dom.lo.x, dom.hi.x)
             }
-            Kind::Across { .. } => {
+            Kind::Across { .. } | Kind::Solved { .. } => {
                 let dom = &self.ctx.faces[self.face].dom;
                 (dom.lo.y, dom.hi.y)
             }

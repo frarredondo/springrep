@@ -683,6 +683,66 @@ fn a_drum_carried_round_a_circle_is_a_drum_turned() {
     assert!(rel(got, PI + 6.0 * angle) < 1e-7, "{got}");
 }
 
+// A drum whose side is the spline surface of an extruded rational circle, carried round a circle
+// as the drum above is: a path's motion has no bounds for the funnel, and the side has no closed
+// form for its grazing curves, so the sweep is refused rather than built without them.
+#[test]
+fn a_spline_sided_drum_carried_along_a_path_is_refused() {
+    use crate::geom::NurbsCurve;
+    use crate::profile::{NamedSegment, Profile, Segment};
+    let angle = 0.8;
+    let h = std::f64::consts::FRAC_1_SQRT_2;
+    let pts = [
+        (1.0, 0.0),
+        (1.0, 1.0),
+        (0.0, 1.0),
+        (-1.0, 1.0),
+        (-1.0, 0.0),
+        (-1.0, -1.0),
+        (0.0, -1.0),
+        (1.0, -1.0),
+        (1.0, 0.0),
+    ];
+    let w = vec![1.0, h, 1.0, h, 1.0, h, 1.0, h, 1.0];
+    let knots = vec![
+        0.0, 0.0, 0.0, 0.25, 0.25, 0.5, 0.5, 0.75, 0.75, 1.0, 1.0, 1.0,
+    ];
+    let ctrl = pts.iter().map(|&(x, y)| Point3::new(x, y, 0.0)).collect();
+    let curve = NurbsCurve::new(2, knots, ctrl, Some(w)).unwrap();
+    let rim = Profile::outline(vec![NamedSegment::new(
+        Segment::Nurbs {
+            curve,
+            reversed: false,
+        },
+        "rim",
+    )]);
+    let at = Frame::new(Vec3::new(3.0, 0.0, 0.0), Vec3::Z, Vec3::Y).unwrap();
+    let extruded = crate::sweep::extrude(&rim, &at, 2.0, "d").unwrap();
+    let mut spline = extruded.clone();
+    for f in extruded.face_ids() {
+        let s = &extruded.face(f).surface;
+        let wide = (
+            crate::math::Vec2::new(0.0, -1.0),
+            crate::math::Vec2::new(1.0, 3.0),
+        );
+        if let Some(n) = funnel::spline_form(s, wide) {
+            spline.face_mut(f).surface = crate::geom::Surface::Nurbs(Box::new(n));
+        }
+    }
+    let motion = Motion::Along {
+        path: crate::geom::Curve::Circle(crate::geom::Circle {
+            frame: Frame::WORLD,
+            radius: 3.0,
+        }),
+        range: (0.0, angle),
+        up: Vec3::Z,
+    };
+    assert!(matches!(
+        solid(&spline, &motion, "sw"),
+        Err(crate::Error::Unsupported(_))
+    ));
+}
+
 // Slid along x in its own plane, a torus about z grazes along its whole meridians at u = ±90°,
 // where the rate `cos u cos v` vanishes for every v. Under a motion whose velocity may change that
 // is refused, not built wrong.
@@ -693,6 +753,51 @@ fn a_torus_grazing_along_a_whole_meridian_is_refused() {
         Box::new(Motion::Slide(Vec3::new(1.0, 0.0, 0.0))),
         Box::new(Motion::Slide(Vec3::new(2.0, 0.0, 0.0))),
     );
+    assert!(matches!(
+        solid(&ring, &motion, "sw"),
+        Err(crate::Error::Unsupported(_))
+    ));
+}
+
+// A ring turned about two skew lines at once grazes along a whole meridian at one instant, which
+// the search proves is the one such place; at that instant the grazing curve has no closed form,
+// so the sweep is refused rather than built.
+#[test]
+fn a_ring_grazing_along_a_whole_meridian_for_an_instant_is_proved_and_refused() {
+    let frame = Frame::new(Point3::new(3.0, 0.0, 2.0), Vec3::Z, Vec3::X).unwrap();
+    let ring = crate::primitive::torus(&frame, 1.0, 0.22, "ring").unwrap();
+    let (h, a, b) = (
+        std::f64::consts::FRAC_1_SQRT_2,
+        45f64.to_radians(),
+        20f64.to_radians(),
+    );
+    let (from, to) = (-100f64.to_radians(), 100f64.to_radians());
+    let motion = Motion::Then(
+        Box::new(Motion::Turn {
+            origin: Point3::new(2.0, 0.0, 0.0),
+            axis: Vec3::Z,
+            from: 0.7 * from,
+            to: 0.7 * to,
+        }),
+        Box::new(Motion::Turn {
+            origin: Point3::new(0.0, h * a.cos(), h * a.sin()),
+            axis: Vec3::new(b.cos(), b.sin() * a.cos(), b.sin() * a.sin()),
+            from,
+            to,
+        }),
+    );
+    let crate::geom::Surface::Torus(t) = &ring.face(ring.face_ids().next().unwrap()).surface else {
+        unreachable!()
+    };
+    let found = funnel::meridians(
+        &crate::ctx::Ctx::NONE,
+        t,
+        (0.0, 2.0 * PI),
+        &motion,
+        (0.0, 1.0),
+    )
+    .unwrap();
+    assert_eq!(found.len(), 1);
     assert!(matches!(
         solid(&ring, &motion, "sw"),
         Err(crate::Error::Unsupported(_))
@@ -1858,4 +1963,104 @@ fn a_drum_end_screwed_on_unites_with_its_start_where_its_sheet_crosses_the_rim()
         out = boolean::boolean_with(&out, &piece, boolean::Op::Union, &facts).unwrap();
     }
     panic!("no end disc's piece");
+}
+
+/// A half turn about z while sliding 25 along x: a point 5 from the axis on the x axis runs along
+/// the trochoid `c(t) = (5 cos πt + 25t, 5 sin πt)`, whose radius of curvature is at least 1.75.
+fn turned_while_slid() -> Motion {
+    Motion::Then(
+        Box::new(Motion::Turn {
+            origin: Point3::ZERO,
+            axis: Vec3::Z,
+            from: 0.0,
+            to: PI,
+        }),
+        Box::new(Motion::Slide(Vec3::new(25.0, 0.0, 0.0))),
+    )
+}
+
+/// The length of the trochoid of [`turned_while_slid`], `∫₀¹ |c′(t)| dt` with
+/// `|c′|² = 625 − 250π sin πt + 25π²`, by Simpson's rule on 2,000 steps.
+fn trochoid_length() -> f64 {
+    let speed = |t: f64| (625.0 - 250.0 * PI * (PI * t).sin() + 25.0 * PI * PI).sqrt();
+    let n = 2000;
+    let h = 1.0 / n as f64;
+    (0..=n)
+        .map(|k| {
+            let w = if k == 0 || k == n {
+                1.0
+            } else if k % 2 == 1 {
+                4.0
+            } else {
+                2.0
+            };
+            w * speed(k as f64 * h)
+        })
+        .sum::<f64>()
+        * h
+        / 3.0
+}
+
+// A drum of radius 1 and height 2 standing on the trochoid's start: its disc turns about its own
+// center as that runs along the trochoid, so each level sweeps the strip of half-width 1 about it
+// with half a disc at each end, of area 2L + π, and the solid is that times the height. The drum
+// whose side is an extrusion of the rational spline circle grazes along its rulings, which no
+// closed form of the extrusion's reads: its curves are solved in its funnel's sheets.
+#[test]
+fn a_drum_turned_while_slid_sweeps_the_strip_about_its_axis_s_path() {
+    use crate::geom::NurbsCurve;
+    use crate::profile::{NamedSegment, Profile, Segment};
+    let h = std::f64::consts::FRAC_1_SQRT_2;
+    let pts = [
+        (1.0, 0.0),
+        (1.0, 1.0),
+        (0.0, 1.0),
+        (-1.0, 1.0),
+        (-1.0, 0.0),
+        (-1.0, -1.0),
+        (0.0, -1.0),
+        (1.0, -1.0),
+        (1.0, 0.0),
+    ];
+    let w = vec![1.0, h, 1.0, h, 1.0, h, 1.0, h, 1.0];
+    let knots = vec![
+        0.0, 0.0, 0.0, 0.25, 0.25, 0.5, 0.5, 0.75, 0.75, 1.0, 1.0, 1.0,
+    ];
+    let ctrl = pts.iter().map(|&(x, y)| Point3::new(x, y, 0.0)).collect();
+    let curve = NurbsCurve::new(2, knots, ctrl, Some(w)).unwrap();
+    let rim = Profile::outline(vec![NamedSegment::new(
+        Segment::Nurbs {
+            curve,
+            reversed: false,
+        },
+        "rim",
+    )]);
+    let at = Frame::WORLD.translated(Vec3::new(5.0, 0.0, 0.0));
+    let extruded = crate::sweep::extrude(&rim, &at, 2.0, "d").unwrap();
+    // The same drum with its side the spline surface the extrusion is, over a wider span of its
+    // rulings than the side holds.
+    let mut spline = extruded.clone();
+    let mut swapped = 0;
+    for f in extruded.face_ids() {
+        let s = &extruded.face(f).surface;
+        let wide = (
+            crate::math::Vec2::new(0.0, -1.0),
+            crate::math::Vec2::new(1.0, 3.0),
+        );
+        if let Some(n) = funnel::spline_form(s, wide) {
+            spline.face_mut(f).surface = crate::geom::Surface::Nurbs(Box::new(n));
+            swapped += 1;
+        }
+    }
+    assert_eq!(swapped, 1);
+    let round = cylinder(&at, 1.0, 2.0, "d").unwrap();
+    let want = 2.0 * (2.0 * trochoid_length() + PI);
+    for drum in [extruded, spline, round] {
+        assert!(check::check(&drum).is_empty());
+        let swept = solid(&drum, &turned_while_slid(), "sw").unwrap();
+        let issues = check::check(&swept);
+        assert!(issues.is_empty(), "{issues:?}");
+        let got = measure::volume(&swept);
+        assert!(rel(got, want) <= 1e-6, "{got} against {want}");
+    }
 }

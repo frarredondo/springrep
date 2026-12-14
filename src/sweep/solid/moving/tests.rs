@@ -37,7 +37,7 @@ fn grazing_curves_run_on_to_a_span_end_where_faces_stand_still() {
         at: (0.0, 0.5),
         held: (false, true),
     };
-    let ctx = Ctx::new(&body, &motion, span, None).unwrap();
+    let ctx = Ctx::new(&crate::ctx::Ctx::NONE, &body, &motion, span, None).unwrap();
     let h = 1e-3;
     let mut checked = 0;
     for f in 0..ctx.faces.len() {
@@ -194,7 +194,7 @@ fn no_moving_candidate_face_holds_a_fold_inside_it() {
                 at: (w[0], w[1]),
                 held: (i > 0 || ends.0, i < last || ends.1),
             };
-            let mut ctx = Ctx::new(body, motion, span, None).unwrap();
+            let mut ctx = Ctx::new(&crate::ctx::Ctx::NONE, body, motion, span, None).unwrap();
             ctx.laterals("test").unwrap();
             for (si, side) in ctx.sides.iter().enumerate() {
                 if side.whole && side.folds {

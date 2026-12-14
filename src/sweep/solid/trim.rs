@@ -5,7 +5,7 @@
 //! 2006): the curves where that begins are found on a grid as a contour, each one where two faces
 //! cross, shared by the two, and the faces are sewn once along them.
 
-mod brent;
+pub(super) mod brent;
 mod contour;
 mod crossed;
 mod pinch;
