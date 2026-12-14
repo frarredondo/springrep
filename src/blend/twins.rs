@@ -52,7 +52,12 @@ pub fn chamfer_two_named(
     ctx.enter(Stage::Blending, None);
     let inner = ctx.clone_without_progress();
     ctx.finish(super::chamfer_two_named_in(
-        &inner, body, pairs, along_a, along_b, feature,
+        &inner,
+        body,
+        super::Pairs(pairs, super::CHAIN_ANGLE),
+        along_a,
+        along_b,
+        feature,
     ))
 }
 
@@ -123,6 +128,7 @@ pub fn chamfer_two_edges(
         first,
         along_first,
         along_other,
+        super::CHAIN_ANGLE,
         feature,
     ))
 }
@@ -141,7 +147,14 @@ pub fn chamfer_distance_angle(
     ctx.enter(Stage::Blending, None);
     let inner = ctx.clone_without_progress();
     ctx.finish(super::chamfer_distance_angle_in(
-        &inner, body, edge, first, distance, angle, feature,
+        &inner,
+        body,
+        edge,
+        first,
+        distance,
+        angle,
+        super::CHAIN_ANGLE,
+        feature,
     ))
 }
 

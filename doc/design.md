@@ -1134,9 +1134,10 @@ pair `[A, B]` takes every edge where a face standing for A meets one standing fo
 go in one operation. A name stands for the faces that carry it and every face on the same surface as
 one of them: an edge is defined by the surfaces its faces lie on. Each picked edge then takes every
 edge that continues it tangentially between faces that continue its own, so a fillet takes the whole
-tangent chain, and every edge it runs on into at a kink of at most 5° (the chain angle) over a face
-the two share, both convex or both concave; such an edge's blend face carries the names of the pair
-that reached it. At a kink the two pieces meet as at any corner of two named edges: kinked away
+tangent chain, and every edge it runs on into at a kink of at most the chain angle (5° by default,
+0 for tangent edges only) over a face the two share, both convex or both concave; such an edge's
+blend face carries the names of the pair that reached it. At a kink the two pieces meet as at any
+corner of two named edges: kinked away
 from their material over a concave upright, the ball swings round the upright, whether the walls
 are planes or cylinders square to the shared face; kinked toward it, each piece ends on its own
 section at the vertex and the two cut one after the other, so the solid loses the larger cut where
