@@ -1628,6 +1628,12 @@ fn blend_settled(
     }
     if let Kind::Fillet { radius } = kind
         && let Some(o) = overlap(body, &picked, &sections, &outlines)
+        && let Some(why) = unfit_between(body, &picked, &o, radius)
+    {
+        return invalid(&why);
+    }
+    if let Kind::Fillet { radius } = kind
+        && let Some(o) = overlap(body, &picked, &sections, &outlines)
         && let Some((a, b)) = swallowed_strip(body, &picked, &o)
     {
         let out = shaped::fillet_faces(body, a, b, radius, feature)?;
@@ -4722,6 +4728,37 @@ fn overlap(
         }
     }
     None
+}
+
+/// Why the ball does not fit where two fillets' strips overlap on the face between them, with the
+/// faces beyond both planes and parallel, facing each other across a slot or back to back across
+/// a plate: those faces, continued past the strip, never meet, so the ball cannot bridge over it,
+/// and two parallel faces closer than twice the radius leave it no room, whatever the face between
+/// them is bounded by.
+fn unfit_between(body: &Brep, picked: &[Picked], o: &Overlap, radius: f64) -> Option<String> {
+    let [i, j] = o.edges;
+    let [k, l] = o.sides;
+    let (a, b) = (picked[i].faces[1 - k], picked[j].faces[1 - l]);
+    let (Surface::Plane(pa), Surface::Plane(pb)) = (&body.face(a).surface, &body.face(b).surface)
+    else {
+        return None;
+    };
+    // Edges of one convexity, so the faces face each other or turn their backs: a convex and a
+    // concave edge beside parallel faces make a step, not a slot or a plate.
+    let kind = |p: &Picked| run::convex(body, p.coedges[0]);
+    let same = matches!((kind(&picked[i]), kind(&picked[j])), (Some(x), Some(y)) if x == y);
+    if a == b || !same || pa.frame.z.cross(pb.frame.z).norm() > tol::TANGENT {
+        return None;
+    }
+    let apart = (pb.frame.origin - pa.frame.origin).dot(pa.frame.z).abs();
+    (apart < 2.0 * radius).then(|| {
+        format!(
+            "a fillet of radius {radius} whose ball does not fit between faces {} and {}, \
+             parallel and {apart} apart",
+            face_label(body, a),
+            face_label(body, b)
+        )
+    })
 }
 
 /// Where two fillets' strips overlap on a planar strip between them, the faces beyond, if the
