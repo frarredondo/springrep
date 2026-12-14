@@ -2993,10 +2993,12 @@ fn assert_some_rims(c: Vec2, s: Vec2, r: f64, walls: &[usize]) {
     }
     // Where the higher round stays the higher across the whole of the other's strip, the corner's
     // patches and steps are not the ones [`Crossing::rim_area`] works by hand. The area is
-    // checked against meshes instead: a mesh's shortfall shrinks with its deflection, here in
-    // proportion, so two of them extrapolate to the exact area well within 1e-5.
+    // checked against meshes instead: a mesh's shortfall shrinks with its deflection, in
+    // proportion where the deflection and not the turn sets the steps, as an angle of half a
+    // radian leaves it to on these rounds, so two of them extrapolate to the exact area well
+    // within 1e-5.
     let meshed = |linear: f64| -> f64 {
-        let m = mesh::tessellate(&b, &MeshOptions::new(linear, 0.05)).unwrap();
+        let m = mesh::tessellate(&b, &MeshOptions::new(linear, 0.5)).unwrap();
         m.triangles
             .iter()
             .map(|t| {
@@ -3009,6 +3011,10 @@ fn assert_some_rims(c: Vec2, s: Vec2, r: f64, walls: &[usize]) {
     let area = fine + (fine - coarse) / 4.0;
     assert_solid(&b, volume, measure::area(&b));
     let exact = measure::area(&b);
+    assert!(
+        (exact - area).abs() <= 1e-5 * area,
+        "area {exact} vs meshed {area}"
+    );
     assert!(
         (exact - area).abs() <= 1e-5 * area,
         "area {exact} vs meshed {area}"

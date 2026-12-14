@@ -12,6 +12,7 @@ use std::f64::consts::FRAC_PI_2;
 use super::{
     MeshOptions,
     cdt::{BOX, Cdt, Located, NONE},
+    cdt::{Metric, PLAIN, apply, unapply},
     predicates::{circumcenter, orient},
 };
 use crate::{
@@ -27,7 +28,7 @@ const MAX_FACE_POINTS: usize = 8_000_000;
 
 /// In a curved face, a triangle whose smallest angle in the scaled plane is under about 20° is
 /// refined while its circumcircle is wider than one unit.
-const MIN_ANGLE_SINE: f64 = 0.34;
+pub(super) const MIN_ANGLE_SINE: f64 = 0.34;
 
 /// A refinement point closer than this fraction of its triangle's longest side to one of the
 /// triangle's corners, or in a triangle no taller than it, is not inserted.
@@ -45,6 +46,9 @@ pub(super) struct FaceMesh {
     normal: Vec<Option<Vec3>>,
     scale: Vec2,
     curved: bool,
+    /// The face's size and the deflections, which size each node's metric.
+    size: f64,
+    opt: MeshOptions,
     /// How far the surface strays from the middle of the side between two corners, by the pair,
     /// lower corner first: refinement weighs a side again from each triangle on it, and each time
     /// one of them is weighed afresh, and the answer is the same each time (see
@@ -158,7 +162,7 @@ pub(super) fn mesh_face(
     for p in loops.iter_mut().flatten() {
         *p = snapped.next().expect("one snapped point per loop point");
     }
-    let (scale, curved) = metric(surf, &loops, &poles, positions, opt);
+    let (scale, curved, size) = metric(surf, &loops, &poles, positions, opt);
     let mut fm = FaceMesh {
         cdt: Cdt::new(Vec2::ZERO, Vec2::ZERO),
         uv: vec![Vec2::ZERO; BOX as usize],
@@ -169,6 +173,8 @@ pub(super) fn mesh_face(
         normal: vec![None; BOX as usize],
         scale,
         curved,
+        size,
+        opt: *opt,
         strays: Default::default(),
     };
     let all = loops.iter().flatten();
@@ -187,24 +193,53 @@ pub(super) fn mesh_face(
         ));
     }
     fm.cdt = Cdt::new(lo, hi);
-    let mut ids: Vec<Vec<u32>> = Vec::new();
-    for lp in &loops {
-        let mut row = Vec::with_capacity(lp.len());
-        for &(uv, g) in lp {
-            let h = fm.cdt.hint();
-            let v = match fm.cdt.insert(fm.m(uv), h) {
-                Ok(v) => {
-                    fm.push(uv, positions[g as usize], Some(g), poles.get(&g).copied());
-                    v
-                }
-                Err(x) if x != NONE && fm.gid[x as usize] == Some(g) => x,
-                Err(_) => {
-                    return Err(Error::Numerical("face boundary touches itself".into()));
-                }
-            };
-            row.push(v);
-        }
-        ids.push(row);
+    // The boundary goes in in a biased randomized order (Amenta, Choi and Rote, "Incremental
+    // constructions con BRIO", 2003): points taken one after the next along a line, as down a
+    // twisted sweep's long seam, would each flip the fan to the far box corner over again, and
+    // points taken at random would each walk the length of the strip to be found. In rounds of
+    // doubling size, each a fixed pseudo-random pick, and along a Z-order curve within a round,
+    // each is cheap to find and to fit.
+    let mut ids: Vec<Vec<u32>> = loops.iter().map(|lp| vec![NONE; lp.len()]).collect();
+    let span = Vec2::new(
+        (hi.x - lo.x).max(f64::MIN_POSITIVE),
+        (hi.y - lo.y).max(f64::MIN_POSITIVE),
+    );
+    let cell = |x: f64| ((x.clamp(0.0, 1.0) * 65535.0) as u64).min(65535);
+    let spread = |mut x: u64| {
+        x = (x | (x << 8)) & 0x00ff_00ff;
+        x = (x | (x << 4)) & 0x0f0f_0f0f;
+        x = (x | (x << 2)) & 0x3333_3333;
+        (x | (x << 1)) & 0x5555_5555
+    };
+    let mut order: Vec<((u32, u64), usize, usize)> = loops
+        .iter()
+        .enumerate()
+        .flat_map(|(i, lp)| (0..lp.len()).map(move |k| (i, k)))
+        .enumerate()
+        .map(|(n, (i, k))| {
+            let m = fm.m(loops[i][k].0);
+            let z =
+                spread(cell((m.x - lo.x) / span.x)) | (spread(cell((m.y - lo.y) / span.y)) << 1);
+            let pick = (n as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            ((u32::MAX - pick.leading_zeros(), z), i, k)
+        })
+        .collect();
+    order.sort_unstable();
+    for (_, i, k) in order {
+        let (uv, g) = loops[i][k];
+        let h = fm.cdt.hint();
+        let at = fm.node_metric(surf, uv, poles.contains_key(&g));
+        let v = match fm.cdt.insert(fm.m(uv), at, h) {
+            Ok(v) => {
+                fm.push(uv, positions[g as usize], Some(g), poles.get(&g).copied());
+                v
+            }
+            Err(x) if x != NONE && fm.gid[x as usize] == Some(g) => x,
+            Err(_) => {
+                return Err(Error::Numerical("face boundary touches itself".into()));
+            }
+        };
+        ids[i][k] = v;
     }
     let area: f64 = ids
         .iter()
@@ -244,15 +279,30 @@ pub(super) fn mesh_face(
     Ok(fm)
 }
 
+/// The longest step the deflection limits allow where the surface turns by `k` per unit length,
+/// at a face of `size`: infinite on a flat one.
+pub(super) fn allowed(k: f64, size: f64, opt: &MeshOptions) -> f64 {
+    // A step no longer than the deflection cannot stray by more, so the turn alone never
+    // shortens one below it, up to a quarter turn: a wire thinner than the deflection takes a
+    // few chords round, as its rims do.
+    if k > 1e-9 / size {
+        let turn = (opt.angular / k).max(opt.linear.min(FRAC_PI_2 / k));
+        (8.0 * opt.linear / k).sqrt().min(turn)
+    } else {
+        f64::INFINITY
+    }
+}
+
 /// The parameter-plane scale for a face: one unit along each parameter is about the longest step
-/// the deflection limits allow along it, at most the face's size. Whether the face is curved.
+/// the deflection limits allow along it, at most the face's size. Whether the face is curved, and
+/// its size.
 fn metric(
     surf: &Surface,
     loops: &Loops,
     poles: &HashMap<u32, Vec2>,
     positions: &[Point3],
     opt: &MeshOptions,
-) -> (Vec2, bool) {
+) -> (Vec2, bool, f64) {
     let pts: Vec<(Vec2, u32)> = loops.iter().flatten().copied().collect();
     let (mut lo, mut hi) = (
         Vec3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY),
@@ -269,17 +319,7 @@ fn metric(
     } else {
         1.0
     };
-    // A step no longer than the deflection cannot stray by more, so the turn alone never
-    // shortens one below it, up to a quarter turn: a wire thinner than the deflection takes a
-    // few chords round, as its rims do.
-    let allowed = |k: f64| {
-        if k > 1e-9 / size {
-            let turn = (opt.angular / k).max(opt.linear.min(FRAC_PI_2 / k));
-            (8.0 * opt.linear / k).sqrt().min(turn)
-        } else {
-            f64::INFINITY
-        }
-    };
+    let allowed = |k: f64| allowed(k, size, opt);
     let stride = (pts.len() / 256).max(1);
     let (mut su_sum, mut sv_sum, mut n) = (0.0, 0.0, 0.0);
     let (mut du, mut dv) = (f64::INFINITY, f64::INFINITY);
@@ -311,12 +351,12 @@ fn metric(
         dv = dv.min(allowed(kv) / lv);
     }
     if n == 0.0 {
-        return (Vec2::new(1.0, 1.0), true);
+        return (Vec2::new(1.0, 1.0), true, size);
     }
     let curved = du.is_finite() || dv.is_finite();
     let du = du.min(size / (su_sum / n));
     let dv = dv.min(size / (sv_sum / n));
-    (Vec2::new(1.0 / du, 1.0 / dv), curved)
+    (Vec2::new(1.0 / du, 1.0 / dv), curved, size)
 }
 
 /// Whether a triangle needs refining, and the parameters of its worst sample.
@@ -330,6 +370,108 @@ enum Verdict {
 impl FaceMesh {
     fn m(&self, uv: Vec2) -> Vec2 {
         Vec2::new(uv.x * self.scale.x, uv.y * self.scale.y)
+    }
+
+    /// The metric of the scaled plane at the node at `uv`: a step is one unit long where it is the
+    /// longest the deflection limits allow, whichever way it runs. The scale gives that along
+    /// each parameter for the face as a whole; here it is the surface's own at the node, so where
+    /// the parameters run askew, as round a twisted sweep's side, or the surface bends more one way
+    /// than another, the triangles follow it.
+    ///
+    /// Along each principal direction `eᵢ`, curvature `κᵢ`, the step allowed is `ℓᵢ` (at most
+    /// the face's size), and a step `δ` in space is `Σ (eᵢ·δ)² / ℓᵢ²` long squared. With `x₁`
+    /// and `x₂` the parameter steps along the principal directions, `II xᵢ = κᵢ I xᵢ` and `xᵢᵀ I xᵢ
+    /// = 1` (`I` and `II` the fundamental forms), `eᵢ·J d = xᵢᵀ I d` for a parameter step `d`, so
+    /// the metric in the parameters is `Σ (I xᵢ)(I xᵢ)ᵀ / ℓᵢ²`, taken to the scaled plane, `II`
+    /// from the surface's second derivatives. At a pole, or where the parameters run together, the
+    /// plane's own metric serves.
+    fn node_metric(&self, surf: &Surface, uv: Vec2, pole: bool) -> Metric {
+        if pole {
+            return PLAIN;
+        }
+        let (_, su, sv) = surf.d1(uv.x, uv.y);
+        let (e, f, g) = (su.dot(su), su.dot(sv), sv.dot(sv));
+        let det = e * g - f * f;
+        if !(det > 1e-12 * e * g && det.is_finite()) {
+            return PLAIN;
+        }
+        let normal = su.cross(sv) / det.sqrt();
+        let (suu, suv, svv) = surf.d2(uv.x, uv.y);
+        let (l, m, n) = (normal.dot(suu), normal.dot(suv), normal.dot(svv));
+        // W = I⁻¹ II, whose eigenvalues are the principal curvatures.
+        let w = [
+            (g * l - f * m) / det,
+            (g * m - f * n) / det,
+            (e * m - f * l) / det,
+            (e * n - f * m) / det,
+        ];
+        let (tr, dt) = (w[0] + w[3], w[0] * w[3] - w[1] * w[2]);
+        let root = (0.25 * tr * tr - dt).max(0.0).sqrt();
+        let kappa = [0.5 * tr + root, 0.5 * tr - root];
+        if !root.is_finite() {
+            return PLAIN;
+        }
+        // The two principal directions, as parameter steps; at an umbilic any two at right angles
+        // in space.
+        let dirs = if root <= 1e-9 * (tr.abs() + root) {
+            [
+                (Vec2::new(1.0, 0.0), kappa[0]),
+                (Vec2::new(-f, e), kappa[1]),
+            ]
+        } else {
+            kappa.map(|k| {
+                let a = Vec2::new(w[1], k - w[0]);
+                let b = Vec2::new(k - w[3], w[2]);
+                (if a.norm() >= b.norm() { a } else { b }, k)
+            })
+        };
+        let mut steps = [(Vec2::ZERO, 0.0, 0.0); 2];
+        for (slot, (x, k)) in steps.iter_mut().zip(dirs) {
+            // I x, and xᵀ I x to make the step a unit one in space.
+            let ix = Vec2::new(e * x.x + f * x.y, f * x.x + g * x.y);
+            let len2 = x.dot(ix);
+            if len2.is_nan() || len2 <= 0.0 {
+                return PLAIN;
+            }
+            let x = x / len2.sqrt();
+            let along = (su * x.x + sv * x.y).unit().unwrap_or(Vec3::ZERO);
+            // How fast a straight line of the parameters that way bends sideways, within the
+            // surface: as a twisted sweep's lines of constant profile do, round their helices,
+            // while the surface along them is all but straight.
+            let bend = suu * (x.x * x.x) + suv * (2.0 * x.x * x.y) + svv * (x.y * x.y);
+            let sideways = (bend - normal * bend.dot(normal) - along * bend.dot(along)).norm();
+            let s = allowed(k.abs(), self.size, &self.opt).min(self.size);
+            *slot = (ix / len2.sqrt(), s, sideways);
+        }
+        // A step sags sideways by its length squared times the bend over 8. The surface may stray
+        // from its chord by no more than the deflection that way either, and the sag must stay
+        // below the height of the triangles the step is a side of, lest the far corner fall on the
+        // wrong side of it and the triangle face the wrong way: those triangles are about the
+        // step the other way across, and no corner of theirs is sharper than `MIN_ANGLE_SINE`
+        // allows.
+        let across = [steps[1].1, steps[0].1];
+        let mut q = [0.0; 3];
+        for ((ix, s, sideways), other) in steps.into_iter().zip(across) {
+            let mut s = s;
+            if sideways > 0.0 {
+                let room = self.opt.linear.min(MIN_ANGLE_SINE * other);
+                s = s.min((8.0 * room / sideways).sqrt());
+            }
+            if !(s.is_finite() && s > 0.0) {
+                return PLAIN;
+            }
+            let c = 1.0 / (s * s);
+            q[0] += c * ix.x * ix.x;
+            q[1] += c * ix.x * ix.y;
+            q[2] += c * ix.y * ix.y;
+        }
+        let (sx, sy) = (self.scale.x, self.scale.y);
+        let out = [q[0] / (sx * sx), q[1] / (sx * sy), q[2] / (sy * sy)];
+        if super::cdt::factor(out).is_some() {
+            out
+        } else {
+            PLAIN
+        }
     }
 
     fn push(&mut self, uv: Vec2, pos: Point3, gid: Option<u32>, pole: Option<Vec2>) {
@@ -447,6 +589,15 @@ impl FaceMesh {
                     return Verdict::Refine((s[0] + s[1] + s[2]) / 3.0);
                 }
             }
+            // Nor does one that faces against the surface at a corner: drawn, its front would face
+            // in there.
+            let facet = (p[1] - p[0]).cross(p[2] - p[0]);
+            let mid = (s[0] + s[1] + s[2]) / 3.0;
+            for i in 0..3 {
+                if self.corner_normal(surf, c[i], s[i], mid).dot(facet) <= 0.0 {
+                    return Verdict::Refine(mid);
+                }
+            }
         }
         let diam = p[0].dist(p[1]).max(p[1].dist(p[2])).max(p[2].dist(p[0]));
         // A triangle no wider than the deflection cannot stray from the surface by more.
@@ -528,7 +679,11 @@ impl FaceMesh {
 
     /// Badly shaped in the scaled plane and larger than one unit there.
     fn skinny(&self, c: [u32; 3]) -> bool {
-        let m = c.map(|v| self.cdt.p[v as usize]);
+        let l = self.cdt.factor_at(&c);
+        let m = c.map(|v| {
+            let p = self.cdt.p[v as usize];
+            l.map_or(p, |l| apply(l, p))
+        });
         let l = [m[0].dist(m[1]), m[1].dist(m[2]), m[2].dist(m[0])];
         let area2 = orient(m[0], m[1], m[2]).abs();
         let lmax = l[0].max(l[1]).max(l[2]);
@@ -580,7 +735,8 @@ impl FaceMesh {
             }
         }
         let n_before = self.cdt.tri.len();
-        let v = self.cdt.insert_at(m, loc).ok()?;
+        let metric = self.node_metric(surf, uv, false);
+        let v = self.cdt.insert_at(m, metric, loc).ok()?;
         let q = at.unwrap_or_else(|| super::point(surf, uv.x, uv.y));
         self.push(uv, q, None, None);
         self.inside.resize(self.cdt.tri.len(), true);
@@ -612,8 +768,15 @@ impl FaceMesh {
                 Verdict::Refine(at) => Some(at),
                 Verdict::Shape => None,
             };
-            let c = self.cdt.tri[t as usize].map(|v| self.cdt.p[v as usize]);
+            // The circumcenter in the triangle's metric, where the triangle is Delaunay.
+            let tri = self.cdt.tri[t as usize];
+            let l = self.cdt.factor_at(&tri);
+            let c = tri.map(|v| {
+                let p = self.cdt.p[v as usize];
+                l.map_or(p, |l| apply(l, p))
+            });
             let center = circumcenter(c[0], c[1], c[2])
+                .map(|m| l.map_or(m, |l| unapply(l, m)))
                 .map(|m| Vec2::new(m.x / self.scale.x, m.y / self.scale.y));
             let mut v = center.and_then(|uv| self.add(surf, t, uv));
             if v.is_none()
@@ -706,7 +869,8 @@ impl FaceMesh {
         let uv = (ua + uc) * 0.5;
         let m = (self.cdt.p[a as usize] + self.cdt.p[c as usize]) * 0.5;
         let v = self.cdt.p.len() as u32;
-        self.cdt.push_point(m, t);
+        let metric = self.node_metric(surf, uv, false);
+        self.cdt.push_point(m, metric, t);
         self.cdt.split_edge(t, k, v);
         self.push(uv, super::point(surf, uv.x, uv.y), None, None);
         self.inside.resize(self.cdt.tri.len(), true);

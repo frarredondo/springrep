@@ -695,3 +695,38 @@ fn the_mesher_takes_a_spline_surfaces_point_as_its_derivatives_give_it() {
     }
     assert!(splines >= 2);
 }
+
+/// A disk swept 10 mm up an axis while turning 16 times about it, 1.5 mm off the axis: round the
+/// side the profile's lines run all but along its helices, so the parameters run far askew, and
+/// round the profile's rim and its inner edge the side folds into ridges far narrower than the
+/// lines are long. Every triangle of the side faces the way the surface does at each of its
+/// corners, the seam's included, which a triangle long along a helix and thin across it would not.
+#[test]
+fn a_heavily_twisted_sweeps_side_faces_out_at_every_corner() {
+    use crate::geom::{BSpline, Curve};
+    use crate::math::{Frame, Vec2, Vec3};
+    let ctrl = (0..4).map(|k| Vec3::Z * (10.0 * k as f64 / 3.0)).collect();
+    let knots = vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
+    let path = Curve::BSpline(BSpline::new(3, knots, ctrl).unwrap());
+    let disk = crate::profile::Profile::circle(Vec2::new(1.5, 0.0), 1.0);
+    let b = crate::sweep::along_curve(&disk, &Frame::WORLD, &path, (0.0, 1.0), 16.0 * TAU, "t")
+        .unwrap();
+    let opt = MeshOptions::new(0.0119, 0.2);
+    let (mesh, placed) = super::tessellate_placed(&crate::ctx::Ctx::NONE, 1, &b, &opt).unwrap();
+    for (f, r) in &mesh.faces {
+        let face = b.face(*f);
+        for i in r.clone() {
+            let p = mesh.triangles[i].map(|g| mesh.positions[g as usize]);
+            let facet = (p[1] - p[0]).cross(p[2] - p[0]);
+            for uv in placed[i] {
+                let n = face.surface.normal(uv.x, uv.y);
+                let n = if face.reversed { -n } else { n };
+                assert!(
+                    n.dot(facet) > 0.0,
+                    "face {f:?} triangle {i} at {:?} faces against the surface",
+                    placed[i]
+                );
+            }
+        }
+    }
+}

@@ -256,6 +256,67 @@ impl Surface {
         }
     }
 
+    /// The three second partial derivatives, `(Suu, Suv, Svv)`.
+    pub fn d2(&self, u: f64, v: f64) -> (Vec3, Vec3, Vec3) {
+        match self {
+            Surface::Plane(_) => (Vec3::ZERO, Vec3::ZERO, Vec3::ZERO),
+            Surface::Cylinder(s) => (-s.frame.radial(u) * s.radius, Vec3::ZERO, Vec3::ZERO),
+            Surface::Cone(s) => {
+                let f = &s.frame;
+                let sa = s.half_angle.sin();
+                let rho = s.radius + v * sa;
+                (-f.radial(u) * rho, d_radial(f, u) * sa, Vec3::ZERO)
+            }
+            Surface::Sphere(s) => {
+                let f = &s.frame;
+                let (sv, cv) = v.sin_cos();
+                let e = f.radial(u);
+                let r = s.radius;
+                (
+                    -e * (r * cv),
+                    -d_radial(f, u) * (r * sv),
+                    -(f.z * sv + e * cv) * r,
+                )
+            }
+            Surface::Torus(s) => {
+                let f = &s.frame;
+                let (sv, cv) = v.sin_cos();
+                let e = f.radial(u);
+                (
+                    -e * (s.major + s.minor * cv),
+                    -d_radial(f, u) * (s.minor * sv),
+                    -(f.z * sv + e * cv) * s.minor,
+                )
+            }
+            Surface::Extrusion(s) => (s.curve.d2(u).2, Vec3::ZERO, Vec3::ZERO),
+            Surface::Revolution(s) => {
+                let (q, dq, ddq) = s.curve.d2(v);
+                let rot = Transform::rotation(s.origin, s.axis, u);
+                let su = s.axis.cross(rot.point(q) - s.origin);
+                (
+                    s.axis.cross(su),
+                    s.axis.cross(rot.vector(dq)),
+                    rot.vector(ddq),
+                )
+            }
+            Surface::Ruled(s) => {
+                let sa = s.a_range.1 - s.a_range.0;
+                let sb = s.b_range.1 - s.b_range.0;
+                let (_, da, dda) = s.a.d2(s.a_range.0 + u * sa);
+                let (_, db, ddb) = s.b.d2(s.b_range.0 + u * sb);
+                (
+                    dda * (sa * sa * (1.0 - v)) + ddb * (sb * sb * v),
+                    db * sb - da * sa,
+                    Vec3::ZERO,
+                )
+            }
+            Surface::Nurbs(s) => {
+                let [_, _, _, uu, uv, vv] = s.d2(u, v);
+                (uu, uv, vv)
+            }
+        }
+    }
+
     /// The unit natural normal. At a pole, where the derivatives' cross product vanishes, it is
     /// the limit from inside the parameter domain: from the side of the pole the surface's faces
     /// lie on.
@@ -1401,6 +1462,36 @@ mod tests {
             .collect();
         let n = NurbsSurface::new((3, 3), (knots(nu), knots(nv)), (nu, nv), ctrl, None).unwrap();
         Surface::Nurbs(Box::new(n))
+    }
+
+    /// Every kind of surface's second derivatives are the rates of its first, by central
+    /// differences, whose error is of the order of the step squared times the third derivatives.
+    #[test]
+    fn second_derivatives_are_the_rates_of_the_first() {
+        let h = 1e-5;
+        for s in all().into_iter().chain([height_field()]) {
+            for (u, v) in [(0.3, 0.4), (0.7, 0.2), (0.55, 0.85)] {
+                let (suu, suv, svv) = s.d2(u, v);
+                let (_, su_p, sv_p) = s.d1(u + h, v);
+                let (_, su_m, sv_m) = s.d1(u - h, v);
+                let (_, su_q, sv_q) = s.d1(u, v + h);
+                let (_, su_r, _) = s.d1(u, v - h);
+                let (_, _, sv_r) = s.d1(u, v - h);
+                let rate = |a: Vec3, b: Vec3| (a - b) / (2.0 * h);
+                let size = suu.norm().max(suv.norm()).max(svv.norm()).max(1.0);
+                for (got, want) in [
+                    (suu, rate(su_p, su_m)),
+                    (suv, rate(sv_p, sv_m)),
+                    (suv, rate(su_q, su_r)),
+                    (svv, rate(sv_q, sv_r)),
+                ] {
+                    assert!(
+                        got.dist(want) <= 1e-6 * size,
+                        "{s:?} at ({u}, {v}): {got:?} against {want:?}"
+                    );
+                }
+            }
+        }
     }
 
     /// `project_near_with_d1` gives `project_near`'s parameters and `d1`'s derivatives there, to

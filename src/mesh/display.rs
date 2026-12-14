@@ -775,8 +775,8 @@ mod tests {
     #[test]
     fn each_triangle_at_a_cone_apex_has_its_own_node_with_the_normal_along_its_middle() {
         // A cone of radius 2 and height 4, its apex up: the apex has no one normal, so each
-        // triangle there has its own apex node, whose normal is that of the ruling halfway across
-        // the triangle.
+        // triangle there has its own apex node, whose normal is that of the ruling halfway round
+        // the triangle, between its far corners.
         let frame = Frame::new(Vec3::ZERO, Vec3::Z, Vec3::X).unwrap();
         let b = crate::primitive::cone(&frame, 2.0, 0.0, 4.0, "cone").unwrap();
         let d = display_within(&b, 0.01, 0.01).unwrap();
@@ -799,7 +799,9 @@ mod tests {
                     "apex node {a} is shared"
                 );
                 let [p, q] = [t[(k + 1) % 3], t[(k + 2) % 3]].map(|j| f.positions[j as usize]);
-                let mid = ((p[1] + q[1]) / 2.0).atan2((p[0] + q[0]) / 2.0);
+                // Halfway round between the far corners: their directions from the axis, summed.
+                let (rp, rq) = (p[0].hypot(p[1]), q[0].hypot(q[1]));
+                let mid = (p[1] / rp + q[1] / rq).atan2(p[0] / rp + q[0] / rq);
                 let want = [cos * mid.cos(), cos * mid.sin(), sin];
                 let n = f.normals[a as usize];
                 assert!(
@@ -854,7 +856,10 @@ mod tests {
                         };
                         fans += 1;
                         let (p, q) = (local(t[(i + 1) % 3]), local(t[(i + 2) % 3]));
-                        let mid = (p.y + q.y).atan2(p.x + q.x);
+                        // Halfway round between the far corners: their directions from the
+                        // axis, summed.
+                        let (rp, rq) = (p.x.hypot(p.y), q.x.hypot(q.y));
+                        let mid = (p.y / rp + q.y / rq).atan2(p.x / rp + q.x / rq);
                         let want = frame.x * (alpha.cos() * mid.cos())
                             + frame.y * (alpha.cos() * mid.sin())
                             + frame.z * (up * alpha.sin());

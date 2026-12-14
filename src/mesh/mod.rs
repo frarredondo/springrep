@@ -942,7 +942,8 @@ fn fit_faces(
                 let turn = na.angle(nb).max(na.angle(nm)).max(nm.angle(nb));
                 if !short
                     && (point(surface, mid.x, mid.y).dist(on_curve) > opt.linear
-                        || turn > opt.angular)
+                        || turn > opt.angular
+                        || tips_over(surface, mid, c, ta, tb, opt))
                 {
                     split[if reversed { n - 1 - k } else { k }] = true;
                 }
@@ -962,6 +963,46 @@ fn fit_faces(
         ts = next;
     }
     ts
+}
+
+/// Whether the triangles a face hangs on the chord of `c` from `ta` to `tb`, whose middle is at
+/// `mid` on `surface`, would lie over: whether the curve sags from its chord by more than they are
+/// high. The face's triangles beside the edge are about the step the deflection limits allow
+/// straight across it, by the surface's curvature that way, and none of their corners is sharper
+/// than the mesher's least angle allows; a chord that sags more than that leaves the triangle's far
+/// corner on the wrong side of it, as along the ridge a heavily twisted sweep's profile draws round
+/// its rim, far narrower than the edge's own steps.
+fn tips_over(surface: &Surface, mid: Vec2, c: &Curve, ta: f64, tb: f64, opt: &MeshOptions) -> bool {
+    let (a, b) = (c.eval(ta), c.eval(tb));
+    let sag = c.eval(0.5 * (ta + tb)).dist(a.lerp(b, 0.5));
+    if sag <= 0.0 {
+        return false;
+    }
+    let (_, su, sv) = surface.d1(mid.x, mid.y);
+    let normal = su.cross(sv);
+    let (e, f, g) = (su.dot(su), su.dot(sv), sv.dot(sv));
+    let det = e * g - f * f;
+    let Some(across) = normal.cross(b - a).unit() else {
+        return false;
+    };
+    if !(det > 0.0 && det.is_finite()) {
+        return false;
+    }
+    // The parameter step that runs `across` in space.
+    let (p, q) = (across.dot(su), across.dot(sv));
+    let d = Vec2::new(g * p - f * q, e * q - f * p) / det;
+    let (suu, suv, svv) = surface.d2(mid.x, mid.y);
+    let bend = suu * (d.x * d.x) + suv * (2.0 * d.x * d.y) + svv * (d.y * d.y);
+    let Some(n) = normal.unit() else {
+        return false;
+    };
+    let len2 = (su * d.x + sv * d.y).dot(su * d.x + sv * d.y);
+    if len2.is_nan() || len2 <= 0.0 {
+        return false;
+    }
+    let k = (bend.dot(n) / len2).abs();
+    let step = face::allowed(k, f64::INFINITY, opt);
+    sag > face::MIN_ANGLE_SINE * step
 }
 
 /// Meshes every face, on as many threads as the machine offers and at most `threads`, and appends

@@ -2,6 +2,11 @@
 //! constraint segments by Sloan's flips, and every edge that is not a constraint is kept locally
 //! Delaunay. The first four vertices are a box round everything, so every inserted point lands
 //! inside a triangle.
+//!
+//! Each vertex carries a metric, the lengths the plane is measured by about it, and an edge is
+//! Delaunay in the mean of its four corners' metrics: the plane taken there by that metric's
+//! Cholesky factor, in which the metric is the plain one (Bossen and Heckbert, "A pliant method
+//! for anisotropic mesh generation", 5th International Meshing Roundtable, 1996).
 
 use std::collections::VecDeque;
 
@@ -12,6 +17,36 @@ pub(super) const NONE: u32 = u32::MAX;
 
 /// The box corners are vertices `0..BOX`.
 pub(super) const BOX: u32 = 4;
+
+/// A metric on the plane, `[m₁₁, m₁₂, m₂₂]`: a step `d` is `√(dᵀ M d)` long.
+pub(super) type Metric = [f64; 3];
+
+/// The plane's own metric.
+pub(super) const PLAIN: Metric = [1.0, 0.0, 1.0];
+
+/// The upper Cholesky factor `L` of a metric, `M = Lᵀ L`, as `[l₁₁, l₁₂, l₂₂]`: lengths by `M`
+/// are plain lengths after `L`. None where the metric is not positive definite.
+pub(super) fn factor(m: Metric) -> Option<Metric> {
+    let [a, b, c] = m;
+    if !(a > 0.0 && a.is_finite() && b.is_finite() && c.is_finite()) {
+        return None;
+    }
+    let l11 = a.sqrt();
+    let l12 = b / l11;
+    let rest = c - l12 * l12;
+    (rest > 0.0).then(|| [l11, l12, rest.sqrt()])
+}
+
+/// `p` taken by the factor `l`.
+pub(super) fn apply(l: Metric, p: Vec2) -> Vec2 {
+    Vec2::new(l[0] * p.x + l[1] * p.y, l[2] * p.y)
+}
+
+/// `p` taken back by the factor `l`.
+pub(super) fn unapply(l: Metric, p: Vec2) -> Vec2 {
+    let y = p.y / l[2];
+    Vec2::new((p.x - l[1] * y) / l[0], y)
+}
 
 /// Where a point falls in the triangulation.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -32,6 +67,8 @@ pub(super) struct Cdt {
     /// The triangle across each edge, or [`NONE`] on the box.
     pub nbr: Vec<[u32; 3]>,
     pub fixed: Vec<[bool; 3]>,
+    /// Each vertex's metric.
+    pub metric: Vec<Metric>,
     /// One triangle at each vertex.
     vt: Vec<u32>,
     hint: u32,
@@ -55,6 +92,7 @@ impl Cdt {
             tri: vec![[0, 1, 2], [0, 2, 3]],
             nbr: vec![[NONE, NONE, 1], [0, NONE, NONE]],
             fixed: vec![[false; 3]; 2],
+            metric: vec![PLAIN; BOX as usize],
             vt: vec![0, 0, 0, 1],
             hint: 0,
         }
@@ -189,16 +227,16 @@ impl Cdt {
         }
     }
 
-    /// Adds a vertex at `q` (inside the box), keeping the triangulation constrained Delaunay. See
-    /// [`Cdt::insert_at`] for what it returns.
-    pub(super) fn insert(&mut self, q: Vec2, start: u32) -> Result<u32, u32> {
+    /// Adds a vertex at `q` (inside the box) with the metric `m`, keeping the triangulation
+    /// constrained Delaunay. See [`Cdt::insert_at`] for what it returns.
+    pub(super) fn insert(&mut self, q: Vec2, m: Metric, start: u32) -> Result<u32, u32> {
         let loc = self.locate(start, q);
-        self.insert_at(q, loc)
+        self.insert_at(q, m, loc)
     }
 
     /// As [`Cdt::insert`] with the location already known. `Err` holds the vertex already at `q`,
     /// or [`NONE`] when the point cannot go in.
-    pub(super) fn insert_at(&mut self, q: Vec2, loc: Located) -> Result<u32, u32> {
+    pub(super) fn insert_at(&mut self, q: Vec2, m: Metric, loc: Located) -> Result<u32, u32> {
         let v = self.p.len() as u32;
         match loc {
             Located::Blocked => return Err(NONE),
@@ -207,13 +245,11 @@ impl Cdt {
                 if self.fixed[t as usize][k] || self.nbr[t as usize][k] == NONE {
                     return Err(NONE);
                 }
-                self.p.push(q);
-                self.vt.push(t);
+                self.push_point(q, m, t);
                 self.split_edge(t, k, v);
             }
             Located::Inside(t) => {
-                self.p.push(q);
-                self.vt.push(t);
+                self.push_point(q, m, t);
                 self.split_triangle(t, v);
             }
         }
@@ -223,9 +259,22 @@ impl Cdt {
     }
 
     /// Adds a vertex that the caller links in itself with [`Cdt::split_edge`].
-    pub(super) fn push_point(&mut self, q: Vec2, t: u32) {
+    pub(super) fn push_point(&mut self, q: Vec2, m: Metric, t: u32) {
         self.p.push(q);
+        self.metric.push(m);
         self.vt.push(t);
+    }
+
+    /// The factor of the mean of the metrics at `vs`; none where that mean is not positive
+    /// definite, and the plane is then measured as it is.
+    pub(super) fn factor_at(&self, vs: &[u32]) -> Option<Metric> {
+        let mut sum = [0.0; 3];
+        for &v in vs {
+            for (s, m) in sum.iter_mut().zip(self.metric[v as usize]) {
+                *s += m;
+            }
+        }
+        factor(sum.map(|x| x / vs.len() as f64))
     }
 
     pub(super) fn hint(&self) -> u32 {
@@ -326,7 +375,10 @@ impl Cdt {
             .copied()
             .find(|&x| x != a && x != b)
             .expect("neighbour has a third corner");
-        in_circle(self.at(a), self.at(b), self.at(c), self.at(d))
+        // A factor has a positive determinant, so it keeps the corners counter-clockwise.
+        let at = |l: Option<Metric>, v: u32| l.map_or(self.at(v), |l| apply(l, self.at(v)));
+        let l = self.factor_at(&[a, b, c, d]);
+        in_circle(at(l, a), at(l, b), at(l, c), at(l, d))
     }
 
     /// Lawson flips of the edges opposite a new vertex, spreading as they flip.
@@ -506,12 +558,12 @@ mod tests {
             Vec2::new(0.5, 0.9),
         ] {
             let h = c.hint();
-            c.insert(q, h).unwrap();
+            c.insert(q, PLAIN, h).unwrap();
         }
         // A sliver's circumcentre: the orientation test overflows to NaN this far out.
         let far = Vec2::new(1e308, 1e308);
         assert_eq!(c.locate(c.hint(), far), Located::Blocked);
-        assert!(c.insert(far, c.hint()).is_err());
+        assert!(c.insert(far, PLAIN, c.hint()).is_err());
         check_mesh(&c);
     }
 
@@ -522,7 +574,7 @@ mod tests {
         for i in 0..5 {
             for j in 0..5 {
                 let h = c.hint();
-                ids.push(c.insert(Vec2::new(i as f64, j as f64), h).unwrap());
+                ids.push(c.insert(Vec2::new(i as f64, j as f64), PLAIN, h).unwrap());
             }
         }
         check_mesh(&c);
