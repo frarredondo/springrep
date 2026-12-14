@@ -538,3 +538,110 @@ fn a_line_through_a_swept_block_is_open_only_where_it_comes_out() {
     assert!(a.0 == 0.0 && a.1 >= 2.0 && a.1 <= 2.05, "{open:?}");
     assert!(b.1 == len && b.0 <= 8.0 && b.0 >= 7.95, "{open:?}");
 }
+
+fn bevel_pinion_tooth() -> (crate::topo::Brep, Motion) {
+    use crate::{
+        loft::{Section, loft},
+        profile::Profile,
+    };
+    let outer = 15.0 * 5f64.sqrt();
+    let r5 = 5f64.sqrt();
+    let (g, d) = (
+        Vec3::new(2.0 / r5, 0.0, 1.0 / r5),
+        Vec3::new(-1.0 / r5, 0.0, 2.0 / r5),
+    );
+    let half = |u: f64| std::f64::consts::PI / 2.0 - u * 20f64.to_radians().tan();
+    let section = |s: f64| {
+        let k = s / outer;
+        let pts = [
+            crate::math::Vec2::new(-2.5 * k, -half(-2.5) * k),
+            crate::math::Vec2::new(2.5 * k, -half(2.5) * k),
+            crate::math::Vec2::new(2.5 * k, half(2.5) * k),
+            crate::math::Vec2::new(-2.5 * k, half(-2.5) * k),
+        ];
+        let prof = Profile::polygon(&pts, &["f0", "f1", "f2", "f3"]);
+        let plane = Frame::new(g * s, g, d).unwrap();
+        Section::new(prof, plane)
+    };
+    let tooth = loft(
+        &[section(outer - 12.0), section(outer + 2.0)],
+        true,
+        "tooth",
+    )
+    .unwrap();
+    let motion = Motion::Then(
+        Box::new(Motion::Turn {
+            origin: Point3::ZERO,
+            axis: Vec3::X,
+            from: -60f64.to_radians(),
+            to: 60f64.to_radians(),
+        }),
+        Box::new(Motion::Turn {
+            origin: Point3::ZERO,
+            axis: Vec3::Z,
+            from: -30f64.to_radians(),
+            to: 30f64.to_radians(),
+        }),
+    );
+    (tooth, motion)
+}
+
+fn hypoid_pinion_tooth() -> (crate::topo::Brep, Motion) {
+    let (mut tooth, _) = bevel_pinion_tooth();
+    let r5 = 5f64.sqrt();
+    let phi = (24.0 / (75.0 - 5.0 * r5)).asin();
+    tooth.transform(&crate::math::Transform::rotation(
+        Point3::ZERO,
+        Vec3::Z,
+        phi,
+    ));
+    let motion = Motion::Then(
+        Box::new(Motion::Turn {
+            origin: Point3::new(0.0, 12.0, 0.0),
+            axis: Vec3::X,
+            from: -70f64.to_radians(),
+            to: 70f64.to_radians(),
+        }),
+        Box::new(Motion::Turn {
+            origin: Point3::ZERO,
+            axis: Vec3::Z,
+            from: -70f64.to_radians() * 7.0 / 15.0,
+            to: 70f64.to_radians() * 7.0 / 15.0,
+        }),
+    );
+    (tooth, motion)
+}
+
+// The two below trim sweeps of many pieces, and take ten and twenty seconds each: run them with
+// `cargo test --release -- --ignored trimmed_`.
+
+#[test]
+#[ignore = "takes about 20 s"]
+fn trimmed_bevel_pinion_tooth() {
+    let (tooth, motion) = bevel_pinion_tooth();
+    let swept = super::super::moving::sweep_trimmed(&tooth, &motion, "trim").unwrap();
+    let issues = check::check(&swept);
+    assert!(issues.is_empty(), "{issues:?}");
+    // The swept solid holds the tooth at every instant: it is larger than the tooth at three.
+    let at = |tau: f64| {
+        let mut placed = tooth.clone();
+        placed.transform(&motion.rate(tau).0);
+        placed
+    };
+    let ends = crate::boolean::union(&at(0.0), &at(1.0)).unwrap();
+    let held = measure::volume(&crate::boolean::union(&ends, &at(0.5)).unwrap());
+    let v = measure::volume(&swept);
+    assert!(
+        v > held,
+        "volume {v:.6} vs the tooth at three instants {held:.6}"
+    );
+}
+
+#[test]
+#[ignore = "takes about 10 s"]
+fn trimmed_hypoid_pinion_tooth() {
+    let (tooth, motion) = hypoid_pinion_tooth();
+    let swept = super::super::moving::sweep_trimmed(&tooth, &motion, "trim").unwrap();
+    let issues = check::check(&swept);
+    assert!(issues.is_empty(), "{issues:?}");
+}
