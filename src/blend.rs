@@ -266,8 +266,8 @@ fn blend_edges(
     Ok(own_names(body, out))
 }
 
-/// A chamfer of `edge` itself set back `along_first` on the side of face `first`, beside
-/// the edge or its chain, and `along_other` on the other side.
+/// A chamfer of `edge` itself set back `along_first` on the side of face `first`, as in
+/// [`Edges::OnFace`], and `along_other` on the other side.
 pub fn chamfer_two_edges(
     body: &Brep,
     edge: EdgeId,
@@ -339,10 +339,17 @@ fn on_face<'a>(
     Ok((named_apart(body), names, skip))
 }
 
-/// The side of the edge that runs on to `first`. The shared face keeps its side at each turn.
+/// The side of the edge that runs on to `first`, or that `first` is the rest of ([`split_wall`]).
+/// The shared face keeps its side at each turn.
 fn chain_side(body: &Brep, pk: Picked, first: FaceId, chain_angle: f64) -> Option<usize> {
     let side = |p: &Picked| p.faces.iter().position(|&f| f == first);
-    side(&pk).or_else(|| run_on(body, vec![pk], chain_angle).iter().find_map(side))
+    let coedges = pk.coedges;
+    side(&pk)
+        .or_else(|| run_on(body, vec![pk], chain_angle).iter().find_map(side))
+        .or_else(|| {
+            let [a, b] = coedges.map(|rim| split_wall(body, rim, first));
+            (a != b).then_some(usize::from(b))
+        })
 }
 
 fn chamfer_apart(
@@ -373,7 +380,29 @@ fn chamfer_apart(
         .map_err(|e| own_error(body, e))
 }
 
-/// A chamfer of `edge` itself set back `distance` on the side of `first`, beside the edge or its chain,
+/// Whether `first` is the rest of `rim`'s wall, across a split from an end of `rim`: on the same
+/// surface and facing the same way along the split.
+fn split_wall(body: &Brep, rim: CoedgeId, first: FaceId) -> bool {
+    let wall = body.coedge_face(rim);
+    let ends = [body.coedge_start(rim), body.coedge_end(rim)];
+    let is_split = |&c: &CoedgeId| {
+        let edge = body.edge(body.coedge(c).edge);
+        let Some(curve) = &edge.curve else {
+            return false;
+        };
+        let (lo, hi) = edge.range;
+        ends.iter().any(|&v| v == edge.start || v == edge.end)
+            && body.partner(c).map(|d| body.coedge_face(d)) == Some(first)
+            && (0..=4).all(|i| {
+                let p = curve.eval(lo + (hi - lo) * (i as f64 / 4.0));
+                tangent(outward(body, wall, p), outward(body, first, p))
+            })
+    };
+    boolean::same_domain(&body.face(wall).surface, &body.face(first).surface)
+        && body.lp(body.coedge(rim).lp).coedges.iter().any(is_split)
+}
+
+/// A chamfer of `edge` itself set back `distance` on the side of `first`, as in [`Edges::OnFace`],
 /// whose bevel leaves that face at `angle` (radians) to it, turned back toward the edge, in the
 /// section square to the edge, and runs to where it first meets the other face. It is the chamfer
 /// of two distances whose second is the straight distance from the edge to that point. Along a

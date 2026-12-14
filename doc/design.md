@@ -1167,9 +1167,14 @@ the straight distance from the edge to that point. Each piece is swept as a tool
 blend face, the contact curves where that face leaves the two faces the edge joins, and its end
 sections are exact by construction.
 
-For several edges the first distance lies on each pair's first face, or, by id, on the side of
-one face beside every picked chain. Each edge follows its own chain to find that side. With a
-distance and an angle, if any section needs the sweep square to the chain (below), the whole
+The first distance lies on each pair's first face. By id, each edge looks for the given face
+beside itself and then along its chain. A wall split in two whose rims meet at a kink has no chain
+between them, as the faces above the two rims differ too. There the given face may be the rest of
+exactly one of the edge's own faces: across a split from an end of the edge, on the same surface by
+`boolean::same_domain`, with the same outward normal at both ends, the middle and the quarters of
+the split. This sets the side without carrying the bevel round the turn.
+
+With a distance and an angle, if any section needs the sweep square to the chain (below), the whole
 selection goes to that sweep, which takes one chain. Otherwise each pick sets the second distance
 for its chain. A piece reached from two picks takes the one fewer links away, the lower edge id
 breaking a tie. The bevel indices still refer to the original selection.

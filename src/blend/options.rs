@@ -20,7 +20,8 @@ pub enum Edges<'a> {
     /// Select the edges themselves.
     Ids(&'a [EdgeId]),
     /// Ids with the face a two-distance or angled chamfer is measured from.
-    /// The face must lie beside each edge or its chain.
+    /// The face must lie beside each edge or its chain, or be the rest of one of the
+    /// edge's own faces, on one surface with it across a split at an end of the edge.
     OnFace(&'a [EdgeId], FaceId),
 }
 
