@@ -344,7 +344,10 @@ fn sampled_roots(f: &mut impl FnMut(f64) -> f64, cuts: &[f64], n: usize) -> (Vec
                 let tm = minimise(&mut |x: f64| s * f(x), tp, tn);
                 let fm = f(tm);
                 if fm.abs() <= tol::LINEAR {
-                    ts.push(tm);
+                    // The least value is flat about the touching point: comparing values places it
+                    // to √(rounding / curvature) and no better, the sign of the slope to rounding.
+                    let pinned = stationary(f, tp, tn).filter(|&x| f(x).abs() <= TOUCH);
+                    ts.push(pinned.unwrap_or(tm));
                 } else if (fm < 0.0) != (v < 0.0) {
                     ts.push(numeric::bisect(f, tp, tm));
                     ts.push(numeric::bisect(f, tm, tn));

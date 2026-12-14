@@ -2802,3 +2802,175 @@ fn a_notch_narrower_than_a_ninety_sixth_of_a_rim_is_cut_from_it() {
         measure::volume(&left)
     );
 }
+
+/// A ball of radius `r` about `f`'s origin, its poles on `f`'s z: two rational quadratic quarter
+/// arcs of weight √2/2 and the stretch of the axis between them, turned a whole turn. Its skin is a
+/// surface of revolution whose meridian crosses the axis at both poles.
+fn conic_ball(f: &Frame, r: f64) -> Brep {
+    let w = std::f64::consts::FRAC_1_SQRT_2;
+    let arc = |a: [f64; 2], apex: [f64; 2], b: [f64; 2]| {
+        Segment::conic(
+            Vec2::new(a[0], a[1]),
+            Vec2::new(apex[0], apex[1]),
+            Vec2::new(b[0], b[1]),
+            w,
+        )
+        .unwrap()
+    };
+    let p = Profile {
+        loops: vec![ProfileLoop {
+            segments: vec![
+                NamedSegment::new(arc([0.0, -r], [r, -r], [r, 0.0]), "s0"),
+                NamedSegment::new(arc([r, 0.0], [r, r], [0.0, r]), "s1"),
+                NamedSegment::new(
+                    Segment::Line {
+                        a: Vec2::new(0.0, r),
+                        b: Vec2::new(0.0, -r),
+                    },
+                    "s2",
+                ),
+            ],
+        }],
+    };
+    let sketch = Frame::new(f.origin, -f.y, f.x).unwrap();
+    revolve(&p, &sketch, f.origin, f.z, TAU, "rev").unwrap()
+}
+
+/// Frames two such balls were united in: one near the origin and one a few hundred out, where
+/// rounding in a point's distance from a surface is larger.
+fn pole_frames() -> [Frame; 2] {
+    let near = Frame {
+        origin: Vec3::new(-4.827014506677165, 1.4404520270697718, -1.9012233811489985),
+        x: Vec3::new(0.4287749378138419, 0.4626257482152397, -0.775970018616071),
+        y: Vec3::new(
+            -0.7171485593509258,
+            -0.34805950178064515,
+            -0.6037818538521182,
+        ),
+        z: Vec3::new(-0.5494087699733483, 0.8153723077885946, 0.18253219761969042),
+    };
+    let far = Frame::new(
+        Vec3::new(-363.1540104533511, 82.98780789269577, 369.87492652851614),
+        Vec3::new(
+            -0.7190995282494854,
+            -0.6865148518405604,
+            0.10767184717325605,
+        ),
+        Vec3::new(
+            0.46322963297556286,
+            -0.5890643266060719,
+            -0.6621340696969613,
+        ),
+    )
+    .unwrap();
+    [near, far]
+}
+
+#[test]
+fn a_point_beside_a_revolved_balls_pole_lies_on_the_side_it_stands_on() {
+    // A point 1e-9 out along the ball's radius at an angle δ from its pole is 1e-9 from the skin,
+    // on one side whatever δ: the side read at δ = 0.1, far from the pole.
+    let r = 4.0;
+    for f in pole_frames() {
+        let b = conic_ball(&f, r);
+        for face in b.face_ids() {
+            let s = &b.face(face).surface;
+            let at = |delta: f64, th: f64| {
+                let (sd, cd) = delta.sin_cos();
+                let (st, ct) = th.sin_cos();
+                f.to_world(Vec3::new(sd * ct, sd * st, -cd) * (r + 1e-9))
+            };
+            let want = csi::signed_distance(s, at(0.1, 0.3));
+            assert!((want.abs() - 1e-9).abs() < 1e-12, "{want:e}");
+            for k in 0..200 {
+                // From 2·10⁻⁷ mm to 2·10⁻⁵ mm from the axis, every way round it.
+                let rho = 2e-7 * 100f64.powf(k as f64 / 199.0);
+                let got = csi::signed_distance(s, at(rho / r, 0.61 * k as f64));
+                assert!(
+                    (got - want).abs() < 1e-12,
+                    "{:?} {rho:e} from the axis: {got:e}, {want:e} away from the pole",
+                    f.origin
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_revolved_balls_meridian_touches_its_copy_at_the_pole_they_share() {
+    // The meridian of one ball meets the other, 2r along the axis, at the pole alone: the point r
+    // along the axis, to rounding and not to the width of the flat least distance about it.
+    let r = 4.0;
+    for f in pole_frames() {
+        let a = conic_ball(&f, r);
+        let b = conic_ball(&f.translated(f.z * (2.0 * r)), r);
+        let pole = f.origin + f.z * r;
+        for fa in a.face_ids() {
+            let Surface::Revolution(ra) = &a.face(fa).surface else {
+                panic!("a revolved face");
+            };
+            for fb in b.face_ids() {
+                let hits = csi::curve_surface(&ra.curve, ra.curve.domain(), &b.face(fb).surface);
+                assert!(!hits.on_surface);
+                let near: Vec<f64> = (hits.ts.iter())
+                    .map(|&t| ra.curve.eval(t).dist(pole))
+                    .filter(|&d| d < 1e-3)
+                    .collect();
+                assert!(
+                    near.len() == 1 && near[0] < 1e-10,
+                    "{:?}: {near:?}",
+                    f.origin
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn balls_revolved_from_conic_arcs_touching_pole_to_pole_meet_at_one_vertex() {
+    // Two balls of radius 4 on one axis, 8 apart: they touch at the pole between them and
+    // nowhere else, so the union is the two skins, whole, sharing that one vertex; it holds
+    // 2·(4/3)π·4³ and a ray up the axis from 10 below the first centre enters at 6 and leaves at 22.
+    let r = 4.0;
+    for f in pole_frames() {
+        let a = conic_ball(&f, r);
+        let b = conic_ball(&f.translated(f.z * (2.0 * r)), r);
+        let u = union(&a, &b).unwrap();
+        assert!(crate::check::check(&u).is_empty());
+        let pole = f.origin + f.z * r;
+        // No edge but a pole's own ends at the contact, and no vertex there is widened.
+        for e in u.edge_ids() {
+            let edge = u.edge(e);
+            let both = [edge.start, edge.end].map(|v| u.vertex(v).point.dist(pole) < 1e-3);
+            assert!(
+                edge.is_degenerate() || both != [true, true],
+                "{:?}",
+                f.origin
+            );
+        }
+        for v in u.vertex_ids() {
+            assert_eq!(u.vertex_tolerance(v), tol::LINEAR, "{:?}", f.origin);
+        }
+        let want = 2.0 * 4.0 / 3.0 * PI * r.powi(3);
+        let got = measure::volume(&u);
+        assert!((got - want).abs() < 1e-9 * want, "{got} against {want}");
+        let opt = crate::mesh::MeshOptions {
+            linear: 0.01,
+            angular: 0.1,
+        };
+        let mesh = crate::mesh::tessellate(&u, &opt).unwrap();
+        let solid = u.solid_ids().next().unwrap();
+        assert!(crate::mesh::report(&u, &mesh, solid).watertight());
+        let rays = crate::rays::Rays::new(&u).unwrap();
+        let hits = rays.cast(f.origin - f.z * 10.0, f.z, (0.0, 30.0)).unwrap();
+        let (first, last) = (hits[0].t, hits[hits.len() - 1].t);
+        assert!(
+            (first - 6.0).abs() < 1e-9 && (last - 22.0).abs() < 1e-9,
+            "{first} {last}"
+        );
+        use crate::rays::Side;
+        assert_eq!(rays.side(f.origin), Side::Inside);
+        assert_eq!(rays.side(f.origin + f.z * (2.0 * r)), Side::Inside);
+        assert_eq!(rays.side(pole + f.x * 1e-3), Side::Outside);
+    }
+}

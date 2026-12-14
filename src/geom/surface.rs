@@ -1251,7 +1251,10 @@ fn half_side(r: &Revolution, own: f64, v: f64) -> Option<bool> {
     if own.norm() <= tol::LINEAR || at.norm() <= tol::LINEAR {
         return None;
     }
-    (own.cross(at).norm() <= 1e-9 * own.norm() * at.norm()).then(|| own.dot(at) > 0.0)
+    // How far `at` stands out of the plane through the axis and `own`. Beside a pole the radial
+    // part is all rounding's to turn, so the angle alone would call a planar meridian skew there.
+    let out = own.cross(at).norm() / own.norm();
+    (out <= 1e-9 * at.norm() || out <= 1e-3 * tol::LINEAR).then(|| own.dot(at) > 0.0)
 }
 
 /// The curve's sample parameters, each local least of the distance in the meridian plane (from the
