@@ -219,7 +219,7 @@ fn ridge_tool(
         convex: true,
     };
     let o = outline(&section, Kind::Fillet { radius })?;
-    let tool = piece(&section, &o, [End::Exact; 2], feature)?;
+    let tool = piece(&section, &o, [End::Exact; 2], [0.0; 2], feature)?;
     let corner_name = BTreeSet::from([FaceName::new(feature, "corner")]);
     Ok(renamed(tool, "blend", &corner_name))
 }

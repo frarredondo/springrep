@@ -1629,6 +1629,17 @@ fn blend_settled(
                             .into(),
                     ));
                 }
+                // A hollow too short to end the strip leaves the rest to the plane past it.
+                if let Ok(b) = &mut beyonds[*i][end]
+                    && let [clip @ Clip::Plane { origin, keep }] = b.extra[..]
+                    && passes_beside(s, o, ends[*i][end], end)
+                    && let Some(along) = leaving(body, picked[*i].edge, v)
+                    && keep.dot(along) >= GLANCING
+                {
+                    let at = body.vertex(v).point;
+                    let off = (at - origin).dot(keep).max(0.0) / keep.dot(along);
+                    b.run = off + overrun(o, &clip, at, along)?;
+                }
                 closes[*i][end] = match ends[*i][end] {
                     End::Exact if plain => Some(strip::Close::Square),
                     End::Trim(Clip::Plane { origin, keep }) if plain => Some(strip::Close::Plane {
@@ -1986,15 +1997,7 @@ fn blend_settled(
             tools.push(None);
             continue;
         }
-        let tool = piece(&sections[i], &outlines[i], ends[i], feature)?;
-        let tool = trimmed(
-            tool,
-            &sections[i],
-            &outlines[i],
-            ends[i],
-            &beyonds[i],
-            feature,
-        )?;
+        let tool = trimmed(&sections[i], &outlines[i], ends[i], &beyonds[i], feature)?;
         tools.push(Some(spilled(body, tool, &spills[i], feature)?));
     }
     // The balls at the two ends of such a piece are one sphere.
@@ -2468,7 +2471,7 @@ fn crossing_tool(
         // could be cut back into this corner.
         let mut run = [End::Exact; 2];
         run[ea] = End::Short(-far);
-        let tool = piece(&sections[a], outline, run, feature)?;
+        let tool = piece(&sections[a], outline, run, [0.0; 2], feature)?;
         // Kept past the wall alone: the whole tool lies within the box about the corner.
         let mut bb = crate::math::Aabb::EMPTY;
         for f in tool.face_ids() {
@@ -5360,8 +5363,7 @@ fn sewing_tools(
             tool.clone()
         } else {
             let (s, o) = (&e.sections[i], &e.outlines[i]);
-            let fresh = piece(s, o, ends[i], feature).map_err(|x| x.to_string())?;
-            trimmed(fresh, s, o, ends[i], &e.beyonds[i], feature).map_err(|x| x.to_string())?
+            trimmed(s, o, ends[i], &e.beyonds[i], feature).map_err(|x| x.to_string())?
         };
         out.push(Some(sew::marked(tool, i)));
         taken.push(b);
@@ -5389,13 +5391,14 @@ fn sewing_tools(
 
 /// A piece trimmed by the faces past any short edge its contact runs beyond, at either end.
 fn trimmed(
-    mut tool: Brep,
     s: &Section,
     o: &Outline,
     ends: [End; 2],
     beyond: &[std::result::Result<run::Beyond, String>; 2],
     feature: &str,
 ) -> Result<Brep> {
+    let runs = [0, 1].map(|k| beyond[k].as_ref().map_or(0.0, |b| b.run));
+    let mut tool = piece(s, o, ends, runs, feature)?;
     for (k, bk) in beyond.iter().enumerate() {
         // The width check left the edges past this end to it, so an end that cannot be followed
         // there is refused, not left untrimmed.
@@ -5407,7 +5410,7 @@ fn trimmed(
             continue;
         }
         let (at, ext, _) = end_reach(s, o, ends[k], k)?;
-        let reach = 1.25 * (ext.max(0.0) + o.radius);
+        let reach = 1.25 * (ext.max(bk.run) + o.radius);
         for clip in &bk.extra {
             tool = clipped(&tool, clip, at, reach, feature)?;
         }
@@ -5655,13 +5658,17 @@ fn ring_turn(
     Some(1.05 * most + 1e-2)
 }
 
-/// The solid of one picked edge's blend material, finished at both ends.
-fn piece(s: &Section, o: &Outline, ends: [End; 2], feature: &str) -> Result<Brep> {
+/// The solid of one picked edge's blend material, finished at both ends, run on past each by at
+/// least `runs`.
+fn piece(s: &Section, o: &Outline, ends: [End; 2], runs: [f64; 2], feature: &str) -> Result<Brep> {
     let mut ext = [0.0; 2];
     let mut ats = [Vec3::ZERO; 2];
     let mut back = [0.0; 2];
     for k in 0..2 {
         (ats[k], ext[k], back[k]) = end_reach(s, o, ends[k], k)?;
+        if runs[k] > 0.0 {
+            ext[k] = ext[k].max(runs[k]);
+        }
     }
     let mut tool = match s.path {
         Path::Prism { frame, length } => {
@@ -7614,7 +7621,7 @@ mod tests {
         let picked = pick(&body, pairs, &Skip::default(), true).unwrap();
         let s = section(&body, &picked[0]).unwrap();
         let o = outline(&s, Kind::Fillet { radius: 5.0 }).unwrap();
-        let tool = piece(&s, &o, [End::Exact; 2], "f").unwrap();
+        let tool = piece(&s, &o, [End::Exact; 2], [0.0; 2], "f").unwrap();
         let tool = marked(tool, 0, &BTreeSet::new());
         let (tool, facts) = sides_on_body(tool, &body, &picked, &body);
         assert!(tool.face_ids().all(|f| tool.face(f).names.is_empty()));
