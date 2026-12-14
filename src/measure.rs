@@ -846,86 +846,79 @@ fn straight_moments(
     ]
 }
 
-/// `∫ cosᵃu sinᵇu du` from `lo` to `to` for every `a + b` up to four, indexed `[a][b]`. Each
-/// power is a sum of `cos ku` and `sin ku`, `k` at most four (`cos³u = ¾cos u + ¼cos 3u`, `cos²u
-/// sin²u = ⅛ − ⅛cos 4u`, …; Gradshteyn and Ryzhik, Table of Integrals, Series, and Products,
-/// 1.32), and about the middle `m` and half-width `h` of the span `∫ cos ku =
-/// 2 cos km sin kh / k` and `∫ sin ku = 2 sin km sin kh / k`, free of the cancellation a difference
-/// of antiderivatives suffers over a short span.
-fn power_integrals(lo: f64, to: f64) -> [[f64; 5]; 5] {
-    let (m, h) = (0.5 * (lo + to), 0.5 * (to - lo));
-    // cos km and sin km, and sin kh, k = 1 … 4, by the double and sum angle formulas.
-    let (s1, c1) = m.sin_cos();
-    let (s2, c2) = (2.0 * s1 * c1, c1 * c1 - s1 * s1);
-    let (s3, c3) = (s2 * c1 + c2 * s1, c2 * c1 - s2 * s1);
-    let (s4, c4) = (2.0 * s2 * c2, c2 * c2 - s2 * s2);
-    let (t1, d1) = h.sin_cos();
-    let (t2, d2) = (2.0 * t1 * d1, d1 * d1 - t1 * t1);
-    let t3 = t2 * d1 + d2 * t1;
-    let t4 = 2.0 * t2 * d2;
-    // ∫ cos ku and ∫ sin ku.
-    let ic = [
-        2.0 * h,
-        2.0 * c1 * t1,
-        c2 * t2,
-        2.0 * c3 * t3 / 3.0,
-        0.5 * c4 * t4,
-    ];
-    let is = [
-        0.0,
-        2.0 * s1 * t1,
-        s2 * t2,
-        2.0 * s3 * t3 / 3.0,
-        0.5 * s4 * t4,
-    ];
+/// `∫ kᵃ sᵇ dt` over `(−h, h)` for every `a + b` up to four, indexed `[a][b]`, with `k = 1 − cos t`
+/// and `s = sin t`. Those with `b` odd are nothing over a span about its middle. The rest are
+/// sums of positive terms, `k = 2 sin²(t/2)` and `s² = k (2 − k)`, by a Gauss rule on pieces of
+/// `(0, h)` no longer than half a turn: 16 points integrate a trigonometric polynomial of degree
+/// four over half a turn to rounding. A closed form in `h` would be a difference of terms far
+/// larger than itself over a short span, as `∫ k = 2 (h − sin h)` is.
+fn middle_integrals(h: f64) -> [[f64; 5]; 5] {
+    let pieces = (h.abs() / std::f64::consts::PI).ceil().max(1.0) as usize;
+    let step = h / pieces as f64;
     let mut j = [[0.0; 5]; 5];
-    j[0][0] = ic[0];
-    j[1][0] = ic[1];
-    j[0][1] = is[1];
-    j[2][0] = 0.5 * ic[0] + 0.5 * ic[2];
-    j[1][1] = 0.5 * is[2];
-    j[0][2] = 0.5 * ic[0] - 0.5 * ic[2];
-    j[3][0] = 0.75 * ic[1] + 0.25 * ic[3];
-    j[2][1] = 0.25 * is[1] + 0.25 * is[3];
-    j[1][2] = 0.25 * ic[1] - 0.25 * ic[3];
-    j[0][3] = 0.75 * is[1] - 0.25 * is[3];
-    j[4][0] = 0.375 * ic[0] + 0.5 * ic[2] + 0.125 * ic[4];
-    j[3][1] = 0.25 * is[2] + 0.125 * is[4];
-    j[2][2] = 0.125 * ic[0] - 0.125 * ic[4];
-    j[1][3] = 0.25 * is[2] - 0.125 * is[4];
-    j[0][4] = 0.375 * ic[0] - 0.5 * ic[2] + 0.125 * ic[4];
+    for piece in 0..pieces {
+        let mid = step * (piece as f64 + 0.5);
+        for &(x, wt) in gauss(16) {
+            let half = (0.5 * (mid + 0.5 * step * x)).sin();
+            let k = 2.0 * half * half;
+            let s2 = k * (2.0 - k);
+            // Both halves of the span, by the half above the middle.
+            let mut ka = wt * step;
+            for (a, row) in j.iter_mut().enumerate() {
+                row[0] += ka;
+                if a <= 2 {
+                    row[2] += ka * s2;
+                }
+                if a == 0 {
+                    row[4] += ka * s2 * s2;
+                }
+                ka *= k;
+            }
+        }
+    }
     j
 }
 
 /// [`face_moments_anew`]'s inner integrals round the axis of a cylinder, cone, sphere or torus,
-/// `∫ F du` from `lo` to `to` at the parameter `at`; `None` for any other surface. With
-/// [`meridian_point`]'s circle at `at`, `x = p − c = w + P cos u + Q sin u` (`w = o + ζ·z − c`,
-/// `P = ρ·x`, `Q = ρ·y`) and the normal `su × sv = N + A cos u + B sin u` (`N = −ρρ′·x × y`, `A =
-/// ρζ′·y × z`, `B = ρζ′·z × x`, as [`round_axis`] has it), so the flux `x·n` is a sum of `cosᵃu
-/// sinᵇu`, `a + b` at most two, and each integrand a product of at most two of `1`, `cos u` and
-/// `sin u` with the flux: a sum of such terms with `a + b` at most four, which
-/// [`power_integrals`] integrates exactly. [`inner_rule`]'s Gauss rule of 24 points on pieces no
-/// longer than a turn integrates such a polynomial to rounding, so the two differ by rounding.
+/// `∫ F du` from `lo` to `to` at the parameter `at`; `None` for any other surface.
+///
+/// The point and the normal are written about the middle `m` of the span, in `t = u − m`, by
+/// `k = 1 − cos t` and `s = sin t`. With [`meridian_point`]'s circle at `at`, and `x′` and `y′`
+/// the frame's `x` and `y` turned by `m`, `x = p − c = x₀ + k·P + s·Q` (`x₀` from `c` to the
+/// surface's point at `m`, `P = −ρ·x′`, `Q = ρ·y′`) and the normal `su × sv = n₀ + k·A + s·B`
+/// (`n₀` the normal at `m`, `A = −ρζ′·y′ × z`, `B = ρζ′·z × x′`). The flux `x·n` is then a sum of
+/// `kᵃ sᵇ`, `a + b` at most two, and each integrand a product of at most two of `1`, `k` and `s`
+/// with the flux: a sum of such terms with `a + b` at most four, which [`middle_integrals`]
+/// integrates. [`inner_rule`]'s Gauss rule of 24 points on pieces no longer than a turn
+/// integrates such a polynomial to rounding, so the two differ by rounding.
+///
+/// Written about the axis instead, `x = w + ρ·x cos u + ρ·y sin u`, every term is the size of the
+/// radius whatever the size of `x`, and over a face far smaller than its surface's radius, as a
+/// hair-thin solid's are, the second moments are what is left of terms many orders larger. Here
+/// `x₀`, `k` and `s` are as small as the face.
 fn round_moments(s: &Surface, (lo, at, to): (f64, f64, f64), c: Point3) -> Option<[f64; 11]> {
     let (f, [rho, zeta, d_rho, d_zeta]) = meridian_point(s, at)?;
-    let w = f.origin + f.z * zeta - c;
-    let (p, q) = (f.x * rho, f.y * rho);
+    let (m, h) = (0.5 * (lo + to), 0.5 * (to - lo));
+    let (sm, cm) = m.sin_cos();
+    let (x, y) = (f.x * cm + f.y * sm, f.y * cm - f.x * sm);
+    let x0 = f.origin + f.z * zeta + x * rho - c;
+    let (p, q) = (x * -rho, y * rho);
     let (a, b) = (
-        f.y.cross(f.z) * (rho * d_zeta),
-        f.z.cross(f.x) * (rho * d_zeta),
+        y.cross(f.z) * (-rho * d_zeta),
+        f.z.cross(x) * (rho * d_zeta),
     );
-    let n0 = f.x.cross(f.y) * (-rho * d_rho);
-    // The flux's terms in 1, cos u, sin u, cos²u, cos u sin u and sin²u.
+    let n0 = f.x.cross(f.y) * (-rho * d_rho) - a;
+    // The flux's terms in 1, k, s, k², k·s and s².
     let phi = [
-        w.dot(n0),
-        w.dot(a) + p.dot(n0),
-        w.dot(b) + q.dot(n0),
+        x0.dot(n0),
+        x0.dot(a) + p.dot(n0),
+        x0.dot(b) + q.dot(n0),
         p.dot(a),
         p.dot(b) + q.dot(a),
         q.dot(b),
     ];
-    let j = power_integrals(lo, to);
-    // ∫ cosᵃu sinᵇu · flux, term by term of the flux.
+    let j = middle_integrals(h);
+    // ∫ kᵃ sᵇ · flux, term by term of the flux.
     let with_flux = |a: usize, b: usize| {
         phi[0] * j[a][b]
             + phi[1] * j[a + 1][b]
@@ -934,7 +927,7 @@ fn round_moments(s: &Surface, (lo, at, to): (f64, f64, f64), c: Point3) -> Optio
             + phi[4] * j[a + 1][b + 1]
             + phi[5] * j[a][b + 2]
     };
-    let [m1, mc, ms, mcc, mcs, mss] = [
+    let [m1, mk, ms, mkk, mks, mss] = [
         with_flux(0, 0),
         with_flux(1, 0),
         with_flux(0, 1),
@@ -942,14 +935,14 @@ fn round_moments(s: &Surface, (lo, at, to): (f64, f64, f64), c: Point3) -> Optio
         with_flux(1, 1),
         with_flux(0, 2),
     ];
-    let (w, p, q) = (w.to_array(), p.to_array(), q.to_array());
-    let first = |i: usize| (w[i] * m1 + p[i] * mc + q[i] * ms) / 4.0;
+    let (w, p, q) = (x0.to_array(), p.to_array(), q.to_array());
+    let first = |i: usize| (w[i] * m1 + p[i] * mk + q[i] * ms) / 4.0;
     let second = |i: usize, k: usize| {
         (w[i] * w[k] * m1
-            + (w[i] * p[k] + p[i] * w[k]) * mc
+            + (w[i] * p[k] + p[i] * w[k]) * mk
             + (w[i] * q[k] + q[i] * w[k]) * ms
-            + p[i] * p[k] * mcc
-            + (p[i] * q[k] + q[i] * p[k]) * mcs
+            + p[i] * p[k] * mkk
+            + (p[i] * q[k] + q[i] * p[k]) * mks
             + q[i] * q[k] * mss)
             / 5.0
     };
@@ -1822,6 +1815,9 @@ fn adapt_k<const K: usize>(
 /// A centre and size for conditioning the integrals. The vertices' box serves: it costs no
 /// surface search, which matters when every solid of a large arena is measured in turn. Fewer than
 /// four vertices span no volume (a ring has one), and a tolerance sized to them is unreachable.
+///
+/// The size is the box's own however small: the tolerances are shares of it, so a solid a
+/// thousandth across is measured to as many digits as one a thousand across.
 fn reference(b: &Brep) -> (Point3, f64) {
     if b.vertex_ids().nth(3).is_none() {
         return moment_reference(b);
@@ -1830,10 +1826,16 @@ fn reference(b: &Brep) -> (Point3, f64) {
     for v in b.vertex_ids() {
         bb.add(b.vertex(v).point);
     }
-    if bb.is_empty() {
+    sized(&bb)
+}
+
+/// A box's middle and diagonal, the reference it gives the integrals; the origin and 1 for a box
+/// that holds nothing or a single point, which has no size to give.
+fn sized(bb: &Aabb) -> (Point3, f64) {
+    if bb.is_empty() || bb.diagonal() == 0.0 {
         (Vec3::ZERO, 1.0)
     } else {
-        (bb.center(), bb.diagonal().max(1.0))
+        (bb.center(), bb.diagonal())
     }
 }
 
@@ -2208,12 +2210,7 @@ pub fn solid_mass_properties(b: &Brep, s: SolidId) -> MassProperties {
 /// makes zero settles only to a tolerance in the model's size, and a torus or a ball has one
 /// vertex or none to give it.
 fn moment_reference(b: &Brep) -> (Point3, f64) {
-    let bb = loose_bbox(b);
-    if bb.is_empty() {
-        (Vec3::ZERO, 1.0)
-    } else {
-        (bb.center(), bb.diagonal().max(1.0))
-    }
+    sized(&loose_bbox(b))
 }
 
 /// Mass properties from the volume and the first and second moments about `c`, in

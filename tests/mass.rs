@@ -322,3 +322,44 @@ fn an_assembly_of_spline_prisms_has_the_sums_of_its_prisms_closed_forms() {
     let inertia = diagonal([across, across + one * spread, about_axis + one * spread]);
     assert_mass(&arena, volume, [mid, 0.0, h / 2.0], inertia);
 }
+
+#[test]
+fn a_hair_thin_lens_of_two_balls_has_the_caps_formulas() {
+    // Two balls of radius r whose centers lie along x, apart by 2(r − h): they share a lens 2h
+    // thick about the plane halfway, two caps of height h. At the depth y below a cap's top its
+    // section is a disc of radius² y(2r − y), so with every term positive
+    //   V   = 2π ∫ y(2r − y) dy                 = 2π (r h² − h³/3),
+    //   Ixx = π ∫ y²(2r − y)² dy                = π (4r²h³/3 − r h⁴ + h⁵/5),
+    //   Iyy = Ixx/2 + 2π ∫ y(2r − y)(h − y)² dy = Ixx/2 + 2π (r h⁴/6 − h⁵/30) = Izz,
+    // each integral over y from 0 to h. The lens is a few thousandths across, a thousand times
+    // smaller than its faces' spheres, and stands off the origin.
+    let (r, h) = (2.0, 5e-6);
+    let middle = Vec3::new(3.0, -1.0, 0.5);
+    let ball = |side: f64| {
+        let frame = Frame::new(middle + Vec3::X * (side * (r - h)), Vec3::Z, Vec3::X).unwrap();
+        springrep::primitive::sphere(&frame, r, "ball").unwrap()
+    };
+    let lens = intersection(&ball(-1.0), &ball(1.0)).unwrap();
+    let volume = TAU * (r * h * h - h.powi(3) / 3.0);
+    let ixx = PI * (4.0 * r * r * h.powi(3) / 3.0 - r * h.powi(4) + h.powi(5) / 5.0);
+    let iyy = 0.5 * ixx + TAU * (r * h.powi(4) / 6.0 - h.powi(5) / 30.0);
+    let m = measure::mass_properties(&lens);
+    assert!(
+        (m.volume - volume).abs() <= 1e-8 * volume,
+        "volume {} vs {volume}",
+        m.volume
+    );
+    let across = (h * (2.0 * r - h)).sqrt();
+    let off = (m.centre - middle).max_abs();
+    assert!(off <= 1e-8 * across, "center {:?} vs {middle:?}", m.centre);
+    for (k, want) in [ixx, iyy, iyy].into_iter().enumerate() {
+        let got = m.inertia[k][k];
+        assert!((got - want).abs() <= 1e-8 * want, "I{k}{k} {got} vs {want}");
+    }
+    let (iy, iz) = (m.inertia[1][1], m.inertia[2][2]);
+    assert!((iy - iz).abs() <= 1e-8 * iyy, "Iyy {iy} vs Izz {iz}");
+    for (r, k) in [(0, 1), (1, 2), (2, 0)] {
+        let product = m.inertia[r][k];
+        assert!(product.abs() <= 1e-8 * iyy, "I{r}{k} {product}");
+    }
+}
