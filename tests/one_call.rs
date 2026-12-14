@@ -409,6 +409,192 @@ fn a_conic_segment_of_weight_one_or_more_is_the_parabola_or_hyperbola_arc() {
     }
 }
 
+/// A blend section's leg weights `(α, β)` at `t` and their derivatives, from E. Hartmann's
+/// definition: `f = (1 − t)ⁿ/((1 − t)ⁿ + tⁿ)` with `n = order + 1`, `α = f·(1 − t/(1 − w + wt))`
+/// and `β = (1 − f)·t(1 − w)/(1 − wt)`.
+fn gn_weights(order: u32, w: f64, t: f64) -> ([f64; 2], [f64; 2]) {
+    let n = order as i32 + 1;
+    let (big_a, big_b) = ((1.0 - t).powi(n), t.powi(n));
+    let (da, db) = (
+        -f64::from(n) * (1.0 - t).powi(n - 1),
+        f64::from(n) * t.powi(n - 1),
+    );
+    let f = big_a / (big_a + big_b);
+    let df = (da * big_b - big_a * db) / (big_a + big_b).powi(2);
+    let (l1, l2) = (1.0 - w + w * t, 1.0 - w * t);
+    let (p1, p2) = (t / l1, t * (1.0 - w) / l2);
+    let (dp1, dp2) = ((1.0 - w) / (l1 * l1), (1.0 - w) / (l2 * l2));
+    (
+        [f * (1.0 - p1), (1.0 - f) * p2],
+        [df * (1.0 - p1) - f * dp1, -df * p2 + (1.0 - f) * dp2],
+    )
+}
+
+fn gn_curve(s: &Segment) -> &springrep::geom::NurbsCurve {
+    match s {
+        Segment::Nurbs { curve, reversed } => {
+            assert!(!reversed);
+            curve
+        }
+        _ => panic!("{s:?}"),
+    }
+}
+
+#[test]
+fn a_blend_section_is_hartmanns_curve_exactly() {
+    let (a, apex, b) = (
+        Vec2::new(0.0, -14.0),
+        Vec2::new(8.192051968129526, 0.0),
+        Vec2::new(0.0, 14.0),
+    );
+    for order in 1..=4 {
+        for w in [-0.6, -0.3065041064038968, 0.0, 0.35, 0.8] {
+            let s = Segment::gn(a, apex, b, order, w).unwrap();
+            assert!((s.start() - a).norm() < 1e-12 && (s.end() - b).norm() < 1e-12);
+            let curve = gn_curve(&s);
+            for i in 0..=200 {
+                let t = f64::from(i) / 200.0;
+                let ([al, be], _) = gn_weights(order, w, t);
+                let want = apex + (a - apex) * al + (b - apex) * be;
+                let got = curve.eval(t);
+                let miss = (Vec2::new(got.x, got.y) - want).norm();
+                assert!(
+                    miss < 1e-12 && got.z == 0.0,
+                    "order {order} w {w} t {t}: {miss}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_blend_section_leaves_each_line_as_the_power_of_its_order() {
+    // The curve's distance from a line, times its weight, is a polynomial whose Bernstein
+    // coefficients are its control points' distances times their weights: it falls as the power
+    // j of the parameter from an end exactly where the j points nearest that end lie on the line.
+    // Hartmann's section falls as the power order + 2, so its first order + 2 points lie on the
+    // line from the apex to its start and the next does not, and so from its end.
+    let (a, apex, b) = (
+        Vec2::new(3.0, -1.0),
+        Vec2::new(5.5, 2.0),
+        Vec2::new(1.0, 3.5),
+    );
+    let off = |p: Vec3, to: Vec2| {
+        let d = to - apex;
+        (Vec2::new(p.x, p.y) - apex).cross(d).abs() / d.norm()
+    };
+    for order in 1..=12 {
+        for w in [-0.4, 0.0, 0.5] {
+            let s = Segment::gn(a, apex, b, order, w).unwrap();
+            let ctrl = gn_curve(&s).control_points();
+            let k = order as usize + 2;
+            for (pts, to) in [
+                (ctrl.iter().collect::<Vec<_>>(), a),
+                (ctrl.iter().rev().collect(), b),
+            ] {
+                for p in &pts[..k] {
+                    assert!(off(**p, to) < 1e-12, "order {order} w {w}: {p:?}");
+                }
+                assert!(off(*pts[k], to) > 1e-3, "order {order} w {w}: {:?}", pts[k]);
+            }
+        }
+    }
+}
+
+#[test]
+fn an_extruded_blend_section_holds_the_area_under_it() {
+    // The section from (0, −3) round (4, 0) to (0, 3), closed by its chord, extruded 5: its
+    // volume is 5 times the area ½∮(x dy − y dx), here over the section by Gauss–Legendre on its
+    // own formula and over the chord, from b to a, nothing, as it runs through the origin.
+    let (a, apex, b) = (
+        Vec2::new(0.0, -3.0),
+        Vec2::new(4.0, 0.0),
+        Vec2::new(0.0, 3.0),
+    );
+    let (order, w) = (3, -0.25);
+    const X: [f64; 5] = [
+        0.0,
+        -0.538_469_310_105_683_1,
+        0.538_469_310_105_683_1,
+        -0.906_179_845_938_664,
+        0.906_179_845_938_664,
+    ];
+    const W: [f64; 5] = [
+        0.568_888_888_888_888_9,
+        0.478_628_670_499_366_5,
+        0.478_628_670_499_366_5,
+        0.236_926_885_056_189_1,
+        0.236_926_885_056_189_1,
+    ];
+    let panels = 64;
+    let mut area = 0.0;
+    for k in 0..panels {
+        let (lo, hi) = (
+            f64::from(k) / f64::from(panels),
+            f64::from(k + 1) / f64::from(panels),
+        );
+        for (x, wt) in X.iter().zip(W) {
+            let t = 0.5 * (lo + hi) + 0.5 * (hi - lo) * x;
+            let ([al, be], [dal, dbe]) = gn_weights(order, w, t);
+            let p = apex + (a - apex) * al + (b - apex) * be;
+            let dp = (a - apex) * dal + (b - apex) * dbe;
+            area += 0.5 * (hi - lo) * wt * 0.5 * p.cross(dp);
+        }
+    }
+    let p = Profile {
+        loops: vec![springrep::profile::ProfileLoop {
+            segments: vec![
+                springrep::profile::NamedSegment::new(
+                    Segment::gn(a, apex, b, order, w).unwrap(),
+                    "section",
+                ),
+                springrep::profile::NamedSegment::new(Segment::Line { a: b, b: a }, "chord"),
+            ],
+        }],
+    };
+    let body = sweep::extrude(&p, &Frame::WORLD, 5.0, "bar").unwrap();
+    valid(&body);
+    let v = measure::volume(&body);
+    assert!(
+        (v / (5.0 * area) - 1.0).abs() < 1e-9,
+        "{v} against {}",
+        5.0 * area
+    );
+}
+
+#[test]
+fn a_blend_section_needs_a_thumbweight_below_one_an_order_and_a_corner() {
+    let (a, apex, b) = (
+        Vec2::new(1.0, 0.0),
+        Vec2::new(1.0, 1.0),
+        Vec2::new(0.0, 1.0),
+    );
+    for w in [1.0, 1.5, f64::NAN, f64::NEG_INFINITY] {
+        assert!(
+            matches!(Segment::gn(a, apex, b, 2, w), Err(Error::InvalidInput(_))),
+            "{w}"
+        );
+    }
+    assert!(matches!(
+        Segment::gn(a, apex, b, 0, 0.0),
+        Err(Error::InvalidInput(_))
+    ));
+    assert!(matches!(
+        Segment::gn(a, apex, b, 13, 0.0),
+        Err(Error::InvalidInput(_))
+    ));
+    assert!(Segment::gn(a, apex, b, 12, 0.0).is_ok());
+    // Three points on one line make no corner to round.
+    let line = Segment::gn(
+        Vec2::new(0.0, 0.0),
+        Vec2::new(1.0, 0.0),
+        Vec2::new(3.0, 0.0),
+        2,
+        0.0,
+    );
+    assert!(matches!(line, Err(Error::InvalidInput(_))));
+}
+
 #[test]
 fn a_file_of_two_touching_solids_reads_as_the_one_part() {
     // Two blocks face to face, written as a file of two solids, read back as one part of their

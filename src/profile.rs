@@ -175,6 +175,103 @@ impl Segment {
         })
     }
 
+    /// The blend section of order `order` and thumbweight `w` from `a` to `b` between the lines
+    /// from `apex` to each, after E. Hartmann, Parametric Gⁿ blending of curves and surfaces, The
+    /// Visual Computer 17 (2001) 1–13: the curve `apex + α(t)·(a − apex) + β(t)·(b − apex)` over
+    /// `t` from 0 to 1, with `n = order + 1`, `f = (1 − t)ⁿ/((1 − t)ⁿ + tⁿ)`,
+    /// `α = f·(1 − t/(1 − w + wt))` and `β = (1 − f)·t(1 − w)/(1 − wt)`. It leaves `a` along the
+    /// line from `apex` and reaches `b` along the other, its distance from each line falling as
+    /// the power `order + 2` of the parameter from that end, while it moves along the line at a
+    /// speed that does not vanish; the thumbweight, below 1, shapes the middle.
+    ///
+    /// The curve is rational, and returned in its exact form. Over the common denominator
+    /// `D = ((1 − t)ⁿ + tⁿ)·(1 − w + wt)·(1 − wt)` the two weights are `αD = (1 − w)(1 − t)ⁿ⁺¹(1 − wt)`
+    /// and `βD = (1 − w)tⁿ⁺¹(1 − w + wt)`, polynomials of degree `n + 2` like `D`, so the curve is
+    /// the rational Bézier of that degree whose weights are `D`'s Bernstein coefficients and whose
+    /// points, times their weights, are `apex·D + (a − apex)·αD + (b − apex)·βD` coefficient by
+    /// coefficient. Below a thumbweight of 1 each factor of `D` has Bernstein coefficients of 0 or
+    /// more, so `D`'s are too, but those in its middle are 0 where `(1 − t)ⁿ + tⁿ` has none. The
+    /// Bézier is split at its middle: each weight of the two halves is a mean of `D`'s coefficients
+    /// that counts its end one, `1 − w`, so every weight is above 0, and the two halves make one
+    /// rational B-spline with its middle knot repeated to the degree.
+    pub fn gn(a: Vec2, apex: Vec2, b: Vec2, order: u32, w: f64) -> Result<Segment> {
+        let what = format!("a blend section of order {order} and thumbweight {w}");
+        if w.partial_cmp(&1.0) != Some(std::cmp::Ordering::Less) || !w.is_finite() {
+            return invalid(format!("{what}: a thumbweight is finite and below 1"));
+        }
+        let n = order as usize + 1;
+        let degree = n + 2;
+        if order == 0 || degree > MAX_NURBS_DEGREE {
+            return invalid(format!(
+                "{what}: an order is from 1 to {}",
+                MAX_NURBS_DEGREE - 3
+            ));
+        }
+        let (la, lb) = (a - apex, b - apex);
+        if la.cross(lb).abs() <= tol::LINEAR * la.norm().max(lb.norm()) {
+            return invalid(format!(
+                "{what}: its two lines from the apex are not one line"
+            ));
+        }
+        // Bernstein coefficients, each list a polynomial over [0, 1] of the degree one less than
+        // its length.
+        let product = |p: &[f64], q: &[f64]| -> Vec<f64> {
+            let (dp, dq) = (p.len() - 1, q.len() - 1);
+            (0..=dp + dq)
+                .map(|k| {
+                    (k.saturating_sub(dq)..=k.min(dp))
+                        .map(|i| choose(dp, i) * choose(dq, k - i) * p[i] * q[k - i])
+                        .sum::<f64>()
+                        / choose(dp + dq, k)
+                })
+                .collect()
+        };
+        let mut start = vec![0.0; n + 1];
+        start[0] = 1.0;
+        let mut end = vec![0.0; n + 1];
+        end[n] = 1.0;
+        let both: Vec<f64> = start.iter().zip(&end).map(|(x, y)| x + y).collect();
+        let (l1, l2) = ([1.0 - w, 1.0], [1.0, 1.0 - w]);
+        let d = product(&product(&both, &l1), &l2);
+        let da = product(&product(&start, &[1.0 - w, 0.0]), &l2);
+        let db = product(&product(&end, &[0.0, 1.0 - w]), &l1);
+        // Homogeneous points (x·W, y·W, W).
+        let h: Vec<[f64; 3]> = (0..=degree)
+            .map(|k| {
+                let p = apex * d[k] + la * da[k] + lb * db[k];
+                [p.x, p.y, d[k]]
+            })
+            .collect();
+        // De Casteljau at 1/2: the first point of each row is the left half's next, the last the
+        // right half's, from its end.
+        let mut row = h;
+        let (mut left, mut right) = (vec![row[0]], vec![row[degree]]);
+        for _ in 0..degree {
+            row = row
+                .windows(2)
+                .map(|p| [0, 1, 2].map(|i| 0.5 * (p[0][i] + p[1][i])))
+                .collect();
+            left.push(row[0]);
+            right.push(row[row.len() - 1]);
+        }
+        let all: Vec<[f64; 3]> = left
+            .into_iter()
+            .chain(right.into_iter().rev().skip(1))
+            .collect();
+        let ctrl = all
+            .iter()
+            .map(|p| Vec3::new(p[0] / p[2], p[1] / p[2], 0.0))
+            .collect();
+        let weights = all.iter().map(|p| p[2]).collect();
+        let mut knots = vec![0.0; degree + 1];
+        knots.extend(std::iter::repeat_n(0.5, degree));
+        knots.extend(std::iter::repeat_n(1.0, degree + 1));
+        Ok(Segment::Nurbs {
+            curve: NurbsCurve::new(degree, knots, ctrl, Some(weights))?,
+            reversed: false,
+        })
+    }
+
     /// The point at fraction `s` ∈ [0, 1] along the segment, in its direction.
     pub fn at(&self, s: f64) -> Vec2 {
         match self {
@@ -764,6 +861,11 @@ impl Profile {
         }
         Ok(out)
     }
+}
+
+/// The binomial coefficient `n` choose `k`.
+fn choose(n: usize, k: usize) -> f64 {
+    (0..k).fold(1.0, |c, i| c * (n - i) as f64 / (i + 1) as f64)
 }
 
 #[cfg(test)]
