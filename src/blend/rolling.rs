@@ -3287,6 +3287,7 @@ impl Roll<'_> {
         let steps = 32;
         let mut guess = None;
         let mut prev: Option<(f64, f64, [FaceId; 2])> = None;
+        let mut wrapped = false;
         for m in 0..=steps {
             let t = at - back + (back + fwd) * m as f64 / steps as f64;
             let before = guess;
@@ -3327,6 +3328,7 @@ impl Roll<'_> {
                 // Half a turn from the seam the offset jumps from half the period to less half
                 // of it: a jump of more than half the period is that, not the crossing.
                 let wraps = (d - dp).abs() > half;
+                wrapped |= wraps;
                 // By halving, not [`bracketed_root`]: between two steps the offset need not
                 // cross zero once. Where the ball stops at a corner rounded as it is, it jumps
                 // across zero, then comes back down all but to touch it again by the far step.
@@ -3358,6 +3360,9 @@ impl Roll<'_> {
             }
             guess = Some(c);
             prev = Some((t, d, faces));
+        }
+        if wrapped {
+            return Ok(None);
         }
         unsupported("whose contact never crosses onto the next face")
     }
@@ -6565,6 +6570,35 @@ fn rolled(
     for ps in &passes {
         dropped_edges.insert(ps.edge);
         dropped_vertices.insert(ps.vertex);
+    }
+    // A seam a side's contact never crosses, running from the chain's vertex to a pole the contact
+    // passes on its far side, lies wholly under the strip with the pole: the seam goes, and the
+    // pole with its degenerate edge, and the face closes over where they were.
+    for i in 0..inner {
+        for (k, crossed) in crossing[i].iter().enumerate() {
+            let Some(j) = &roll.joints[i][k] else {
+                continue;
+            };
+            if !j.seam || crossed.is_some() || passes.iter().any(|ps| ps.joint == i && ps.k == k) {
+                continue;
+            }
+            let x = body.edge(j.edge);
+            let far = if x.start == vertices[i] {
+                x.end
+            } else {
+                x.start
+            };
+            let at_far: Vec<EdgeId> = body
+                .edge_ids()
+                .filter(|&d| d != j.edge && (body.edge(d).start == far || body.edge(d).end == far))
+                .collect();
+            if at_far.is_empty() || at_far.iter().any(|&d| body.edge(d).curve.is_some()) {
+                return unsupported("whose contact never crosses onto the next face");
+            }
+            dropped_edges.insert(j.edge);
+            dropped_edges.extend(at_far);
+            dropped_vertices.insert(far);
+        }
     }
     // A pocket's bevel can open the other wall past the tip. Search at most one
     // turn of its periodic rim so the two contacts stay on the same turn.

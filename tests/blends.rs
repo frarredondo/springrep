@@ -5,14 +5,14 @@ use std::f64::consts::{FRAC_PI_2, PI};
 
 use springrep::{
     Error,
-    blend::{chamfer, fillet, fillet_variable},
+    blend::{chamfer, fillet, fillet_edges, fillet_variable},
     boolean::{difference, union},
     check,
     geom::Surface,
-    math::{Frame, Vec2, Vec3},
+    math::{Frame, Point3, Vec2, Vec3},
     measure,
     mesh::{self, MeshOptions},
-    primitive::sphere,
+    primitive::{self, sphere},
     profile::{NamedSegment, Profile, ProfileLoop, Segment},
     sweep::extrude,
     tol,
@@ -2575,6 +2575,61 @@ fn foot_blends_that_reach_over_the_pole_of_a_ball_take_it_and_its_seam_with_them
     let (c, s) = (Vec2::new(16.0, 1.0), Vec2::new(30.0, 8.0));
     let all = [0, 1, 2, 3].map(|w| under(c, s, w));
     assert_foot((c, s), FILLET, &[0, 1, 2, 3], &all, &round);
+}
+
+#[test]
+fn a_round_on_a_dents_rim_takes_the_pole_of_its_ball_and_the_seam_to_it_when_it_passes_them() {
+    // A cone 22.87 across its foot and 50 high, its point up, with a ball of radius 3.94 taken
+    // out of its side; the ball's centre sits on the cone's seam, 1.75 outside it. The ball's
+    // south pole lies in the dent, 0.048 from its rim, and the ball's seam runs from the pole to
+    // the rim, to the vertex where the cone's seam meets the rim. A round of 0.57 on the rim
+    // touches the ball about half a millimetre in from the rim: past the pole, so the pole and
+    // that seam lie under the round, which crosses the cone's seam but not the ball's. The
+    // round is the same whichever way the ball's parameters run: with its poles turned onto the
+    // y axis, out of the dent, no seam or pole lies under the round, and its solid is the same
+    // to the tolerance of the surfaces each is fitted to.
+    let axis = Frame::new(Point3::ZERO, Vec3::Z, Vec3::X).unwrap();
+    let cone = primitive::cone(&axis, 22.874136765706847, 0.0, 50.0, "cone").unwrap();
+    let centre = Point3::new(14.170266928104247, 0.0, 22.86008664117978);
+    let on_rim = Point3::new(13.517375091490502, -2.5530764593458257, 19.930303849721163);
+    let radius = 0.5686534185979539;
+    let rounded = |pole: Vec3| {
+        let ball = sphere(
+            &Frame::new(centre, pole, Vec3::X).unwrap(),
+            3.940570309321953,
+            "ball",
+        )
+        .unwrap();
+        let dent = difference(&cone, &ball).unwrap();
+        let (rim, off) = measure::edge_at(&dent, on_rim).unwrap();
+        assert!(off <= tol::LINEAR);
+        let b = fillet_edges(&dent, &[rim], radius, "round").unwrap();
+        assert!(check::check(&b).is_empty(), "{:?}", check::check(&b));
+        b
+    };
+    let (seamed, plain) = (rounded(Vec3::Z), rounded(Vec3::Y));
+    // The ball's face keeps no seam and no pole: each edge of it bounds the round.
+    let ball_face = seamed
+        .face_ids()
+        .find(|&f| matches!(seamed.face(f).surface, Surface::Sphere(_)))
+        .unwrap();
+    for &lp in &seamed.face(ball_face).loops {
+        for &c in &seamed.lp(lp).coedges {
+            let e = seamed.coedge(c).edge;
+            assert!(seamed.edge(e).curve.is_some(), "a pole is left");
+            let faces: Vec<_> = seamed
+                .edge_uses(e)
+                .iter()
+                .map(|&u| seamed.coedge_face(u))
+                .collect();
+            assert!(!faces.iter().all(|&f| f == ball_face), "a seam is left");
+        }
+    }
+    assert_eq!(seamed.face_count(), plain.face_count());
+    let area = measure::area(&plain);
+    let (v, w) = (measure::volume(&seamed), measure::volume(&plain));
+    assert!((v - w).abs() <= area * tol::LINEAR, "{v} against {w}");
+    assert!((measure::area(&seamed) - area).abs() <= area * tol::LINEAR);
 }
 
 #[test]
