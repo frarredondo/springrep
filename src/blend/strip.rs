@@ -21,7 +21,7 @@ use std::cell::Cell;
 use std::f64::consts::{PI, TAU};
 
 use super::{
-    Outline, Path, Picked, SIDES, Section, angle, end_reach, meridian_past, nearest_axis,
+    Clip, Outline, Path, Picked, SIDES, Section, angle, end_reach, meridian_past, nearest_axis,
     ring_frame, ring_turn, sew::Use,
 };
 use crate::{
@@ -172,36 +172,32 @@ impl Lane {
                     }
                 }
                 // Where the bound by the nearest point would go most of the way round, the turn
-                // each plane end needs.
-                if span + turn[0] + turn[1] >= TAU - 1e-3 {
-                    for k in 0..2 {
-                        let plane = match closes[k] {
-                            Close::Plane { origin, normal }
-                            | Close::Mitre { origin, normal, .. } => Some((origin, normal, 0.0)),
-                            Close::Cross { .. } => walls[k],
-                            Close::Square | Close::Kink { .. } => None,
-                        };
-                        let Some((origin, normal, past)) = plane else {
-                            continue;
-                        };
-                        if meridian_past(&circle, t0, span, k, origin, normal).is_some() {
-                            continue;
-                        }
-                        // Past a corner's wall the strip runs as far on as its section can, up to
-                        // its reach there; one that cannot reach the plane at all runs on under it.
-                        let turned = ring_turn(
-                            &circle,
-                            (t0, span),
-                            k,
-                            &o.profile,
-                            (origin, normal),
-                            past,
-                            true,
-                        );
-                        match turned {
-                            Some(t) => turn[k] = turn[k].min(t),
-                            None => return Err(super::UNDER_END.into()),
-                        }
+                // each plane end needs; and where it would come back out through the plane a piece
+                // ends on, the turn that end needs.
+                let wide = span + turn[0] + turn[1] >= TAU - 1e-3;
+                for k in 0..2 {
+                    let plane = match closes[k] {
+                        Close::Plane { origin, normal } => Some((origin, normal, 0.0)),
+                        Close::Mitre { origin, normal, .. } if wide => Some((origin, normal, 0.0)),
+                        Close::Cross { .. } if wide => walls[k],
+                        _ => None,
+                    };
+                    let Some((origin, normal, past)) = plane else {
+                        continue;
+                    };
+                    if meridian_past(&circle, t0, span, k, origin, normal).is_some() {
+                        continue;
+                    }
+                    let wall = Clip::Plane {
+                        origin,
+                        keep: normal,
+                    };
+                    // Past a corner's wall the strip runs as far on as its section can, up to
+                    // its reach there; one that cannot reach the plane at all runs on under it.
+                    match ring_turn(&circle, (t0, span), k, &o.profile, &wall, past) {
+                        Some([_, on, out]) if wide || turn[k] >= out => turn[k] = turn[k].min(on),
+                        None if wide => return Err(super::UNDER_END.into()),
+                        _ => {}
                     }
                 }
                 let total = span + turn[0] + turn[1];

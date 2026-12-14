@@ -238,6 +238,82 @@ fn a_round_wider_than_the_chord_runs_on_to_the_near_side_of_the_plane() {
 }
 
 #[test]
+fn an_arc_bevel_stops_at_the_first_crossing_of_the_straight_wall() {
+    let (a, b) = (0.1_f64, 0.35_f64);
+    let radial = |t: f64| Vec2::new(t.sin(), -t.cos()) * 40.0;
+    let c = Vec2::ZERO - radial(a);
+    let p = Vec2::new(-24.0, 0.0);
+    let profile = Profile::outline(vec![
+        NamedSegment::line(p, Vec2::ZERO, "wall"),
+        NamedSegment::arc(c, 40.0, a - PI / 2.0, b - a, "arc"),
+        NamedSegment::line(c + radial(b), c, "right"),
+        NamedSegment::line(c, p, "left"),
+    ]);
+    let boss = extrude(&profile, &Frame::WORLD, 8.0, "b").unwrap();
+    let slab = Frame::WORLD.translated(Vec3::new(-60.0, -60.0, -10.0));
+    let slab = primitive::block(&slab, Vec3::new(120.0, 140.0, 10.0), "s").unwrap();
+    let body = boolean::union(&slab, &boss).unwrap();
+    let m = c + radial(0.2);
+    let edge = measure::edge_at(&body, Point3::new(m.x, m.y, 0.0))
+        .unwrap()
+        .0;
+    let out = chamfer_edges(&body, &[edge], 3.0, "c").unwrap();
+
+    // The end walls' planes meet at radius h/cos b. Up to there the bevel sweeps b − acos(h/r)
+    // at radius r and is 43 − r high.
+    let h = c.y;
+    let integral = |r: f64| {
+        let x = (r * r - h * h).sqrt();
+        r * r * (21.5 - r / 3.0) * (b - (h / r).acos())
+            + h * (21.5 * x - (r * x + h * h * (r / h).acosh()) / 6.0)
+    };
+    let want = integral(h / b.cos()) - integral(40.0);
+    let got = measure::volume(&out) - measure::volume(&body);
+    assert!((got - want).abs() < 1e-6, "added {got}, want {want}");
+}
+
+#[test]
+fn an_arc_blend_refuses_to_run_past_a_notch_its_section_misses() {
+    // Half a disc of radius 8 with a round notch 0.3 deep in the middle of its rim.
+    let frame = |x, y, z| Frame::WORLD.translated(Vec3::new(x, y, z));
+    let disc = primitive::cylinder(&Frame::WORLD, 8.0, 4.0, "d").unwrap();
+    let half = primitive::block(&frame(-10.0, 0.0, -1.0), Vec3::new(20.0, 10.0, 6.0), "h").unwrap();
+    let notch = primitive::cylinder(&frame(0.0, 11.2, -1.0), 3.5, 6.0, "n").unwrap();
+    let body = boolean::intersection(&disc, &half).unwrap();
+    let body = boolean::difference(&body, &notch).unwrap();
+    let p = Point3::new(32.0_f64.sqrt(), 32.0_f64.sqrt(), 4.0);
+    let top = measure::edge_at(&body, p).unwrap().0;
+    let bottom = measure::edge_at(&body, p - Vec3::Z * 4.0).unwrap().0;
+    for blend in [chamfer_edges, fillet_edges] {
+        // A second pick on the other rim cannot finish the first one's cut.
+        for edges in [&[top][..], &[top, bottom]] {
+            assert!(matches!(
+                blend(&body, edges, 1.0, "f"),
+                Err(Error::Unsupported(_))
+            ));
+        }
+    }
+}
+
+#[test]
+fn the_two_runs_on_a_split_rim_must_meet_across_a_shallow_notch() {
+    // The seam splits the rim. Each piece runs 0.167 radians past its end, short of
+    // the middle of the notch at acos((20² + 34.2² − 15²) / (2·20·34.2)) = 0.185.
+    let disc = primitive::cylinder(&Frame::WORLD, 20.0, 4.0, "d").unwrap();
+    let at = Frame::WORLD.translated(Vec3::new(0.0, 34.2, -1.0));
+    let notch = primitive::cylinder(&at, 15.0, 6.0, "n").unwrap();
+    let body = boolean::difference(&disc, &notch).unwrap();
+    let p = Point3::new(0.0, -20.0, 4.0);
+    let rim = measure::edge_at(&body, p).unwrap().0;
+    for blend in [chamfer_edges, fillet_edges] {
+        assert!(matches!(
+            blend(&body, &[rim], 1.0, "f"),
+            Err(Error::Unsupported(_))
+        ));
+    }
+}
+
+#[test]
 fn a_straight_bevel_reaches_the_wall_after_a_short_hollow() {
     let frame = |x, y| Frame::WORLD.translated(Vec3::new(x, y, 0.0));
     let block = primitive::block(&frame(-20.0, 0.0), Vec3::new(27.0, 30.0, 10.0), "b").unwrap();
