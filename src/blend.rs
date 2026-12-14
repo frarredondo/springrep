@@ -1801,6 +1801,16 @@ fn blend_settled(
                 } else {
                     mitre(body, &picked, (*i, *j), v)?
                 };
+                // The diagonal is the two pieces trimmed against each other only while each one's
+                // blend is whole as far along its edge as the other's strip reaches past the
+                // plane. Beside a stub shorter than that, ending free, each piece runs to its own
+                // edge's end, and the second cut joins the first's blend: their union where they
+                // fill, the deeper of the two where they take.
+                if mitred.is_some() && !outlast(body, &picked, &outlines, (*i, *j), v) {
+                    ends[*i][ei] = End::Trim(own_end(body, &picked[*i], v)?);
+                    ends[*j][ej] = End::Trim(own_end(body, &picked[*j], v)?);
+                    continue;
+                }
                 if let Some([ci, cj]) = mitred {
                     ends[*i][ei] = End::Trim(ci);
                     ends[*j][ej] = End::Trim(cj);
@@ -5045,6 +5055,37 @@ fn mitre(
         Clip::Plane { origin: at, keep }
     };
     Ok(Some([keep(a), keep(b)]))
+}
+
+/// Whether pieces `i` and `j`, meeting at corner `v` of the face they share, each cover what the
+/// other reaches past the plane between their walls. Past it a piece's blend lies nearer the
+/// other's wall than its own and within its strip of its own, so no farther along the other's edge
+/// than that strip is wide. The other's blend is whole there if its edge is at least that long, or
+/// if its far end meets another piece, whose blend covers what passes that end in turn.
+fn outlast(
+    body: &Brep,
+    picked: &[Picked],
+    outlines: &[Outline],
+    (i, j): (usize, usize),
+    v: VertexId,
+) -> bool {
+    let width = |k: usize, other: usize| {
+        let side = (0..2).find(|&s| picked[other].faces.contains(&picked[k].faces[s]));
+        side.map_or(f64::INFINITY, |s| outlines[k].reach[s].1)
+    };
+    [(i, j), (j, i)].iter().all(|&(k, other)| {
+        let e = body.edge(picked[k].edge);
+        let far = if e.start == v { e.end } else { e.start };
+        let met = far == v
+            || picked.iter().enumerate().any(|(n, p)| {
+                let q = body.edge(p.edge);
+                n != k && (q.start == far || q.end == far)
+            });
+        met || e
+            .curve
+            .as_ref()
+            .is_some_and(|c| crate::topo::radial::length(c, e.range) >= width(other, k))
+    })
 }
 
 /// The plane of the wall of `pk` that `other` does not share, as a point of it and its outward
