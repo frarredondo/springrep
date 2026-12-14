@@ -3427,43 +3427,21 @@ fn picked_at_vertices(body: &Brep, picked: &[Picked]) -> HashMap<VertexId, Vec<u
     out
 }
 
-/// Why a ball of `radius` cannot roll along the picked edge `pk`, or on along the edge it runs on
-/// into at either end where it meets no picked edge: where exactly one other edge leaves that end
-/// straight on, the chain goes on along it, and so does the ball.
+/// Why a ball of `radius` cannot roll along the picked edge `pk`.
 ///
 /// The ball cannot roll along an edge both of whose faces curve toward it everywhere, each round a
 /// line or a point, at radii less than the ball's: cylinders, spheres or tori's tubes whose inside
 /// the ball stands in, as it does in the solid at a convex edge and outside it at a concave one.
 /// Neither face holds a ball that large from that side anywhere, so the ball touches neither.
 /// Where only one does, the ball may still pivot round the edge touching the other, as it does
-/// over an earlier round smaller than it, so that is no reason.
+/// over an earlier round smaller than it, so that is no reason. Nor is an edge the chain only runs
+/// on into beside an earlier round smaller than the ball: there the earlier round can run on round
+/// the new one at its own radius, as if the two had been made the other way round.
 fn too_tight(body: &Brep, picked: &[Picked], i: usize, radius: f64) -> Option<String> {
-    let pk = &picked[i];
-    let e = body.edge(pk.edge);
-    let on = [e.start, e.end].into_iter().filter_map(|v| {
-        if picked.iter().any(|o| {
-            o.edge != pk.edge && [body.edge(o.edge).start, body.edge(o.edge).end].contains(&v)
-        }) {
-            return None;
-        }
-        let back = leaving(body, pk.edge, v)?;
-        let mut on: Vec<EdgeId> = body
-            .coedge_ids()
-            .filter(|&c| body.coedge_start(c) == v || body.coedge_end(c) == v)
-            .map(|c| body.coedge(c).edge)
-            .filter(|&o| o != pk.edge)
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .filter(|&o| leaving(body, o, v).is_some_and(|d| tangent(d, -back)))
-            .collect();
-        (on.len() == 1).then(|| on.remove(0))
-    });
-    std::iter::once(pk.edge)
-        .chain(on)
-        .find_map(|edge| edge_too_tight(body, edge, radius))
+    edge_too_tight(body, picked[i].edge, radius)
 }
 
-/// [`too_tight`] for the edge `edge` alone.
+/// [`too_tight`] for the edge `edge`.
 fn edge_too_tight(body: &Brep, edge: EdgeId, radius: f64) -> Option<String> {
     let &[c, o] = body.edge_uses(edge) else {
         return None;

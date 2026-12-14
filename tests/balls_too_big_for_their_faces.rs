@@ -1,8 +1,10 @@
-//! Fillets whose ball must roll along an edge both of whose faces curve toward it tighter than it
-//! does: inside cylinders, spheres or tori's tubes of smaller radii. No ball that large touches
-//! either face from that side anywhere, so the input is past its limit and refused as such,
-//! however the ball comes to roll there. A ball that fits is not refused so, nor is one that may
-//! pivot round the edge touching its other face.
+//! Fillets whose ball must roll along a picked edge both of whose faces curve toward it tighter
+//! than it does: inside cylinders, spheres or tori's tubes of smaller radii. No ball that large
+//! touches either face from that side anywhere, so the input is past its limit and refused as
+//! such. A ball that fits is not refused so, nor is one that may pivot round the edge touching its
+//! other face, nor one whose chain only runs on beside earlier rounds smaller than it: those can
+//! run on round the new round at their own radii, as if the two calls had been made the other
+//! way round.
 
 use std::f64::consts::FRAC_PI_3;
 
@@ -47,36 +49,33 @@ fn refused_as_past(body: &Brep, p: [f64; 3], r: f64) -> Option<String> {
 }
 
 #[test]
-fn a_round_up_a_box_s_upright_and_on_down_the_crease_of_two_smaller_rounds_is_past_its_limit() {
+fn a_round_up_a_box_s_upright_larger_than_the_two_rounds_whose_crease_it_runs_on_is_not_past_a_limit()
+ {
     // A box's two top edges at a corner rounded R meet in a crease, and the crease leaves the top
-    // of the upright edge there straight on: a round of the upright rolls its ball on along the
-    // crease, inside both rounds' cylinders, which only a ball of R or less can do.
+    // of the upright edge there straight on, so a round of the upright runs on along it. Past R
+    // its ball cannot touch the two rounds from inside. But the crease was not picked: taken the
+    // other way round, the upright's round of r stands the full height and the top edges' round
+    // runs on round it, a quarter torus of tube R about it. Every round has its radius, so no
+    // radius is past a limit for that reason.
     let b = block(&Frame::WORLD, Vec3::new(20.0, 20.0, 10.0), "box").unwrap();
     let b = rounded(&b, &[[8.0, 0.0, 10.0], [0.0, 8.0, 10.0]]);
     for r in PAST {
-        let why = refused_as_past(&b, [0.0, 0.0, 4.0], r);
-        assert!(
-            why.as_ref().is_some_and(|m| m.contains("too large")),
-            "{r}: {why:?}"
-        );
+        assert_eq!(refused_as_past(&b, [0.0, 0.0, 4.0], r), None, "{r}");
     }
     assert_eq!(refused_as_past(&b, [0.0, 0.0, 4.0], 0.9 * R), None);
 }
 
 #[test]
-fn a_round_down_a_room_s_corner_and_on_along_the_crease_of_two_smaller_rounds_is_past_its_limit() {
+fn a_round_down_a_room_s_corner_larger_than_the_two_rounds_whose_crease_it_runs_on_is_not_past_a_limit()
+ {
     // The concave twin: a room's floor rounded R along two walls at a corner, then the upright
-    // corner between the walls, the ball in the air inside both rounds' cylinders.
+    // corner between the walls. The floor's round can run on round the corner's, as on the box.
     let outer = block(&Frame::WORLD, Vec3::new(24.0, 24.0, 12.0), "outer").unwrap();
     let inner = block(&at([2.0, 2.0, 2.0]), Vec3::new(20.0, 20.0, 12.0), "room").unwrap();
     let room = difference(&outer, &inner).unwrap();
     let room = rounded(&room, &[[10.0, 2.0, 2.0], [2.0, 10.0, 2.0]]);
     for r in PAST {
-        let why = refused_as_past(&room, [2.0, 2.0, 8.0], r);
-        assert!(
-            why.as_ref().is_some_and(|m| m.contains("too large")),
-            "{r}: {why:?}"
-        );
+        assert_eq!(refused_as_past(&room, [2.0, 2.0, 8.0], r), None, "{r}");
     }
     assert_eq!(refused_as_past(&room, [2.0, 2.0, 8.0], 0.9 * R), None);
 }
@@ -136,4 +135,23 @@ fn a_round_of_a_rod_s_end_wider_than_the_rod_is_past_its_limit() {
         assert!(why.is_some(), "{r}");
     }
     assert_eq!(refused_as_past(&rod, [R, 0.0, 10.0], 0.9 * R), None);
+}
+
+#[test]
+fn a_round_of_the_crease_of_two_smaller_rounds_itself_is_past_its_limit() {
+    // The box's two top edges at a corner rounded R meet in a crease, the quarter ellipse on the
+    // plane x = y through (R − √2, R − √2, 10 − R + √2). Picking the crease itself, the round's
+    // ball must touch both rounds' cylinders from inside, which only a ball of R or less can do.
+    let b = block(&Frame::WORLD, Vec3::new(20.0, 20.0, 10.0), "box").unwrap();
+    let b = rounded(&b, &[[8.0, 0.0, 10.0], [0.0, 8.0, 10.0]]);
+    let s = 2.0f64.sqrt();
+    let crease = [R - s, R - s, 10.0 - R + s];
+    for r in PAST {
+        let why = refused_as_past(&b, crease, r);
+        assert!(
+            why.as_ref().is_some_and(|m| m.contains("too large")),
+            "{r}: {why:?}"
+        );
+    }
+    assert_eq!(refused_as_past(&b, crease, 0.1 * R), None);
 }
