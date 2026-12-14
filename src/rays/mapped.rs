@@ -844,4 +844,59 @@ mod tests {
         all::<Brep>();
         all::<Preimage>();
     }
+
+    #[test]
+    fn a_line_through_a_stretched_cones_tip_crosses_its_side_twice() {
+        // The pointed cone of radius 1.5 and height 2, stretched 2.5, 0.4 and 1.3 along the axes:
+        // its side is a spline. A line passing within about a millionth of its apex crosses the
+        // side twice there, half a micrometre apart, in and out. The patches round the apex all
+        // shrink to the tolerance's size near such a line, but they lie at one place along it, and
+        // both crossings are found. Each is the root of the cone's quadric along the line, mapped
+        // back: `|w|² = (1 + tan² α)(w·a)²` with `w` the point less the apex, `a` the axis.
+        let f = Frame::new(
+            Point3::new(0.5, -0.25, 1.0),
+            Vec3::new(0.3, 0.2, 0.9),
+            Vec3::X,
+        )
+        .unwrap();
+        let cone = primitive::cone(&f, 1.5, 0.0, 2.0, "k").unwrap();
+        let scale = Vec3::new(2.5, 0.4, 1.3);
+        let shift = Vec3::new(3.0, -1.5, 2.25);
+        let a = Affine {
+            m: [
+                [scale.x, 0.0, 0.0],
+                [0.0, scale.y, 0.0],
+                [0.0, 0.0, scale.z],
+            ],
+            t: shift,
+        };
+        let image = affine(&cone, &a).unwrap();
+        let side = image
+            .face_ids()
+            .find(|&f| matches!(image.face(f).surface, Surface::Nurbs(_)))
+            .expect("the stretched side is a spline");
+        let o = Point3::new(5.797129515761882, -1.4349736897437264, 5.96352420819847);
+        let d = Vec3::new(0.5773052102030333, 0.6129055314973827, 0.5395048690534149);
+        let line = crate::geom::Curve::Line(crate::geom::Line { origin: o, dir: d });
+        let hits =
+            crate::boolean::csi::curve_surface(&line, (0.0, 1e-3), &image.face(side).surface);
+        // The line back in the cone's own space, and the quadric's roots along it.
+        let back = |v: Vec3| Vec3::new(v.x / scale.x, v.y / scale.y, v.z / scale.z);
+        let (w0, e) = (back(o - shift) - (f.origin + f.z * 2.0), back(d));
+        let k = 1.0 + (1.5f64 / 2.0).powi(2);
+        let qa = e.dot(e) - k * e.dot(f.z).powi(2);
+        let qb = 2.0 * (w0.dot(e) - k * w0.dot(f.z) * e.dot(f.z));
+        let qc = w0.dot(w0) - k * w0.dot(f.z).powi(2);
+        let root = (qb * qb - 4.0 * qa * qc).sqrt();
+        let want = [(-qb - root) / (2.0 * qa), (-qb + root) / (2.0 * qa)];
+        let (lo, hi) = (want[0].min(want[1]), want[0].max(want[1]));
+        assert!(hi - lo > 4.0 * crate::tol::LINEAR, "{lo} and {hi}");
+        assert_eq!(hits.ts.len(), 2, "{:?} against {lo} and {hi}", hits.ts);
+        for (got, want) in hits.ts.iter().zip([lo, hi]) {
+            assert!(
+                (got - want).abs() <= 1e-3 * crate::tol::LINEAR,
+                "{got} against {want}"
+            );
+        }
+    }
 }

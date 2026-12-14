@@ -1090,13 +1090,40 @@ fn line_ruled(o: Point3, d: Vec3, r: &Ruled) -> Option<Hits> {
     })
 }
 
-/// The most patches of the tolerance's size [`line_spline`] finds along a line before it takes the
-/// line to run in the surface: a touch or a pair of close crossings comes to a few such patches,
-/// and a line that stays within the tolerance of the surface comes to as many as its length holds.
+/// How many tolerances along a line [`line_spline`]'s patches of the tolerance's size may run on
+/// before it takes the line to run in the surface: a touch or a pair of close crossings comes to a
+/// stretch a few tolerances long, and a line that stays within the tolerance of the surface to one
+/// as long as it stays there. It is the stretch along the line that counts, not the number of
+/// patches: past a pole, where a cone's apex or a ball's pole draws the patches round it together,
+/// a line within a few tolerances of it meets a whole ring of patches that small, all at one place
+/// along it.
 const SPLINE_RUN: usize = 64;
 
 /// The most patches [`line_spline`] opens in all, a bound on its work whatever the surface.
 const SPLINE_PATCHES: usize = 20_000;
+
+/// The stretches of a line that `small`'s patches cover, each with where on the surface its first
+/// patch lies: `small` sorted along the line, and patches within the tolerance of each other
+/// along it run together.
+fn stretches_of(small: &[(f64, f64, Vec2)]) -> Vec<(f64, f64, Vec2)> {
+    let mut stretches: Vec<(f64, f64, Vec2)> = Vec::new();
+    for &(a, b, uv) in small {
+        match stretches.last_mut() {
+            Some(last) if a <= last.1 + tol::LINEAR => last.1 = last.1.max(b),
+            _ => stretches.push((a, b, uv)),
+        }
+    }
+    stretches
+}
+
+/// Whether the patches of the tolerance's size in `small` run on along the line for more than
+/// [`SPLINE_RUN`] tolerances in one stretch, sorting them along it.
+fn runs_on(small: &mut [(f64, f64, Vec2)]) -> bool {
+    small.sort_by(|x, y| x.0.total_cmp(&y.0));
+    stretches_of(small)
+        .iter()
+        .any(|s| s.1 - s.0 > SPLINE_RUN as f64 * tol::LINEAR)
+}
 
 /// A line against a spline surface, where no one parameter carries the problem.
 ///
@@ -1113,8 +1140,9 @@ const SPLINE_PATCHES: usize = 20_000;
 ///   crossings a hair apart comes to.
 ///
 /// Every crossing lies in a patch that is solved or runs down to that size, so none is stepped
-/// over however close two lie. `None` where the patches of that size run on along the line: a
-/// line that lies in the surface, which has no crossings to find and is left to the caller.
+/// over however close two lie. `None` where the patches of that size run on along the line, over
+/// a stretch longer than [`SPLINE_RUN`] tolerances: a line that lies in the surface, which has no
+/// crossings to find and is left to the caller.
 fn line_spline(o: Point3, d: Vec3, ns: &NurbsSurface, range: (f64, f64)) -> Option<Hits> {
     // Two directions square to the line and to each other.
     let side = if d.x.abs() < 0.9 { Vec3::X } else { Vec3::Y };
@@ -1147,6 +1175,7 @@ fn line_spline(o: Point3, d: Vec3, ns: &NurbsSurface, range: (f64, f64)) -> Opti
     // Each patch of the tolerance's size the line passes: its stretch of the line, and where on
     // the surface it lies.
     let mut small: Vec<(f64, f64, Vec2)> = Vec::new();
+    let mut check_at = SPLINE_RUN;
     let mut opened = 0;
     while let Some(patch) = open.pop() {
         opened += 1;
@@ -1164,8 +1193,13 @@ fn line_spline(o: Point3, d: Vec3, ns: &NurbsSurface, range: (f64, f64)) -> Opti
         let spent = span.x.abs().max(span.y.abs()) <= 1e-14;
         if bb.diagonal() <= tol::LINEAR || spent {
             small.push((bb.min.z, bb.max.z, (patch.lo + patch.hi) * 0.5));
-            if small.len() > SPLINE_RUN {
-                return None;
+            // Asked again each time their number doubles, so that a line in the surface stops
+            // soon and the asking costs no more than the patches.
+            if small.len() > check_at {
+                if runs_on(&mut small) {
+                    return None;
+                }
+                check_at *= 2;
             }
             continue;
         }
@@ -1176,14 +1210,10 @@ fn line_spline(o: Point3, d: Vec3, ns: &NurbsSurface, range: (f64, f64)) -> Opti
                 .filter(|h| !clear(h)),
         );
     }
-    small.sort_by(|x, y| x.0.total_cmp(&y.0));
-    let mut stretches: Vec<(f64, f64, Vec2)> = Vec::new();
-    for (a, b, uv) in small {
-        match stretches.last_mut() {
-            Some(last) if a <= last.1 + tol::LINEAR => last.1 = last.1.max(b),
-            _ => stretches.push((a, b, uv)),
-        }
+    if runs_on(&mut small) {
+        return None;
     }
+    let stretches = stretches_of(&small);
     for (a, b, hint) in stretches {
         // The line's height over the surface near the patch: positive on the side of its normal.
         let mut last = hint;
