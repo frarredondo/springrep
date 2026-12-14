@@ -1155,6 +1155,22 @@ fn blend_selected(
     let make = |body: &Brep, edges| {
         blend_picked(ctx, body, pairs, skip, edges, kind, feature, swing, spines)
     };
+    // Where the chain runs on down the crease of earlier rounds smaller than the ball, the earlier
+    // rounds are made again after it, run on round it ([`to_redo`]).
+    if let Kind::Fillet { radius } = kind
+        && let Some(earlier) = to_redo(body, &picked, radius)
+    {
+        let gone: Vec<FaceId> = earlier.iter().map(|r| r.face).collect();
+        let bare = crate::edit::twins::delete_faces(ctx, body, &gone)?;
+        let again = pick(&bare, pairs, skip, false)?;
+        let out = redo(ctx, &make(&bare, again)?, body, &earlier)?;
+        if picked.iter().any(|pk| remains(body, pk.edge, &out)) {
+            return Err(Error::Unsupported(
+                "a blend that leaves part of a picked edge sharp".into(),
+            ));
+        }
+        return Ok(out);
+    }
     let made = if sense.values().any(|s| s[0] && s[1]) {
         let concave: Vec<Picked> = picked
             .iter()
@@ -3477,6 +3493,143 @@ fn edge_too_tight(body: &Brep, edge: EdgeId, radius: f64) -> Option<String> {
         face_label(body, fa),
         face_label(body, fb)
     ))
+}
+
+/// An earlier round: a face that is the envelope of one ball rolled between two others.
+struct Redo {
+    face: FaceId,
+    radius: f64,
+    /// The names of the two faces it rounds.
+    between: [BTreeSet<FaceName>; 2],
+}
+
+/// The earlier rounds a fillet of `radius` must be made before, where its chain `picked` runs on
+/// at an end, straight on, into an edge both of whose faces are rounds smaller than the ball
+/// ([`edge_too_tight`]): the crease where two earlier rounds meet. No ball that large rolls down
+/// that crease, but every round keeps its radius in the solid made the other way round: the
+/// earlier rounds taken out, the chain rounded, and the earlier rounds made again, run on round
+/// the new one ([`redo`]). None where the chain runs on into no such edge, or where a face of one
+/// is not a round ([`round_of`]).
+fn to_redo(body: &Brep, picked: &[Picked], radius: f64) -> Option<Vec<Redo>> {
+    let chain: BTreeSet<EdgeId> = picked.iter().map(|pk| pk.edge).collect();
+    let mut faces: BTreeSet<FaceId> = BTreeSet::new();
+    for (v, at) in picked_at_vertices(body, picked) {
+        let [i] = at[..] else { continue };
+        let Some(on) = leaving(body, picked[i].edge, v).map(|d| -d) else {
+            continue;
+        };
+        for e in body.edge_ids().filter(|e| !chain.contains(e)) {
+            let x = body.edge(e);
+            if (x.start != v && x.end != v)
+                || !leaving(body, e, v).is_some_and(|d| tangent(on, d))
+                || edge_too_tight(body, e, radius).is_none()
+            {
+                continue;
+            }
+            faces.extend(body.edge_uses(e).iter().map(|&c| body.coedge_face(c)));
+        }
+    }
+    if faces.is_empty() {
+        return None;
+    }
+    faces.into_iter().map(|f| round_of(body, f)).collect()
+}
+
+/// Face `f` as a round: a cylinder, a sphere or a torus's tube, of the radius of the ball whose
+/// envelope it is, that meets exactly two other faces tangentially, each along its edges with it:
+/// the faces the ball touches.
+fn round_of(body: &Brep, f: FaceId) -> Option<Redo> {
+    let radius = match &body.face(f).surface {
+        Surface::Cylinder(c) => c.radius,
+        Surface::Sphere(s) => s.radius,
+        Surface::Torus(t) => t.minor.abs(),
+        _ => return None,
+    };
+    let mut touched: BTreeSet<FaceId> = BTreeSet::new();
+    for &lp in &body.face(f).loops {
+        for &c in &body.lp(lp).coedges {
+            if run::tangent(body, c) {
+                let other = body.edge_uses(body.coedge(c).edge).iter().copied();
+                touched.extend(other.map(|d| body.coedge_face(d)).filter(|&g| g != f));
+            }
+        }
+    }
+    let [a, b] = touched.into_iter().collect::<Vec<_>>()[..] else {
+        return None;
+    };
+    Some(Redo {
+        face: f,
+        radius,
+        between: [a, b].map(|g| body.face(g).names.clone()),
+    })
+}
+
+/// `out`, made from `body` with the `earlier` rounds taken out, with them made again: each round
+/// on the edge where its two faces meet again, every round of one radius in one call, so they run
+/// on round whatever `out` has made there. Each face of the new rounds carries the names of the
+/// earlier round on whose surface it lies, or, where it lies on none, as where it runs on round the
+/// new one, those of every earlier round of its radius.
+fn redo(ctx: &Ctx, out: &Brep, body: &Brep, earlier: &[Redo]) -> Result<Brep> {
+    const AGAIN: &str = "\u{1}again";
+    let mut out = out.clone();
+    let mut radii: Vec<f64> = earlier.iter().map(|r| r.radius).collect();
+    radii.sort_by(f64::total_cmp);
+    radii.dedup_by(|a, b| (*a - *b).abs() <= tol::LINEAR);
+    for radius in radii {
+        let group: Vec<&Redo> = earlier
+            .iter()
+            .filter(|r| (r.radius - radius).abs() <= tol::LINEAR)
+            .collect();
+        let named = |f: FaceId, names: &BTreeSet<FaceName>| &out.face(f).names == names;
+        let mut edges = Vec::with_capacity(group.len());
+        for r in &group {
+            let between: Vec<EdgeId> = out
+                .edge_ids()
+                .filter(|&e| {
+                    let fs: Vec<FaceId> = out
+                        .edge_uses(e)
+                        .iter()
+                        .map(|&c| out.coedge_face(c))
+                        .collect();
+                    let [a, b] = fs[..] else { return false };
+                    (named(a, &r.between[0]) && named(b, &r.between[1]))
+                        || (named(a, &r.between[1]) && named(b, &r.between[0]))
+                })
+                .collect();
+            let [e] = between[..] else {
+                return Err(Error::Unsupported(
+                    "an earlier round run on round a later one, whose faces do not meet again \
+                     along one edge"
+                        .into(),
+                ));
+            };
+            edges.push(e);
+        }
+        let made = fillet_edges_in(ctx, &out, &edges, radius, AGAIN)?;
+        let mut named_again = made.clone();
+        for f in made.face_ids() {
+            if !made.face(f).names.iter().any(|n| n.feature == AGAIN) {
+                continue;
+            }
+            let surface = &made.face(f).surface;
+            let on: Vec<&&Redo> = group
+                .iter()
+                .filter(|r| crate::boolean::same_domain(surface, &body.face(r.face).surface))
+                .collect();
+            let from: Vec<&&Redo> = if on.is_empty() {
+                group.iter().collect()
+            } else {
+                on
+            };
+            let names = from
+                .iter()
+                .flat_map(|r| body.face(r.face).names.iter().cloned())
+                .collect();
+            named_again.set_face_names(f, names);
+        }
+        out = named_again;
+    }
+    Ok(out)
 }
 
 /// A face's outward normal at a point on it.

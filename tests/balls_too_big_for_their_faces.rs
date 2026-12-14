@@ -2,9 +2,9 @@
 //! than it does: inside cylinders, spheres or tori's tubes of smaller radii. No ball that large
 //! touches either face from that side anywhere, so the input is past its limit and refused as
 //! such. A ball that fits is not refused so, nor is one that may pivot round the edge touching its
-//! other face, nor one whose chain only runs on beside earlier rounds smaller than it: those can
-//! run on round the new round at their own radii, as if the two calls had been made the other
-//! way round.
+//! other face, nor one whose chain only runs on beside earlier rounds smaller than it: those run
+//! on round the new round at their own radii, as if the two calls had been made the other way
+//! round.
 
 use std::f64::consts::FRAC_PI_3;
 
@@ -12,8 +12,9 @@ use springrep::{
     Error,
     blend::fillet_edges,
     boolean::difference,
+    check::check,
     math::{Frame, Vec2, Vec3},
-    measure::edge_at,
+    measure::{area, edge_at, volume},
     primitive::{block, cylinder},
     profile::{NamedSegment, Profile, ProfileLoop, Segment},
     sweep::extrude,
@@ -48,34 +49,93 @@ fn refused_as_past(body: &Brep, p: [f64; 3], r: f64) -> Option<String> {
     }
 }
 
+/// The upright corner's round at `r` past `R`, up a box's or down a room's, by the closed form:
+/// the earlier rounds taken out, the corner rounded `r` its whole height, and the earlier rounds
+/// run on round it at `R`, a quarter torus of tube `R` and major radius `r − R` about it. Against
+/// the box (0, 0, 0)–(20, 20, 10), its top edges at the corner rounded `R`, its volume loses the
+/// upright's spandrel `10r²(1 − π/4)`, the two straight rounds' `(4 − π)(20 − r)` and the torus's
+/// `(π/2)((4 − π)(r − R) + 4/3)`; the room gains them. Volume, then area: of the box, or of the
+/// room (0, 0, 0)–(24, 24, 12) less (2, 2, 2)–(22, 22, 14), its floor's edges at the corner
+/// rounded `R`.
+fn redone(r: f64, room: bool) -> (f64, f64) {
+    use std::f64::consts::PI;
+    let taken = 10.0 * r * r * (1.0 - PI / 4.0)
+        + (4.0 - PI) * 2.0 * (20.0 - r)
+        + (PI / 2.0) * ((4.0 - PI) * (r - R) + 4.0 / 3.0);
+    // The upright's round in place of its two strips, the straight rounds' and the torus's in
+    // place of theirs, and what each round's end takes from the faces it ends on.
+    let area = 10.0 * (PI * r / 2.0 - 2.0 * r)
+        + 2.0 * (20.0 - r) * (PI - 4.0)
+        + (PI / 2.0) * (PI * (r - R) + 4.0)
+        - PI * (r - 1.0)
+        - PI * r
+        - 2.0 * (4.0 - PI);
+    if room {
+        (2912.0 + taken, 3104.0 + area)
+    } else {
+        (
+            4000.0 - taken,
+            1600.0 + area - 2.0 * r * r * (1.0 - PI / 4.0),
+        )
+    }
+}
+
+/// `body` with the edge through `p` rounded `r`, its volume and area against `redone`'s, and its
+/// faces' names: the new round its own, the earlier rounds theirs.
+fn assert_redone(body: &Brep, p: [f64; 3], r: f64, room: bool) {
+    let (e, _) = edge_at(body, Vec3::new(p[0], p[1], p[2])).unwrap();
+    let out = fillet_edges(body, &[e], r, "second").unwrap_or_else(|e| panic!("{r}: {e}"));
+    assert!(check(&out).is_empty(), "{r}: {:?}", check(&out));
+    let (v, a) = redone(r, room);
+    assert!(
+        (volume(&out) - v).abs() <= 1e-9 * v,
+        "{r}: volume {} against {v}",
+        volume(&out)
+    );
+    assert!(
+        (area(&out) - a).abs() <= 1e-9 * a,
+        "{r}: area {} against {a}",
+        area(&out)
+    );
+    let named = |feature: &str| {
+        out.face_ids()
+            .filter(|&f| out.face(f).names.iter().any(|n| n.feature == feature))
+            .count()
+    };
+    assert_eq!(named("second"), 1, "{r}");
+    assert_eq!(named("first"), 3, "{r}");
+}
+
+/// Radii past `R` at which the earlier rounds are made again round the new one.
+const REDONE: [f64; 4] = [R * (1.0 + 1e-6), 2.2, 2.5, 2.8];
+
 #[test]
-fn a_round_up_a_box_s_upright_larger_than_the_two_rounds_whose_crease_it_runs_on_is_not_past_a_limit()
+fn a_round_up_a_box_s_upright_larger_than_the_two_rounds_whose_crease_it_runs_on_runs_them_on_round_it()
  {
     // A box's two top edges at a corner rounded R meet in a crease, and the crease leaves the top
     // of the upright edge there straight on, so a round of the upright runs on along it. Past R
     // its ball cannot touch the two rounds from inside. But the crease was not picked: taken the
     // other way round, the upright's round of r stands the full height and the top edges' round
-    // runs on round it, a quarter torus of tube R about it. Every round has its radius, so no
-    // radius is past a limit for that reason.
+    // runs on round it, a quarter torus of tube R about it. Every round has its radius.
     let b = block(&Frame::WORLD, Vec3::new(20.0, 20.0, 10.0), "box").unwrap();
     let b = rounded(&b, &[[8.0, 0.0, 10.0], [0.0, 8.0, 10.0]]);
-    for r in PAST {
-        assert_eq!(refused_as_past(&b, [0.0, 0.0, 4.0], r), None, "{r}");
+    for r in REDONE {
+        assert_redone(&b, [0.0, 0.0, 4.0], r, false);
     }
     assert_eq!(refused_as_past(&b, [0.0, 0.0, 4.0], 0.9 * R), None);
 }
 
 #[test]
-fn a_round_down_a_room_s_corner_larger_than_the_two_rounds_whose_crease_it_runs_on_is_not_past_a_limit()
+fn a_round_down_a_room_s_corner_larger_than_the_two_rounds_whose_crease_it_runs_on_runs_them_on_round_it()
  {
     // The concave twin: a room's floor rounded R along two walls at a corner, then the upright
-    // corner between the walls. The floor's round can run on round the corner's, as on the box.
+    // corner between the walls. The floor's round runs on round the corner's, as on the box.
     let outer = block(&Frame::WORLD, Vec3::new(24.0, 24.0, 12.0), "outer").unwrap();
     let inner = block(&at([2.0, 2.0, 2.0]), Vec3::new(20.0, 20.0, 12.0), "room").unwrap();
     let room = difference(&outer, &inner).unwrap();
     let room = rounded(&room, &[[10.0, 2.0, 2.0], [2.0, 10.0, 2.0]]);
-    for r in PAST {
-        assert_eq!(refused_as_past(&room, [2.0, 2.0, 8.0], r), None, "{r}");
+    for r in REDONE {
+        assert_redone(&room, [2.0, 2.0, 8.0], r, true);
     }
     assert_eq!(refused_as_past(&room, [2.0, 2.0, 8.0], 0.9 * R), None);
 }
