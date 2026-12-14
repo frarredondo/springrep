@@ -1163,8 +1163,23 @@ sphere about a circular edge's axis) it ends a chord that long from the edge, an
 line or cone between the two ends. A chamfer by a distance and an angle sets back the distance on
 one face and leaves it at the angle to it, turned back toward the edge, to where the line first
 meets the other face's trace (a line or circle); it is the chamfer of two distances whose second is
-the straight distance from the edge to that point. Each piece is swept as a tool solid, so its blend face, the contact curves where that face leaves the two faces
-the edge joins, and its end sections are exact by construction.
+the straight distance from the edge to that point. Each piece is swept as a tool solid, so its
+blend face, the contact curves where that face leaves the two faces the edge joins, and its end
+sections are exact by construction.
+
+For several edges the first distance lies on each pair's first face, or, by id, on the side of
+one face beside every picked chain. Each edge follows its own chain to find that side. With a
+distance and an angle, if any section needs the sweep square to the chain (below), the whole
+selection goes to that sweep, which takes one chain. Otherwise each pick sets the second distance
+for its chain. A piece reached from two picks takes the one fewer links away, the lower edge id
+breaking a tie. The bevel indices still refer to the original selection.
+
+Equal second distances make one blend. Where they differ, each group cuts the original solid
+and the result is the intersection of those cuts. Cutting in turn could take a short edge whole
+before its bevel is made. Three bevels from different groups at a convex corner meet at a point.
+The strips must pass the same overlap check across groups as within one. The intersection would
+lose the material a concave bevel adds. At a corner that is not convex each cut alone can stop at
+the other's wall and leave a post. Both mixes are refused.
 
 The result is made from the pieces by surgery, the blend sewn in as a face (Jackson 1995, section
 5), in [`blend/sew.rs`](../src/blend/sew.rs). Each piece's blend faces are taken whole from its
@@ -1597,7 +1612,7 @@ What the region form cannot reach comes back as `Error::Unsupported`, never as a
 - a blend wider than a face it sits on, including one whose strip would cross onto the next face
   along its edge, such as where its edge runs on, tangent, as a curve other than a line or circle;
 - a chamfer swept along a curved chain whose bevel reaches past the chain's centre of curvature,
-  where it would fold over itself, and a chamfer by a distance and an angle on such a chain.
+  where it would fold over itself.
 
 A pair that picks nothing, a size that is not positive, and an edge between tangent faces are
 `Error::InvalidInput`.

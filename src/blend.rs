@@ -266,8 +266,8 @@ fn blend_edges(
     Ok(own_names(body, out))
 }
 
-/// A chamfer of `edge` itself set back `along_first` on face `first`, one of the two it lies
-/// between, and `along_other` on the other.
+/// A chamfer of `edge` itself set back `along_first` on the side of face `first`, beside
+/// the edge or its chain, and `along_other` on the other side.
 pub fn chamfer_two_edges(
     body: &Brep,
     edge: EdgeId,
@@ -287,68 +287,93 @@ pub fn chamfer_two_edges(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
-fn chamfer_two_edges_in(
+/// The one edge calls, whose errors name the distance as each call does.
+fn chamfer_edge_in(
     ctx: &Ctx,
     body: &Brep,
     edge: EdgeId,
     first: FaceId,
-    along_first: f64,
-    along_other: f64,
+    size: ChamferSize,
+    feature: &str,
+) -> Result<Brep> {
+    let what = match size {
+        ChamferSize::DistanceAngle { angle, .. }
+            if !(angle > tol::ANGULAR && angle < PI - tol::ANGULAR) =>
+        {
+            return invalid("a chamfer's angle must lie strictly between 0 and a half turn");
+        }
+        ChamferSize::DistanceAngle { .. } => "distance",
+        _ => "first distance",
+    };
+    let why = format!(
+        "the face a chamfer's {what} lies on must be one of the edge's, or one beside the \
+         tangent chain it runs round"
+    );
+    let edges = [edge];
+    let apart = on_face(body, &edges, first, CHAIN_ANGLE, &why)?;
+    chamfer_apart(ctx, body, apart, size, CHAIN_ANGLE, feature)
+}
+
+/// Order each pair with the side of `first` first. Follow one edge at a time here: two
+/// edges between the same faces need not lead to the same wall.
+fn on_face<'a>(
+    body: &Brep,
+    edges: &'a [EdgeId],
+    first: FaceId,
+    chain_angle: f64,
+    why: &str,
+) -> Result<Apart<'a>> {
+    let mut names = Vec::with_capacity(edges.len());
+    for pk in Edges::Ids(edges).selected(body)? {
+        let faces = pk.faces;
+        let Some(k) = chain_side(body, pk, first, chain_angle) else {
+            return invalid(why);
+        };
+        names.push(apart_pair(faces[k], faces[1 - k]));
+    }
+    let skip = Skip {
+        given: edges,
+        on_face: true,
+        first: None,
+    };
+    Ok((named_apart(body), names, skip))
+}
+
+/// The side of the edge that runs on to `first`. The shared face keeps its side at each turn.
+fn chain_side(body: &Brep, pk: Picked, first: FaceId, chain_angle: f64) -> Option<usize> {
+    let side = |p: &Picked| p.faces.iter().position(|&f| f == first);
+    side(&pk).or_else(|| run_on(body, vec![pk], chain_angle).iter().find_map(side))
+}
+
+fn chamfer_apart(
+    ctx: &Ctx,
+    body: &Brep,
+    (apart, names, skip): Apart,
+    size: ChamferSize,
     chain_angle: f64,
     feature: &str,
 ) -> Result<Brep> {
-    let (apart, names, skip) = apart_names(body, std::slice::from_ref(&edge))?;
-    let (a, b) = &names[0];
-    let Some(first_is_a) = chain_side(&apart, a, b, first, &skip, chain_angle)? else {
-        return invalid(
-            "the face a chamfer's first distance lies on must be one of the edge's, or one \
-             beside the tangent chain it runs round",
-        );
-    };
-    let (a, b) = if first_is_a { (a, b) } else { (b, a) };
-    let pairs = Pairs(&[EdgeName { a, b, exact: true }], chain_angle);
-    let kind = Kind::Chamfer {
-        setback: [along_first, along_other],
-    };
-    let out = blend_with(ctx, &apart, pairs, &skip, kind, feature, true, &[])
-        .map_err(|e| own_error(body, e))?;
-    Ok(own_names(body, out))
-}
-
-/// Whether face `first` of the body `apart` was taken from lies on the side of face `a` of the edge
-/// between faces `a` and `b`, by their names in `apart`: `Some(true)` where `first` is `a`, or a
-/// face on `a`'s side of an edge of the tangent chain the edge runs round, which a chamfer of the
-/// edge runs round too; `Some(false)` on `b`'s; `None` where it lies beside no edge of the chain.
-/// A chain keeps the faces on each side in order as it runs on ([`pick`]): along an ellipse's rim
-/// the top is on one side throughout, and the quarters of the wall below it in turn on the other.
-fn chain_side(
-    apart: &Brep,
-    a: &str,
-    b: &str,
-    first: FaceId,
-    skip: &Skip,
-    chain_angle: f64,
-) -> Result<Option<bool>> {
-    let on = format!("{APART}.f{}", first.index());
-    if on == a || on == b {
-        return Ok(Some(on == a));
-    }
-    let pairs = Pairs(&[EdgeName { a, b, exact: true }], chain_angle);
-    let picked = pick(apart, pairs, skip, true)?;
-    Ok(picked.iter().find_map(|pk| {
-        let side = |k: usize| has_name(apart, pk.faces[k], &on);
-        if side(0) {
-            Some(true)
-        } else if side(1) {
-            Some(false)
-        } else {
-            None
+    let names: Vec<_> = names
+        .iter()
+        .map(|(a, b)| EdgeName { a, b, exact: true })
+        .collect();
+    let pairs = Pairs(&names, chain_angle);
+    let result = match size {
+        ChamferSize::DistanceAngle { distance, angle } => {
+            angled(ctx, &apart, pairs, &skip, distance, angle, feature)
         }
-    }))
+        ChamferSize::Two(a, b) => {
+            let kind = Kind::Chamfer { setback: [a, b] };
+            blend_with(ctx, &apart, pairs, &skip, kind, feature, true, &[])
+        }
+        ChamferSize::Distance(_) => return invalid("a symmetric chamfer takes no first face"),
+    };
+    result
+        .map(|out| own_names(body, out))
+        .map_err(|e| own_error(body, e))
 }
 
-/// A chamfer of `edge` itself set back `distance` on face `first`, one of the two it lies between,
+/// A chamfer of `edge` itself set back `distance` on the side of `first`, beside the edge or its chain,
 /// whose bevel leaves that face at `angle` (radians) to it, turned back toward the edge, in the
 /// section square to the edge, and runs to where it first meets the other face. It is the chamfer
 /// of two distances whose second is the straight distance from the edge to that point. Along a
@@ -366,41 +391,33 @@ pub fn chamfer_distance_angle(
     twins::chamfer_distance_angle(&Ctx::NONE, body, edge, first, distance, angle, feature)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn chamfer_distance_angle_in(
+fn angled(
     ctx: &Ctx,
     body: &Brep,
-    edge: EdgeId,
-    first: FaceId,
+    pairs: Pairs,
+    skip: &Skip,
     distance: f64,
     angle: f64,
-    chain_angle: f64,
     feature: &str,
 ) -> Result<Brep> {
-    if !(angle > tol::ANGULAR && angle < PI - tol::ANGULAR) {
-        return invalid("a chamfer's angle must lie strictly between 0 and a half turn");
+    if !(distance.is_finite() && distance > tol::LINEAR) {
+        return invalid("a blend's size must be positive");
     }
-    let (apart, names, skip) = apart_names(body, std::slice::from_ref(&edge))?;
-    let (a, b) = &names[0];
-    let Some(first_is_a) = chain_side(&apart, a, b, first, &skip, chain_angle)? else {
-        return invalid(
-            "the face a chamfer's distance lies on must be one of the edge's, or one beside the \
-             tangent chain it runs round",
-        );
-    };
-    let (a, b) = if first_is_a { (a, b) } else { (b, a) };
-    let pairs = Pairs(&[EdgeName { a, b, exact: true }], chain_angle);
-    let picked = pick(&apart, pairs, &skip, true).map_err(|e| own_error(body, e))?;
+    let mut seeds = named(body, pairs.0, skip, true)?;
+    // The walk takes one link at a time from each pick. Break ties by edge id, keeping
+    // the caller's indices on the bevels.
+    seeds.sort_unstable_by_key(|pk| pk.edge);
+    let n = seeds.len();
+    let mut seed: Vec<_> = (0..n).collect();
+    let picked = follow(body, seeds, skip, pairs.1, |i| seed.push(seed[i]));
+    let sections: Vec<_> = picked.iter().map(|pk| section(body, pk)).collect();
     // A chain no constant section sweeps takes the bevel at the angle in each plane square to it,
     // as [`blend_settled`] sends it to the rolling ball's machinery.
     if rolling_forced()
-        || picked
+        || sections
             .iter()
-            .any(|pk| matches!(section(&apart, pk), Err(Error::Unsupported(_))))
+            .any(|s| matches!(s, Err(Error::Unsupported(_))))
     {
-        if !(distance.is_finite() && distance > tol::LINEAR) {
-            return invalid("a blend's size must be positive");
-        }
         let kind = Kind::Chamfer {
             setback: [distance; 2],
         };
@@ -414,22 +431,65 @@ fn chamfer_distance_angle_in(
             })
             .collect();
         let shape = rolling::Shape::Angled { distance, angle };
-        let out = rolling::swept(ctx, &apart, &picked, shape, None, &names, &[])
-            .map_err(|e| own_error(body, e))?;
-        return Ok(own_names(body, out));
+        return rolling::swept(ctx, body, &picked, shape, None, &names, &[]);
     }
-    let pk = picked
-        .iter()
-        .find(|pk| pk.edge == edge)
-        .ok_or_else(|| Error::Numerical("a chamfered edge not picked".into()))?;
-    let s = section(&apart, pk).map_err(|e| own_error(body, e))?;
-    let other = bevel_reach(&s, distance, angle)?;
-    let kind = Kind::Chamfer {
-        setback: [distance, other],
+    // Each edge picked sets the second distance for its whole chain.
+    let mut others: Vec<f64> = Vec::new();
+    let sections = sections.into_iter().collect::<Result<Vec<_>>>()?;
+    let mut group = Vec::with_capacity(picked.len());
+    for s in &sections[..n] {
+        let other = bevel_reach(s, distance, angle)?;
+        let near = |r: &f64| (r - other).abs() <= tol::LINEAR;
+        group.push(others.iter().position(near).unwrap_or_else(|| {
+            others.push(other);
+            others.len() - 1
+        }));
+    }
+    for &k in &seed[n..] {
+        group.push(group[k]);
+    }
+    let kind = |g: usize| Kind::Chamfer {
+        setback: [distance, others[g]],
     };
-    let out = blend_with(ctx, &apart, pairs, &skip, kind, feature, true, &[])
-        .map_err(|e| own_error(body, e))?;
-    Ok(own_names(body, out))
+    if others.len() > 1 {
+        // Cut alone, a bevel stops at the next one's wall unless their corner is convex.
+        let mut concave = sections.iter().any(|s| !s.convex);
+        let mut at = HashMap::default();
+        for (pk, &g) in picked.iter().zip(&group) {
+            let e = body.edge(pk.edge);
+            concave |= [e.start, e.end].into_iter().any(|v| {
+                *at.entry(v).or_insert(g) != g
+                    && body
+                        .coedge_ids()
+                        .any(|c| body.coedge_start(c) == v && run::convex(body, c) != Some(true))
+            });
+        }
+        if concave {
+            return Err(Error::Unsupported(
+                "a chamfer of unequal reaches at a concave edge".into(),
+            ));
+        }
+        let outlines = (sections.iter().zip(&group))
+            .map(|(s, &g)| outline(s, kind(g)))
+            .collect::<Result<Vec<_>>>()?;
+        check_apart(body, &picked, &sections, &outlines)?;
+    }
+    // A cut can take another group's edge whole. Cut each group on the original
+    // body, then keep what every cut leaves. This would lose a concave bevel's fill.
+    let mut out = None;
+    for g in 0..others.len() {
+        let of = picked.iter().zip(&group).filter(|&(_, &h)| h == g);
+        let of = of.map(|(pk, _)| pk.clone()).collect();
+        let part = blend_selected(ctx, body, pairs, skip, of, kind(g), feature, true, &[])?;
+        out = Some(match out {
+            None => part,
+            Some(previous) => boolean::twins::intersection_in(ctx, &previous, &part)?,
+        });
+    }
+    match out {
+        Some(out) if out.solid_ids().next().is_some() => Ok(out),
+        _ => invalid("the chamfers take the whole solid"),
+    }
 }
 
 /// The straight distance from the edge to where a bevel set back `distance` on face 0 at `angle`
@@ -618,6 +678,8 @@ fn own_error(body: &Brep, e: Error) -> Error {
 #[derive(Default)]
 struct Skip<'a> {
     given: &'a [EdgeId],
+    /// Each id specifies which side takes the first distance.
+    on_face: bool,
     /// For the picks after a cut, the first pick and the solid it was made in.
     first: Option<(&'a Brep, &'a [Picked])>,
 }
@@ -701,16 +763,24 @@ fn same_face(a: &Brep, c: CoedgeId, b: &Brep, d: CoedgeId) -> bool {
 
 type Apart<'a> = (Brep, Vec<(String, String)>, Skip<'a>);
 
-/// `body` with its faces named apart, each edge's pair of names and the edges as picks.
-fn apart_names<'a>(body: &Brep, edges: &'a [EdgeId]) -> Result<Apart<'a>> {
-    let mut apart = body.clone();
+fn apart_pair(a: FaceId, b: FaceId) -> (String, String) {
     let name = |f: FaceId| format!("{APART}.f{}", f.index());
+    (name(a), name(b))
+}
+
+fn named_apart(body: &Brep) -> Brep {
+    let mut apart = body.clone();
     for f in body.face_ids() {
         apart.set_face_names(
             f,
             std::iter::once(FaceName::new(APART, format!("f{}", f.index()))).collect(),
         );
     }
+    apart
+}
+
+/// `body` with its faces named apart, each edge's pair of names and the edges as picks.
+fn apart_names<'a>(body: &Brep, edges: &'a [EdgeId]) -> Result<Apart<'a>> {
     // Each edge's two coedges, the first of each named first. Along a chain the edges' first
     // faces must lie on one side, which the order a face lists its coedges in does not give: so
     // each edge's first is the coedge that starts where its neighbour's first ends, or ends where
@@ -776,13 +846,13 @@ fn apart_names<'a>(body: &Brep, edges: &'a [EdgeId]) -> Result<Apart<'a>> {
     }
     let names: Vec<(String, String)> = uses
         .iter()
-        .map(|&[c, d]| (name(body.coedge_face(c)), name(body.coedge_face(d))))
+        .map(|&[c, d]| apart_pair(body.coedge_face(c), body.coedge_face(d)))
         .collect();
     let skip = Skip {
         given: edges,
-        first: None,
+        ..Skip::default()
     };
-    Ok((apart, names, skip))
+    Ok((named_apart(body), names, skip))
 }
 
 /// [`fillet`] of the edges `pairs` name.
@@ -985,9 +1055,24 @@ fn blend_with(
         return invalid("a blend's size must be positive");
     }
     let picked = pick(body, pairs, skip, true)?;
+    blend_selected(ctx, body, pairs, skip, picked, kind, feature, swing, spines)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn blend_selected(
+    ctx: &Ctx,
+    body: &Brep,
+    pairs: Pairs,
+    skip: &Skip,
+    picked: Vec<Picked>,
+    kind: Kind,
+    feature: &str,
+    swing: bool,
+    spines: &[Spine],
+) -> Result<Brep> {
     let skip = &Skip {
-        given: skip.given,
         first: (!skip.given.is_empty()).then_some((body, &picked)),
+        ..*skip
     };
     // An edge whose faces come flush partway along it and turn the other way is convex on one
     // side of that point and concave on the other: a round is cut there, both pieces between the
@@ -3005,6 +3090,22 @@ fn pick(
     strict: bool,
 ) -> Result<Vec<Picked>> {
     let picked = named(body, pairs, skip, strict)?;
+    let mut out = follow(body, picked, skip, chain_angle, |_| {});
+    let missed = skip.missed(body, &out);
+    if missed.is_empty() {
+        return Ok(out);
+    }
+    out.extend(missed);
+    Ok(run_on(body, out, chain_angle))
+}
+
+fn follow(
+    body: &Brep,
+    picked: Vec<Picked>,
+    skip: &Skip,
+    chain_angle: f64,
+    link: impl FnMut(usize),
+) -> Vec<Picked> {
     // Keep the order and sides the pairs picked. Only where several indices name the same
     // two faces do we need to follow the picks separately to tell whose rim each piece is.
     let shared = |pk: &&Picked| !skip.given.is_empty() && pk.pairs.len() > 1;
@@ -3016,7 +3117,7 @@ fn pick(
             reached.entry(link.edge).or_default().extend(link.pairs);
         }
     }
-    let mut out = run_on(body, picked, chain_angle);
+    let mut out = run_from(body, picked, chain_angle, link);
     for pk in &mut out {
         if let Some(indices) = reached.get(&pk.edge)
             && !pk.pairs.is_disjoint(indices)
@@ -3024,12 +3125,7 @@ fn pick(
             pk.pairs.retain(|i| indices.contains(i));
         }
     }
-    let missed = skip.missed(body, &out);
-    if missed.is_empty() {
-        return Ok(out);
-    }
-    out.extend(missed);
-    Ok(run_on(body, out, chain_angle))
+    out
 }
 
 /// The edges named directly, before following their chains. A variable radius needs one such edge.
@@ -3076,6 +3172,11 @@ fn named(body: &Brep, pairs: &[EdgeName], skip: &Skip, strict: bool) -> Result<V
             found = true;
             if let Some(&k) = index.get(&e) {
                 out[k].pairs.insert(i);
+                // Two edges between the same faces may be picked from opposite sides.
+                if skip.on_face && skip.given.get(i).copied() == skip.original(body, e) {
+                    out[k].faces = order.map(|k| fs[k]);
+                    out[k].coedges = order.map(|k| cs[k]);
+                }
                 continue;
             }
             index.insert(e, out.len());
@@ -3128,7 +3229,17 @@ fn named(body: &Brep, pairs: &[EdgeName], skip: &Skip, strict: bool) -> Result<V
 
 /// `picked`, then every edge a picked one runs on into within `chain_angle`, over a face the
 /// two share and with the same convexity, each carrying the pairs of the edge it runs on from.
-fn run_on(body: &Brep, mut out: Vec<Picked>, chain_angle: f64) -> Vec<Picked> {
+fn run_on(body: &Brep, picked: Vec<Picked>, chain_angle: f64) -> Vec<Picked> {
+    run_from(body, picked, chain_angle, |_| {})
+}
+
+/// Calls `link` with the index of the edge each new piece continues.
+fn run_from(
+    body: &Brep,
+    mut out: Vec<Picked>,
+    chain_angle: f64,
+    mut link: impl FnMut(usize),
+) -> Vec<Picked> {
     let mut uses: HashMap<EdgeId, Vec<CoedgeId>> = HashMap::default();
     for c in body.coedge_ids() {
         uses.entry(body.coedge(c).edge).or_default().push(c);
@@ -3215,6 +3326,7 @@ fn run_on(body: &Brep, mut out: Vec<Picked>, chain_angle: f64) -> Vec<Picked> {
                 ));
             }
             if let Some((_, picked)) = next {
+                link(k - 1);
                 index.insert(picked.edge, out.len());
                 out.push(picked);
             }
