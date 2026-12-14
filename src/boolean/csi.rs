@@ -563,7 +563,7 @@ pub(crate) fn curve_surface_in(
             Some(hits) => hits,
             None => return numeric_hits(c, range, s, boxes),
         },
-        (Curve::Line(l), Surface::Nurbs(ns)) => match line_spline(l.origin, l.dir, ns, range) {
+        (Curve::Line(l), Surface::Nurbs(ns)) => match line_spline(l.origin, l.dir, s, ns, range) {
             Some(hits) => hits,
             None => return numeric_hits(c, range, s, boxes),
         },
@@ -1142,8 +1142,15 @@ fn runs_on(small: &mut [(f64, f64, Vec2)]) -> bool {
 /// Every crossing lies in a patch that is solved or runs down to that size, so none is stepped
 /// over however close two lie. `None` where the patches of that size run on along the line, over
 /// a stretch longer than [`SPLINE_RUN`] tolerances: a line that lies in the surface, which has no
-/// crossings to find and is left to the caller.
-fn line_spline(o: Point3, d: Vec3, ns: &NurbsSurface, range: (f64, f64)) -> Option<Hits> {
+/// crossings to find and is left to the caller. `s` is the surface `ns` is, whose normal at a pole
+/// the heights near the line take.
+fn line_spline(
+    o: Point3,
+    d: Vec3,
+    s: &Surface,
+    ns: &NurbsSurface,
+    range: (f64, f64),
+) -> Option<Hits> {
     // Two directions square to the line and to each other.
     let side = if d.x.abs() < 0.9 { Vec3::X } else { Vec3::Y };
     let e1 = d.cross(side).unit()?;
@@ -1221,12 +1228,12 @@ fn line_spline(o: Point3, d: Vec3, ns: &NurbsSurface, range: (f64, f64)) -> Opti
             let q = o + d * t;
             let uv = ns.project_near(q, last);
             last = uv;
-            let (at, su, sv) = ns.d1(uv.x, uv.y);
-            match su.cross(sv).unit() {
-                Some(n) => (q - at).dot(n),
-                // At a pole no normal is defined: the distance, which is zero on the surface.
-                None => q.dist(at),
-            }
+            // At a pole `su × sv` vanishes but for rounding, which turns it any way, and the
+            // normal is its limit from inside the domain, which [`Surface::normal`] takes. Neither
+            // that rounding nor the distance, positive on both sides, is a height there: a line
+            // through the pole from inside would read a crossing at the pole and none where it
+            // leaves.
+            (q - ns.eval(uv.x, uv.y)).dot(s.normal(uv.x, uv.y))
         };
         let (a, b) = (
             (a - tol::LINEAR).max(range.0),
@@ -1931,7 +1938,7 @@ pub(crate) fn line_crossings(
     let hits = match s {
         _ if ray_surface_is_closed_form(s) => return Some(ray_surface(s, p, d, range.1)),
         Surface::Torus(t) => line_torus(p, d, t, range),
-        Surface::Nurbs(ns) => line_spline(p, d, ns, range)?,
+        Surface::Nurbs(ns) => line_spline(p, d, s, ns, range)?,
         _ => return None,
     };
     (!hits.on_surface).then_some(hits.ts)

@@ -899,4 +899,59 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn a_line_from_just_inside_a_stretched_balls_pole_leaves_it_past_the_pole() {
+        // The ball of radius 1.25, sheared by an affine map: its one face is a spline with a pole
+        // at each end of its axis. A line from 3·10⁻⁸ inside the ball beside the image of a pole,
+        // heading out through the pole's neighborhood, leaves once, 4.4·10⁻⁸ along. The patches
+        // round the pole run into one stretch, whose crossing is sought by the height over the
+        // surface; at the pole that height has the normal's limit there, and is not the distance,
+        // which would cross zero at the pole and nowhere past it. The crossing is the root of the
+        // ball's equation along the line, mapped back.
+        let f = Frame::new(
+            Point3::new(0.5, -0.25, 1.0),
+            Vec3::new(0.3, 0.2, 0.9),
+            Vec3::X,
+        )
+        .unwrap();
+        let ball = primitive::sphere(&f, 1.25, "s").unwrap();
+        let m = [[1.0, 0.8, 0.0], [0.0, 1.0, -0.6], [0.3, 0.0, 1.0]];
+        let shift = Vec3::new(3.0, -1.5, 2.25);
+        let image = affine(&ball, &Affine { m, t: shift }).unwrap();
+        let side = image.face_ids().next().unwrap();
+        assert!(matches!(image.face(side).surface, Surface::Nurbs(_)));
+        let o = Point3::new(3.8930672168002554, -2.788354035569163, 4.676383762833677);
+        let d = Vec3::new(
+            -0.26720409760625546,
+            -0.5345081967460461,
+            0.8018122958858369,
+        );
+        let line = crate::geom::Curve::Line(crate::geom::Line { origin: o, dir: d });
+        let hits =
+            crate::boolean::csi::curve_surface(&line, (-1e-3, 1e-3), &image.face(side).surface);
+        // The line back in the ball's own space, by the inverse of `m`, and the ball's equation.
+        let det = m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1])
+            - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0])
+            + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0]);
+        let cof = |i: usize, j: usize| {
+            let (r, c) = ([(i + 1) % 3, (i + 2) % 3], [(j + 1) % 3, (j + 2) % 3]);
+            m[r[0]][c[0]] * m[r[1]][c[1]] - m[r[0]][c[1]] * m[r[1]][c[0]]
+        };
+        let back = |v: Vec3| {
+            let row = |i: usize| (cof(0, i) * v.x + cof(1, i) * v.y + cof(2, i) * v.z) / det;
+            Vec3::new(row(0), row(1), row(2))
+        };
+        let (w, e) = (back(o - shift) - f.origin, back(d));
+        let (qa, qb, qc) = (e.dot(e), 2.0 * w.dot(e), w.dot(w) - 1.25 * 1.25);
+        assert!(qc < 0.0, "the line starts inside the ball");
+        let want = (-qb + (qb * qb - 4.0 * qa * qc).sqrt()) / (2.0 * qa);
+        assert!(want > 0.0 && want < 1e-7, "{want}");
+        assert_eq!(hits.ts.len(), 1, "{:?} against {want}", hits.ts);
+        assert!(
+            (hits.ts[0] - want).abs() <= 1e-3 * crate::tol::LINEAR,
+            "{:?} against {want}",
+            hits.ts
+        );
+    }
 }
