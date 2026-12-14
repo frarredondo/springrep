@@ -989,6 +989,30 @@ fn blend_with(
         given: skip.given,
         first: (!skip.given.is_empty()).then_some((body, &picked)),
     };
+    // An edge whose faces come flush partway along it and turn the other way is convex on one
+    // side of that point and concave on the other: a round is cut there, both pieces between the
+    // same faces and so picked again, each dying out where its faces touch ([`rolling`]'s
+    // `Vanish`), the concave one first, as below. Picked by id, the piece cut off takes a new id:
+    // the pick after the cut finds both pieces from the first pick, as after a concave cut. Only
+    // one such point a chain is built so: with more, convex and concave pieces alternate along
+    // it, and that is refused below. A chamfer does not die out to a point, and is refused as
+    // between faces that meet tangentially.
+    let flips: Vec<(EdgeId, Vec<f64>)> = picked
+        .iter()
+        .filter(|_| matches!(kind, Kind::Fillet { .. }))
+        .map(|pk| (pk.edge, run::flips(body, pk.edge)))
+        .filter(|(_, ts)| !ts.is_empty())
+        .collect();
+    if !flips.is_empty() {
+        let mut cut = body.clone();
+        for (e, ts) in flips {
+            // From the far end back, so each cut lies inside what is left of the edge.
+            for &t in ts.iter().rev() {
+                cut.split_edge(e, t);
+            }
+        }
+        return blend_with(ctx, &cut, pairs, skip, kind, feature, swing, spines);
+    }
     // Concave and convex edges meeting at a vertex: the concave ones are blended first, and the
     // convex ones then run on round the rounds those leave, as a tangent chain picked again.
     let convex: Vec<Option<bool>> = picked
