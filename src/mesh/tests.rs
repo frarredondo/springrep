@@ -286,10 +286,15 @@ fn images_of_one_point_a_rounding_apart_become_one() {
 fn a_triangle_folded_onto_itself_beside_a_pole_is_dropped() {
     // An imported part's patch closes in a pole: point 2 is joined to the pole 0 on both sides of the
     // chord 1-2, so 0 1 2 and 1 0 2 cover one triangle both ways and 0-1 is used four times.
-    let tris = vec![[1, 0, 3], [4, 0, 1], [0, 1, 2], [1, 0, 2], [0, 2, 5]];
-    assert_eq!(super::unfold(tris), vec![[1, 0, 3], [4, 0, 1], [0, 2, 5]]);
+    // Each triangle carries its index, which goes with it.
+    let tris = [[1, 0, 3], [4, 0, 1], [0, 1, 2], [1, 0, 2], [0, 2, 5]];
+    let kept = super::unfold(tris.into_iter().zip(0..).collect());
+    assert_eq!(kept, vec![([1, 0, 3], 0), ([4, 0, 1], 1), ([0, 2, 5], 4)]);
     // A repeated triangle facing one way is not a fold.
-    assert_eq!(super::unfold(vec![[0, 1, 2], [1, 2, 0]]).len(), 2);
+    assert_eq!(
+        super::unfold(vec![([0, 1, 2], ()), ([1, 2, 0], ())]).len(),
+        2
+    );
 }
 
 /// A fillet as wide as the cylinder leaves a top cap 0.001 mm across: the round is a spindle

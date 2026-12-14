@@ -15,15 +15,14 @@
 use crate::hash::HashMap;
 use std::collections::BTreeMap;
 
-use super::{MeshOptions, edge_params, tessellate};
+use super::{MeshOptions, edge_params, plain, tessellate_placed};
 use crate::{
     Error, Result,
     boolean::same_domain,
-    geom::Surface,
-    math::Point3,
-    measure::Outline,
+    ctx::Ctx,
+    math::{Point3, Vec3},
     tol,
-    topo::{Brep, EdgeId, FaceId},
+    topo::{Brep, CoedgeId, EdgeId, FaceId},
 };
 
 /// The face mesh's largest distance from the surface, in mm.
@@ -136,38 +135,25 @@ pub fn display_with(b: &Brep, options: &DisplayOptions) -> Result<Display> {
             edges.linear, edges.angular
         )));
     }
-    let mesh = tessellate(b, &options.faces)?;
+    // Each triangle's corners come with their parameters on its face, the points its mesh was made
+    // from: found on the surface again, a point of a face that winds many times over its patch
+    // costs a search of the whole patch, and can land on another sheet of it.
+    let threads = if plain(b) { 1 } else { usize::MAX };
+    let (mesh, placed) = tessellate_placed(&Ctx::NONE, threads, b, &options.faces)?;
     let ranges: HashMap<FaceId, std::ops::Range<usize>> = mesh.faces.iter().cloned().collect();
     let order = shell_order(b);
     let index: HashMap<FaceId, usize> = order.iter().enumerate().map(|(k, &f)| (f, k)).collect();
-    // A point's parameters on a face: on a surface of revolution whose meridian crosses its axis,
-    // from the half of the meridian the face uses, whose natural normal is the other half's
-    // turned over.
-    let outlines: HashMap<FaceId, Outline> = b
-        .face_ids()
-        .filter(|&f| matches!(b.face(f).surface, Surface::Revolution(_)))
-        .map(|f| (f, Outline::of(b, f)))
-        .collect();
-    let place = |f: FaceId, p: Point3| {
-        outlines
-            .get(&f)
-            .and_then(|o| o.locate(b, f, p, tol::LINEAR))
-            .unwrap_or_else(|| b.face(f).surface.project(p))
-    };
     let mut faces = Vec::with_capacity(order.len());
     for &f in &order {
         let face = b.face(f);
-        let place = |p: Point3| place(f, p);
         let mut out = Face::default();
         let mut local: BTreeMap<u32, u32> = BTreeMap::new();
-        for tri in ranges
-            .get(&f)
-            .map_or(&[][..], |r| &mesh.triangles[r.clone()])
-        {
+        for i in ranges.get(&f).cloned().unwrap_or_default() {
+            let (tri, at) = (mesh.triangles[i], placed[i]);
             let mut t = [0u32; 3];
             for (k, &g) in tri.iter().enumerate() {
                 let p = mesh.positions[g as usize];
-                let uv = place(p);
+                let uv = at[k];
                 let (_, su, sv) = face.surface.d1(uv.x, uv.y);
                 let outward = |u: f64, v: f64| {
                     let n = face.surface.normal(u, v);
@@ -177,9 +163,7 @@ pub fn display_with(b: &Brep, options: &DisplayOptions) -> Result<Display> {
                 // turn with the other: there the triangle takes its own node, with the normal
                 // along the triangle's middle, at the far side's midpoint's parameter.
                 if su.norm() <= tol::LINEAR || sv.norm() <= tol::LINEAR {
-                    let far =
-                        [tri[(k + 1) % 3], tri[(k + 2) % 3]].map(|j| mesh.positions[j as usize]);
-                    let mid = place(far[0].lerp(far[1], 0.5));
+                    let mid = (at[(k + 1) % 3] + at[(k + 2) % 3]) * 0.5;
                     let n = if su.norm() <= sv.norm() {
                         // From the triangle's side of the pole: where a meridian crosses the
                         // axis there, the surface's other half lies past it.
@@ -205,23 +189,30 @@ pub fn display_with(b: &Brep, options: &DisplayOptions) -> Result<Display> {
     }
     // Each use of an edge: the face, and whether its coedge runs against the edge.
     let mut uses: HashMap<EdgeId, Vec<(FaceId, bool)>> = HashMap::default();
+    let mut coedges: HashMap<(EdgeId, FaceId), CoedgeId> = HashMap::default();
     for f in b.face_ids() {
         for &lp in &b.face(f).loops {
-            for &c in &b.lp(lp).coedges {
-                let c = b.coedge(c);
+            for &co in &b.lp(lp).coedges {
+                let c = b.coedge(co);
                 uses.entry(c.edge).or_default().push((f, c.reversed));
+                coedges.entry((c.edge, f)).or_insert(co);
             }
         }
     }
-    let outward = |f: FaceId, p: Point3| {
+    // A face's outward normal at each of an edge's samples, from its coedge's parameters there.
+    let outward = |e: EdgeId, f: FaceId, ts: &[f64]| -> Vec<Option<Vec3>> {
         let face = b.face(f);
-        let uv = place(f, p);
-        let (_, su, sv) = face.surface.d1(uv.x, uv.y);
-        if su.norm() <= tol::LINEAR || sv.norm() <= tol::LINEAR {
-            return None;
-        }
-        let n = face.surface.normal(uv.x, uv.y);
-        Some(if face.reversed { -n } else { n })
+        b.coedge_uvs(coedges[&(e, f)], ts)
+            .into_iter()
+            .map(|uv| {
+                let (_, su, sv) = face.surface.d1(uv.x, uv.y);
+                if su.norm() <= tol::LINEAR || sv.norm() <= tol::LINEAR {
+                    return None;
+                }
+                let n = face.surface.normal(uv.x, uv.y);
+                Some(if face.reversed { -n } else { n })
+            })
+            .collect()
     };
     let mut out = Display {
         faces,
@@ -246,8 +237,9 @@ pub fn display_with(b: &Brep, options: &DisplayOptions) -> Result<Display> {
         // coedge the normals of a convex edge turn about the tangent by the right-hand rule.
         let turn = pair.and_then(|(f, g, against)| {
             let mut range: Option<[f64; 2]> = None;
-            for (&t, &p) in ts.iter().zip(&points) {
-                let (Some(n), Some(m)) = (outward(f, p), outward(g, p)) else {
+            let (nf, ng) = (outward(e, f, &ts), outward(e, g, &ts));
+            for ((&t, n), m) in ts.iter().zip(nf).zip(ng) {
+                let (Some(n), Some(m)) = (n, m) else {
                     continue;
                 };
                 let Some(along) = curve.d1(t).1.unit() else {
@@ -544,6 +536,7 @@ mod tests {
 
     use super::*;
     use crate::{
+        geom::Surface,
         math::{Frame, Vec2, Vec3},
         profile::Profile,
         sweep::extrude,
@@ -1070,6 +1063,40 @@ mod tests {
                 2 * arcs(faces),
                 "{options:?}"
             );
+        }
+    }
+
+    /// A tube swept up a line, twisted eight turns over it, its side winding round its patch: each
+    /// node's normal is the surface's where the node lies, from the parameters its triangle was
+    /// meshed at, on the caps too, whose loops run against the side's. A sample of the nodes is
+    /// held to the normal at the point found on the surface again. The display keeps its points in
+    /// single precision, some 6e-7 off at this size, and on the thread's crest the normal turns
+    /// about 1e4 per mm across it: a node's normal is held to 1e-2, where a wrong parameter, sheet
+    /// or side would be off by about one.
+    #[test]
+    fn a_tube_twisted_eight_turns_draws_each_node_with_its_surface_s_normal() {
+        use crate::geom::{BSpline, Curve};
+        let ctrl = (0..4).map(|k| Vec3::Z * (10.0 * k as f64 / 3.0)).collect();
+        let knots = vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
+        let path = Curve::BSpline(BSpline::new(3, knots, ctrl).unwrap());
+        let disk = Profile::circle(Vec2::new(1.5, 0.0), 1.0);
+        let tube =
+            crate::sweep::along_curve(&disk, &Frame::WORLD, &path, (0.0, 1.0), 8.0 * TAU, "t")
+                .unwrap();
+        let d = display_within(&tube, 1.19e-2, 1.19e-2).unwrap();
+        assert_eq!(d.faces.len(), 3);
+        let v = |p: [f32; 3]| Vec3::new(p[0] as f64, p[1] as f64, p[2] as f64);
+        for (face, &f) in d.faces.iter().zip(&d.ids) {
+            assert!(!face.triangles.is_empty());
+            let x = tube.face(f);
+            for (p, n) in face.positions.iter().zip(&face.normals).step_by(97) {
+                let p = v(*p);
+                let uv = x.surface.project(p);
+                assert!(x.surface.eval(uv.x, uv.y).dist(p) < 1e-5, "{p:?}");
+                let m = x.surface.normal(uv.x, uv.y);
+                let m = if x.reversed { -m } else { m };
+                assert!(v(*n).dist(m) < 1e-2, "{n:?} against {m:?} at {p:?}");
+            }
         }
     }
 }

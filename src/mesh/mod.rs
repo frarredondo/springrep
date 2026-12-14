@@ -367,6 +367,18 @@ pub(crate) fn tessellate_on(
     b: &Brep,
     opt: &MeshOptions,
 ) -> Result<Mesh> {
+    tessellate_placed(ctx, threads, b, opt).map(|(mesh, _)| mesh)
+}
+
+/// [`tessellate_on`], with each triangle's corners' parameters on its face, by triangle: the
+/// points the face's mesh was made from, on one sheet of a periodic face's parameter plane, so
+/// that nothing need find them on the surface again.
+pub(crate) fn tessellate_placed(
+    ctx: &Ctx,
+    threads: usize,
+    b: &Brep,
+    opt: &MeshOptions,
+) -> Result<(Mesh, Vec<[Vec2; 3]>)> {
     ctx.enter(Stage::Meshing, Some(b.face_count()));
     ctx.poll()?;
     let positive = |x: f64| x > 0.0 && x.is_finite();
@@ -446,8 +458,8 @@ pub(crate) fn tessellate_on(
     uncross(threads, b, &edges, &mut samples, &mut mesh.positions);
     drop_unresolved(b, &edges, &mut samples);
     ctx.poll()?;
-    faces(ctx, threads, b, opt, &samples, &mut mesh)?;
-    Ok(mesh)
+    let placed = faces(ctx, threads, b, opt, &samples, &mut mesh)?;
+    Ok((mesh, placed))
 }
 
 /// Makes each point a face holds (a vertex loop, where something touches the face) that lies on
@@ -954,6 +966,7 @@ fn fit_faces(
 
 /// Meshes every face, on as many threads as the machine offers and at most `threads`, and appends
 /// them to `mesh`. Each face polls `ctx` before it starts and counts as done when it is meshed.
+/// Each triangle's corners' parameters on its face, by triangle.
 fn faces(
     ctx: &Ctx,
     threads: usize,
@@ -961,7 +974,7 @@ fn faces(
     opt: &MeshOptions,
     samples: &[Vec<(f64, u32)>],
     mesh: &mut Mesh,
-) -> Result<()> {
+) -> Result<Vec<[Vec2; 3]>> {
     let ids: Vec<FaceId> = b.face_ids().collect();
     let positions = &mesh.positions;
     // Unwatched, the loop is the one it was before contexts: polls in it, even ones that can never
@@ -993,6 +1006,7 @@ fn faces(
         })?);
     }
     split_shared_chords(b, &ids, &mut meshes);
+    let mut placed = Vec::new();
     for (fm, &f) in meshes.iter().zip(&ids) {
         let start = mesh.triangles.len();
         let local: Vec<u32> = fm
@@ -1010,25 +1024,30 @@ fn faces(
             })
             .collect();
         let reversed = b.face(f).reversed;
-        let tris: Vec<[u32; 3]> = fm
+        let tris: Vec<([u32; 3], [Vec2; 3])> = fm
             .triangles()
-            .map(|(_, t)| t.map(|i| local[i as usize]))
-            .filter(|g| g[0] != g[1] && g[1] != g[2] && g[0] != g[2])
+            .map(|(_, t)| (t.map(|i| local[i as usize]), t.map(|i| fm.uv[i as usize])))
+            .filter(|(g, _)| g[0] != g[1] && g[1] != g[2] && g[0] != g[2])
             .collect();
-        for g in unfold(tris) {
-            mesh.triangles
-                .push(if reversed { [g[0], g[2], g[1]] } else { g });
+        for (g, uv) in unfold(tris) {
+            let (g, uv) = if reversed {
+                ([g[0], g[2], g[1]], [uv[0], uv[2], uv[1]])
+            } else {
+                (g, uv)
+            };
+            mesh.triangles.push(g);
+            placed.push(uv);
         }
         mesh.faces.push((f, start..mesh.triangles.len()));
     }
-    Ok(())
+    Ok(placed)
 }
 
 /// `tris` less every pair of triangles on the same three points facing opposite ways. Beside a pole,
 /// whose copies along the parameter plane are one point, a point can be joined to the pole on both
 /// sides of one chord: the two triangles cover nothing, and each of their edges would be used twice
 /// too often.
-fn unfold(tris: Vec<[u32; 3]>) -> Vec<[u32; 3]> {
+fn unfold<T>(tris: Vec<([u32; 3], T)>) -> Vec<([u32; 3], T)> {
     // Each triangle turned to start at its least point: a folded pair then reads a, b, c and a, c, b.
     let turned = |g: [u32; 3]| {
         let k = (0..3).min_by_key(|&k| g[k]).unwrap_or(0);
@@ -1036,7 +1055,7 @@ fn unfold(tris: Vec<[u32; 3]>) -> Vec<[u32; 3]> {
     };
     let mut open: HashMap<[u32; 3], Vec<usize>> = HashMap::default();
     let mut folded = vec![false; tris.len()];
-    for (i, &g) in tris.iter().enumerate() {
+    for (i, &(g, _)) in tris.iter().enumerate() {
         let [a, b, c] = turned(g);
         if let Some(j) = open.get_mut(&[a, c, b]).and_then(Vec::pop) {
             folded[i] = true;
