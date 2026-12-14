@@ -1260,3 +1260,75 @@ fn a_ring_cut_by_a_face_along_its_axis_and_a_hair_off_it_splits_where_the_face_i
         near(measure::volume(&u), 400.0 + whole - inside);
     }
 }
+
+/// A ball of radius 2 whose poles lie just inside a rod of radius 3, its axis parallel to the
+/// rod's, with the rod's seam turned so that it crosses the ball and splits the meeting curve
+/// beside the poles. Each split edge then passes a pole on its concave side, where a step of its
+/// sampled image turns the angle about the ball's axis by over half a period.
+#[test]
+fn a_ball_whose_poles_lie_just_inside_a_rod_combines_with_it_whatever_the_rods_seam() {
+    let (r, big, height) = (2.0, 3.0, 10.0);
+    let ball = primitive::sphere(
+        &Frame::new(Vec3::ZERO, Vec3::Z, Vec3::X).unwrap(),
+        r,
+        "ball",
+    )
+    .unwrap();
+    // The ball's volume inside the rod whose axis is `d` from its own: the circle of radius ρ
+    // about the ball's axis has the angle θ(ρ) of itself in the rod, over a column 2√(r² − ρ²)
+    // tall. With ρ = r·sin s the column's root goes, and the kink of θ at ρ = 3 − d is a node.
+    let inside = |d: f64| {
+        let theta = |rho: f64| {
+            if rho <= 0.0 {
+                return TAU;
+            }
+            let c = (rho * rho + d * d - big * big) / (2.0 * rho * d);
+            2.0 * c.clamp(-1.0, 1.0).acos()
+        };
+        let f = |s: f64| {
+            let (sn, cs) = s.sin_cos();
+            4.0 * r * r * r * cs * cs * sn * theta(r * sn) * 0.5
+        };
+        let simpson = |a: f64, b: f64| {
+            let n = 20_000;
+            let h = (b - a) / n as f64;
+            let inner: f64 = (1..n)
+                .map(|k| f(a + k as f64 * h) * if k % 2 == 1 { 4.0 } else { 2.0 })
+                .sum();
+            (f(a) + f(b) + inner) * h / 3.0
+        };
+        let kink = ((big - d) / r).asin();
+        simpson(0.0, kink) + simpson(kink, PI / 2.0)
+    };
+    let whole = 4.0 * PI * r * r * r / 3.0;
+    let rod_volume = PI * big * big * height;
+    for gap in [1e-2, 1e-3, 1e-6] {
+        let d = big - gap;
+        let want = inside(d);
+        for degrees in [0.0, 150.0, 165.0, 180.0, 199.7, 210.0_f64] {
+            let a = degrees.to_radians();
+            let frame = Frame::new(
+                Vec3::new(d, 0.0, -height / 2.0),
+                Vec3::Z,
+                Vec3::new(a.cos(), a.sin(), 0.0),
+            )
+            .unwrap();
+            let rod = primitive::cylinder(&frame, big, height, "rod").unwrap();
+            let at = format!("gap {gap:e}, seam {degrees}°");
+            let i = intersection(&ball, &rod).unwrap_or_else(|e| panic!("{at}: ∩ {e}"));
+            let o = difference(&ball, &rod).unwrap_or_else(|e| panic!("{at}: ∖ {e}"));
+            let u = union(&ball, &rod).unwrap_or_else(|e| panic!("{at}: ∪ {e}"));
+            for s in [&i, &o, &u] {
+                assert!(check::check(s).is_empty(), "{at}: {:?}", check::check(s));
+            }
+            let (vi, vo, vu) = (
+                measure::volume(&i),
+                measure::volume(&o),
+                measure::volume(&u),
+            );
+            assert!((vi - want).abs() < 1e-5, "{at}: ∩ {vi} against {want}");
+            assert!((vi + vo - whole).abs() < 1e-5, "{at}: ∩ + ∖ = {}", vi + vo);
+            assert!((vu - rod_volume - vo).abs() < 1e-5, "{at}: ∪ {vu}");
+        }
+    }
+}

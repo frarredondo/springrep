@@ -183,16 +183,31 @@ impl Trim {
         // A trim winding round its surface several times (a thread's helix) turns more than a
         // period between `n` points, and continuation reads a turn as none: each gap is stepped
         // through more finely until the walk arrives at the trim's own end.
+        // Beside a pole the angle about the axis turns by up to half a period within one step, and
+        // by more where the curve passes the pole on its concave side: the image nearest the last
+        // point is then a period off. Two such passings in opposite senses cancel, so the walk
+        // still arrives at its end with the stretch between them a period off. Where the angle is
+        // about an axis, each point is moved onto the exact lift from the one before
+        // ([`lift_onto`]), which counts the curve's crossings of a half-plane through the axis and
+        // no sample spacing can fool: the unique lift of a path to the circle's covering (Hatcher,
+        // *Algebraic Topology*, 2002, §1.1).
         let periodic = s.u_period().is_some() || s.v_period().is_some();
+        let lifts = matches!(self.map, UvMap::Projected) && s.u_period().is_some();
         let mut sub = 1;
         loop {
             let mut out = Vec::with_capacity(n + 1);
             out.push(self.uv0);
             let mut hint = self.uv0;
+            let mut at = self.t0;
             let steps = n * sub;
             for j in 1..=steps {
-                let uv = self.uv(s, self.param(j as f64 / steps as f64), hint);
-                hint = uv;
+                let t = self.param(j as f64 / steps as f64);
+                let near = self.uv(s, t, hint);
+                let uv = match self.curve.as_deref() {
+                    Some(c) if lifts => lift_onto(s, c, (at, hint), t, near).unwrap_or(near),
+                    _ => near,
+                };
+                (at, hint) = (t, uv);
                 if j % sub == 0 && j < steps {
                     out.push(uv);
                 }
@@ -1839,7 +1854,64 @@ pub(crate) fn direction_angle(d: Vec2) -> Option<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{geom::Cylinder, math::Frame};
+    use crate::{
+        geom::{Cylinder, Sphere},
+        math::Frame,
+    };
+
+    /// A curve passing both poles of the unit sphere on their concave side, 10⁻³ from the axis
+    /// and in opposite senses: a step straddling a passing turns the angle about the axis by over
+    /// half a period, so the image nearest the last point is a period off, and the two errors
+    /// cancel at the end. It never meets the half-plane y = 0, x > 0, so its own image is
+    /// `u = atan2(y, x)` in [0, 2π) and `v = asin(z / |p|)` all along it.
+    #[test]
+    fn a_polyline_keeps_its_image_past_both_poles() {
+        let d = 1e-3;
+        let p = |x: f64, y: f64, z: f64| Vec3::new(x, y, z);
+        // Over the north pole the parabola x = y² − d from y = ½ to −½, down a line to z = −1,
+        // and under the south pole the same parabola back: each a quadratic Bézier piece.
+        let ctrl = vec![
+            p(0.25 - d, 0.5, 1.0),
+            p(-0.25 - d, 0.0, 1.0),
+            p(0.25 - d, -0.5, 1.0),
+            p(0.25 - d, -0.5, 0.0),
+            p(0.25 - d, -0.5, -1.0),
+            p(-0.25 - d, 0.0, -1.0),
+            p(0.25 - d, 0.5, -1.0),
+        ];
+        let knots = vec![0.0, 0.0, 0.0, 1.0, 1.0, 2.0, 2.0, 3.0, 3.0, 3.0];
+        let curve = Curve::BSpline(BSpline::new(2, knots, ctrl).unwrap());
+        let s = Surface::Sphere(Sphere {
+            frame: Frame::new(Vec3::ZERO, Vec3::Z, Vec3::X).unwrap(),
+            radius: 1.0,
+        });
+        let own = |t: f64| {
+            let q = curve.eval(t);
+            Vec2::new(q.y.atan2(q.x).rem_euclid(TAU), (q.z / q.norm()).asin())
+        };
+        let tr = Trim {
+            piece: 0,
+            forward: true,
+            curve: Some(Rc::new(curve.clone())),
+            pole: Vec3::ZERO,
+            t0: 0.0,
+            t1: 3.0,
+            map: UvMap::Projected,
+            uv0: own(0.0),
+            uv1: own(3.0),
+            v0: 0,
+            v1: 1,
+        };
+        for n in [8, 16, 64] {
+            for (k, uv) in tr.polyline(&s, n).into_iter().enumerate() {
+                let want = own(tr.param(k as f64 / n as f64));
+                assert!(
+                    (uv - want).norm() < 1e-9,
+                    "n = {n}, point {k}: {uv:?}, its image {want:?}"
+                );
+            }
+        }
+    }
 
     /// The grid's answer is the least distance over every segment, for points inside the
     /// segments' box, on it and well outside it.
