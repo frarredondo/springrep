@@ -1605,6 +1605,12 @@ fn blend_settled(
                             .into(),
                     ));
                 }
+                if alone && turns_beside(s, o, ends[*i][end], end, &sections)? {
+                    return Err(Error::Unsupported(
+                        "a circular blend whose contact misses the cylinder or cone it ends on"
+                            .into(),
+                    ));
+                }
                 closes[*i][end] = match ends[*i][end] {
                     End::Exact if plain => Some(strip::Close::Square),
                     End::Trim(Clip::Plane { origin, keep }) if plain => Some(strip::Close::Plane {
@@ -5133,9 +5139,16 @@ fn surface_run(s: &Section, o: &Outline, clip: &Clip, k: usize) -> Option<(f64, 
     // How far back a point's line meets the surface nearest the end: past that crossing it lies
     // on the side kept. A further crossing is the surface's far side, the far wall of a cylinder
     // the piece runs within, and bounds nothing this end takes off.
+    // A line steeper than the cone meets both nappes. Count a crossing at the vertex
+    // to tolerance, or rounding it just past zero can select the nappe beyond the apex.
+    let zero = if quadratics.first()?[0] < 0.0 {
+        tol::LINEAR
+    } else {
+        0.0
+    };
     let back = crossings
         .iter()
-        .filter_map(|ts| ts.iter().copied().filter(|&t| t <= 0.0).reduce(f64::max))
+        .filter_map(|ts| ts.iter().copied().filter(|&t| t <= zero).reduce(f64::max))
         .fold(0.0f64, |m, t| m.max(-t));
     let mut roots: Vec<f64> = crossings.into_iter().flatten().collect();
     roots.retain(|&t| t > 0.0);
@@ -5418,6 +5431,66 @@ fn passes_beside(s: &Section, o: &Outline, end: End, k: usize) -> bool {
     })
 }
 
+/// Whether an arc runs beside its end wall all the way to the tool's own end.
+/// Leave a short arc to its trims where either can reach the opposite vertex.
+fn turns_beside(
+    s: &Section,
+    o: &Outline,
+    end: End,
+    k: usize,
+    sections: &[Section],
+) -> Result<bool> {
+    let Path::Ring {
+        circle, t0, span, ..
+    } = s.path
+    else {
+        return Ok(false);
+    };
+    let End::Trim(
+        clip @ Clip::About {
+            origin,
+            axis,
+            inside,
+            ..
+        },
+    ) = end
+    else {
+        return Ok(false);
+    };
+    if !parallel(circle.z, axis)
+        || ring_turn(&circle, (t0, span), k, &o.profile, &clip, 0.0).is_some()
+    {
+        return Ok(false);
+    }
+    let (at, ext, _) = end_reach(s, o, end, k)?;
+    if at.dist(s.path.place(s.p, k == 0)) <= 1.25 * (ext + o.radius) {
+        return Ok(false);
+    }
+    // Across a notch shallower than the blend the same rim can run on from both sides.
+    // Its two crossings are mirror images in the plane of the axes. Each run must
+    // reach that plane, and a picked arc on this circle must start back at the mirror.
+    let d = (origin - circle.origin) * if inside { -1.0 } else { 1.0 };
+    let mid = d.dot(circle.y).atan2(d.dot(circle.x));
+    let half = if k == 0 { t0 - mid } else { mid - (t0 + span) }.rem_euclid(TAU);
+    if ext < half * nearest_axis(&o.profile.loops[0].segments) {
+        return Ok(true);
+    }
+    let other = circle.origin + circle.radial(if k == 0 { mid - half } else { mid + half }) * s.p.x;
+    Ok(!sections.iter().any(|b| {
+        let Path::Ring { circle: c, .. } = b.path else {
+            return false;
+        };
+        let opposite = if c.z.dot(circle.z) > 0.0 {
+            k == 0
+        } else {
+            k == 1
+        };
+        c.origin.dist(circle.origin) <= tol::LINEAR
+            && parallel(c.z, circle.z)
+            && b.path.place(b.p, opposite).dist(other) <= tol::LINEAR
+    }))
+}
+
 /// A concave piece trimmed by each face its strip runs onto, its faces on those faces marked as a
 /// corner tool's are, so the boolean that adds it is told they lie on the body.
 fn spilled(body: &Brep, mut tool: Brep, spills: &[Spill], feature: &str) -> Result<Brep> {
@@ -5568,67 +5641,71 @@ fn at_corner(corner: &str, why: &str) -> Error {
 const UNDER_END: &str = "a blend on a circle whose section runs on round it under the face it \
                          ends on";
 
-/// How far a ring's section must turn past end `k` of its arc, from `t0` through `span` about
-/// `circle`, for every point of `profile` to lie `past` beyond the plane through `origin` square
-/// to `normal`, which points to the side the piece keeps. A point at `ρ` from the axis and `h`
-/// along it lies off the plane by `A + ρ·M·cos(θ − α)` at the turn `θ`, so the turn it needs is
-/// where that first falls to `−past`; the section needs the most of these, with a margin for the
-/// points between samples. `None` where a point's circle never gets that far past the plane; with
-/// `deepest`, a point that reaches the plane but not `past` it turns to its deepest past it, and
-/// `None` only where one never reaches the plane.
-///
-/// The run on past an end bounded by the section's nearest point to the axis alone grows without
-/// limit as that point nears the axis, as a hole's large rim round's does; this one does not.
+/// The turn past end `k` until the whole section clears the wall, that turn with a
+/// margin between samples, and the first turn back out. None if a point never clears.
+/// At radius ρ a point lies off a plane by A + ρ·M·cos(θ − α). For a parallel cylinder
+/// or cone of radius r at the point's height, its axis M away, the law of cosines gives
+/// the same test with A = (ρ² + M² − r²)/2M and swing ρ, reversed for a piece kept inside.
+/// All points turn deepest at the same angle, so the narrowest interval decides both ends.
 fn ring_turn(
     circle: &Frame,
     (t0, span): (f64, f64),
     k: usize,
     profile: &Profile,
-    (origin, normal): (Point3, Vec3),
+    clip: &Clip,
     past: f64,
-    deepest: bool,
-) -> Option<f64> {
+) -> Option<[f64; 3]> {
     const SAMPLES: usize = 64;
+    let normal = match *clip {
+        Clip::Plane { keep, .. } => keep,
+        Clip::About { origin, inside, .. } => {
+            (circle.origin - origin) * if inside { -1.0 } else { 1.0 }
+        }
+    };
     let (b, c) = (circle.x.dot(normal), circle.y.dot(normal));
     let m = b.hypot(c);
     let alpha = c.atan2(b);
     let end = if k == 0 { t0 } else { t0 + span };
     // Turning on past the end runs `θ` down from the start, up from the end.
     let way = if k == 0 { -1.0 } else { 1.0 };
-    let mut most: f64 = 0.0;
+    let mut limit: f64 = 1.0;
     for sg in profile.loops.iter().flat_map(|l| &l.segments) {
         for i in 0..=SAMPLES {
             let q = sg.segment.at(i as f64 / SAMPLES as f64);
-            let a = (circle.origin + circle.z * q.y - origin).dot(normal);
-            let reach = q.x * m;
-            let turn = if a + reach <= -past {
-                0.0
-            } else {
-                if reach <= tol::LINEAR {
-                    return None;
-                }
-                let mut w = (-past - a) / reach;
-                if w < -1.0 {
-                    if !deepest || -a / reach < -1.0 {
-                        return None;
-                    }
-                    w = -1.0;
-                }
-                // Past the plane while `θ − α` lies within `gap` of a half turn.
-                let gap = w.min(1.0).acos();
-                let delta = (way * (end - alpha)).rem_euclid(TAU);
-                if delta >= gap && delta <= TAU - gap {
-                    0.0
-                } else if delta < gap {
-                    gap - delta
-                } else {
-                    TAU - delta + gap
+            let at = circle.origin + circle.z * q.y;
+            let (a, reach) = match *clip {
+                Clip::Plane { origin, keep } => ((at - origin).dot(keep), q.x * m),
+                Clip::About {
+                    origin,
+                    axis,
+                    r0,
+                    slope,
+                    inside,
+                } => {
+                    let r = r0 + slope * (at - origin).dot(axis);
+                    let a = (q.x * q.x + m * m - r * r) / (2.0 * m);
+                    (if inside { -a } else { a }, q.x)
                 }
             };
-            most = most.max(turn);
+            if a + reach <= -past {
+                continue;
+            }
+            if reach <= tol::LINEAR || a > reach {
+                return None;
+            }
+            // A corner asking for more than the point can clear gets its deepest turn.
+            limit = limit.min((-past - a) / reach);
         }
     }
-    Some(1.05 * most + 1e-2)
+    let gap = limit.max(-1.0).acos();
+    let mut delta = (way * (end - alpha)).rem_euclid(TAU);
+    if delta > TAU - gap {
+        delta -= TAU;
+    }
+    let most = (gap - delta).max(0.0);
+    let out = TAU - gap - delta;
+    let on = (1.05 * most + 1e-2).min(0.5 * (most + out));
+    Some([most, on, out])
 }
 
 /// The solid of one picked edge's blend material, finished at both ends.
@@ -5683,27 +5760,32 @@ fn piece(s: &Section, o: &Outline, ends: [End; 2], feature: &str) -> Result<Brep
                         turn[k] = *m;
                     }
                 }
-                // A plane end every point of the section reaches: where the bound by the nearest
-                // point would go most of the way round, it turns only as far as that end needs.
-                // Where some point never reaches it, the blend would run on round under the face
-                // it ends on, and cutting the tool there leaves no blend.
+                // An end every point of the section reaches: where the bound by the nearest point
+                // would go most of the way round, or stops short of the wall or comes back out
+                // through it, it turns only as far as that end needs. Where some point never
+                // reaches a plane, the blend would run on round under the face it ends on, and
+                // cutting the tool there leaves no blend.
                 let wide = span + turn[0] + turn[1] >= TAU - 1e-3;
                 for k in 0..2 {
-                    if let (End::Trim(Clip::Plane { origin, keep }), None) = (ends[k], meridians[k])
-                    {
-                        match ring_turn(
-                            &circle,
-                            (t0, span),
-                            k,
-                            &o.profile,
-                            (origin, keep),
-                            0.0,
-                            false,
-                        ) {
-                            Some(t) if wide => turn[k] = turn[k].min(t),
-                            Some(_) => {}
-                            None => return Err(Error::InvalidInput(UNDER_END.into())),
+                    let (End::Trim(clip), None) = (ends[k], meridians[k]) else {
+                        continue;
+                    };
+                    let clear = match clip {
+                        Clip::Plane { origin, keep } => (ats[k] - origin).dot(keep) > tol::LINEAR,
+                        Clip::About { axis, .. } if !wide && parallel(circle.z, axis) => false,
+                        _ => continue,
+                    };
+                    match ring_turn(&circle, (t0, span), k, &o.profile, &clip, 0.0) {
+                        Some([_, on, out]) if wide || turn[k] >= out => turn[k] = turn[k].min(on),
+                        // A plane set past the vertex, in the air, need not be reached.
+                        Some([need, on, _]) if turn[k] > 0.0 && turn[k] < need && !clear => {
+                            turn[k] = on;
+                            ext[k] = ext[k].max(on * s.p.x);
                         }
+                        None if matches!(clip, Clip::Plane { .. }) => {
+                            return Err(Error::InvalidInput(UNDER_END.into()));
+                        }
+                        _ => {}
                     }
                 }
                 // Ends on meridian planes short of both vertices may leave nothing between them.
