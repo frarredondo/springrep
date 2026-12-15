@@ -28,7 +28,7 @@
 use std::collections::BTreeSet;
 
 use super::{
-    Kind, Picked, RimOther, SIDE_MARK, faces_at, leaving, outward, rim_spills, rolling, run,
+    Kind, Picked, RimOther, Rims, SIDE_MARK, faces_at, leaving, outward, rim_spills, rolling, run,
     shared_edges, sides_on_body, spilled,
 };
 use crate::{
@@ -62,7 +62,7 @@ pub(super) fn blend(
     group: &[usize],
     radius: f64,
     kind: Kind,
-    rim: RimOther,
+    rim: Rims,
     feature: &str,
 ) -> Result<Option<Brep>> {
     #[cfg(test)]
@@ -232,7 +232,7 @@ pub(super) fn blend(
         let piece = rolling::solid(ctx, body, &chain, radius, &names, &[], &spec, rim)?;
         let mut piece = past_the_walls(ctx, body, picked, members, &stops, piece, concave)?;
         // Rolled on its faces run on past their rims, the piece ends on the faces beyond them.
-        if rim == RimOther::Extend {
+        if rim.other == RimOther::Extend {
             let spills = rim_spills(body, &chain, &piece, radius)?;
             piece = spilled(body, piece, &spills, feature)?;
         }

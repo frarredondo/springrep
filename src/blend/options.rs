@@ -1,11 +1,11 @@
 //! Selections, sizes and settings for edge blends.
 
-use super::{CHAIN_ANGLE, EdgeName, Kind, Pairs, Picked, Skip, rolling, shaped, twins};
+use super::{CHAIN_ANGLE, EdgeName, Kind, Pairs, Picked, Rims, Skip, rolling, shaped, twins};
 use crate::{
     Error, Result,
     ctx::Ctx,
     error::invalid,
-    math::{Point3, Vec2},
+    math::{Point3, Vec2, Vec3},
     tol,
     topo::{Brep, EdgeId, FaceId},
 };
@@ -98,7 +98,8 @@ setting! {
         /// Run on at full radius and cut the round by the faces it meets.
         #[default]
         Cut,
-        /// Refuse the input.
+        /// Refuse the input: a round that would be made run on and cut, its ball having a rim
+        /// to ride and not riding it, is [`Error::InvalidInput`].
         Refuse,
     }
 }
@@ -156,6 +157,43 @@ setting! {
     }
 }
 
+impl Measure {
+    /// The straight distance from a point of a circle of `radius` to the point `distance` from it
+    /// by this measure: itself, or the chord under that arc, which must be less than a half turn.
+    pub(super) fn chord(self, distance: f64, radius: f64) -> Result<f64> {
+        match self {
+            Measure::Straight => Ok(distance),
+            Measure::AlongFace if distance >= PI * radius - tol::LINEAR => {
+                Err(Error::InvalidInput(format!(
+                    "a chamfer of {distance} along a face curved to a radius of {radius}, past \
+                     the far side of it"
+                )))
+            }
+            Measure::AlongFace => Ok(2.0 * radius * (0.5 * distance / radius).sin()),
+        }
+    }
+}
+
+impl Law {
+    /// The share of the way from the first radius to the second at the fraction `t` of the
+    /// chain's length, and on past either end of it, where a round runs on to the faces that
+    /// end it: by the same line or cubic, which leaves each end level.
+    pub(super) fn at(self, t: f64) -> f64 {
+        match self {
+            Law::Linear => t,
+            Law::Cubic => t * t * (3.0 - 2.0 * t),
+        }
+    }
+
+    /// How fast [`Law::at`] grows with `t`.
+    pub(super) fn rate(self, t: f64) -> f64 {
+        match self {
+            Law::Linear => 1.0,
+            Law::Cubic => 6.0 * t * (1.0 - t),
+        }
+    }
+}
+
 setting! {
     /// How three or more chamfers meet at a corner.
     Corner {
@@ -181,7 +219,8 @@ setting! {
 }
 
 /// The section across a fillet. Of the other fillet settings, a section that is not circular
-/// takes only [`RimOther::Extend`], which no ball is needed to define.
+/// takes only [`RimOther::Extend`] and [`FilletOptions::keep`], which no ball is needed to
+/// define.
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 pub enum FilletSection {
@@ -415,6 +454,345 @@ fn check_keep(body: &Brep, picked: &[Picked], keep: &[Point3]) -> Result<()> {
     Ok(())
 }
 
+/// [`fillet_in`] with the features of `options.keep` made again after the rounds are: with
+/// `bare` the body less the kept faces, its gaps closed by their neighbours run on, the rounds
+/// of `bare`, less what closing the gaps filled, with what it took away. Where a round fills
+/// over a pocket's mouth, the pocket is cut on through the fill by its walls run on, and where
+/// one cuts under a boss, the boss is run on down to the round ([`Kept::run_on`]); a feature
+/// that cannot be is refused, never left a closed void or standing over a gap. Each edge picked
+/// by id is the edge of `bare` it lies along, two that closing a gap joins being one.
+fn fillet_keeping(
+    ctx: &Ctx,
+    body: &Brep,
+    edges: Edges,
+    radius: Radius,
+    options: &FilletOptions,
+    feature: &str,
+) -> Result<Brep> {
+    use crate::boolean::twins::{difference, intersection, union};
+    let unbuilt = |why: &str| Error::Unsupported(format!("blend setting keep: {why}"));
+    // Each feature is taken out on its own: the kept faces that share edges, one after another.
+    let mut bare = body.clone();
+    let mut features: Vec<Kept> = Vec::new();
+    let mut left: Vec<Point3> = options.keep.clone();
+    while let Some(&first) = left.first() {
+        let at = |p: Point3| {
+            crate::measure::face_at(&bare, p)
+                .filter(|&(_, off)| off <= tol::LINEAR)
+                .map(|(f, _)| f)
+        };
+        let kept: Vec<FaceId> = left.iter().filter_map(|&p| at(p)).collect();
+        let Some(seed) = at(first) else {
+            return Err(unbuilt("a kept face that goes with another kept feature"));
+        };
+        let edges_of = |f: FaceId| -> Vec<EdgeId> {
+            let loops = &bare.face(f).loops;
+            loops
+                .iter()
+                .flat_map(|&lp| bare.lp(lp).coedges.iter().map(|&c| bare.coedge(c).edge))
+                .collect()
+        };
+        let mut feature = vec![seed];
+        let mut next = 0;
+        while next < feature.len() {
+            let mine = edges_of(feature[next]);
+            for &f in &kept {
+                if !feature.contains(&f) && edges_of(f).iter().any(|e| mine.contains(e)) {
+                    feature.push(f);
+                }
+            }
+            next += 1;
+        }
+        left.retain(|&p| !at(p).is_some_and(|f| feature.contains(&f)));
+        let closed =
+            crate::edit::twins::delete_faces(ctx, &bare, &feature).map_err(|e| match e {
+                Error::Unsupported(why) => unbuilt(&why),
+                e => e,
+            })?;
+        features.push(Kept {
+            faces: feature,
+            before: std::mem::replace(&mut bare, closed),
+        });
+    }
+    // The sizes given one to an edge, by the edges of `bare`.
+    let sizes: Option<&[f64]> = match radius {
+        Radius::PerEdge(radii) => Some(radii),
+        Radius::Setback { setbacks, .. } => Some(setbacks),
+        _ => None,
+    };
+    let mut ids: Vec<EdgeId> = Vec::new();
+    let mut sized: Vec<f64> = Vec::new();
+    if let Edges::Ids(given) | Edges::OnFace(given, _) = edges {
+        for (i, &e) in given.iter().enumerate() {
+            let edge = body.edge(e);
+            let Some(curve) = &edge.curve else {
+                return Err(unbuilt("a picked edge of no length"));
+            };
+            let middle = curve.eval(0.5 * (edge.range.0 + edge.range.1));
+            let on = crate::measure::edge_at(&bare, middle).filter(|&(_, off)| off <= tol::LINEAR);
+            let Some((on, _)) = on else {
+                return Err(unbuilt("a picked edge that goes with the kept faces"));
+            };
+            let size = sizes.map(|s| s[i]);
+            match ids.iter().position(|&had| had == on) {
+                Some(k) if size.is_some_and(|size| size != sized[k]) => {
+                    return invalid("keep joins two picked edges of different sizes");
+                }
+                Some(_) => {}
+                None => {
+                    ids.push(on);
+                    sized.extend(size);
+                }
+            }
+        }
+    }
+    let on_bare = match edges {
+        Edges::Names(pairs) => Edges::Names(pairs),
+        Edges::Ids(_) => Edges::Ids(&ids),
+        Edges::OnFace(_, first) => Edges::OnFace(&ids, first),
+    };
+    let radius = match radius {
+        Radius::PerEdge(_) => Radius::PerEdge(&sized),
+        Radius::Setback { radius, .. } => Radius::Setback {
+            radius,
+            setbacks: &sized,
+        },
+        other => other,
+    };
+    let size = match radius {
+        Radius::Constant(r) => r,
+        Radius::Variable { r_from, r_to, .. } => r_from.max(r_to),
+        Radius::PerEdge(radii) => radii.iter().copied().fold(0.0, f64::max),
+        Radius::Setback { radius, setbacks } => setbacks.iter().copied().fold(radius, f64::max),
+    };
+    let rounded = fillet_in(
+        ctx,
+        &bare,
+        on_bare,
+        radius,
+        &options.clone().keep(Vec::new()),
+        feature,
+    )?;
+    let whole = |b: &Brep| b.solid_ids().next().is_some();
+    let filled = difference(ctx, &bare, body)?;
+    let taken = difference(ctx, body, &bare)?;
+    let mut out = rounded.clone();
+    if whole(&filled) {
+        out = difference(ctx, &out, &filled)?;
+    }
+    if whole(&taken) {
+        out = union(ctx, &out, &taken)?;
+    }
+    // A pocket a round fills over is cut on through the fill, and a boss a round cuts under is
+    // run on down to the round: each by its own walls, from the face they stood in.
+    let rays = crate::rays::Rays::new(&rounded)?;
+    let step = 1e-3 * size;
+    let mut open: Vec<Point3> = Vec::new();
+    let mut stood: Vec<Point3> = Vec::new();
+    let mut after = features.iter().skip(1).map(|k| &k.before).chain([&bare]);
+    for kept in &features {
+        let closed = after.next().expect("one solid after each feature");
+        for (pocket, part) in [
+            (true, difference(ctx, closed, &kept.before)?),
+            (false, difference(ctx, &kept.before, closed)?),
+        ] {
+            if !whole(&part) {
+                continue;
+            }
+            for (mouth, lid) in kept.mouths(&part) {
+                let past: Vec<Point3> = lid.iter().map(|&(p, n)| p + n * step).collect();
+                // Under a fill the way out of a pocket is in the rounded solid; over a cut the
+                // way into the body from a boss is out of it.
+                let worked_against = past.iter().any(|&p| {
+                    rays.side(p)
+                        == if pocket {
+                            crate::rays::Side::Inside
+                        } else {
+                            crate::rays::Side::Outside
+                        }
+                });
+                if !worked_against {
+                    continue;
+                }
+                ctx.poll()?;
+                let run_on = kept.run_on(ctx, &part, mouth, &lid, pocket, 4.0 * size, feature)?;
+                if pocket {
+                    out = difference(ctx, &out, &difference(ctx, &run_on, &bare)?)?;
+                    open.extend(past);
+                } else {
+                    out = union(ctx, &out, &intersection(ctx, &run_on, &bare)?)?;
+                    stood.extend(past);
+                }
+            }
+        }
+    }
+    if open.is_empty() && stood.is_empty() {
+        return Ok(out);
+    }
+    // Run on, a wall may meet another or the body before it clears the round: the pocket is
+    // then not open through the fill, or the boss not down on the round.
+    let made = crate::rays::Rays::new(&out)?;
+    let voids = |b: &Brep| -> usize {
+        b.solid_ids()
+            .map(|s| b.solid(s).shells.len() - b.solid(s).outer)
+            .sum()
+    };
+    if open
+        .iter()
+        .any(|&p| made.side(p) == crate::rays::Side::Inside)
+        || stood
+            .iter()
+            .any(|&p| made.side(p) == crate::rays::Side::Outside)
+        || voids(&out) > voids(body)
+    {
+        return Err(unbuilt(
+            "a kept feature whose walls, run on through the round, meet each other or the body \
+             before they clear it",
+        ));
+    }
+    Ok(out)
+}
+
+/// A feature [`FilletOptions::keep`] names: its faces in the solid it was taken out of.
+struct Kept {
+    faces: Vec<FaceId>,
+    before: Brep,
+}
+
+impl Kept {
+    /// Each face of `before` the feature opens into or stands on, with points of the feature's
+    /// own face there and the way out of it: of `part`, what taking the feature out filled or
+    /// took away, the faces on that face's surface.
+    fn mouths(&self, part: &Brep) -> Vec<(FaceId, Vec<(Point3, Vec3)>)> {
+        let b = &self.before;
+        let mut mouths: Vec<FaceId> = Vec::new();
+        for &f in &self.faces {
+            for &lp in &b.face(f).loops {
+                for &c in &b.lp(lp).coedges {
+                    for &u in b.edge_uses(b.coedge(c).edge) {
+                        let g = b.coedge_face(u);
+                        if !self.faces.contains(&g) && !mouths.contains(&g) {
+                            mouths.push(g);
+                        }
+                    }
+                }
+            }
+        }
+        mouths
+            .into_iter()
+            .map(|m| {
+                let lid: Vec<(Point3, Vec3)> = part
+                    .face_ids()
+                    .filter(|&f| {
+                        crate::boolean::same_domain(&part.face(f).surface, &b.face(m).surface)
+                    })
+                    .flat_map(|f| crate::measure::face_samples(part, f, 8))
+                    .collect();
+                (m, lid)
+            })
+            .filter(|(_, lid)| !lid.is_empty())
+            .collect()
+    }
+
+    /// The feature's walls at `mouth` run on past it within `reach` of its `lid` there: out of
+    /// the solid from a `pocket`, into it from a boss. The space on the feature's side of each
+    /// wall that meets the mouth, past the mouth's face, and short of every other face the
+    /// feature opens into or stands on. Before the mouth cuts it, that space must hold all of
+    /// `part`, the feature, within its reach: where the walls' sides meet in less, as a slot's
+    /// two half cylinders do, part of the feature would be left as it was, a pocket sealed under
+    /// its fill, and the feature is refused.
+    #[allow(clippy::too_many_arguments)]
+    fn run_on(
+        &self,
+        ctx: &Ctx,
+        part: &Brep,
+        mouth: FaceId,
+        lid: &[(Point3, Vec3)],
+        pocket: bool,
+        reach: f64,
+        feature: &str,
+    ) -> Result<Brep> {
+        let b = &self.before;
+        let unbuilt = |why: &str| Error::Unsupported(format!("blend setting keep: {why}"));
+        let (mut lo, mut hi) = (lid[0].0, lid[0].0);
+        for &(p, _) in lid {
+            lo = Point3::new(lo.x.min(p.x), lo.y.min(p.y), lo.z.min(p.z));
+            hi = Point3::new(hi.x.max(p.x), hi.y.max(p.y), hi.z.max(p.z));
+        }
+        let at = lo + (hi - lo) * 0.5;
+        let reach = lo.dist(hi) + reach;
+        let step = 1e-3 * reach;
+        let meets = |f: FaceId, g: FaceId| {
+            b.face(f).loops.iter().any(|&lp| {
+                b.lp(lp).coedges.iter().any(|&c| {
+                    b.edge_uses(b.coedge(c).edge)
+                        .iter()
+                        .any(|&u| b.coedge_face(u) == g)
+                })
+            })
+        };
+        // A point of a face of the solid and the way out of the solid there.
+        let on = |f: FaceId| crate::measure::face_samples(b, f, 6).into_iter().next();
+        let mut space = super::cube(at, reach, feature)?;
+        let mut cut = |bound: super::Bound| -> Result<()> {
+            space = super::bounded(&space, &bound, at, 2.0 * reach, feature)?;
+            Ok(())
+        };
+        for &w in self.faces.iter().filter(|&&w| meets(w, mouth)) {
+            let Some((p, n)) = on(w) else {
+                return Err(unbuilt("a kept wall with no point to run it on from"));
+            };
+            // A pocket lies out of the solid from its wall, and a boss in from it.
+            let side = p + n * if pocket { step } else { -step };
+            let Some(wall) = super::bound(b, w, side, false) else {
+                return Err(unbuilt(&format!(
+                    "a kept feature to run on through its round along {}",
+                    b.face(w).surface.a_kind()
+                )));
+            };
+            cut(wall)?;
+        }
+        // Short of the feature's other mouths: the solid's side of each.
+        let others = self.faces.iter().flat_map(|&f| {
+            b.face(f).loops.iter().flat_map(move |&lp| {
+                b.lp(lp)
+                    .coedges
+                    .iter()
+                    .flat_map(move |&c| b.edge_uses(b.coedge(c).edge).iter().copied())
+            })
+        });
+        let mut seen = vec![mouth];
+        for u in others {
+            let g = b.coedge_face(u);
+            if self.faces.contains(&g) || seen.contains(&g) {
+                continue;
+            }
+            seen.push(g);
+            if let Some((p, n)) = on(g)
+                && let Some(face) = super::bound(b, g, p - n * step, true)
+            {
+                cut(face)?;
+            }
+        }
+        // The walls' sides must meet in all of the feature that lies within their reach.
+        use crate::boolean::twins::{difference, intersection};
+        let near = intersection(ctx, part, &super::cube(at, reach, feature)?)?;
+        let left = difference(ctx, &near, &space)?;
+        if crate::measure::volume(&left) > 1e-9 * crate::measure::volume(&near) {
+            return Err(unbuilt(
+                "a kept feature whose outline is not the meet of its walls' sides, to run on \
+                 through its round",
+            ));
+        }
+        // Past the mouth: out of the solid from a pocket, into it from a boss.
+        let (p, n) = lid[0];
+        if let Some(face) = super::bound(b, mouth, p + n * step, true) {
+            space = super::bounded(&space, &face, at, 2.0 * reach, feature)?;
+        }
+        Ok(space)
+    }
+}
+
 pub(super) fn fillet_in(
     ctx: &Ctx,
     body: &Brep,
@@ -443,9 +821,22 @@ pub(super) fn fillet_in(
     if rim == RimOther::Extend {
         unbuilt.rim_other = RimOther::Ride;
     }
+    // Only a ball rides a rim, and so can find that it cannot: no other section does.
+    if let Circular = options.section {
+        unbuilt.fallback = Fallback::Cut;
+    }
+    let fallback = options.fallback;
+    let rims = Rims {
+        other: rim,
+        fallback: options.fallback,
+    };
+    // Only a radius that varies along its chain has a law to follow.
+    unbuilt.law = Law::Linear;
     let picked = match (radius, &options.section) {
         // The build picks these edges itself, so pick them here only if a setting stops it.
-        (Constant(_), Circular) if unbuilt.check_settings().is_ok() => Vec::new(),
+        (Constant(_), Circular) if unbuilt.check_settings().is_ok() && options.keep.is_empty() => {
+            Vec::new()
+        }
         _ => edges.selected(body)?,
     };
     let ids: Vec<EdgeId> = picked.iter().map(|pk| pk.edge).collect();
@@ -481,24 +872,37 @@ pub(super) fn fillet_in(
         }
     }
     check_keep(body, &picked, &options.keep)?;
+    unbuilt.keep = Vec::new();
     unbuilt.check_settings()?;
+    if !options.keep.is_empty() {
+        return fillet_keeping(ctx, body, edges, radius, options, feature);
+    }
     if let (Constant(r), Circular) = (radius, &options.section) {
         return match edges {
-            Edges::Names(pairs) => {
-                super::fillet_named_in(ctx, body, Pairs(pairs, chain_angle, rim), r, feature)
-            }
+            Edges::Names(pairs) => super::fillet_named_in(
+                ctx,
+                body,
+                Pairs(pairs, chain_angle, rims, Corner::Either),
+                r,
+                feature,
+            ),
             Edges::Ids(ids) | Edges::OnFace(ids, _) => {
                 let kind = Kind::Fillet { radius: r };
-                super::blend_edges(ctx, body, ids, chain_angle, rim, kind, feature)
+                super::blend_edges(
+                    ctx,
+                    body,
+                    ids,
+                    chain_angle,
+                    (rims, Corner::Either),
+                    kind,
+                    feature,
+                )
             }
         };
     }
     let build = |body: &Brep, ids: &[EdgeId]| match (radius, &options.section) {
-        (Constant(_), Conic { measure, .. }) if *measure != Measure::Straight => {
-            unsupported("measure")
-        }
-        (Constant(r), Conic { rho, .. }) => {
-            shaped::fillet_conic_in(ctx, body, ids, r, *rho, feature)
+        (Constant(r), Conic { rho, measure }) => {
+            shaped::fillet_conic_in(ctx, body, ids, r, (*rho, *measure), feature)
         }
         (Constant(r), CurvatureContinuous { center }) => {
             shaped::fillet_g2_in(ctx, body, ids, r, *center, feature)
@@ -507,15 +911,24 @@ pub(super) fn fillet_in(
             shaped::fillet_section_in(ctx, body, ids, r, ctrl, weights, feature)
         }
         (Constant(_), Circular) => unreachable!("built above"),
-        (Variable { from, r_from, r_to }, _) => {
-            shaped::fillet_variable_in(ctx, body, ids[0], from, r_from, r_to, feature)
+        (Variable { from, r_from, r_to }, _) => shaped::fillet_variable_in(
+            ctx,
+            body,
+            ids[0],
+            from,
+            r_from,
+            r_to,
+            (options.law, fallback),
+            feature,
+        ),
+        (PerEdge(radii), _) => {
+            shaped::fillet_radii_in(ctx, body, &with(ids, radii), fallback, feature)
         }
-        (PerEdge(radii), _) => shaped::fillet_radii_in(ctx, body, &with(ids, radii), feature),
         (Setback { radius, setbacks }, _) => {
             if setbacks.iter().any(|&s| s != setbacks[0]) {
                 return Err(Error::Unsupported("unequal setbacks".into()));
             }
-            shaped::fillet_setback_in(ctx, body, ids, radius, setbacks[0], feature)
+            shaped::fillet_setback_in(ctx, body, ids, radius, (setbacks[0], fallback), feature)
         }
     };
     if rim != RimOther::Extend {
@@ -525,7 +938,10 @@ pub(super) fn fillet_in(
     // faces, a round's radius, the larger where it varies.
     let chain = super::run_on(body, picked.clone(), chain_angle);
     let size = |pk: &Picked| match radius {
-        Constant(d) => Kind::Chamfer { setback: [d; 2] },
+        Constant(d) => Kind::Chamfer {
+            setback: [d; 2],
+            measure: Measure::Straight,
+        },
         Variable { r_from, r_to, .. } => Kind::Fillet {
             radius: r_from.max(r_to),
         },
@@ -549,7 +965,7 @@ pub(super) fn fillet_in(
     }
     let reach = sized.iter().fold(0.0f64, |most, (_, kind)| match *kind {
         Kind::Fillet { radius } => most.max(radius),
-        Kind::Chamfer { setback } => most.max(setback[0]),
+        Kind::Chamfer { setback, .. } => most.max(setback[0]),
     });
     super::blend_extended(ctx, body, &rims, &sized, reach, feature, |padded| {
         let carried: Option<Vec<EdgeId>> = ids
@@ -584,7 +1000,18 @@ pub(super) fn chamfer_in(
         Two(a, b) if positive(a) && positive(b) => {}
         _ => return invalid("a blend's size must be positive"),
     }
-    let unbuilt = options.clone().chain_angle(CHAIN_ANGLE);
+    // Three or more chamfers at a corner close flat or not at all, so either corner is built.
+    let corner = options.corner;
+    let measure = options.measure;
+    let mut unbuilt = options
+        .clone()
+        .chain_angle(CHAIN_ANGLE)
+        .corner(Corner::Either);
+    // A distance and an angle set back the one distance straight: no contract says where an
+    // angle is taken from a face that curves.
+    if !matches!(size, DistanceAngle { .. }) {
+        unbuilt.measure = Measure::Straight;
+    }
     let apart = match (edges, size) {
         (Edges::OnFace(..), Distance(_)) => {
             return invalid("a symmetric chamfer takes no first face");
@@ -612,36 +1039,60 @@ pub(super) fn chamfer_in(
     };
     unbuilt.check_settings()?;
     if let Some(apart) = apart {
-        return super::chamfer_apart(ctx, body, apart, size, chain_angle, feature);
+        return super::chamfer_apart(
+            ctx,
+            body,
+            apart,
+            size,
+            chain_angle,
+            (corner, measure),
+            feature,
+        );
     }
     match (edges, size) {
-        (Edges::Names(pairs), Distance(d)) => super::chamfer_named_in(
+        (Edges::Names(pairs), Distance(d)) => super::blend(
             ctx,
             body,
-            Pairs(pairs, chain_angle, RimOther::Ride),
-            d,
+            Pairs(pairs, chain_angle, Rims::RIDE, corner),
+            Kind::Chamfer {
+                setback: [d; 2],
+                measure,
+            },
             feature,
         ),
-        (Edges::Names(pairs), Two(a, b)) => super::chamfer_two_named_in(
+        (Edges::Names(pairs), Two(a, b)) => super::blend(
             ctx,
             body,
-            Pairs(pairs, chain_angle, RimOther::Ride),
-            a,
-            b,
+            Pairs(pairs, chain_angle, Rims::RIDE, corner),
+            Kind::Chamfer {
+                setback: [a, b],
+                measure,
+            },
             feature,
         ),
         (Edges::Names(pairs), DistanceAngle { distance, angle }) => super::angled(
             ctx,
             body,
-            Pairs(pairs, chain_angle, RimOther::Ride),
+            Pairs(pairs, chain_angle, Rims::RIDE, corner),
             &Skip::default(),
             distance,
             angle,
             feature,
         ),
         (Edges::Ids(ids), Distance(d)) => {
-            let kind = Kind::Chamfer { setback: [d; 2] };
-            super::blend_edges(ctx, body, ids, chain_angle, RimOther::Ride, kind, feature)
+            let kind = Kind::Chamfer {
+                setback: [d; 2],
+                measure,
+            };
+            super::blend_edges(
+                ctx,
+                body,
+                ids,
+                chain_angle,
+                (Rims::RIDE, corner),
+                kind,
+                feature,
+            )
         }
         _ => invalid("an asymmetric chamfer needs a first face"),
     }

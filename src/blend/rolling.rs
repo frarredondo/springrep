@@ -101,7 +101,7 @@ use crate::hash::HashMap;
 use std::collections::{BTreeMap, BTreeSet};
 use std::f64::consts::{PI, TAU};
 
-use super::{Picked, RimOther, Spine, outward, run};
+use super::{Fallback, Law, Measure, Picked, RimOther, Rims, Spine, outward, run};
 
 mod piece;
 #[cfg(test)]
@@ -484,14 +484,14 @@ enum Past {
 /// from and 1 at the other, or are the same all along.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum Shape {
-    /// The rolling ball, its radius running evenly with length along the chain from `radius[0]`
-    /// where the sizes start to `radius[1]`: its centre the radius from both side surfaces, its
+    /// The rolling ball, its radius running with length along the chain from `radius[0]` where
+    /// the sizes start to `radius[1]`, evenly or as `law` says: its centre the radius from both side surfaces, its
     /// arc between its feet on them (Choi and Ju 1989). Where the radius varies, the ball a point
     /// of the chain sizes stands abreast of that point, its centre in the plane square to the
     /// chain there: the plane open-literature variable blends guide their sections by, which
     /// holds on any faces, as no pairing of a ball with the point of the chain it rolls past by
     /// the faces' own parameters does.
-    Ball { radius: [f64; 2] },
+    Ball { radius: [f64; 2], law: Law },
     /// The circle tangent to both sides' traces in the plane square to the chain: its centre the
     /// radius from each trace within that plane, its arc between its feet on the traces. Where the
     /// ball's feet lie in that plane, as on a rim between a plane and a wall standing square to
@@ -499,8 +499,11 @@ pub(super) enum Shape {
     Circle { radius: [f64; 2] },
     /// The straight bevel between the points of each side's trace in that plane at the straight
     /// distance `setback[k]` from the chain, as a chamfer on a straight or circular edge measures
-    /// it: the chord on a curved trace.
-    Bevel { setback: [[f64; 2]; 2] },
+    /// it: the chord on a curved trace. Or, as `measure` says, the points that far along the traces.
+    Bevel {
+        setback: [[f64; 2]; 2],
+        measure: Measure,
+    },
     /// The straight bevel from the point of side 0's trace in that plane at the straight distance
     /// `distance` from the chain, leaving the trace there at `angle` to it, turned back toward the
     /// chain into the material at a convex edge and into the groove at a concave one, to where it
@@ -514,8 +517,9 @@ impl Shape {
     fn sizes(&self, f: f64) -> [f64; 2] {
         let at = |x: [f64; 2]| x[0] + (x[1] - x[0]) * f;
         match *self {
-            Shape::Ball { radius } | Shape::Circle { radius } => [at(radius); 2],
-            Shape::Bevel { setback } => [at(setback[0]), at(setback[1])],
+            Shape::Ball { radius, law } => [radius[0] + (radius[1] - radius[0]) * law.at(f); 2],
+            Shape::Circle { radius } => [at(radius); 2],
+            Shape::Bevel { setback, .. } => [at(setback[0]), at(setback[1])],
             Shape::Angled { distance, .. } => [distance; 2],
         }
     }
@@ -523,8 +527,8 @@ impl Shape {
     /// Whether the sizes vary along the chain.
     fn varies(&self) -> bool {
         match *self {
-            Shape::Ball { radius } | Shape::Circle { radius } => radius[0] != radius[1],
-            Shape::Bevel { setback } => setback.iter().any(|x| x[0] != x[1]),
+            Shape::Ball { radius, .. } | Shape::Circle { radius } => radius[0] != radius[1],
+            Shape::Bevel { setback, .. } => setback.iter().any(|x| x[0] != x[1]),
             Shape::Angled { .. } => false,
         }
     }
@@ -534,8 +538,8 @@ impl Shape {
     /// is its side 0's.
     fn reach(&self) -> f64 {
         match *self {
-            Shape::Ball { radius } | Shape::Circle { radius } => radius[0].max(radius[1]),
-            Shape::Bevel { setback } => setback.iter().flatten().fold(0.0, |m, &x| m.max(x)),
+            Shape::Ball { radius, .. } | Shape::Circle { radius } => radius[0].max(radius[1]),
+            Shape::Bevel { setback, .. } => setback.iter().flatten().fold(0.0, |m, &x| m.max(x)),
             Shape::Angled { distance, .. } => distance,
         }
     }
@@ -2916,8 +2920,10 @@ impl Roll<'_> {
     /// against the way the sizes run.
     fn radius_rate(&self, at: Place) -> f64 {
         match (&self.shape, &self.along) {
-            (Shape::Ball { radius }, Some(a)) => {
-                let d = (radius[1] - radius[0]) * a.length.speed_at(self.raw_of(at)) / a.total;
+            (Shape::Ball { radius, law }, Some(a)) => {
+                let s = self.raw_of(at);
+                let d = (radius[1] - radius[0]) * law.rate(a.fraction(s)) * a.length.speed_at(s)
+                    / a.total;
                 if a.flip { -d } else { d }
             }
             _ => 0.0,
@@ -2968,6 +2974,55 @@ impl Roll<'_> {
             }
         }
         unsupported("whose contact does not settle")
+    }
+
+    /// [`Roll::trace_point`] at the length `d` along the trace from `e`, not straight from it. The
+    /// trace's length out to a straight distance is that of the chords between its points at 16
+    /// and at 32 even steps of the straight distance, taken to their limit by Richardson's
+    /// extrapolation; the straight distance is found from the chord of the circle that bends as
+    /// the trace does there, by the secant rule.
+    fn trace_point_along(
+        &self,
+        e: Point3,
+        along: Vec3,
+        i: usize,
+        k: usize,
+        f: FaceId,
+        d: f64,
+    ) -> Result<Point3> {
+        let length = |c: f64| -> Result<f64> {
+            let chords = |n: usize| -> Result<f64> {
+                let mut sum = 0.0;
+                let mut last = e;
+                for j in 1..=n {
+                    let q = self.trace_point(e, along, i, k, f, c * j as f64 / n as f64)?;
+                    sum += last.dist(q);
+                    last = q;
+                }
+                Ok(sum)
+            };
+            let (coarse, fine) = (chords(16)?, chords(32)?);
+            Ok(fine + (fine - coarse) / 3.0)
+        };
+        // A trace's length is no less than its chord, and near it for a gentle bend.
+        let (mut c0, mut c1) = (d, d);
+        let mut g0 = length(c0)? - d;
+        if g0.abs() <= 1e-3 * tol::LINEAR {
+            return self.trace_point(e, along, i, k, f, c0);
+        }
+        c1 -= g0;
+        for _ in 0..40 {
+            if c1.is_nan() || c1 <= 0.0 {
+                return unsupported("whose face turns back within its bevel's length along it");
+            }
+            let g1 = length(c1)? - d;
+            if g1.abs() <= 1e-3 * tol::LINEAR {
+                return self.trace_point(e, along, i, k, f, c1);
+            }
+            let next = c1 - g1 * (c1 - c0) / (g1 - g0);
+            (c0, g0, c1) = (c1, g1, next);
+        }
+        unsupported("whose bevel's length along its face does not settle")
     }
 
     /// Side `k`'s point of the trace at the straight distance `d` from `e`, and its face: on link
@@ -3023,8 +3078,22 @@ impl Roll<'_> {
     fn bevel(&self, at: Place) -> Result<Section> {
         let (e, along, i) = self.frame(at)?;
         let d = self.sizes(at)?;
-        let (a, fa) = self.trace_side(e, along, i, 0, d[0])?;
-        let (b, fb) = self.trace_side(e, along, i, 1, d[1])?;
+        let along_face = matches!(
+            self.shape,
+            Shape::Bevel {
+                measure: Measure::AlongFace,
+                ..
+            }
+        );
+        let side = |k: usize| {
+            if along_face {
+                self.side_point(i, k, |f| self.trace_point_along(e, along, i, k, f, d[k]))
+            } else {
+                self.trace_side(e, along, i, k, d[k])
+            }
+        };
+        let (a, fa) = side(0)?;
+        let (b, fb) = side(1)?;
         Ok(Section {
             centre: a + (b - e),
             contact: [a, b],
@@ -5412,10 +5481,10 @@ pub(super) fn swept(
     from: Option<Point3>,
     names: &[BTreeSet<FaceName>],
     spines: &[Spine],
-    rim: RimOther,
+    rim: Rims,
 ) -> Result<Brep> {
     let what = match shape {
-        Shape::Ball { radius } if radius[0] == radius[1] => None,
+        Shape::Ball { radius, .. } if radius[0] == radius[1] => None,
         Shape::Ball { .. } => Some("a rolling-ball fillet of varying radius"),
         Shape::Circle { .. } => Some("a round of varying radius along a curved edge"),
         Shape::Bevel { .. } | Shape::Angled { .. } => Some("a chamfer along a curved edge"),
@@ -5439,7 +5508,7 @@ fn swept_either(
     from: Option<Point3>,
     names: &[BTreeSet<FaceName>],
     spines: &[Spine],
-    rim: RimOther,
+    rim: Rims,
 ) -> Result<Brep> {
     #[cfg(test)]
     if let Some(past) = PAST.get() {
@@ -5489,10 +5558,11 @@ pub(super) fn solid(
     names: &[BTreeSet<FaceName>],
     spines: &[Spine],
     spec: &tool::Spec,
-    rim: RimOther,
+    rim: Rims,
 ) -> Result<Brep> {
     let shape = Shape::Ball {
         radius: [radius; 2],
+        law: Law::Linear,
     };
     let made = |past: Past| {
         swept_past(
@@ -5553,7 +5623,7 @@ fn swept_past(
     spines: &[Spine],
     past: Past,
     square: Option<&tool::Spec>,
-    rim: RimOther,
+    rim: Rims,
 ) -> Result<Brep> {
     let mut joined = false;
     #[cfg(test)]
@@ -5629,13 +5699,28 @@ fn swept_past(
     // With a rim to ride, the ball rides it; where that blend does not come out, or the rim is
     // not to be ridden ([`RimOther::Extend`]), the ball rolls on its face's surface run on past
     // the rim, and the faces beyond trim the blend.
-    let ride = rim != RimOther::Extend;
+    let ride = rim.other != RimOther::Extend;
     attempt(ride, false)
         .or_else(|e| {
             if e == Error::Canceled || !ride || !rimmed.get() {
                 return Err(e);
             }
-            attempt(false, false)
+            // Asked to refuse where the ball cannot ride, the blend run on in its place is told
+            // from none: it is refused only where it would have been made.
+            let run_on = attempt(false, false)?;
+            if rim.fallback == Fallback::Refuse {
+                let why = match e {
+                    Error::Unsupported(why) | Error::Numerical(why) | Error::InvalidInput(why) => {
+                        why
+                    }
+                    Error::InvalidResult(issues) => issues.join("; "),
+                    Error::Canceled => unreachable!("returned above"),
+                };
+                return Err(Error::InvalidInput(format!(
+                    "a fillet whose ball cannot ride the rim its face ends at: {why}"
+                )));
+            }
+            Ok(run_on)
         })
         // Where the ball has run on ahead of the chain to an end it dies out at, and the blend
         // by the chain's own sections does not come out, by a chord's there.
@@ -8287,7 +8372,7 @@ pub(in crate::blend) fn round_section_along(
         Some(from),
         &names,
         &[],
-        RimOther::Ride,
+        Rims::RIDE,
     )
 }
 
@@ -8306,8 +8391,8 @@ pub(in crate::blend) fn closed(body: &Brep, picked: &[Picked]) -> bool {
     chain(body, picked).is_some_and(|(_, closed)| closed)
 }
 
-/// `body` with the chain `picked` rounded by a rolling ball whose radius runs evenly with length
-/// along the chain, from `radius[0]` at its end nearest `from` to `radius[1]` at the other
+/// `body` with the chain `picked` rounded by a rolling ball whose radius runs with length along
+/// the chain as `law` says, from `radius[0]` at its end nearest `from` to `radius[1]` at the other
 /// ([`Shape::Ball`]): the chain [`variable_chain`] finds, the one [`fillet`](super::fillet)
 /// rounds. Each ball stands abreast of the point of the chain that sizes it, its centre in the
 /// plane square to the chain there, and touches each face at the foot of its centre. The round's
@@ -8321,6 +8406,7 @@ pub(in crate::blend) fn round_variable_along(
     picked: Vec<Picked>,
     from: Point3,
     radius: [f64; 2],
+    (law, fallback): (Law, Fallback),
     feature: &str,
 ) -> Result<Brep> {
     if !radius.iter().all(|r| r.is_finite() && *r > tol::LINEAR) {
@@ -8340,11 +8426,14 @@ pub(in crate::blend) fn round_variable_along(
         ctx,
         body,
         &picked,
-        Shape::Ball { radius },
+        Shape::Ball { radius, law },
         Some(from),
         &names,
         &[],
-        RimOther::Ride,
+        Rims {
+            other: RimOther::Ride,
+            fallback,
+        },
     )
 }
 
@@ -8386,11 +8475,12 @@ pub(in crate::blend) fn chamfer_along(
         &[picked],
         Shape::Bevel {
             setback: [on_first, on_other],
+            measure: Measure::Straight,
         },
         Some(from),
         &names,
         &[],
-        RimOther::Ride,
+        Rims::RIDE,
     )
 }
 

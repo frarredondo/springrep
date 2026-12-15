@@ -1670,6 +1670,53 @@ again for faces that curve across it, and where the faces meet too nearly flush 
 the setting is refused there. With no such edge in reach the round is the
 default's, bit for bit.
 
+`fillet_with` and `chamfer_with` take these settings besides:
+
+- **`keep`** names faces by points: a pocket or a boss the rounds would pass over. Each feature,
+  the kept faces that share edges, is taken out with `delete_faces`, one after another; the rounds
+  are made on that solid, whatever their sizes and section; and the feature is made again as its
+  own tool. Where the round cuts a pocket's material or fills round a boss, that is the rounds
+  less what closing the gaps filled, with what it took away: a kept hole is drilled through its
+  round, a kept boss stands on through it. Where the round works against the feature, filling
+  over a pocket's mouth or cutting under a boss's foot, the feature's walls run on: at each face
+  it opened into or stood on, the space on the feature's side of each wall that meets that face,
+  past the face and short of the feature's other such faces, within a box that clears the round.
+  It is cut from the fill outside the bare solid, so a hole stays open through a fill, or the
+  bare solid's part of it is put back, so a boss stands on the round. The walls run on are planes,
+  cylinders and cones, built as a round's own trims are (`cube`, `bounded`); a feature to run on
+  along any other wall is `Error::Unsupported`, naming `keep`, and so is one whose walls run on
+  meet each other or the body before they clear the round: a way out of a pocket still closed, a
+  way into the body from a boss still open, or a void the solid did not have. A sealed void, or a
+  boss over a gap, is never a result. A kept feature is cut again only where its outline is the
+  meet of its walls' sides: before the mouth's face cuts it, the space must hold all of the
+  feature within its reach, and one it does not (a slot, whose two half cylinders' insides share
+  nothing, or an L-shaped pocket, whose inner corner's walls each cut a leg off) is refused as
+  such, since the part left out would be sealed under the fill in a solid that still checks.
+  Slots and other outlines that are not convex are refused until the mouth's outline is swept. An edge
+  picked by id is the edge of the bare solid it lies along, so the two halves of an edge a kept
+  notch parts are one edge with one size.
+- **`fallback: refuse`** refuses, as `Error::InvalidInput`, a round whose ball has a rim to ride
+  and is made run straight on and cut instead: wherever the kernel would make that round by
+  default, as where the rim turns more tightly than the ball. It is told from a round no way
+  makes, which stays `Error::Unsupported`. It holds for a ball of one radius, of a radius to each
+  edge, and at a set-back corner. A round whose radius varies along a straight edge between
+  planes is the cone its balls leave, which rides nothing: with a rim in its reach it names the
+  setting as unsupported. The other sections roll no ball and take no fallback.
+- **`law: cubic`** runs a variable round's radius by `3t² − 2t³` of the chain's length, level at
+  both ends, where `linear` runs it evenly. The ball rolls as for any radius that varies, each
+  ball abreast of the point of the chain that sizes it; a straight edge between planes, whose
+  round by the linear law is a cone, is rolled too.
+- **`corner`** closes three or more chamfers that meet at a corner. `flat` cuts them by the plane
+  through the points where their contact lines cross, as `either` does. `point` leaves that
+  plane out, so the mitred bevels' planes run on to where they meet: it closes corners no flat
+  does, as four chamfers at a pyramid's apex over a rectangle.
+- **`measure: along_face`** sets a chamfer's distances, and a conic's setback, along the face in
+  the plane square to the edge. On a face whose section there is a circle (a cylinder beside a
+  straight edge, a sphere or torus about a circular one) the contact lies that arc from the edge,
+  the chord `2R·sin(d/2R)`; along a chain the bevel is swept round, the trace's length is taken
+  from its chords at 16 and 32 steps and the straight distance found by the secant rule. A
+  distance and an angle are measured straight, and name the setting where asked otherwise.
+
 A pair that picks nothing, a size that is not positive, and an edge between tangent faces are
 `Error::InvalidInput`.
 

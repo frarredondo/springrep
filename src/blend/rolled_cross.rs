@@ -19,7 +19,7 @@
 use std::collections::BTreeSet;
 
 use super::{
-    Clip, Kind, Picked, RimOther, SIDE_MARK, bend_between, clipped, faces_at, leaving, outward,
+    Clip, Kind, Picked, Rims, SIDE_MARK, bend_between, clipped, faces_at, leaving, outward,
     rolling, run, shared_edges, sides_on_body,
 };
 use crate::{
@@ -72,7 +72,7 @@ pub(super) fn blend(
     group: &[usize],
     shape: rolling::Shape,
     kind: Kind,
-    rim: RimOther,
+    rim: Rims,
     feature: &str,
 ) -> Result<Option<Brep>> {
     // The group's edges at each vertex.

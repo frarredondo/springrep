@@ -6,6 +6,8 @@
 
 use std::f64::consts::{PI, TAU};
 
+use super::{Fallback, Law, Measure};
+
 use crate::{
     boolean,
     boolean::half_space,
@@ -693,16 +695,23 @@ pub(in crate::blend) fn fillet_conic_in(
     s: &Brep,
     edges: &[EdgeId],
     setback: f64,
-    rho: f64,
+    (rho, measure): (f64, Measure),
     feature: &str,
 ) -> Result<Brep> {
     Ok(named_made(
-        fillet_conic_raw(ctx, s, edges, setback, rho)?,
+        fillet_conic_raw(ctx, s, edges, setback, rho, measure)?,
         feature,
     ))
 }
 
-fn fillet_conic_raw(ctx: &Ctx, s: &Brep, edges: &[EdgeId], setback: f64, rho: f64) -> Result<Brep> {
+fn fillet_conic_raw(
+    ctx: &Ctx,
+    s: &Brep,
+    edges: &[EdgeId],
+    setback: f64,
+    rho: f64,
+    measure: Measure,
+) -> Result<Brep> {
     if !(rho > 0.0 && rho < 1.0) {
         return Err(Error::InvalidInput(
             "a conic's rho lies between 0 and 1".into(),
@@ -712,10 +721,34 @@ fn fillet_conic_raw(ctx: &Ctx, s: &Brep, edges: &[EdgeId], setback: f64, rho: f6
     if let Some(out) = upright::conic(s, edges, setback, w, BLEND) {
         return Ok(out);
     }
-    section_blend(ctx, s, edges, &|_| setback, &|a, apex, b| Segment::Bezier {
-        ctrl: vec![a, apex, b],
-        weights: vec![1.0, w, 1.0],
-    })
+    // A face curved in the section is a sphere or a torus about a circular edge's axis, whose
+    // section there is a circle of its radius: along it, the setback is an arc's chord.
+    let bend = |f: FaceId| match &s.face(f).surface {
+        Surface::Sphere(sphere) => Some(sphere.radius),
+        Surface::Torus(torus) => Some(torus.minor),
+        _ => None,
+    };
+    for &e in edges {
+        for &c in s.edge_uses(e) {
+            if let Some(radius) = bend(s.coedge_face(c)) {
+                measure.chord(setback, radius)?;
+            }
+        }
+    }
+    let straight = |f: FaceId| match bend(f) {
+        Some(radius) => measure.chord(setback, radius).unwrap_or(setback),
+        None => setback,
+    };
+    section_blend_by(
+        ctx,
+        s,
+        edges,
+        &|_, faces| faces.map(straight),
+        &|a, apex, b| Segment::Bezier {
+            ctrl: vec![a, apex, b],
+            weights: vec![1.0, w, 1.0],
+        },
+    )
 }
 
 /// `s` with `edge`, an edge as [`fillet_conic`] takes, straight between planes or a ring,
@@ -1144,7 +1177,8 @@ pub fn fillet_variable(
     super::twins::fillet_variable(&Ctx::NONE, s, e, from, r_from, r_to, feature)
 }
 
-/// [`fillet_variable`] under `ctx`.
+/// [`fillet_variable`] under `ctx`, the radius running with the chain's length as `law` says.
+#[allow(clippy::too_many_arguments)]
 pub(in crate::blend) fn fillet_variable_in(
     ctx: &Ctx,
     s: &Brep,
@@ -1152,6 +1186,7 @@ pub(in crate::blend) fn fillet_variable_in(
     from: Point3,
     r_from: f64,
     r_to: f64,
+    (law, fallback): (Law, Fallback),
     feature: &str,
 ) -> Result<Brep> {
     // A closed edge has no end for the radius to change between: with its two radii one, the
@@ -1164,10 +1199,10 @@ pub(in crate::blend) fn fillet_variable_in(
                  from {r_from} to {r_to} between"
             )));
         }
-        return crate::blend::fillet_edges_in(ctx, s, &[e], r_from, feature);
+        return crate::blend::fillet_edges_falling(ctx, s, &[e], r_from, fallback, feature);
     }
     // On a straight convex edge between two planes that runs on into no other, the balls'
-    // envelope is a cone, made exactly. Elsewhere the ball rolls, standing abreast of the point of
+    // envelope is a cone where their radius runs evenly, made exactly. Elsewhere the ball rolls, standing abreast of the point of
     // the chain that sizes it, as it does on that edge too.
     let plane =
         |c: crate::topo::CoedgeId| matches!(s.face(s.coedge_face(c)).surface, Surface::Plane(_));
@@ -1175,7 +1210,23 @@ pub(in crate::blend) fn fillet_variable_in(
     let cone = matches!(x.curve, Some(Curve::Line(_)))
         && s.edge_uses(e).iter().all(|&c| plane(c))
         && variable::convex(s, e).unwrap_or(false)
-        && chain.len() == 1;
+        && chain.len() == 1
+        && law == Law::Linear;
+    // The cone runs straight on past a rim of its faces, and rides none: asked to refuse where
+    // its ball cannot ride one, it cannot say.
+    if cone && fallback == Fallback::Refuse {
+        let kind = crate::blend::Kind::Fillet {
+            radius: r_from.max(r_to),
+        };
+        let (rims, left) = crate::blend::rims_passed(s, &[(&chain[0], kind)]);
+        if !rims.is_empty() || left {
+            return Err(Error::Unsupported(
+                "blend setting fallback: refuse, where a round whose radius varies along a \
+                 straight edge between planes passes a rim"
+                    .into(),
+            ));
+        }
+    }
     if !cone {
         return crate::blend::rolling::round_variable_along(
             ctx,
@@ -1183,6 +1234,7 @@ pub(in crate::blend) fn fillet_variable_in(
             chain,
             from,
             [r_from, r_to],
+            (law, fallback),
             feature,
         );
     }
@@ -1405,9 +1457,13 @@ pub(in crate::blend) fn fillet_radii_in(
     ctx: &Ctx,
     s: &Brep,
     edges: &[(EdgeId, f64)],
+    fallback: Fallback,
     feature: &str,
 ) -> Result<Brep> {
-    Ok(named_made(fillet_radii_raw(ctx, s, edges)?, feature))
+    Ok(named_made(
+        fillet_radii_falling(ctx, s, edges, fallback)?,
+        feature,
+    ))
 }
 
 pub(super) fn check_radii(s: &Brep, edges: &[(EdgeId, f64)]) -> Result<()> {
@@ -1433,7 +1489,17 @@ pub(super) fn check_radii(s: &Brep, edges: &[(EdgeId, f64)]) -> Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
 fn fillet_radii_raw(ctx: &Ctx, s: &Brep, edges: &[(EdgeId, f64)]) -> Result<Brep> {
+    fillet_radii_falling(ctx, s, edges, Fallback::Cut)
+}
+
+fn fillet_radii_falling(
+    ctx: &Ctx,
+    s: &Brep,
+    edges: &[(EdgeId, f64)],
+    fallback: Fallback,
+) -> Result<Brep> {
     check_radii(s, edges)?;
     if let Ok(Some(smooth)) = uneven::rounded(s, edges) {
         return Ok(smooth);
@@ -1449,7 +1515,7 @@ fn fillet_radii_raw(ctx: &Ctx, s: &Brep, edges: &[(EdgeId, f64)]) -> Result<Brep
     };
     let (outer, inner): (Vec<_>, Vec<_>) = edges.iter().copied().partition(|e| convex(e.0));
     // The concave rounds first, as one call blends them: the convex ones then run on round them.
-    let filled = concave_radii(ctx, s, &inner)?;
+    let filled = concave_radii(ctx, s, &inner, fallback)?;
     if outer.is_empty() {
         return Ok(filled);
     }
@@ -1484,7 +1550,7 @@ fn fillet_radii_raw(ctx: &Ctx, s: &Brep, edges: &[(EdgeId, f64)]) -> Result<Brep
     for r in radii {
         ctx.poll()?;
         let these: Vec<EdgeId> = outer.iter().filter(|e| e.1 == r).map(|e| e.0).collect();
-        let round = super::fillet_edges_in(ctx, &filled, &these, r, "\u{1}fil")?;
+        let round = super::fillet_edges_falling(ctx, &filled, &these, r, fallback, "\u{1}fil")?;
         out = Some(match out {
             None => round,
             Some(o) => boolean::twins::intersection_in(ctx, &o, &round)?,
@@ -1499,7 +1565,7 @@ fn fillet_radii_raw(ctx: &Ctx, s: &Brep, edges: &[(EdgeId, f64)]) -> Result<Brep
 /// `r` or more rounded at `r`. Along an edge alone that is its own round; where edges of radii
 /// `ra < rb` meet, it is their corner rounded at `ra` and the edge of `rb` running on at `rb`
 /// to where its round ends as an edge's alone does.
-fn concave_radii(ctx: &Ctx, s: &Brep, edges: &[(EdgeId, f64)]) -> Result<Brep> {
+fn concave_radii(ctx: &Ctx, s: &Brep, edges: &[(EdgeId, f64)], fallback: Fallback) -> Result<Brep> {
     let mut radii: Vec<f64> = edges.iter().map(|e| e.1).collect();
     radii.sort_by(|a, b| a.total_cmp(b));
     radii.dedup();
@@ -1507,7 +1573,7 @@ fn concave_radii(ctx: &Ctx, s: &Brep, edges: &[(EdgeId, f64)]) -> Result<Brep> {
     for r in radii {
         ctx.poll()?;
         let these: Vec<EdgeId> = edges.iter().filter(|e| e.1 >= r).map(|e| e.0).collect();
-        let round = super::fillet_edges_in(ctx, s, &these, r, "\u{1}fil")?;
+        let round = super::fillet_edges_falling(ctx, s, &these, r, fallback, "\u{1}fil")?;
         out = Some(match out {
             None => round,
             Some(o) => boolean::twins::union_in(ctx, &o, &round)?,
@@ -1583,21 +1649,33 @@ pub(in crate::blend) fn fillet_setback_in(
     s: &Brep,
     edges: &[EdgeId],
     radius: f64,
-    setback: f64,
+    (setback, fallback): (f64, Fallback),
     feature: &str,
 ) -> Result<Brep> {
     Ok(named_made(
-        fillet_setback_raw(ctx, s, edges, radius, setback)?,
+        fillet_setback_falling(ctx, s, edges, radius, setback, fallback)?,
         feature,
     ))
 }
 
+#[cfg(test)]
 fn fillet_setback_raw(
     ctx: &Ctx,
     s: &Brep,
     edges: &[EdgeId],
     radius: f64,
     setback: f64,
+) -> Result<Brep> {
+    fillet_setback_falling(ctx, s, edges, radius, setback, Fallback::Cut)
+}
+
+fn fillet_setback_falling(
+    ctx: &Ctx,
+    s: &Brep,
+    edges: &[EdgeId],
+    radius: f64,
+    setback: f64,
+    fallback: Fallback,
 ) -> Result<Brep> {
     let (r, d) = (radius, setback);
     let (at, a) = square_corner(s, edges, r, d)?;
@@ -1647,7 +1725,7 @@ fn fillet_setback_raw(
         .filter(|&e| !wedge.edge(e).is_degenerate() && faces_of(e) == 2)
         .collect();
     let patch = super::fillet_edges_in(ctx, &wedge, &rims, r, "set")?;
-    let rounds = super::fillet_edges_in(ctx, s, edges, r, "\u{1}fil")?;
+    let rounds = super::fillet_edges_falling(ctx, s, edges, r, fallback, "\u{1}fil")?;
     let k = cube(d)?;
     boolean::twins::union_in(
         ctx,
@@ -2285,7 +2363,7 @@ mod tests {
                     && (q.y - 4.0).abs() < 1e-12
             })
             .unwrap();
-        let out = fillet_conic_raw(&Ctx::NONE, &b, &[e], 1.0, 0.5).unwrap();
+        let out = fillet_conic_raw(&Ctx::NONE, &b, &[e], 1.0, 0.5, Measure::Straight).unwrap();
         close(measure::volume(&out), 32.0 - 1.0 / 3.0);
     }
 

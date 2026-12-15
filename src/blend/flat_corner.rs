@@ -35,7 +35,9 @@ enum Finish {
 }
 
 /// The flat corner at `v`, where the picked edges `at` meet. Every edge there must be picked and
-/// have the same sense, and the contact lines on the faces must cross in one plane.
+/// have the same sense, and the contact lines on the faces must cross in one plane. Where
+/// `point`, none: the mitred chamfers' planes run on to where they meet, and need no plane of
+/// their own to close them, whether or not their contact lines cross in one.
 pub(super) fn find(
     body: &Brep,
     picked: &[Picked],
@@ -43,7 +45,8 @@ pub(super) fn find(
     outlines: &[Outline],
     at: &[usize],
     v: VertexId,
-) -> Result<Flat> {
+    point: bool,
+) -> Result<Option<Flat>> {
     let unsupported = |why: &str| Err(Error::Unsupported(format!("chamfers meeting at {why}")));
     let corner = body.vertex(v).point;
     let faces = faces_at(body, v);
@@ -72,6 +75,9 @@ pub(super) fn find(
     let picked_at: BTreeSet<_> = at.iter().map(|&i| picked[i].edge).collect();
     if picked_at != edges_at {
         return unsupported("a corner with an edge that is not chamfered");
+    }
+    if point {
+        return Ok(None);
     }
     // Where each chamfer's contact line on a face leaves the corner's section, and its direction.
     let contact = |i: usize, k: usize| -> Result<(Point3, Vec3)> {
@@ -162,13 +168,13 @@ pub(super) fn find(
     } else {
         Finish::Cut
     };
-    Ok(Flat {
+    Ok(Some(Flat {
         centre,
         normal,
         reach,
         height,
         finish,
-    })
+    }))
 }
 
 /// Close the mitred chamfers with flat corner faces named `<feature>.corner`.
@@ -240,10 +246,13 @@ mod tests {
             .collect();
         assert!(picked.len() >= 3);
         let sections: Vec<_> = picked.iter().map(|p| section(body, p).unwrap()).collect();
-        let kind = Kind::Chamfer { setback: [1.0; 2] };
+        let kind = Kind::Chamfer {
+            setback: [1.0; 2],
+            measure: crate::blend::Measure::Straight,
+        };
         let outlines: Vec<_> = sections.iter().map(|s| outline(s, kind).unwrap()).collect();
         let at: Vec<_> = (0..picked.len()).collect();
-        let error = find(body, &picked, &sections, &outlines, &at, v).unwrap_err();
+        let error = find(body, &picked, &sections, &outlines, &at, v, false).unwrap_err();
         assert!(
             matches!(error, Error::Unsupported(ref message) if message == why),
             "{error:?}"

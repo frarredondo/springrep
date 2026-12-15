@@ -259,7 +259,6 @@ fn unbuilt_settings_are_named() {
     for (name, options) in [
         ("rim_other", f().rim_other(RimOther::Shrink)),
         ("rim_same", f().rim_same(RimSame::Shrink)),
-        ("fallback", f().fallback(Fallback::Refuse)),
         ("onto_same", f().onto_same(OntoSame::Roll)),
         ("order", f().order(Order::OddLast)),
         ("end", f().end(FilletEnd::Blend)),
@@ -273,12 +272,33 @@ fn unbuilt_settings_are_named() {
     let section = conic(Measure::Straight);
     unsupported(ask(ids, variable(), &section), "section");
     unsupported(ask(ids, r, &section.clone().chain_angle(0.)), "chain_angle");
-    unsupported(ask(ids, r, &section.end(FilletEnd::Blend)), "end");
-    unsupported(ask(ids, r, &conic(Measure::AlongFace)), "measure");
+    unsupported(ask(ids, r, &section.clone().end(FilletEnd::Blend)), "end");
+    unsupported(
+        ask(ids, r, &section.clone().fallback(Fallback::Refuse)),
+        "fallback",
+    );
+    // A setback along a face is the straight one between planes.
+    same(
+        ask(ids, r, &conic(Measure::AlongFace)),
+        ask(ids, r, &conic(Measure::Straight)),
+    );
     for radius in [variable(), Radius::PerEdge(&[1.])] {
         unsupported(ask(ids, radius, &f().chain_angle(0.)), "chain_angle");
     }
-    unsupported(ask(ids, variable(), &f().law(Law::Cubic)), "law");
+    // A law has nothing to run between where the radius is one, and no rim is in reach here for
+    // a ball to fail to ride.
+    for options in [f().law(Law::Cubic), f().fallback(Fallback::Refuse)] {
+        for radius in [r, Radius::PerEdge(&[1.])] {
+            same(ask(ids, radius, &options), ask(ids, radius, &f()));
+        }
+    }
+    same(
+        ask(ids, variable(), &f().fallback(Fallback::Refuse)),
+        ask(ids, variable(), &f()),
+    );
+    let cubic = ask(ids, variable(), &f().law(Law::Cubic)).unwrap();
+    let linear = ask(ids, variable(), &f()).unwrap();
+    assert!(measure::volume(&cubic) < measure::volume(&linear) - 1e-3);
     // A face run on past its rim changes nothing where no rim is in reach.
     let extend = f().rim_other(RimOther::Extend);
     for radius in [r, variable(), Radius::PerEdge(&[1.])] {
@@ -289,15 +309,16 @@ fn unbuilt_settings_are_named() {
         ask(ids, r, &section.clone().rim_other(RimOther::Extend)),
         ask(ids, r, &section),
     );
+    // One chamfer meets no other at a corner, and lies between planes.
     let c = ChamferOptions::default;
-    for (name, options) in [
-        ("corner", c().corner(Corner::Flat)),
-        ("measure", c().measure(Measure::AlongFace)),
+    let bevel =
+        |options: &ChamferOptions| chamfer_with(&b, edges, ChamferSize::Distance(1.), options, "f");
+    for options in [
+        c().corner(Corner::Flat),
+        c().corner(Corner::Point),
+        c().measure(Measure::AlongFace),
     ] {
-        unsupported(
-            chamfer_with(&b, edges, ChamferSize::Distance(1.), &options, "f"),
-            name,
-        );
+        same(bevel(&options), bevel(&c()));
     }
 }
 
@@ -414,17 +435,25 @@ fn invalid_inputs_take_precedence() {
 }
 
 #[test]
-fn fallback_is_unbuilt_even_where_the_ball_cannot_ride_a_rim() {
+fn a_ball_that_cannot_ride_a_rim_is_refused_where_asked() {
     // At midspan the ball's foot on the wall is the centre of the rod's end.
     // It would touch the whole rim at once, with no way to roll along it.
     let axis = Frame::from_axis(Vec3::new(8., 5., 1.), Vec3::X).unwrap();
     let rod = primitive::cylinder(&axis, 0.5, 5., "rod").unwrap();
     let b = springrep::boolean::union(&block(), &rod).unwrap();
     let e = measure::edge_at(&b, Vec3::new(10., 5., 0.)).unwrap().0;
-    let options = FilletOptions::default().fallback(Fallback::Refuse);
-    let ask = |r| fillet_with(&b, Edges::Ids(&[e]), Radius::Constant(r), &options, "f");
-    unsupported(ask(0.6), "fallback");
-    unsupported(ask(1.), "fallback");
+    let ask = |r, fallback| {
+        let options = FilletOptions::default().fallback(fallback);
+        fillet_with(&b, Edges::Ids(&[e]), Radius::Constant(r), &options, "f")
+    };
+    let refused = ask(1., Fallback::Refuse);
+    assert!(
+        matches!(refused, Err(Error::InvalidInput(_))),
+        "{refused:?}"
+    );
+    assert!(ask(1., Fallback::Cut).is_ok());
+    // A ball of 0.6 rides the foot, which is refused under neither.
+    same(ask(0.6, Fallback::Refuse), ask(0.6, Fallback::Cut));
 }
 
 #[test]
@@ -445,7 +474,7 @@ fn a_variable_radius_follows_the_chain_of_one_named_edge() {
 }
 
 #[test]
-fn a_closed_rim_needs_equal_radii_even_with_an_unbuilt_law() {
+fn a_closed_rim_needs_equal_radii_whatever_its_law() {
     let b = primitive::cylinder(&Frame::WORLD, 5., 10., "b").unwrap();
     let pair = EdgeName {
         b: "b.side",
@@ -487,7 +516,7 @@ fn a_chain_is_judged_at_the_angle_asked_for() {
     let got = ask(ChamferOptions::default());
     assert!(matches!(got, Err(Error::InvalidInput(_))), "{got:?}");
     let wide = ChamferOptions::default().chain_angle(PI / 18.);
-    unsupported(ask(wide.clone().corner(Corner::Flat)), "corner");
+    same(ask(wide.clone().corner(Corner::Flat)), ask(wide.clone()));
     let out = ask(wide.clone()).unwrap();
     let rim = Vec3::new(on_next.x, on_next.y, 10.);
     assert!(measure::edge_at(&out, rim).unwrap().1 > tol::LINEAR);
@@ -499,7 +528,7 @@ fn a_chain_is_judged_at_the_angle_asked_for() {
     let batch = |options| chamfer_with(&b, both, ChamferSize::Two(1., 2.), &options, "c");
     let along = ChamferOptions::default().measure(Measure::AlongFace);
     assert!(matches!(batch(along.clone()), Err(Error::InvalidInput(_))));
-    unsupported(batch(along.chain_angle(PI / 18.)), "measure");
+    same(batch(along.chain_angle(PI / 18.)), batch(wide.clone()));
     let out = batch(wide).unwrap();
     for z in [1., 9.] {
         assert!(measure::edge_at(&out, Vec3::new(5., 0., z)).unwrap().1 <= tol::LINEAR);

@@ -42,7 +42,7 @@
 use std::collections::BTreeSet;
 
 use super::{
-    Clip, Kind, Picked, RimOther, SIDE_MARK, bend_between, clipped, cuts_along, faces_at, leaving,
+    Clip, Kind, Picked, Rims, SIDE_MARK, bend_between, clipped, cuts_along, faces_at, leaving,
     outward, remains, rolled_into::contacts_on_body, rolling, run, shared_edges, sides_on_body,
 };
 use crate::{
@@ -353,7 +353,7 @@ pub(super) fn blend(
     group: &[usize],
     radius: f64,
     kind: Kind,
-    rim: RimOther,
+    rim: Rims,
     feature: &str,
 ) -> Result<Option<Brep>> {
     #[cfg(test)]

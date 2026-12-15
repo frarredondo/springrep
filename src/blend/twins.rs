@@ -2,7 +2,7 @@
 //! [`Stage::Blending`](crate::ctx::Stage::Blending), and runs its rolling-ball fits and booleans
 //! under the same context without progress of their own.
 
-use super::{ChamferOptions, ChamferSize, EdgeName, Edges, FilletOptions, Radius, RimOther};
+use super::{ChamferOptions, ChamferSize, Corner, EdgeName, Edges, FilletOptions, Radius, Rims};
 use crate::{
     Result,
     ctx::{Ctx, Stage},
@@ -54,7 +54,7 @@ pub fn chamfer_two_named(
     ctx.finish(super::chamfer_two_named_in(
         &inner,
         body,
-        super::Pairs(pairs, super::CHAIN_ANGLE, RimOther::Ride),
+        super::Pairs(pairs, super::CHAIN_ANGLE, Rims::RIDE, Corner::Either),
         along_a,
         along_b,
         feature,
@@ -177,7 +177,12 @@ pub fn fillet_conic(
     ctx.enter(Stage::Blending, None);
     let inner = ctx.clone_without_progress();
     ctx.finish(super::shaped::fillet_conic_in(
-        &inner, s, edges, setback, rho, feature,
+        &inner,
+        s,
+        edges,
+        setback,
+        (rho, super::Measure::Straight),
+        feature,
     ))
 }
 
@@ -248,7 +253,13 @@ pub fn fillet_radii(ctx: &Ctx, s: &Brep, edges: &[(EdgeId, f64)], feature: &str)
     ctx.poll()?;
     ctx.enter(Stage::Blending, None);
     let inner = ctx.clone_without_progress();
-    ctx.finish(super::shaped::fillet_radii_in(&inner, s, edges, feature))
+    ctx.finish(super::shaped::fillet_radii_in(
+        &inner,
+        s,
+        edges,
+        super::Fallback::Cut,
+        feature,
+    ))
 }
 
 /// [`crate::blend::chamfer_distances`], under `ctx`.
@@ -279,7 +290,12 @@ pub fn fillet_setback(
     ctx.enter(Stage::Blending, None);
     let inner = ctx.clone_without_progress();
     ctx.finish(super::shaped::fillet_setback_in(
-        &inner, s, edges, radius, setback, feature,
+        &inner,
+        s,
+        edges,
+        radius,
+        (setback, super::Fallback::Cut),
+        feature,
     ))
 }
 
@@ -348,7 +364,14 @@ pub fn fillet_variable(
     ctx.enter(Stage::Blending, None);
     let inner = ctx.clone_without_progress();
     ctx.finish(super::shaped::fillet_variable_in(
-        &inner, s, e, from, r_from, r_to, feature,
+        &inner,
+        s,
+        e,
+        from,
+        r_from,
+        r_to,
+        (super::Law::Linear, super::Fallback::Cut),
+        feature,
     ))
 }
 

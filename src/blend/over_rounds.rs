@@ -33,7 +33,7 @@ use std::collections::BTreeSet;
 use std::f64::consts::{PI, TAU};
 
 use super::{
-    Clip, Kind, Picked, RimOther, clipped, cuts_along, faces_at, leaving, outward, rolling,
+    Clip, Kind, Picked, Rims, clipped, cuts_along, faces_at, leaving, outward, rolling,
     rolling::tool::Crease, run, shared_edges,
 };
 use crate::{
@@ -72,7 +72,7 @@ pub(super) fn blend(
     picked: &[Picked],
     groups: &[Vec<usize>],
     radius: f64,
-    rim: RimOther,
+    rim: Rims,
     feature: &str,
 ) -> Result<Option<Brep>> {
     let mut pieces = Vec::with_capacity(groups.len());
@@ -115,7 +115,7 @@ fn piece(
     picked: &[Picked],
     group: &[usize],
     radius: f64,
-    rim: RimOther,
+    rim: Rims,
     feature: &str,
 ) -> Result<Option<(Brep, Vec<Crease>)>> {
     // An open chain, every edge concave, running straight on through each inner vertex.

@@ -1384,7 +1384,7 @@ mod tests {
 
     use super::{MARK, Spec};
     use crate::{
-        blend::{CHAIN_ANGLE, EdgeName, Pairs, RimOther, Skip, pick, rolling},
+        blend::{CHAIN_ANGLE, Corner, EdgeName, Pairs, Rims, Skip, pick, rolling},
         ctx::Ctx,
         geom::Surface,
         math::{Frame, Point3, Vec2, Vec3},
@@ -1415,7 +1415,7 @@ mod tests {
         };
         let chain = pick(
             &body,
-            Pairs(&[pair], CHAIN_ANGLE, RimOther::Ride),
+            Pairs(&[pair], CHAIN_ANGLE, Rims::RIDE, Corner::Either),
             &Skip::default(),
             true,
         )
@@ -1442,7 +1442,7 @@ mod tests {
             &names,
             &[],
             &spec,
-            RimOther::Ride,
+            Rims::RIDE,
         )
         .unwrap();
         let back = piece
@@ -1477,7 +1477,7 @@ mod tests {
         let pair = EdgeName { a, b, exact: false };
         let chain = pick(
             body,
-            Pairs(&[pair], CHAIN_ANGLE, RimOther::Ride),
+            Pairs(&[pair], CHAIN_ANGLE, Rims::RIDE, Corner::Either),
             &Skip::default(),
             true,
         )
@@ -1504,7 +1504,7 @@ mod tests {
             &names,
             &[],
             &spec,
-            RimOther::Ride,
+            Rims::RIDE,
         )
         .unwrap()
     }
@@ -1609,7 +1609,7 @@ mod tests {
         };
         let chain = pick(
             &body,
-            Pairs(&[pair], CHAIN_ANGLE, RimOther::Ride),
+            Pairs(&[pair], CHAIN_ANGLE, Rims::RIDE, Corner::Either),
             &Skip::default(),
             true,
         )
@@ -1633,7 +1633,7 @@ mod tests {
             &names,
             &[],
             &spec,
-            RimOther::Ride,
+            Rims::RIDE,
         )
         .unwrap();
         assert_eq!(kinds(&piece), [6, 1, 0, 0, 0]);
