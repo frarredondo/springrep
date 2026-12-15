@@ -5523,9 +5523,19 @@ fn surface_run(s: &Section, o: &Outline, clip: &Clip, k: usize) -> Option<(f64, 
     } else {
         0.0
     };
-    let back = crossings
+    // A point on the surface at the end, or one the surface keeps there and first takes ahead,
+    // is taken nowhere behind short of the far side: the corner and flank of a section that
+    // ends on the rim of its own body's cone. Rounding may put the corner's crossing just ahead.
+    let far_side_behind = |q: &[f64; 4], ts: &[f64]| {
+        let &[_, _, c, slack] = q;
+        let kept = if inside { c < -slack } else { c > slack };
+        c.abs() <= slack || (kept && ts.iter().any(|&t| t > zero))
+    };
+    let back = quadratics
         .iter()
-        .filter_map(|ts| ts.iter().copied().filter(|&t| t <= zero).reduce(f64::max))
+        .zip(&crossings)
+        .filter(|(q, ts)| !far_side_behind(q, ts))
+        .filter_map(|(_, ts)| ts.iter().copied().filter(|&t| t <= zero).reduce(f64::max))
         .fold(0.0f64, |m, t| m.max(-t));
     let mut roots: Vec<f64> = crossings.into_iter().flatten().collect();
     roots.retain(|&t| t > 0.0);
