@@ -67,10 +67,13 @@ pub enum EndCondition {
     /// When both ends are free, the loft uses its usual fit.
     #[default]
     Free,
+    /// Select the cubic fit even when neither end has a prescribed tangent.
+    /// The second derivative in homogeneous coordinates is zero at this end.
+    Natural,
     /// Square to the section's plane and pointing along the loft.
     Normal {
         /// A finite positive multiple of the mean length of the matched control points'
-        /// polylines across the sections, over all loops, per unit of chord-length parameter.
+        /// polylines across the sections, over all loops, per unit of normalized parameter.
         magnitude: f64,
     },
 }
@@ -83,6 +86,10 @@ pub struct LoftOptions {
     pub start: EndCondition,
     /// How the sides reach the last section. A loft to a point takes none.
     pub end: EndCondition,
+    /// Finite, strictly increasing parameters, one per section and one for the apex if present.
+    /// Normalized to `[0, 1]` and shared by every loop. By default each loop uses chord length
+    /// or, for guided loops, the mean guide parameters.
+    pub parameters: Option<Vec<f64>>,
     /// Each connection gives one point on each section's outline in order. The side edges follow
     /// those points. Omit the apex from the points.
     pub connections: Vec<Vec<Point3>>,
@@ -101,6 +108,12 @@ impl LoftOptions {
     /// These options with [`end`](LoftOptions::end) set to `end`.
     pub fn end(self, end: EndCondition) -> LoftOptions {
         LoftOptions { end, ..self }
+    }
+
+    /// Set the [section parameters](LoftOptions::parameters) of a smooth loft.
+    pub fn parameters(mut self, parameters: Vec<f64>) -> LoftOptions {
+        self.parameters = Some(parameters);
+        self
     }
 
     /// These options with `points` added to [`connections`](LoftOptions::connections).
@@ -562,10 +575,14 @@ pub fn loft_to_point(
 /// [`loft`], or [`loft_to_point`] with an `apex`, with optional end conditions, connections,
 /// guides and a path.
 ///
-/// With a [`Normal`](EndCondition::Normal) end, the loft is smooth even through two sections.
+/// With a [`Normal`](EndCondition::Normal) or [`Natural`](EndCondition::Natural) end,
+/// the loft is smooth even through two sections.
 /// Each unguided control column is fitted in homogeneous coordinates by a cubic spline through all
 /// sections, with a knot at each section and a natural end at any free end. The derivative scale
 /// is measured before the fit or further refinement of the matched columns.
+///
+/// Explicit [parameters](LoftOptions::parameters) replace the default spacing, not the choice
+/// of fit. Invalid spacing or parameters on a ruled or path loft give [`Error::InvalidInput`].
 ///
 /// [Guides](loft_guided) keep their own end tangents. A guide on a ruled loft, or one whose
 /// tangent disagrees with a normal end, gives [`Error::InvalidInput`]. Connections take
@@ -592,6 +609,9 @@ pub fn loft_with(
     feature: &str,
 ) -> Result<Brep> {
     let ends = [&options.start, &options.end];
+    if options.parameters.is_some() && (ruled || options.path.is_some()) {
+        return invalid("a ruled loft or a loft along a path takes no section parameters");
+    }
     if ruled && !options.guides.is_empty() {
         return invalid("a ruled loft takes no guides");
     }
@@ -943,6 +963,20 @@ fn lofted(
     feature: &str,
 ) -> Result<Brep> {
     let (profiles, along) = prepare(sections, apex)?;
+    let spacing = if let Some(values) = &options.parameters {
+        let count = sections.len() + usize::from(apex.is_some());
+        if values.len() != count {
+            return invalid("a loft takes one parameter per section including the apex");
+        }
+        let span = values[count - 1] - values[0];
+        let ts: Vec<_> = values.iter().map(|t| (t - values[0]) / span).collect();
+        if span <= 0.0 || !ts.iter().all(|t| t.is_finite()) || !ts.windows(2).all(|w| w[0] < w[1]) {
+            return invalid("loft parameters must be finite and strictly increasing");
+        }
+        Some(ts)
+    } else {
+        None
+    };
     let connected = !options.connections.is_empty();
     let ends = [&options.start, &options.end];
     let conditioned = ends.iter().any(|&e| *e != EndCondition::Free);
@@ -989,7 +1023,7 @@ fn lofted(
     let frames =
         frames.ok_or_else(|| Error::InvalidInput("a loft section has no outline".into()))?;
     let given = std::array::from_fn(|i| match *ends[i] {
-        EndCondition::Free => None,
+        EndCondition::Free | EndCondition::Natural => None,
         EndCondition::Normal { magnitude } => {
             Some(frames[i].z * (magnitude * (length / points as f64)))
         }
@@ -1000,18 +1034,30 @@ fn lofted(
     for (pieces, columns, params, connections, guides) in matched {
         let rows = pieces.len();
         let bands = if !guides.is_empty() {
-            vec![guide::band(&columns, &guides, given)?]
+            vec![guide::band(
+                &columns,
+                &guides,
+                conditioned.then_some(given),
+                spacing.as_deref(),
+            )?]
         } else if let Some(params) = params {
             vec![smooth_band(
                 &columns,
                 rows,
-                &rail::clamped(&params, given)?,
+                &rail::clamped(spacing.as_deref().unwrap_or(&params), given)?,
             )?]
         } else if ruled || rows == 2 {
             ruled_bands(&pieces, &columns)?
         } else {
-            let (params, _) = chord_params(&columns, rows);
-            vec![smooth_band(&columns, rows, &across(&columns, &params)?)?]
+            let defaults;
+            let params = match &spacing {
+                Some(ts) => ts,
+                None => {
+                    defaults = chord_params(&columns, rows).0;
+                    &defaults
+                }
+            };
+            vec![smooth_band(&columns, rows, &across(&columns, params)?)?]
         };
         let names: Vec<Names> = pieces[0].iter().map(|p| p.names.clone()).collect();
         if !connections.is_empty() {

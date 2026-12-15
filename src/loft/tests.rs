@@ -64,6 +64,64 @@ fn normal_ends(magnitude: f64) -> LoftOptions {
         .end(condition)
 }
 
+#[test]
+fn natural_loft_follows_the_given_section_parameters() {
+    // A C² piecewise cubic with zero second derivative at both ends.
+    let width = |t: f64| 4. + t.powi(3) - (t - 0.25).max(0.).powi(3) - (t - 0.75).max(0.).powi(3);
+    let sections = [0., 0.25, 0.75, 1.].map(|t| square(width(t), 20. * t));
+    let options = LoftOptions::default()
+        .start(EndCondition::Natural)
+        .end(EndCondition::Natural)
+        .parameters(vec![2., 3., 5., 6.]);
+    let b = loft_with(&sections, None, false, &options, "lf").unwrap();
+    let mut sides = 0;
+    for f in b.face_ids() {
+        let Surface::Nurbs(s) = &b.face(f).surface else {
+            continue;
+        };
+        sides += 1;
+        let mid = s.iso_curve(true, 0.5);
+        for t in [0., 0.125, 0.25, 0.5, 0.75, 0.875, 1.] {
+            let p = mid.eval(t);
+            assert!((p.z - 20. * t).abs() < tol::LINEAR);
+            assert!((p.x.hypot(p.y) - width(t) / 2.).abs() < tol::LINEAR);
+        }
+        for t in [0., 1.] {
+            assert!(mid.d2(t).2.norm() < tol::LINEAR);
+        }
+    }
+    assert_eq!(sides, 4);
+}
+
+#[test]
+fn section_parameters_must_span_the_smooth_loft_in_order() {
+    let sections = [square(4., 0.), square(6., 5.), square(5., 10.)];
+    for values in [
+        vec![],
+        vec![0., 1.],
+        vec![0., 0., 1.],
+        vec![2., 1., 0.],
+        vec![0., 2., 1.],
+        vec![0., f64::NAN, 1.],
+        vec![0., 1., f64::INFINITY],
+    ] {
+        let options = LoftOptions::default().parameters(values);
+        assert!(matches!(
+            loft_with(&sections, None, false, &options, "lf"),
+            Err(Error::InvalidInput(_))
+        ));
+    }
+    let options = LoftOptions::default().parameters(vec![0., 1., 2.]);
+    assert!(matches!(
+        loft_with(&sections, None, true, &options, "lf"),
+        Err(Error::InvalidInput(_))
+    ));
+    assert!(matches!(
+        loft_with(&sections, Some(Vec3::Z * 15.), false, &options, "lf"),
+        Err(Error::InvalidInput(_))
+    ));
+}
+
 /// Integrate 4s² z′ over [0, end], with s the half-width and s and z given by their coefficients.
 fn square_slice_volume(s: [f64; 4], z: [f64; 4], end: f64) -> f64 {
     let mut volume = 0.0;

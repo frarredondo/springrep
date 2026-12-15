@@ -217,7 +217,8 @@ pub(super) fn align(rings: &mut [Ring], first: &LoopGuide) -> Result<()> {
 pub(super) fn band(
     columns: &[Vec<Rail>],
     guides: &[LoopGuide],
-    given: [Option<Vec3>; 2],
+    ends: Option<[Option<Vec3>; 2]>,
+    spacing: Option<&[f64]>,
 ) -> Result<Band> {
     if guides.iter().any(|g| rational(&g.rail)) || columns.iter().flatten().any(rational) {
         return Err(Error::Unsupported(
@@ -226,13 +227,14 @@ pub(super) fn band(
     }
     let rows = columns[0].len();
     let k = columns.len();
-    let common: Vec<f64> = (0..rows)
+    let mean: Vec<f64> = (0..rows)
         .map(|s| guides.iter().map(|g| g.params[s]).sum::<f64>() / guides.len() as f64)
         .collect();
-    let acr = if given.iter().any(Option::is_some) {
-        rail::clamped(&common, given)?
+    let common = spacing.unwrap_or(&mean);
+    let acr = if let Some(given) = ends {
+        rail::clamped(common, given)?
     } else {
-        rail::interpolation(&common)?
+        rail::interpolation(common)?
     };
     let mut sides = vec![None; k];
     for LoopGuide { rail, params } in guides {
@@ -255,14 +257,14 @@ pub(super) fn band(
             rail::point(pw[1]) - rail.start(),
             rail.end() - rail::point(pw[pw.len() - 2]),
         ];
-        for (t, normal) in tangents.into_iter().zip(given) {
+        for (t, normal) in tangents.into_iter().zip(ends.unwrap_or_default()) {
             if let Some(d) = normal
                 && t.unit_or_zero().dist(d.unit_or_zero()) > tol::ANGULAR
             {
                 return invalid("a loft's guide disagrees with a normal end");
             }
         }
-        sides[j] = Some(rail.reparameterized(params, &common));
+        sides[j] = Some(rail.reparameterized(params, common));
     }
     let sides: Vec<_> = sides
         .into_iter()
