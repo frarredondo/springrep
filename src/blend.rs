@@ -1099,6 +1099,8 @@ enum End {
     Short(f64),
     /// Runs past the vertex and is trimmed by a surface through it.
     Trim(Clip),
+    /// Run a straight piece through the end wall and cut it on the wall's spline.
+    Spline { face: FaceId, sign: f64, run: f64 },
 }
 
 /// A surface through a vertex, and the side of it a piece keeps.
@@ -2126,7 +2128,8 @@ fn blend_settled(
                     continue;
                 }
                 let (s, o) = (&sections[*i], &outlines[*i]);
-                ends[*i][end] = free_end(body, &picked[*i], o, v)?;
+                let spline = matches!(s.path, Path::Prism { .. });
+                ends[*i][end] = wall_end(body, &picked[*i], o, v, spline)?;
                 beyonds[*i][end] = run::beyond(body, &picked, &picked[*i], s, o, v);
                 let plain = beyonds[*i][end]
                     .as_ref()
@@ -2527,7 +2530,14 @@ fn blend_settled(
             tools.push(None);
             continue;
         }
-        let tool = trimmed(&sections[i], &outlines[i], ends[i], &beyonds[i], feature)?;
+        let tool = trimmed(
+            body,
+            &sections[i],
+            &outlines[i],
+            ends[i],
+            &beyonds[i],
+            feature,
+        )?;
         tools.push(Some(spilled(body, tool, &spills[i], feature)?));
     }
     // The balls at the two ends of such a piece are one sphere.
@@ -5569,6 +5579,12 @@ fn inward_point(body: &Brep, e: EdgeId, v: VertexId, step: f64) -> Point3 {
 /// The end of a piece whose edge meets no other picked edge at `v`, square on the one other face
 /// there or trimmed where it runs past that face.
 fn free_end(body: &Brep, pk: &Picked, o: &Outline, v: VertexId) -> Result<End> {
+    wall_end(body, pk, o, v, false)
+}
+
+/// Only a straight blend with a free end can run its tool through a spline wall.
+/// Corner joins need an analytic clip to intersect with the other pieces.
+fn wall_end(body: &Brep, pk: &Picked, o: &Outline, v: VertexId, spline: bool) -> Result<End> {
     let unsupported = || {
         Err(Error::Unsupported(
             "a blend whose edge ends where more than one other face meets it, or on a face that is \
@@ -5617,6 +5633,16 @@ fn free_end(body: &Brep, pk: &Picked, o: &Outline, v: VertexId) -> Result<End> {
             && bends_away(body, *f, at, n, along, o) =>
         {
             Clip::Plane { origin: at, keep }
+        }
+        Surface::Nurbs(_) | Surface::Extrusion(_) if spline && along.dot(n).abs() >= GLANCING => {
+            // Allow twice the section's reach at this incidence. Check after the cut
+            // that the wall took the entire end of the prism.
+            return Ok(End::Spline {
+                face: *f,
+                // A post stands outside the wall; a pocket ends on its inside.
+                sign: along.dot(n).signum(),
+                run: 2.0 * o.radius / along.dot(n).abs(),
+            });
         }
         _ => return unsupported(),
     };
@@ -6241,6 +6267,7 @@ fn end_reach(s: &Section, o: &Outline, end: End, k: usize) -> Result<(Point3, f6
     let (ext, back) = match end {
         End::Exact => (0.0, 0.0),
         End::Short(d) => (-d, 0.0),
+        End::Spline { run, .. } => (run, run),
         End::Trim(clip) => {
             match surface_run(s, o, &clip, k).or_else(|| ring_stop(s, o, &clip, k)) {
                 Some(run) => run,
@@ -6322,7 +6349,7 @@ fn sewing_tools(
             tool.clone()
         } else {
             let (s, o) = (&e.sections[i], &e.outlines[i]);
-            trimmed(s, o, ends[i], &e.beyonds[i], feature).map_err(|x| x.to_string())?
+            trimmed(body, s, o, ends[i], &e.beyonds[i], feature).map_err(|x| x.to_string())?
         };
         out.push(Some(sew::marked(tool, i)));
         taken.push(b);
@@ -6350,6 +6377,7 @@ fn sewing_tools(
 
 /// A piece trimmed by the faces past any short edge its contact runs beyond, at either end.
 fn trimmed(
+    body: &Brep,
     s: &Section,
     o: &Outline,
     ends: [End; 2],
@@ -6365,6 +6393,33 @@ fn trimmed(
             run::WHOLE_FACE => Error::InvalidInput(why.clone()),
             _ => Error::Unsupported(why.clone()),
         })?;
+        if let End::Spline { face, sign, run } = ends[k] {
+            let at = s.path.place(s.p, k == 1);
+            let mark = format!("{feature}_wall_{k}");
+            let cut = rolled_mixed::beside_wall(body, face, at, sign, run + o.radius, &mark)?;
+            tool = boolean::difference(&tool, &cut)?;
+            // A wall that turns back, or runs out before covering the section,
+            // can leave the prism's cap or the temporary solid's closing faces.
+            let cap = FaceName::new(feature, [FaceName::START, FaceName::END][k]);
+            let mut walls = 0;
+            for f in tool.face_ids() {
+                for name in &tool.face(f).names {
+                    if name == &cap || (name.feature == mark && name.face != "wall") {
+                        return Err(Error::Unsupported(
+                            "a fillet that runs past its spline wall".into(),
+                        ));
+                    }
+                    if name.feature == mark {
+                        walls += 1;
+                    }
+                }
+            }
+            if walls != 1 || tool.solid_ids().count() != 1 {
+                return Err(Error::Unsupported(
+                    "a fillet not cut once by its spline wall".into(),
+                ));
+            }
+        }
         if bk.extra.is_empty() {
             continue;
         }
@@ -6622,7 +6677,7 @@ fn spine(s: &Section, ends: [End; 2], radius: f64) -> Option<[Point3; 2]> {
         match end {
             End::Exact => {}
             End::Short(d) => z[k] += if k == 0 { d } else { -d },
-            End::Trim(_) => return None,
+            End::Trim(_) | End::Spline { .. } => return None,
         }
     }
     Some(z.map(|z| frame.to_world(Vec3::new(c.x, c.y, z))))

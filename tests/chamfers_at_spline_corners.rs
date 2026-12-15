@@ -160,6 +160,62 @@ fn a_blend_can_end_on_a_spline_wall_that_bends_away() {
 }
 
 #[test]
+fn a_pocket_round_reaches_the_spline_without_leaving_a_cap_beyond_it() {
+    let knots = [0., 0., 0., 0., 1., 1., 1., 1.];
+    let heights: Vec<_> = (0..4)
+        .map(|i| (0..4).map(|j| 5. + f64::from(2 * i + j) / 3.).collect())
+        .collect();
+    let slab = springrep::primitive::slab(
+        &Frame::WORLD,
+        [20., 20.],
+        (&knots, &knots),
+        &heights,
+        "slab",
+    )
+    .unwrap();
+    let frame = Frame::WORLD.translated(Vec3::new(8., 8., 2.));
+    let cutter = block(&frame, Vec3::new(4., 4., 18.), "pit").unwrap();
+    let pocket = difference(&slab, &cutter).unwrap();
+    let edge = measure::edge_at(&pocket, Vec3::new(8., 12., 3.)).unwrap().0;
+    let rounded = springrep::blend::fillet_edges(&pocket, &[edge], 1.8, "round").unwrap();
+    let edge = measure::edge_at(&cutter, Vec3::new(8., 12., 3.)).unwrap().0;
+    let cut = springrep::blend::fillet_edges(&cutter, &[edge], 1.8, "round").unwrap();
+    let expected = difference(&slab, &cut).unwrap();
+    assert_volume(&rounded, measure::volume(&expected), 1e-6, "pit");
+}
+
+#[test]
+fn straight_rounds_stop_on_a_wall_that_bows_past_its_tangent_plane() {
+    // An L whose uprights end at z = 6 + (x - 3)² / 20. The inside round
+    // adds material up to the wall, the outside round takes it away.
+    let points =
+        [(0., 0.), (6., 0.), (6., 3.), (3., 3.), (3., 6.), (0., 6.)].map(|(x, y)| Vec2::new(x, y));
+    let profile = Profile::polygon(&points, &["a", "b", "c", "d", "e", "f"]);
+    let l = extrude(&profile, &Frame::WORLD, 9., "l").unwrap();
+    let roof = Profile::outline(vec![
+        NamedSegment::line(Vec2::new(-1., -1.), Vec2::new(7., -1.), "base"),
+        NamedSegment::line(Vec2::new(7., -1.), Vec2::new(7., 6.8), "right"),
+        NamedSegment::new(
+            Segment::Bezier {
+                ctrl: vec![Vec2::new(7., 6.8), Vec2::new(3., 5.2), Vec2::new(-1., 6.8)],
+                weights: vec![1.; 3],
+            },
+            "wall",
+        ),
+        NamedSegment::line(Vec2::new(-1., 6.8), Vec2::new(-1., -1.), "left"),
+    ]);
+    let frame = Frame::new(Vec3::new(0., 7., 0.), -Vec3::Y, Vec3::X).unwrap();
+    let roof = extrude(&roof, &frame, 8., "roof").unwrap();
+    let cut = intersection(&l, &roof).unwrap();
+    for pair in [("l.c", "l.d"), ("l.a", "l.b")] {
+        let before = intersection(&fillet(&l, &[pair], 1., "round").unwrap(), &roof).unwrap();
+        let after = fillet(&cut, &[pair], 1., "round").unwrap();
+        assert_volume(&after, measure::volume(&before), 1e-6, pair.0);
+        assert_eq!(after.face_count(), before.face_count());
+    }
+}
+
+#[test]
 fn a_chamfer_round_a_quarter_disc_turns_from_a_spline_into_straight_edges() {
     let (r, d) = (10.0, 1.0);
     // At depth d − s, keep x > s, y > s and r < ρ = R − s.
@@ -206,7 +262,7 @@ fn a_chamfer_named_by_the_spline_cannot_leave_the_straight_rim_sharp() {
 }
 
 #[test]
-fn chamfers_refuse_three_edges_at_a_spline_corner_and_a_wall_that_bows_forward() {
+fn chamfers_refuse_three_edges_at_a_spline_corner() {
     let body = quarter(10.0, rational_wall(10.0, 10.0));
     let mut edges = RIM.to_vec();
     edges.extend([
@@ -218,13 +274,29 @@ fn chamfers_refuse_three_edges_at_a_spline_corner_and_a_wall_that_bows_forward()
         chamfer(&body, &edges, 1.0, "bevel"),
         Err(Error::Unsupported(_))
     ));
+}
 
+#[test]
+fn a_chamfer_stops_on_a_wall_that_bows_forward() {
     let (r, d) = (1000.0, 0.5);
     let concave = quarter(r, rational_wall(r, 400.0));
-    assert!(matches!(
-        chamfer(&concave, &X_EDGE, d, "bevel"),
-        Err(Error::Unsupported(_))
-    ));
+    let body = chamfer(&concave, &X_EDGE, d, "bevel").unwrap();
+    // The chamfer removes a strip of width x(y) and depth d - y.
+    let wall = |t: f64| {
+        let mid = 2. * FRAC_1_SQRT_2 * t * (1. - t);
+        let weight = (1. - t).powi(2) + mid + t * t;
+        Vec2::new(r * (1. - t).powi(2) + 400. * mid, r * t * t + 400. * mid) / weight
+    };
+    let removed = integral(0., d, |y| {
+        let t = crossing(0., 1., |t| wall(t).y - y);
+        wall(t).x * (d - y)
+    });
+    assert_volume(
+        &body,
+        measure::volume(&concave) - removed,
+        1e-6,
+        "concave wall",
+    );
     let convex = quarter(r, rational_wall(r, r));
     let body = chamfer(&convex, &X_EDGE, d, "bevel").expect("the convex twin");
     assert_volume(&body, volume_after_x_chamfer(r, d), 1e-6, "convex twin");
