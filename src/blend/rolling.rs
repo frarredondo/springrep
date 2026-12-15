@@ -2320,7 +2320,12 @@ impl Roll<'_> {
                 feet: None,
             });
         }
-        let (_, _, i) = self.frame(at)?;
+        let (p, _, i) = self.frame(at)?;
+        if self.shape.steady_ball()
+            && let Some(sec) = self.crease_section(i, p)
+        {
+            return Ok(sec);
+        }
         self.ball(at, guess).or_else(|err| {
             // Near an end where the blend dies out the two faces' normals, Newton's rows, are
             // nearly one, and Newton settles only from near the centre: it is reached from
@@ -2332,6 +2337,55 @@ impl Roll<'_> {
                 Some(end) => self.toward_vanish(at, raw, end).map_err(|_| err),
                 None => Err(err),
             }
+        })
+    }
+
+    /// Where both planes give way at once to equal rounds of radius R, the crease
+    /// scales about the axes' intersection to the crossing of the offset cylinders
+    /// of radius R-r. Carry each radial direction over from the crease: near r=R
+    /// projecting the centre back to a cylinder loses the direction altogether.
+    fn crease_section(&self, i: usize, p: Point3) -> Option<Section> {
+        let face = self.links[i].faces;
+        let [Surface::Cylinder(a), Surface::Cylinder(b)] = face.map(|f| self.surface(f)) else {
+            return None;
+        };
+        let last = self.links.len() - 1;
+        if last == 0 || a.radius != b.radius || self.radius >= a.radius {
+            return None;
+        }
+        let (end, next) = if i == 0 {
+            (self.vanish[0].as_ref()?, 1)
+        } else if i == last {
+            (self.vanish[1].as_ref()?, last - 1)
+        } else {
+            return None;
+        };
+        if !self.links[next]
+            .faces
+            .iter()
+            .all(|&f| matches!(self.surface(f), Surface::Plane(_)))
+        {
+            return None;
+        }
+        let origin = end.point + (end.centre - end.point) * (a.radius / self.radius);
+        let radial = |c: &crate::geom::Cylinder, q: Point3| {
+            let d = q - c.frame.origin;
+            d - c.frame.z * d.dot(c.frame.z)
+        };
+        if [a, b].iter().any(|c| {
+            radial(c, origin).norm() > SETTLED
+                || (radial(c, p).norm() - c.radius).abs() > tol::LINEAR
+        }) {
+            return None;
+        }
+        let centre = origin + (p - origin) * ((a.radius - self.radius) / a.radius);
+        let contact = [a, b].map(|c| centre + radial(c, p) * (self.radius / a.radius));
+        Some(Section {
+            centre,
+            contact,
+            face,
+            radius: Some(self.radius),
+            feet: None,
         })
     }
 

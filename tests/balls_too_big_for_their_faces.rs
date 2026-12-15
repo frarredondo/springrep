@@ -106,8 +106,72 @@ fn assert_redone(body: &Brep, p: [f64; 3], r: f64, room: bool) {
     assert_eq!(named("first"), 3, "{r}");
 }
 
-/// Radii past `R` at which the earlier rounds are made again round the new one.
-const REDONE: [f64; 4] = [R * (1.0 + 1e-6), 2.2, 2.5, 2.8];
+/// Radii at or past `R` at which the earlier rounds are made again round the new one.
+const REDONE: [f64; 5] = [R, R * (1.0 + 1e-6), 2.2, 2.5, 2.8];
+
+/// The box rounded at r < R. Above z = h the centre follows
+/// (R - d cos t, R - d cos t, h + d sin t), d = R - r. Its speed is d w,
+/// w² = 1 + sin² t, and its outward normal in the plane x = y turns at
+/// √2/w². The ball's contacts have normals (-cos t, 0, sin t) and
+/// (0, -cos t, sin t), so the arc spans ±asin(cos t/√2) about that normal.
+fn down_crease(r: f64) -> (f64, f64) {
+    use std::f64::consts::{FRAC_PI_2, FRAC_PI_4, SQRT_2};
+    let (side, h, d) = (20., 10. - R, R - r);
+    let spandrel = |s: f64| s * s * (1. - FRAC_PI_4);
+    // The first two rounds remove two prisms, counted twice where they
+    // overlap: at height h + R sin t the overlap is a square of side R(1-cos t).
+    let volume = side * side * 10. - 2. * side * spandrel(R) + R.powi(3) * (5. / 3. - FRAC_PI_2);
+    // Each cylinder has length side - R(1-cos t). The top strips share
+    // one square and the far ends each lose one spandrel.
+    let area =
+        2. * side * (side + 20.) - 4. * side * R + R * R + 2. * R * ((side - R) * FRAC_PI_2 + R)
+            - 2. * spandrel(R);
+
+    // Simpson's rule in t and in the angle u around each half arc.
+    const N: usize = 128;
+    let weight = |i| match i {
+        0 | N => 1.,
+        _ if i % 2 == 0 => 2.,
+        _ => 4.,
+    };
+    let dt = FRAC_PI_2 / N as f64;
+    let (mut patch, mut flux) = (0., 0.);
+    for i in 0..=N {
+        let (sin, cos) = (i as f64 * dt).sin_cos();
+        let w = (1. + sin * sin).sqrt();
+        let du = (cos / SQRT_2).asin() / N as f64;
+        for j in 0..=N {
+            let k = (j as f64 * du).cos();
+            let nz = SQRT_2 * sin / w * k;
+            // The arc advances with the centre plus the turn of its normal.
+            let da =
+                r * (d * w + r * SQRT_2 / (w * w) * k) * 2. * weight(i) * weight(j) * dt * du / 9.;
+            patch += da;
+            flux += (d * sin + r * nz) * nz * da;
+        }
+    }
+    // Each old cylinder loses a strip of width r cos t and area Rr.
+    // Integrate (z-h)n_z over that strip: R²r ∫ sin² t cos t dt = R²r/3.
+    // The closing face at h contributes nothing to this volume flux.
+    (
+        volume - h * spandrel(r) - 2. * R * R * r / 3. + flux,
+        area + h * r * (FRAC_PI_2 - 2.) - spandrel(r) - 2. * R * r + patch,
+    )
+}
+
+#[test]
+fn a_smaller_ball_runs_between_both_rounds_until_they_meet_flush() {
+    let b = block(&Frame::WORLD, Vec3::new(20., 20., 10.), "box").unwrap();
+    let b = rounded(&b, &[[8., 0., 10.], [0., 8., 10.]]);
+    let edge = edge_at(&b, Vec3::new(0., 0., 4.)).unwrap().0;
+    for r in [1., R * (1. - 1e-6)] {
+        let (v, a) = down_crease(r);
+        let out = fillet_edges(&b, &[edge], r, "second").unwrap();
+        assert!(check(&out).is_empty());
+        assert!((volume(&out) - v).abs() < 1e-6);
+        assert!((area(&out) - a).abs() < 1e-6);
+    }
+}
 
 #[test]
 fn a_round_up_a_box_s_upright_larger_than_the_two_rounds_whose_crease_it_runs_on_runs_them_on_round_it()

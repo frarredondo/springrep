@@ -1505,7 +1505,7 @@ fn blend_selected(
     let make = |body: &Brep, edges| {
         blend_picked(ctx, body, pairs, skip, edges, kind, feature, swing, spines)
     };
-    // Where the chain runs on down the crease of earlier rounds smaller than the ball, the earlier
+    // Where the chain runs on down the crease of earlier rounds no larger than the ball, the earlier
     // rounds are made again after it, run on round it ([`to_redo`]).
     if let Kind::Fillet { radius } = kind
         && let Some(earlier) = to_redo(body, &picked, radius)
@@ -1533,7 +1533,11 @@ fn blend_selected(
             make(&out, again)
         })
     } else {
-        make(body, picked.clone())
+        let mut chain = picked.clone();
+        if let Kind::Fillet { radius } = kind {
+            follow_creases(body, &mut chain, radius);
+        }
+        make(body, chain)
     };
     let out = made.map_err(|e| too_big(body, &picked, kind, e))?;
     // A wall that trims a piece at its end can meet it again along the picked edge.
@@ -3851,11 +3855,11 @@ fn picked_at_vertices(body: &Brep, picked: &[Picked]) -> HashMap<VertexId, Vec<u
 /// on into beside an earlier round smaller than the ball: there the earlier round can run on round
 /// the new one at its own radius, as if the two had been made the other way round.
 fn too_tight(body: &Brep, picked: &[Picked], i: usize, radius: f64) -> Option<String> {
-    edge_too_tight(body, picked[i].edge, radius)
+    edge_too_tight(body, picked[i].edge, radius, false)
 }
 
 /// [`too_tight`] for the edge `edge`.
-fn edge_too_tight(body: &Brep, edge: EdgeId, radius: f64) -> Option<String> {
+fn edge_too_tight(body: &Brep, edge: EdgeId, radius: f64, include_equal: bool) -> Option<String> {
     let &[c, o] = body.edge_uses(edge) else {
         return None;
     };
@@ -3880,7 +3884,12 @@ fn edge_too_tight(body: &Brep, edge: EdgeId, radius: f64) -> Option<String> {
         };
         let n = outward(body, f, p);
         let ball = if convex { -n } else { n };
-        (radius > bend + tol::LINEAR && (centre - p).dot(ball) > 0.0).then_some(bend)
+        let tight = if include_equal {
+            radius >= bend
+        } else {
+            radius > bend + tol::LINEAR
+        };
+        (tight && (centre - p).dot(ball) > 0.0).then_some(bend)
     };
     let (fa, fb) = (body.coedge_face(c), body.coedge_face(o));
     let (ba, bb) = (tight(fa)?, tight(fb)?);
@@ -3892,6 +3901,56 @@ fn edge_too_tight(body: &Brep, edge: EdgeId, radius: f64) -> Option<String> {
     ))
 }
 
+/// At the crease of two earlier rounds neither face continues by name, but both
+/// continue tangentially. Keep the coedge on each side going the same way.
+fn follow_creases(body: &Brep, chain: &mut Vec<Picked>, radius: f64) {
+    for (v, at) in picked_at_vertices(body, chain) {
+        let [i] = at[..] else { continue };
+        let pk = &chain[i];
+        let Some(on) = leaving(body, pk.edge, v).map(|d| -d) else {
+            continue;
+        };
+        let p = body.vertex(v).point;
+        let mut next = body.edge_ids().filter_map(|edge| {
+            let x = body.edge(edge);
+            if (x.start != v && x.end != v)
+                || !leaving(body, edge, v).is_some_and(|d| tangent(on, d))
+            {
+                return None;
+            }
+            let &[c, d] = body.edge_uses(edge) else {
+                return None;
+            };
+            let coedges = if (body.coedge_start(c) == v) == (body.coedge_end(pk.coedges[0]) == v) {
+                [c, d]
+            } else {
+                [d, c]
+            };
+            let faces = coedges.map(|c| body.coedge_face(c));
+            for (before, after) in pk.faces.into_iter().zip(faces) {
+                if !matches!(&body.face(after).surface, Surface::Cylinder(c) if c.radius > radius)
+                    || round_of(body, after).is_none()
+                    || !tangent(outward(body, before, p), outward(body, after, p))
+                {
+                    return None;
+                }
+            }
+            Some(Picked {
+                edge,
+                coedges,
+                faces,
+                pairs: pk.pairs.clone(),
+            })
+        });
+        if let Some(link) = next.next()
+            && next.next().is_none()
+            && !chain.iter().any(|pk| pk.edge == link.edge)
+        {
+            chain.push(link);
+        }
+    }
+}
+
 /// An earlier round: a face that is the envelope of one ball rolled between two others.
 struct Redo {
     face: FaceId,
@@ -3901,7 +3960,7 @@ struct Redo {
 }
 
 /// The earlier rounds a fillet of `radius` must be made before, where its chain `picked` runs on
-/// at an end, straight on, into an edge both of whose faces are rounds smaller than the ball
+/// at an end, straight on, into an edge both of whose faces are rounds no larger than the ball
 /// ([`edge_too_tight`]): the crease where two earlier rounds meet. No ball that large rolls down
 /// that crease, but every round keeps its radius in the solid made the other way round: the
 /// earlier rounds taken out, the chain rounded, and the earlier rounds made again, run on round
@@ -3919,7 +3978,9 @@ fn to_redo(body: &Brep, picked: &[Picked], radius: f64) -> Option<Vec<Redo>> {
             let x = body.edge(e);
             if (x.start != v && x.end != v)
                 || !leaving(body, e, v).is_some_and(|d| tangent(on, d))
-                || edge_too_tight(body, e, radius).is_none()
+                // Include equality: the centre path collapses to a point, and
+                // redoing the earlier rounds makes the limiting sphere.
+                || edge_too_tight(body, e, radius, true).is_none()
             {
                 continue;
             }
