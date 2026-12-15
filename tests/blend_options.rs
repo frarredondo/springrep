@@ -257,7 +257,7 @@ fn unbuilt_settings_are_named() {
     let r = Radius::Constant(1.);
     let ask = |edges, radius, options: &FilletOptions| fillet_with(&b, edges, radius, options, "f");
     for (name, options) in [
-        ("rim_other", f().rim_other(RimOther::Extend)),
+        ("rim_other", f().rim_other(RimOther::Shrink)),
         ("rim_same", f().rim_same(RimSame::Shrink)),
         ("fallback", f().fallback(Fallback::Refuse)),
         ("onto_same", f().onto_same(OntoSame::Roll)),
@@ -279,6 +279,16 @@ fn unbuilt_settings_are_named() {
         unsupported(ask(ids, radius, &f().chain_angle(0.)), "chain_angle");
     }
     unsupported(ask(ids, variable(), &f().law(Law::Cubic)), "law");
+    // A face run on past its rim changes nothing where no rim is in reach.
+    let extend = f().rim_other(RimOther::Extend);
+    for radius in [r, variable(), Radius::PerEdge(&[1.])] {
+        same(ask(ids, radius, &extend), ask(ids, radius, &f()));
+    }
+    let section = conic(Measure::Straight);
+    same(
+        ask(ids, r, &section.clone().rim_other(RimOther::Extend)),
+        ask(ids, r, &section),
+    );
     let c = ChamferOptions::default;
     for (name, options) in [
         ("corner", c().corner(Corner::Flat)),

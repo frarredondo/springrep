@@ -19,8 +19,8 @@
 use std::collections::BTreeSet;
 
 use super::{
-    Clip, Kind, Picked, SIDE_MARK, bend_between, clipped, faces_at, leaving, outward, rolling, run,
-    shared_edges, sides_on_body,
+    Clip, Kind, Picked, RimOther, SIDE_MARK, bend_between, clipped, faces_at, leaving, outward,
+    rolling, run, shared_edges, sides_on_body,
 };
 use crate::{
     Error, Result, boolean,
@@ -72,6 +72,7 @@ pub(super) fn blend(
     group: &[usize],
     shape: rolling::Shape,
     kind: Kind,
+    rim: RimOther,
     feature: &str,
 ) -> Result<Option<Brep>> {
     // The group's edges at each vertex.
@@ -162,7 +163,7 @@ pub(super) fn blend(
         let bevel = |members: &[usize]| {
             let chain: Vec<_> = members.iter().map(|&i| picked[i].clone()).collect();
             let names: Vec<_> = members.iter().copied().map(names_of).collect();
-            rolling::swept(ctx, body, &chain, shape, None, &names, &[])
+            rolling::swept(ctx, body, &chain, shape, None, &names, &[], rim)
         };
         return boolean::twins::intersection_in(ctx, &bevel(a)?, &bevel(b)?).map(Some);
     };
@@ -320,7 +321,7 @@ pub(super) fn blend(
             against: Vec::new(),
             found: None,
         };
-        let tool = rolling::solid(ctx, body, &chain, radius, &names, &[], &spec)?;
+        let tool = rolling::solid(ctx, body, &chain, radius, &names, &[], &spec, rim)?;
         tools.push(tool);
         keeps.push(keep);
     }

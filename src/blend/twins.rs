@@ -2,7 +2,7 @@
 //! [`Stage::Blending`](crate::ctx::Stage::Blending), and runs its rolling-ball fits and booleans
 //! under the same context without progress of their own.
 
-use super::{ChamferOptions, ChamferSize, EdgeName, Edges, FilletOptions, Radius};
+use super::{ChamferOptions, ChamferSize, EdgeName, Edges, FilletOptions, Radius, RimOther};
 use crate::{
     Result,
     ctx::{Ctx, Stage},
@@ -54,7 +54,7 @@ pub fn chamfer_two_named(
     ctx.finish(super::chamfer_two_named_in(
         &inner,
         body,
-        super::Pairs(pairs, super::CHAIN_ANGLE),
+        super::Pairs(pairs, super::CHAIN_ANGLE, RimOther::Ride),
         along_a,
         along_b,
         feature,

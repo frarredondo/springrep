@@ -33,7 +33,7 @@ use std::collections::BTreeSet;
 use std::f64::consts::{PI, TAU};
 
 use super::{
-    Clip, Kind, Picked, clipped, cuts_along, faces_at, leaving, outward, rolling,
+    Clip, Kind, Picked, RimOther, clipped, cuts_along, faces_at, leaving, outward, rolling,
     rolling::tool::Crease, run, shared_edges,
 };
 use crate::{
@@ -72,11 +72,12 @@ pub(super) fn blend(
     picked: &[Picked],
     groups: &[Vec<usize>],
     radius: f64,
+    rim: RimOther,
     feature: &str,
 ) -> Result<Option<Brep>> {
     let mut pieces = Vec::with_capacity(groups.len());
     for group in groups {
-        if let Some(p) = piece(ctx, body, picked, group, radius, feature)? {
+        if let Some(p) = piece(ctx, body, picked, group, radius, rim, feature)? {
             pieces.push(p);
         }
     }
@@ -114,6 +115,7 @@ fn piece(
     picked: &[Picked],
     group: &[usize],
     radius: f64,
+    rim: RimOther,
     feature: &str,
 ) -> Result<Option<(Brep, Vec<Crease>)>> {
     // An open chain, every edge concave, running straight on through each inner vertex.
@@ -198,7 +200,7 @@ fn piece(
         found: Some(Default::default()),
     };
     ctx.poll()?;
-    let tool = rolling::solid(ctx, body, &chain, radius, &names, &[], &spec)?;
+    let tool = rolling::solid(ctx, body, &chain, radius, &names, &[], &spec, rim)?;
     let rolled = spec.found.as_ref().map(|c| c.take()).unwrap_or_default();
     let end_cuts = rolled.ends;
     let creases: Vec<Crease> = rolled.meets.into_iter().flatten().collect();

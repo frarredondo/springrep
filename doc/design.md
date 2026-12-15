@@ -1641,6 +1641,35 @@ What the region form cannot reach comes back as `Error::Unsupported`, never as a
 - a chamfer swept along a curved chain whose bevel reaches past the chain's centre of curvature,
   where it would fold over itself.
 
+`fillet_with` takes how a round meets a sharp edge bent the other way where a face its ball
+touches ends within the ball's reach. By default the ball rides that edge. With
+`RimOther::Extend` the round is the plain one, made as if the face ran on, and limited to the side
+of the face beyond the edge on which the ball's own face lies: a round that fills keeps out of a
+hole through the wall above it, and one that cuts keeps off a rod standing past the rim, or the
+slab a step lower than the radius stands on.
+
+It is built by padding. Within a box about each such edge, the space past the face beyond it is
+filled under the ball's face run on, where the rounds fill, or emptied over it, where they cut;
+the padded body, which has no edge there to ride, is rounded as any other; and past the face
+beyond each edge the result is the body again. So corners, chains the ball rolls along, radii
+that vary and the other sections are all built by what builds them without the setting: it is
+the one setting a conic, curvature-continuous or given section takes, since a face run on and a
+side of the face beyond are defined with no ball, where riding an edge or shrinking to it are not.
+Both
+faces must lie on a plane, a cylinder, a cone, a sphere or a torus, which bound the pad. Where
+the ball's own face lies on another surface, the ball rolls on that surface run on, as it did
+before it rode rims, and its run is made as a solid, cut by the face beyond and joined to the
+body ([`blend/rolled_into.rs`](../src/blend/rolled_into.rs)), which takes an open chain whose
+ends close round it. A face beyond the edge on another surface is `Error::Unsupported`, naming
+`rim_other`, and so is a chain neither way builds. So is another round of the same call that
+would be made past the face beyond a rim, within the rim's box, where the body is put back as it
+was: an edge that lies there, or one on no face the rim bounds whose section reaches there. Which
+edges a strip passes is read from the blend's section where one sweeps it; along any other chain
+the strip's width is measured at each point from the angle the faces meet at, with half as much
+again for faces that curve across it, and where the faces meet too nearly flush to measure it so,
+the setting is refused there. With no such edge in reach the round is the
+default's, bit for bit.
+
 A pair that picks nothing, a size that is not positive, and an edge between tangent faces are
 `Error::InvalidInput`.
 

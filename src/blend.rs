@@ -225,7 +225,7 @@ fn fillet_edges_in(
     feature: &str,
 ) -> Result<Brep> {
     let kind = Kind::Fillet { radius };
-    blend_edges(ctx, body, edges, CHAIN_ANGLE, kind, feature)
+    blend_edges(ctx, body, edges, CHAIN_ANGLE, RimOther::Ride, kind, feature)
 }
 
 /// [`chamfer`] of `edges` themselves, each between two faces, set back `distance` on both.
@@ -244,7 +244,7 @@ fn chamfer_edges_in(
     let kind = Kind::Chamfer {
         setback: [distance; 2],
     };
-    blend_edges(ctx, body, edges, CHAIN_ANGLE, kind, feature)
+    blend_edges(ctx, body, edges, CHAIN_ANGLE, RimOther::Ride, kind, feature)
 }
 
 fn blend_edges(
@@ -252,6 +252,7 @@ fn blend_edges(
     body: &Brep,
     edges: &[EdgeId],
     chain_angle: f64,
+    rim: RimOther,
     kind: Kind,
     feature: &str,
 ) -> Result<Brep> {
@@ -260,7 +261,7 @@ fn blend_edges(
         .iter()
         .map(|(a, b)| EdgeName { a, b, exact: true })
         .collect();
-    let pairs = Pairs(&names, chain_angle);
+    let pairs = Pairs(&names, chain_angle, rim);
     let out = blend_with(ctx, &apart, pairs, &skip, kind, feature, true, &[])
         .map_err(|e| own_error(body, e))?;
     Ok(own_names(body, out))
@@ -364,7 +365,7 @@ fn chamfer_apart(
         .iter()
         .map(|(a, b)| EdgeName { a, b, exact: true })
         .collect();
-    let pairs = Pairs(&names, chain_angle);
+    let pairs = Pairs(&names, chain_angle, RimOther::Ride);
     let result = match size {
         ChamferSize::DistanceAngle { distance, angle } => {
             angled(ctx, &apart, pairs, &skip, distance, angle, feature)
@@ -460,7 +461,7 @@ fn angled(
             })
             .collect();
         let shape = rolling::Shape::Angled { distance, angle };
-        return rolling::swept(ctx, body, &picked, shape, None, &names, &[]);
+        return rolling::swept(ctx, body, &picked, shape, None, &names, &[], pairs.2);
     }
     // Each edge picked sets the second distance for its whole chain.
     let mut others: Vec<f64> = Vec::new();
@@ -615,7 +616,7 @@ pub(crate) fn fillet_edges_mitred_about(
     let out = blend_with(
         ctx,
         &apart,
-        Pairs(&pairs, CHAIN_ANGLE),
+        Pairs(&pairs, CHAIN_ANGLE, RimOther::Ride),
         &skip,
         Kind::Fillet { radius },
         feature,
@@ -899,9 +900,10 @@ fn fillet_named_in(
     blend(ctx, body, pairs, Kind::Fillet { radius }, feature)
 }
 
-/// The names that select the edges and the maximum turn along their chains.
+/// The names that select the edges, the maximum turn along their chains, and how a fillet meets
+/// a rim of the other convexity.
 #[derive(Clone, Copy)]
-struct Pairs<'a>(&'a [EdgeName<'a>], f64);
+struct Pairs<'a>(&'a [EdgeName<'a>], f64, RimOther);
 
 /// A picked edge: `faces[k]` is the face `coedges[k]` belongs to, `faces[0]` the one carrying the
 /// first name of the pairs in `pairs`. An edge reached only by following a tangent chain carries
@@ -1084,7 +1086,297 @@ fn blend_with(
         return invalid("a blend's size must be positive");
     }
     let picked = pick(body, pairs, skip, true)?;
+    if let Kind::Fillet { radius } = kind
+        && pairs.2 == RimOther::Extend
+    {
+        let sized: Vec<(&Picked, Kind)> = picked.iter().map(|pk| (pk, kind)).collect();
+        let (rims, left) = rims_passed(body, &sized);
+        // Picked again on the padded body as after any cut, by what the first pick found.
+        let again = &Skip {
+            first: (!skip.given.is_empty()).then_some((body, &picked)),
+            ..*skip
+        };
+        let round = |padded: &Brep| {
+            let edges = pick(padded, pairs, again, false)?;
+            blend_selected(
+                ctx, padded, pairs, again, edges, kind, feature, swing, spines,
+            )
+        };
+        let made = if rims.is_empty() {
+            blend_selected(
+                ctx,
+                body,
+                pairs,
+                skip,
+                picked.clone(),
+                kind,
+                feature,
+                swing,
+                spines,
+            )
+        } else {
+            blend_extended(ctx, body, &rims, &sized, radius, feature, round)
+        };
+        return match made {
+            // A rim no pad runs its face on past is left to the ball rolled on that face's own
+            // surface ([`rolled_into`]), which not every chain takes.
+            Err(Error::Unsupported(why)) if left && !why.contains("rim_other") => {
+                Err(Error::Unsupported(format!(
+                    "blend setting rim_other: extend past a rim of a face that is no plane, \
+                     cylinder, cone, sphere or torus: {why}"
+                )))
+            }
+            made => made,
+        };
+    }
     blend_selected(ctx, body, pairs, skip, picked, kind, feature, swing, spines)
+}
+
+/// The rims the strips of blends pass, each edge with its blend's kind, as [`Spill`]s with a
+/// [`Rim`], one for each rim; and whether a strip passes a rim that cannot be made one, its own
+/// face or the face beyond on no surface that bounds a pad. Where one section sweeps an edge's
+/// blend the strip is its section's; along any other edge it is measured at each point of the
+/// edge from the angle its faces meet at there ([`strip_width`]), with half as much again for
+/// what faces that curve across the strip add. An edge whose strip cannot be measured so leaves
+/// every rim of its faces unmade.
+fn rims_passed(body: &Brep, picked: &[(&Picked, Kind)]) -> (Vec<Spill>, bool) {
+    const SAMPLES: usize = 32;
+    let mut found: Vec<Spill> = Vec::new();
+    let mut left = false;
+    for &(pk, kind) in picked {
+        match fitted(body, pk, kind, &[], RimOther::Extend) {
+            Ok(Ok((_, _, spills))) => {
+                found.extend(spills.into_iter().filter(|sp| sp.rim.is_some()))
+            }
+            // An edge no one section sweeps: the rims of its faces near it.
+            Err(Error::Unsupported(_)) => {
+                let size = match kind {
+                    Kind::Fillet { radius } => radius,
+                    Kind::Chamfer { setback } => setback[0].max(setback[1]),
+                };
+                let (Some(convex), Some(chain)) = (
+                    run::convex(body, pk.coedges[0]),
+                    body.edge(pk.edge).curve.as_ref(),
+                ) else {
+                    continue;
+                };
+                let along = |curve: &Curve, (t0, t1): (f64, f64)| -> Vec<Point3> {
+                    (0..=SAMPLES)
+                        .map(|m| curve.eval(t0 + (t1 - t0) * m as f64 / SAMPLES as f64))
+                        .collect()
+                };
+                let spine = along(chain, body.edge(pk.edge).range);
+                let step = spine
+                    .windows(2)
+                    .map(|w| w[0].dist(w[1]))
+                    .fold(0.0f64, f64::max);
+                // How far from each point of the edge its strip may reach.
+                let reach: Option<Vec<f64>> = spine
+                    .iter()
+                    .map(|&p| Some(1.5 * strip_width(body, pk, kind, p)? + 0.5 * step))
+                    .collect();
+                let ends = [body.edge(pk.edge).start, body.edge(pk.edge).end];
+                for &f in &pk.faces {
+                    for &lp in &body.face(f).loops {
+                        for &c in &body.lp(lp).coedges {
+                            let id = body.coedge(c).edge;
+                            let edge = body.edge(id);
+                            let Some(curve) = &edge.curve else { continue };
+                            if id == pk.edge
+                                || ends.contains(&edge.start)
+                                || ends.contains(&edge.end)
+                                || run::convex(body, c) != Some(!convex)
+                            {
+                                continue;
+                            }
+                            let Some(reach) = &reach else {
+                                left = true;
+                                continue;
+                            };
+                            let crossing: Vec<Point3> = along(curve, edge.range)
+                                .into_iter()
+                                .filter(|q| spine.iter().zip(reach).any(|(p, r)| p.dist(*q) <= *r))
+                                .collect();
+                            if crossing.is_empty() {
+                                continue;
+                            }
+                            let rim = Some((id, f));
+                            match run::across(body, c).and_then(|g| {
+                                spill(body, g, &crossing, size, 2.0 * size, !convex, rim, true)
+                            }) {
+                                Some(sp) => found.push(sp),
+                                None => left = true,
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    // One box about every stretch of a rim.
+    let mut rims: Vec<Spill> = Vec::new();
+    for sp in found {
+        let same = |r: &&mut Spill| {
+            r.rim.map(|rim| rim.edge) == sp.rim.map(|rim| rim.edge) && r.face == sp.face
+        };
+        match rims.iter_mut().find(same) {
+            Some(r) => {
+                let reach = 0.5 * r.at.dist(sp.at) + r.reach.max(sp.reach);
+                r.at = r.at + (sp.at - r.at) * 0.5;
+                r.reach = reach;
+            }
+            None => rims.push(sp),
+        }
+    }
+    (rims, left)
+}
+
+/// How wide the strip of `pk`'s blend is on each of its faces at the point `p` of its edge: a
+/// section's setback, or for a ball what one takes between planes meeting at the angle the faces
+/// meet at there. None where the faces meet so nearly flush that the strip is over four radii
+/// wide, and the planes say nothing of it.
+fn strip_width(body: &Brep, pk: &Picked, kind: Kind, p: Point3) -> Option<f64> {
+    let radius = match kind {
+        Kind::Chamfer { setback } => return Some(setback[0].max(setback[1])),
+        Kind::Fillet { radius } => radius,
+    };
+    let [n0, n1] = pk.faces.map(|f| outward(body, f, p));
+    let spread = (0.5 * n0.dot(n1).clamp(-1.0, 1.0).acos()).tan();
+    (spread <= 4.0).then_some(radius * spread)
+}
+
+/// How far `p` lies on the side of `b` it keeps, negative on the other: a distance from a plane,
+/// a cylinder, a sphere or a torus, and of the same sign from a cone.
+fn kept_by(b: &Bound, p: Point3) -> f64 {
+    let (off, inside) = match *b {
+        Bound::Clip(Clip::Plane { origin, keep }) => return (p - origin).dot(keep),
+        Bound::Clip(Clip::About {
+            origin,
+            axis,
+            r0,
+            slope,
+            inside,
+        }) => {
+            let rel = p - origin;
+            let h = rel.dot(axis);
+            ((rel - axis * h).norm() - (r0 + slope * h), inside)
+        }
+        Bound::Ball {
+            frame,
+            radius,
+            inside,
+        } => (p.dist(frame.origin) - radius, inside),
+        Bound::Ring {
+            frame,
+            major,
+            minor,
+            inside,
+        } => {
+            let l = frame.to_local(p);
+            ((l.x.hypot(l.y) - major).hypot(l.z) - minor, inside)
+        }
+    };
+    if inside { -off } else { off }
+}
+
+/// Whether a round of `picked` other than those run on past the rim of `sp` would be made past
+/// the face beyond that rim, within `reach` of it, where [`blend_extended`] puts the body back:
+/// an edge that lies there itself, or one on no face the rim bounds whose section reaches there,
+/// taken at each point of the edge as the edge and its strips' far sides between planes
+/// ([`strip_width`]), a quarter wider. A section that cannot be measured so is taken to reach.
+fn rounds_past(body: &Brep, sp: &Spill, reach: f64, picked: &[(&Picked, Kind)]) -> bool {
+    const SAMPLES: usize = 32;
+    let Some(rim) = sp.rim else { return false };
+    let own: Vec<FaceId> = body
+        .edge_uses(rim.edge)
+        .iter()
+        .map(|&c| body.coedge_face(c))
+        .filter(|&f| f != sp.face)
+        .collect();
+    let past = |q: Point3| {
+        let d = q - sp.at;
+        d.x.abs().max(d.y.abs()).max(d.z.abs()) <= reach && kept_by(&sp.clip, q) < -tol::LINEAR
+    };
+    picked.iter().any(|&(pk, kind)| {
+        let edge = body.edge(pk.edge);
+        let (Some(curve), Some(convex)) = (&edge.curve, run::convex(body, pk.coedges[0])) else {
+            return false;
+        };
+        let runs_on = pk.faces.iter().any(|f| own.contains(f));
+        (0..=SAMPLES).any(|m| {
+            let t = edge.range.0 + (edge.range.1 - edge.range.0) * m as f64 / SAMPLES as f64;
+            let (p, along) = curve.d1(t);
+            if past(p) {
+                return true;
+            }
+            if runs_on {
+                return false;
+            }
+            let Some(width) = strip_width(body, pk, kind, p) else {
+                return true;
+            };
+            let n = pk.faces.map(|f| outward(body, f, p));
+            // Along each face away from the edge: into the other face's material where the
+            // edge is convex, out of it where concave.
+            [0, 1].iter().any(|&k| {
+                let Some(m) = n[k].cross(along).unit() else {
+                    return false;
+                };
+                let into = m.dot(n[1 - k]) < 0.0;
+                let m = if into == convex { m } else { -m };
+                past(p + m * (1.25 * width))
+            })
+        })
+    })
+}
+
+/// `body` rounded by `round` as if each face a strip leaves over one of `rims` ran on, the round
+/// limited to its side of the face beyond the rim ([`RimOther::Extend`]). Within a box about
+/// each rim, the space past the face beyond it is filled under the face run on, where the rounds
+/// fill, or emptied over it, where they cut; `round` rounds the body so padded, which has no rim
+/// there to ride; and past the face beyond each rim the result is `body` again. So no other
+/// round of `picked` may be made there, which is refused ([`rounds_past`]).
+fn blend_extended(
+    ctx: &Ctx,
+    body: &Brep,
+    rims: &[Spill],
+    picked: &[(&Picked, Kind)],
+    radius: f64,
+    feature: &str,
+    round: impl Fn(&Brep) -> Result<Brep>,
+) -> Result<Brep> {
+    use boolean::twins::{difference, intersection, union};
+    let mut padded = body.clone();
+    let mut past: Vec<Brep> = Vec::with_capacity(rims.len());
+    for sp in rims {
+        let Some(rim) = sp.rim else { continue };
+        ctx.poll()?;
+        // Far enough for the padded face to end out of the rounds' reach.
+        let reach = sp.reach + 4.0 * radius;
+        if rounds_past(body, sp, reach, picked) {
+            return Err(Error::Unsupported(
+                "blend setting rim_other: extend past a rim where another round is made past \
+                 the face beyond it"
+                    .into(),
+            ));
+        }
+        let near = cube(sp.at, reach, feature)?;
+        let beyond = bounded(&near, &flipped(sp.clip), sp.at, 2.0 * reach, feature)?;
+        let pad = bounded(&beyond, &rim.own, sp.at, 2.0 * reach, feature)?;
+        padded = if rim.fills {
+            union(ctx, &padded, &pad)?
+        } else {
+            difference(ctx, &padded, &pad)?
+        };
+        past.push(beyond);
+    }
+    let mut out = round(&padded)?;
+    for beyond in &past {
+        let kept = intersection(ctx, body, beyond)?;
+        out = union(ctx, &difference(ctx, &out, beyond)?, &kept)?;
+    }
+    Ok(out)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1276,6 +1568,15 @@ fn kinked_corner(body: &Brep, picked: &[Picked]) -> Option<Point3> {
     None
 }
 
+/// The edge of `out`, made from `body` by booleans that leave its edge `e` whole, that is `e`.
+fn carried(body: &Brep, e: EdgeId, out: &Brep) -> Option<EdgeId> {
+    let was = body.edge(e);
+    out.edge_ids().find(|&id| {
+        let now = out.edge(id);
+        now.curve == was.curve && now.range == was.range
+    })
+}
+
 /// Whether part of `body`'s edge `e` is left in `out`, made from `body` by booleans: an edge they
 /// trim keeps its curve.
 fn remains(body: &Brep, e: EdgeId, out: &Brep) -> bool {
@@ -1433,7 +1734,7 @@ fn blend_settled(
                 .flatten()
                 .map(|&g| earlier[g].wall)
                 .collect();
-            fitted(body, pk, kind, &past).ok()?.err()
+            fitted(body, pk, kind, &past, pairs.2).ok()?.err()
         };
         let rolled = groups.iter().find(|g| {
             rolling_forced()
@@ -1489,7 +1790,7 @@ fn blend_settled(
             // is the answer.
             let over = match kind {
                 Kind::Fillet { radius } if spines.is_empty() => {
-                    over_rounds::blend(ctx, body, &picked, &groups, radius, feature)
+                    over_rounds::blend(ctx, body, &picked, &groups, radius, pairs.2, feature)
                 }
                 _ => Ok(None),
             };
@@ -1503,13 +1804,17 @@ fn blend_settled(
                         && (matches!(kind, Kind::Fillet { .. })
                             || group.iter().all(|&i| !swept(&picked[i])))
                     {
-                        rolled_cross::blend(ctx, body, &picked, group, shape, kind, feature)
+                        rolled_cross::blend(
+                            ctx, body, &picked, group, shape, kind, pairs.2, feature,
+                        )
                     } else {
                         Ok(None)
                     };
                     let made = match crossed {
                         Ok(Some(out)) => Ok(out),
-                        Ok(None) => rolling::swept(ctx, body, &chain, shape, None, &names, spines),
+                        Ok(None) => {
+                            rolling::swept(ctx, body, &chain, shape, None, &names, spines, pairs.2)
+                        }
                         Err(e) => Err(e),
                     };
                     match (made, over) {
@@ -1522,7 +1827,9 @@ fn blend_settled(
             // rolled a run at a time on into the walls there ([`rolled_into`]).
             let made = match (made, kind) {
                 (Err(Error::Unsupported(why)), Kind::Fillet { radius }) if spines.is_empty() => {
-                    match rolled_into::blend(ctx, body, &picked, group, radius, kind, feature) {
+                    match rolled_into::blend(
+                        ctx, body, &picked, group, radius, kind, pairs.2, feature,
+                    ) {
                         Ok(Some(out)) => Ok(out),
                         Ok(None) => Err(Error::Unsupported(why)),
                         Err(Error::Unsupported(also)) => {
@@ -1538,7 +1845,9 @@ fn blend_settled(
             // ([`rolled_mixed`]).
             let made = match (made, kind) {
                 (Err(Error::Unsupported(why)), Kind::Fillet { radius }) if spines.is_empty() => {
-                    match rolled_mixed::blend(ctx, body, &picked, group, radius, kind, feature) {
+                    match rolled_mixed::blend(
+                        ctx, body, &picked, group, radius, kind, pairs.2, feature,
+                    ) {
                         Ok(Some(out)) => Ok(out),
                         Ok(None) => Err(Error::Unsupported(why)),
                         Err(Error::Unsupported(also)) => {
@@ -1652,7 +1961,7 @@ fn blend_settled(
     for pk in &picked {
         let met = meets[&pk.edge];
         let past: Vec<(Point3, Vec3)> = met.iter().flatten().map(|&g| earlier[g].wall).collect();
-        let (mut s, o, sp) = fitted(body, pk, kind, &past)??;
+        let (mut s, o, sp) = fitted(body, pk, kind, &past, pairs.2)??;
         for (end, g) in met.iter().enumerate() {
             let (Some(g), Path::Prism { frame, length }) = (g, s.path) else {
                 continue;
@@ -1666,6 +1975,15 @@ fn blend_settled(
             } else {
                 Path::Prism { frame, length: at }
             };
+        }
+        // A rim a strip passes is padded away before the rounds are made ([`blend_extended`]):
+        // one found here came into reach with a round made since.
+        if sp.iter().any(|sp| sp.rim.is_some()) {
+            return Err(Error::Unsupported(
+                "blend setting rim_other: extend past a rim that an earlier round of the same \
+                 blend brings into reach"
+                    .into(),
+            ));
         }
         spills.push(sp);
         sections.push(s);
@@ -2711,9 +3029,18 @@ fn corner_spills(
                 continue;
             }
             let width = outlines[i].radius.max(outlines[j].radius);
-            if let Some(sp) =
-                run::across(body, c).and_then(|g| spill(body, g, &crossing, width, &outlines[i]))
-            {
+            if let Some(sp) = run::across(body, c).and_then(|g| {
+                spill(
+                    body,
+                    g,
+                    &crossing,
+                    width,
+                    2.0 * outlines[i].radius,
+                    true,
+                    None,
+                    false,
+                )
+            }) {
                 spills.push(sp);
             }
         }
@@ -3139,7 +3466,7 @@ pub(crate) fn has_name(body: &Brep, f: FaceId, name: &str) -> bool {
 }
 
 pub(crate) fn picked_edges(body: &Brep, pair: &EdgeName) -> Result<Vec<EdgeId>> {
-    let pairs = Pairs(&[*pair], CHAIN_ANGLE);
+    let pairs = Pairs(&[*pair], CHAIN_ANGLE, RimOther::Ride);
     Ok(pick(body, pairs, &Skip::default(), true)?
         .into_iter()
         .map(|pk| pk.edge)
@@ -3152,7 +3479,7 @@ pub(crate) fn picked_edges(body: &Brep, pair: &EdgeName) -> Result<Vec<EdgeId>> 
 /// blended once and carries both pairs' names.
 fn pick(
     body: &Brep,
-    Pairs(pairs, chain_angle): Pairs,
+    Pairs(pairs, chain_angle, _): Pairs,
     skip: &Skip,
     strict: bool,
 ) -> Result<Vec<Picked>> {
@@ -4384,13 +4711,45 @@ fn in_section(s: &Section, q: Point3) -> (Vec2, bool) {
 
 /// Where a concave blend's strip runs off its face over a convex edge: the face past that edge
 /// bounds the body there, so the material the blend adds is trimmed by its surface, within `reach`
-/// of `at`, and the trimmed piece lies on that face, `face`.
+/// of `at`, and the trimmed piece lies on that face, `face`. A fillet of either kind passes the
+/// edge `rim`, bent the other way, that its ball would ride, where its face is to be run on
+/// ([`RimOther::Extend`]): with it, the face's surface and the side of it the body is padded on
+/// or pared from so that the face runs on ([`blend_extended`]).
 #[derive(Clone, Copy, Debug)]
 struct Spill {
+    rim: Option<Rim>,
     face: FaceId,
-    clip: Clip,
+    clip: Bound,
     at: Point3,
     reach: f64,
+}
+
+/// The edge a strip is run on past, the surface of the strip's own face with the side of it the
+/// body is padded on or pared from, and whether the blend fills.
+#[derive(Clone, Copy, Debug)]
+struct Rim {
+    edge: EdgeId,
+    own: Bound,
+    fills: bool,
+}
+
+/// The surface of a face that trims a [`Spill`], and the side of it kept.
+#[derive(Clone, Copy, Debug)]
+enum Bound {
+    Clip(Clip),
+    /// The sphere about `frame`'s origin, keeping its inside or its outside.
+    Ball {
+        frame: Frame,
+        radius: f64,
+        inside: bool,
+    },
+    /// The torus about `frame.z`, keeping its inside or its outside.
+    Ring {
+        frame: Frame,
+        major: f64,
+        minor: f64,
+        inside: bool,
+    },
 }
 
 /// Refuses a blend whose strip on either face would cross another edge of that face: the strip
@@ -4400,7 +4759,9 @@ struct Spill {
 /// would cross an edge its face meets the next face tangentially along is [`Fit::Slides`], with
 /// the refusal a blend of one fixed section answers it with. Where `ride`, a strip that would
 /// cross an edge bending the other way from the picked edge is [`Fit::Rides`]: past it the space
-/// the ball rolls in opens out, and the ball leans over onto the edge itself.
+/// the ball rolls in opens out, and the ball leans over onto the edge itself. Where `extend`
+/// instead, the strip lies there on its face's surface run on, and the face past the edge trims
+/// the blend, cut or added.
 fn check_width(
     body: &Brep,
     pk: &Picked,
@@ -4408,6 +4769,7 @@ fn check_width(
     o: &Outline,
     past: &[(Point3, Vec3)],
     ride: bool,
+    extend: bool,
 ) -> Result<Fit> {
     const SAMPLES: usize = 16;
     let picked = body.edge(pk.edge);
@@ -4443,7 +4805,9 @@ fn check_width(
                     || seam
                     || ends.contains(&edge.start)
                     || ends.contains(&edge.end)
-                    || (answered.contains(&id) && !runs_over && (!ride || s.onto[k].is_some()))
+                    || (answered.contains(&id)
+                        && !runs_over
+                        && (!(ride || extend) || s.onto[k].is_some()))
                 {
                     continue;
                 }
@@ -4516,14 +4880,37 @@ fn check_width(
                     at.len() < crossing.len()
                         || (at.iter().any(|&a| a <= 0.5) && at.iter().any(|&a| a >= 0.5))
                 };
-                if ride
+                if (ride || extend)
                     && (!answered.contains(&id) || beside())
                     && run::convex(body, c) == Some(!s.convex)
                 {
-                    return Ok(Fit::Rides(Error::Unsupported(format!(
-                        "a fillet whose ball rides the rim of face {} where its strip runs past it",
-                        face_label(body, f)
-                    ))));
+                    if ride {
+                        return Ok(Fit::Rides(Error::Unsupported(format!(
+                            "a fillet whose ball rides the rim of face {} where its strip runs \
+                             past it",
+                            face_label(body, f)
+                        ))));
+                    }
+                    let Some(sp) = run::across(body, c).and_then(|g| {
+                        spill(
+                            body,
+                            g,
+                            &crossing,
+                            width,
+                            2.0 * o.radius,
+                            !s.convex,
+                            Some((id, f)),
+                            true,
+                        )
+                    }) else {
+                        return Err(Error::Unsupported(format!(
+                            "blend setting rim_other: extend past a rim of face {} onto a face \
+                             that is no plane, cylinder, cone, sphere or torus",
+                            face_label(body, f)
+                        )));
+                    };
+                    spills.push(sp);
+                    continue;
                 }
                 // Else an edge past an end is left to the end.
                 if answered.contains(&id) && !runs_over {
@@ -4535,7 +4922,9 @@ fn check_width(
                     continue;
                 }
                 let spilled = if runs_over {
-                    run::across(body, c).and_then(|g| spill(body, g, &crossing, width, o))
+                    run::across(body, c).and_then(|g| {
+                        spill(body, g, &crossing, width, 2.0 * o.radius, true, None, false)
+                    })
                 } else {
                     None
                 };
@@ -4612,12 +5001,19 @@ fn check_width(
 /// section follows it, `Err` of the refusal a fixed section answers with, in `Ok`.
 type Fitted = std::result::Result<(Section, Outline, Vec<Spill>), Error>;
 
-fn fitted(body: &Brep, pk: &Picked, kind: Kind, past: &[(Point3, Vec3)]) -> Result<Fitted> {
+fn fitted(
+    body: &Brep,
+    pk: &Picked,
+    kind: Kind,
+    past: &[(Point3, Vec3)],
+    rim: RimOther,
+) -> Result<Fitted> {
     let mut s = section(body, pk)?;
+    let fillet = matches!(kind, Kind::Fillet { .. });
+    let extend = rim == RimOther::Extend;
     loop {
         let o = outline(&s, kind)?;
-        let ride = matches!(kind, Kind::Fillet { .. });
-        match check_width(body, pk, &s, &o, past, ride)? {
+        match check_width(body, pk, &s, &o, past, fillet && !extend, extend)? {
             Fit::Spills(spills) => return Ok(Ok((s, o, spills))),
             Fit::Rides(why) => return Ok(Err(why)),
             Fit::Slides(refusal, k, c) => {
@@ -4647,21 +5043,149 @@ enum Fit {
     Rides(Error),
 }
 
-/// The trim of a concave piece by the face `g` its strip runs onto at the points `crossing` of
-/// the edge between them, keeping the side of `g` the body lies on; none for a surface other than
-/// a plane, cylinder or cone.
-fn spill(body: &Brep, g: FaceId, crossing: &[Point3], width: f64, o: &Outline) -> Option<Spill> {
-    let q = crossing[crossing.len() / 2];
-    let n = outward(body, g, q);
-    let inside = q - n * (0.1 * width);
-    let clip = match &body.face(g).surface {
-        Surface::Plane(p) => Clip::Plane {
-            origin: p.frame.origin,
-            keep: -n,
+/// The surface of `face` as what bounds a solid, keeping the side `kept` lies on; a sphere or
+/// torus only where `round`, and no other surface.
+fn bound(body: &Brep, face: FaceId, kept: Point3, round: bool) -> Option<Bound> {
+    Some(match &body.face(face).surface {
+        Surface::Plane(p) => {
+            let n = p.frame.z;
+            let keep = if (kept - p.frame.origin).dot(n) >= 0.0 {
+                n
+            } else {
+                -n
+            };
+            Bound::Clip(Clip::Plane {
+                origin: p.frame.origin,
+                keep,
+            })
+        }
+        Surface::Cylinder(c) => Bound::Clip(about(c.frame, c.radius, 0.0, kept)),
+        Surface::Cone(c) => Bound::Clip(about(c.frame, c.radius, c.half_angle.tan(), kept)),
+        Surface::Sphere(s) if round => Bound::Ball {
+            frame: s.frame,
+            radius: s.radius,
+            inside: kept.dist(s.frame.origin) < s.radius,
         },
-        Surface::Cylinder(c) => about(c.frame, c.radius, 0.0, inside),
-        Surface::Cone(c) => about(c.frame, c.radius, c.half_angle.tan(), inside),
+        Surface::Torus(t) if round => {
+            let l = t.frame.to_local(kept);
+            Bound::Ring {
+                frame: t.frame,
+                major: t.major,
+                minor: t.minor,
+                inside: (l.x.hypot(l.y) - t.major).hypot(l.z) < t.minor,
+            }
+        }
         _ => return None,
+    })
+}
+
+/// `b` keeping its other side.
+fn flipped(b: Bound) -> Bound {
+    match b {
+        Bound::Clip(Clip::Plane { origin, keep }) => Bound::Clip(Clip::Plane {
+            origin,
+            keep: -keep,
+        }),
+        Bound::Clip(Clip::About {
+            origin,
+            axis,
+            r0,
+            slope,
+            inside,
+        }) => Bound::Clip(Clip::About {
+            origin,
+            axis,
+            r0,
+            slope,
+            inside: !inside,
+        }),
+        Bound::Ball {
+            frame,
+            radius,
+            inside,
+        } => Bound::Ball {
+            frame,
+            radius,
+            inside: !inside,
+        },
+        Bound::Ring {
+            frame,
+            major,
+            minor,
+            inside,
+        } => Bound::Ring {
+            frame,
+            major,
+            minor,
+            inside: !inside,
+        },
+    }
+}
+
+/// `tool` less what lies on the side of `b` it does not keep, within `reach` of `at`.
+fn bounded(tool: &Brep, b: &Bound, at: Point3, reach: f64, feature: &str) -> Result<Brep> {
+    let (solid, inside) = match *b {
+        Bound::Clip(clip) => return clipped(tool, &clip, at, reach, feature),
+        Bound::Ball {
+            frame,
+            radius,
+            inside,
+        } => (crate::primitive::sphere(&frame, radius, feature)?, inside),
+        Bound::Ring {
+            frame,
+            major,
+            minor,
+            inside,
+        } => (
+            crate::primitive::torus(&frame, major, minor, feature)?,
+            inside,
+        ),
+    };
+    let near = cube(at, reach, feature)?;
+    let wrong = if inside {
+        boolean::difference(&near, &solid)?
+    } else {
+        boolean::intersection(&near, &solid)?
+    };
+    boolean::difference(tool, &wrong)
+}
+
+/// The cube about `at` reaching `reach` each way along the axes.
+fn cube(at: Point3, reach: f64, feature: &str) -> Result<Brep> {
+    sweep::extrude(
+        &Profile::rect(Vec2::ZERO, 2.0 * reach, 2.0 * reach),
+        &Frame::from_axis(at - Vec3::Z * reach, Vec3::Z)?,
+        2.0 * reach,
+        feature,
+    )
+}
+
+/// The trim of a piece by the face `g` its strip runs onto at the points `crossing` of the edge
+/// between them, keeping the side of `g` the strip's own face lies on: the side the body lies on
+/// where the piece `fills`, the other where it cuts. None for a surface other than a plane,
+/// cylinder or cone, or where `round` a sphere or torus.
+#[allow(clippy::too_many_arguments)]
+fn spill(
+    body: &Brep,
+    g: FaceId,
+    crossing: &[Point3],
+    width: f64,
+    reach: f64,
+    fills: bool,
+    rim: Option<(EdgeId, FaceId)>,
+    round: bool,
+) -> Option<Spill> {
+    let q = crossing[crossing.len() / 2];
+    let step = if fills { 0.1 } else { -0.1 } * width;
+    let clip = bound(body, g, q - outward(body, g, q) * step, round)?;
+    // The own face runs on under the fill it carries, and over the air a cut leaves.
+    let rim = match rim {
+        Some((edge, own)) => Some(Rim {
+            edge,
+            own: bound(body, own, q - outward(body, own, q) * step, true)?,
+            fills,
+        }),
+        None => None,
     };
     let (mut lo, mut hi) = (q, q);
     for p in crossing {
@@ -4669,10 +5193,11 @@ fn spill(body: &Brep, g: FaceId, crossing: &[Point3], width: f64, o: &Outline) -
         hi = Point3::new(hi.x.max(p.x), hi.y.max(p.y), hi.z.max(p.z));
     }
     Some(Spill {
+        rim,
         face: g,
         clip,
         at: lo + (hi - lo) * 0.5,
-        reach: 0.5 * lo.dist(hi) + 2.0 * o.radius,
+        reach: 0.5 * lo.dist(hi) + reach,
     })
 }
 
@@ -5882,7 +6407,7 @@ fn turns_beside(
 /// corner tool's are, so the boolean that adds it is told they lie on the body.
 fn spilled(body: &Brep, mut tool: Brep, spills: &[Spill], feature: &str) -> Result<Brep> {
     for sp in spills {
-        tool = clipped(&tool, &sp.clip, sp.at, sp.reach, feature)?;
+        tool = bounded(&tool, &sp.clip, sp.at, sp.reach, feature)?;
         let Some(ix) = body.face_ids().position(|f| f == sp.face) else {
             continue;
         };
@@ -5895,6 +6420,64 @@ fn spilled(body: &Brep, mut tool: Brep, spills: &[Spill], feature: &str) -> Resu
         }
     }
     Ok(tool)
+}
+
+/// Where the strips of `piece`, the fillet of `radius` along `chain` rolled as a solid on its
+/// faces' surfaces run on, pass a rim of those faces bent the other way from the chain: the
+/// faces past the rims, which trim the piece ([`RimOther::Extend`]). A rim's point lies under a
+/// strip where the piece holds the point a hair off its face, on the piece's side of it.
+fn rim_spills(body: &Brep, chain: &[Picked], piece: &Brep, radius: f64) -> Result<Vec<Spill>> {
+    const SAMPLES: usize = 64;
+    let Some(convex) = run::convex(body, chain[0].coedges[0]) else {
+        return Ok(Vec::new());
+    };
+    let rays = crate::rays::Rays::new(piece)?;
+    let off = if convex { -0.01 } else { 0.01 } * radius;
+    let faces: BTreeSet<FaceId> = chain.iter().flat_map(|pk| pk.faces).collect();
+    let mut spills = Vec::new();
+    for &f in &faces {
+        for &lp in &body.face(f).loops {
+            for &c in &body.lp(lp).coedges {
+                let id = body.coedge(c).edge;
+                let edge = body.edge(id);
+                let Some(curve) = &edge.curve else { continue };
+                if chain.iter().any(|pk| pk.edge == id) || run::convex(body, c) != Some(!convex) {
+                    continue;
+                }
+                let (t0, t1) = edge.range;
+                let crossing: Vec<Point3> = (0..=SAMPLES)
+                    .map(|m| curve.eval(t0 + (t1 - t0) * m as f64 / SAMPLES as f64))
+                    .filter(|&q| {
+                        let under = q + outward(body, f, q) * off;
+                        rays.side(under) == crate::rays::Side::Inside
+                    })
+                    .collect();
+                if crossing.is_empty() {
+                    continue;
+                }
+                let Some(sp) = run::across(body, c).and_then(|g| {
+                    spill(
+                        body,
+                        g,
+                        &crossing,
+                        radius,
+                        2.0 * radius,
+                        !convex,
+                        None,
+                        true,
+                    )
+                }) else {
+                    return Err(Error::Unsupported(format!(
+                        "blend setting rim_other: extend past a rim of face {} onto a face that \
+                         is no plane, cylinder, cone, sphere or torus",
+                        face_label(body, f)
+                    )));
+                };
+                spills.push(sp);
+            }
+        }
+    }
+    Ok(spills)
 }
 
 /// Whether an arc from the angle `start` through `sweep` passes the angle `a`.
@@ -8059,7 +8642,11 @@ mod tests {
             "box",
         )
         .unwrap();
-        let pairs = Pairs(&by_surface(&[("box.end", "box.v_min")]), CHAIN_ANGLE);
+        let pairs = Pairs(
+            &by_surface(&[("box.end", "box.v_min")]),
+            CHAIN_ANGLE,
+            RimOther::Ride,
+        );
         let picked = pick(&body, pairs, &Skip::default(), true).unwrap();
         let s = section(&body, &picked[0]).unwrap();
         let o = outline(&s, Kind::Fillet { radius: 5.0 }).unwrap();

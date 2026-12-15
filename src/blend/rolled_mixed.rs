@@ -42,8 +42,8 @@
 use std::collections::BTreeSet;
 
 use super::{
-    Clip, Kind, Picked, SIDE_MARK, bend_between, clipped, cuts_along, faces_at, leaving, outward,
-    remains, rolled_into::contacts_on_body, rolling, run, shared_edges, sides_on_body,
+    Clip, Kind, Picked, RimOther, SIDE_MARK, bend_between, clipped, cuts_along, faces_at, leaving,
+    outward, remains, rolled_into::contacts_on_body, rolling, run, shared_edges, sides_on_body,
 };
 use crate::{
     Error, Result, boolean,
@@ -345,6 +345,7 @@ enum End {
 /// The fillet of `radius` along the picked edges `group` of `picked`, a chain whose ends and sharp
 /// corners need more than one of the treatments above, or none where they all need the same one,
 /// or where the chain is closed with no sharp corner or its edges bend both ways.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn blend(
     ctx: &Ctx,
     body: &Brep,
@@ -352,6 +353,7 @@ pub(super) fn blend(
     group: &[usize],
     radius: f64,
     kind: Kind,
+    rim: RimOther,
     feature: &str,
 ) -> Result<Option<Brep>> {
     #[cfg(test)]
@@ -720,7 +722,16 @@ pub(super) fn blend(
         let (chain, names, spec) = &mut plans[r];
         spec.found = (!against.is_empty()).then(Default::default);
         spec.against = against;
-        made[r] = Some(rolling::solid(ctx, body, chain, radius, names, &[], spec)?);
+        made[r] = Some(rolling::solid(
+            ctx,
+            body,
+            chain,
+            radius,
+            names,
+            &[],
+            spec,
+            rim,
+        )?);
         if let Some(found) = &spec.found {
             creases[r] = found.take().meets.into_iter().flatten().collect();
         }

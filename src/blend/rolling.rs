@@ -101,7 +101,7 @@ use crate::hash::HashMap;
 use std::collections::{BTreeMap, BTreeSet};
 use std::f64::consts::{PI, TAU};
 
-use super::{Picked, Spine, outward, run};
+use super::{Picked, RimOther, Spine, outward, run};
 
 mod piece;
 #[cfg(test)]
@@ -5403,6 +5403,7 @@ fn chain(body: &Brep, picked: &[Picked]) -> Option<(Vec<Link>, bool)> {
 /// Any other `shape` is swept the same way, its sizes that vary starting at the chain's end
 /// nearest `from`. Only a ball's sections may stand square to the centres' path or run on through
 /// tangent chain vertices: a circle's or a bevel's stand square to the chain, cut at each vertex.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn swept(
     ctx: &Ctx,
     body: &Brep,
@@ -5411,6 +5412,7 @@ pub(super) fn swept(
     from: Option<Point3>,
     names: &[BTreeSet<FaceName>],
     spines: &[Spine],
+    rim: RimOther,
 ) -> Result<Brep> {
     let what = match shape {
         Shape::Ball { radius } if radius[0] == radius[1] => None,
@@ -5418,7 +5420,7 @@ pub(super) fn swept(
         Shape::Circle { .. } => Some("a round of varying radius along a curved edge"),
         Shape::Bevel { .. } | Shape::Angled { .. } => Some("a chamfer along a curved edge"),
     };
-    let made = swept_either(ctx, body, picked, shape, from, names, spines);
+    let made = swept_either(ctx, body, picked, shape, from, names, spines, rim);
     let named = |m: String, what: &str| m.replacen("a rolling-ball fillet", what, 1);
     match (made, what) {
         (Err(Error::Unsupported(m)), Some(what)) => Err(Error::Unsupported(named(m, what))),
@@ -5428,6 +5430,7 @@ pub(super) fn swept(
 }
 
 /// [`swept`] along the curves past an open chain's ends, falling back to straight.
+#[allow(clippy::too_many_arguments)]
 fn swept_either(
     ctx: &Ctx,
     body: &Brep,
@@ -5436,10 +5439,13 @@ fn swept_either(
     from: Option<Point3>,
     names: &[BTreeSet<FaceName>],
     spines: &[Spine],
+    rim: RimOther,
 ) -> Result<Brep> {
     #[cfg(test)]
     if let Some(past) = PAST.get() {
-        return swept_past(ctx, body, picked, shape, from, names, spines, past, None);
+        return swept_past(
+            ctx, body, picked, shape, from, names, spines, past, None, rim,
+        );
     }
     let open = chain(body, picked).is_some_and(|(_, closed)| !closed);
     match swept_past(
@@ -5452,6 +5458,7 @@ fn swept_either(
         spines,
         Past::Curve,
         None,
+        rim,
     ) {
         Err(e) if e != Error::Canceled && open => swept_past(
             ctx,
@@ -5463,6 +5470,7 @@ fn swept_either(
             spines,
             Past::Straight,
             None,
+            rim,
         ),
         made => made,
     }
@@ -5472,6 +5480,7 @@ fn swept_either(
 /// square past both of its ends as `spec` says ([`tool`]): a piece that crosses its neighbour
 /// past a sharp corner of a longer chain, cut and joined to the body by booleans. Along the
 /// curves past the ends, and where that refuses, straight, as [`swept`] runs.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn solid(
     ctx: &Ctx,
     body: &Brep,
@@ -5480,6 +5489,7 @@ pub(super) fn solid(
     names: &[BTreeSet<FaceName>],
     spines: &[Spine],
     spec: &tool::Spec,
+    rim: RimOther,
 ) -> Result<Brep> {
     let shape = Shape::Ball {
         radius: [radius; 2],
@@ -5495,6 +5505,7 @@ pub(super) fn solid(
             spines,
             past,
             Some(spec),
+            rim,
         )
     };
     match made(Past::Curve) {
@@ -5542,6 +5553,7 @@ fn swept_past(
     spines: &[Spine],
     past: Past,
     square: Option<&tool::Spec>,
+    rim: RimOther,
 ) -> Result<Brep> {
     let mut joined = false;
     #[cfg(test)]
@@ -5614,11 +5626,13 @@ fn swept_past(
                     .map_err(|_| e)
             })
     };
-    // With a rim to ride, the ball rides it; where that blend does not come out, the ball rolls
-    // on its face's surface run on past the rim, and the faces beyond trim the blend.
-    attempt(true, false)
+    // With a rim to ride, the ball rides it; where that blend does not come out, or the rim is
+    // not to be ridden ([`RimOther::Extend`]), the ball rolls on its face's surface run on past
+    // the rim, and the faces beyond trim the blend.
+    let ride = rim != RimOther::Extend;
+    attempt(ride, false)
         .or_else(|e| {
-            if e == Error::Canceled || !rimmed.get() {
+            if e == Error::Canceled || !ride || !rimmed.get() {
                 return Err(e);
             }
             attempt(false, false)
@@ -5629,7 +5643,7 @@ fn swept_past(
             if e == Error::Canceled || !chordable.get() {
                 return Err(e);
             }
-            attempt(true, true).map_err(|_| e)
+            attempt(ride, true).map_err(|_| e)
         })
 }
 
@@ -8273,6 +8287,7 @@ pub(in crate::blend) fn round_section_along(
         Some(from),
         &names,
         &[],
+        RimOther::Ride,
     )
 }
 
@@ -8329,6 +8344,7 @@ pub(in crate::blend) fn round_variable_along(
         Some(from),
         &names,
         &[],
+        RimOther::Ride,
     )
 }
 
@@ -8374,6 +8390,7 @@ pub(in crate::blend) fn chamfer_along(
         Some(from),
         &names,
         &[],
+        RimOther::Ride,
     )
 }
 

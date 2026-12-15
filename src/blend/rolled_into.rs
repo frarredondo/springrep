@@ -28,7 +28,8 @@
 use std::collections::BTreeSet;
 
 use super::{
-    Kind, Picked, SIDE_MARK, faces_at, leaving, outward, rolling, run, shared_edges, sides_on_body,
+    Kind, Picked, RimOther, SIDE_MARK, faces_at, leaving, outward, rim_spills, rolling, run,
+    shared_edges, sides_on_body, spilled,
 };
 use crate::{
     Error, Result, boolean,
@@ -53,6 +54,7 @@ fn unsupported<T>(why: &str) -> Result<T> {
 /// corners and ends rolled on into the walls there, or none where the chain is not such a one:
 /// closed with no sharp corner, of edges that bend both ways, or with an end or corner where some
 /// other edge bends the other way.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn blend(
     ctx: &Ctx,
     body: &Brep,
@@ -60,6 +62,7 @@ pub(super) fn blend(
     group: &[usize],
     radius: f64,
     kind: Kind,
+    rim: RimOther,
     feature: &str,
 ) -> Result<Option<Brep>> {
     #[cfg(test)]
@@ -226,10 +229,14 @@ pub(super) fn blend(
             against: Vec::new(),
             found: None,
         };
-        let piece = rolling::solid(ctx, body, &chain, radius, &names, &[], &spec)?;
-        pieces.push(past_the_walls(
-            ctx, body, picked, members, &stops, piece, concave,
-        )?);
+        let piece = rolling::solid(ctx, body, &chain, radius, &names, &[], &spec, rim)?;
+        let mut piece = past_the_walls(ctx, body, picked, members, &stops, piece, concave)?;
+        // Rolled on its faces run on past their rims, the piece ends on the faces beyond them.
+        if rim == RimOther::Extend {
+            let spills = rim_spills(body, &chain, &piece, radius)?;
+            piece = spilled(body, piece, &spills, feature)?;
+        }
+        pieces.push(piece);
         keeps.push(keep);
         totals.push(
             chain
@@ -343,7 +350,10 @@ pub(super) fn blend(
                 .iter()
                 .any(|n| n.feature == rolling::tool::MARK && n.face == "keep");
             let blend = !names.is_empty() && names.iter().all(|n| blend_names.contains(n));
-            piece.face_mut(f).names = if let (true, Some(k)) = (kept, keeps[r]) {
+            let spilled = names.iter().any(|n| n.feature == SIDE_MARK);
+            piece.face_mut(f).names = if spilled {
+                names.clone()
+            } else if let (true, Some(k)) = (kept, keeps[r]) {
                 BTreeSet::from([FaceName::new(SIDE_MARK, format!("{}_{}", first_of[r], k))])
             } else if blend {
                 names.clone()

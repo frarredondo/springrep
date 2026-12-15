@@ -1384,7 +1384,7 @@ mod tests {
 
     use super::{MARK, Spec};
     use crate::{
-        blend::{CHAIN_ANGLE, EdgeName, Pairs, Skip, pick, rolling},
+        blend::{CHAIN_ANGLE, EdgeName, Pairs, RimOther, Skip, pick, rolling},
         ctx::Ctx,
         geom::Surface,
         math::{Frame, Point3, Vec2, Vec3},
@@ -1413,7 +1413,13 @@ mod tests {
             b: "p.arc",
             exact: false,
         };
-        let chain = pick(&body, Pairs(&[pair], CHAIN_ANGLE), &Skip::default(), true).unwrap();
+        let chain = pick(
+            &body,
+            Pairs(&[pair], CHAIN_ANGLE, RimOther::Ride),
+            &Skip::default(),
+            true,
+        )
+        .unwrap();
         assert_eq!(chain.len(), 1);
         let keep = (0..2)
             .find(|&k| matches!(body.face(chain[0].faces[k]).surface, Surface::Plane(_)))
@@ -1428,7 +1434,17 @@ mod tests {
             found: None,
         };
         let names = vec![BTreeSet::new()];
-        let piece = rolling::solid(&Ctx::NONE, &body, &chain, ball, &names, &[], &spec).unwrap();
+        let piece = rolling::solid(
+            &Ctx::NONE,
+            &body,
+            &chain,
+            ball,
+            &names,
+            &[],
+            &spec,
+            RimOther::Ride,
+        )
+        .unwrap();
         let back = piece
             .vertex_ids()
             .map(|v| piece.vertex(v).point.x)
@@ -1459,7 +1475,13 @@ mod tests {
     /// `run` past both its ends, its side on whichever of the two is a plane.
     fn piece_along(body: &crate::topo::Brep, a: &str, b: &str, ball: f64, run: f64) -> Brep {
         let pair = EdgeName { a, b, exact: false };
-        let chain = pick(body, Pairs(&[pair], CHAIN_ANGLE), &Skip::default(), true).unwrap();
+        let chain = pick(
+            body,
+            Pairs(&[pair], CHAIN_ANGLE, RimOther::Ride),
+            &Skip::default(),
+            true,
+        )
+        .unwrap();
         assert_eq!(chain.len(), 1);
         let keep = (0..2)
             .find(|&k| matches!(body.face(chain[0].faces[k]).surface, Surface::Plane(_)))
@@ -1474,7 +1496,17 @@ mod tests {
             found: None,
         };
         let names = vec![BTreeSet::new()];
-        rolling::solid(&Ctx::NONE, body, &chain, ball, &names, &[], &spec).unwrap()
+        rolling::solid(
+            &Ctx::NONE,
+            body,
+            &chain,
+            ball,
+            &names,
+            &[],
+            &spec,
+            RimOther::Ride,
+        )
+        .unwrap()
     }
 
     /// How many of `piece`'s faces lie on each kind of surface: planes, cylinders, cones, tori,
@@ -1575,7 +1607,13 @@ mod tests {
             b: "lens.b",
             exact: false,
         };
-        let chain = pick(&body, Pairs(&[pair], CHAIN_ANGLE), &Skip::default(), true).unwrap();
+        let chain = pick(
+            &body,
+            Pairs(&[pair], CHAIN_ANGLE, RimOther::Ride),
+            &Skip::default(),
+            true,
+        )
+        .unwrap();
         assert!(!chain.is_empty());
         let spec = Spec {
             run: 1.0,
@@ -1587,8 +1625,17 @@ mod tests {
             found: None,
         };
         let names = vec![BTreeSet::new()];
-        let piece =
-            rolling::solid(&Ctx::NONE, &body, &chain[..1], ball, &names, &[], &spec).unwrap();
+        let piece = rolling::solid(
+            &Ctx::NONE,
+            &body,
+            &chain[..1],
+            ball,
+            &names,
+            &[],
+            &spec,
+            RimOther::Ride,
+        )
+        .unwrap();
         assert_eq!(kinds(&piece), [6, 1, 0, 0, 0]);
         // Its length is the edge's and the run past both ends.
         let (lo, hi) = piece

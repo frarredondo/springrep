@@ -73,7 +73,8 @@ setting! {
         /// The ball touches the edge at full radius.
         #[default]
         Ride,
-        /// Extend the contact face and limit the round to its side of the face beyond.
+        /// Extend the contact face and limit the round to its side of the face beyond, which
+        /// must be a plane, cylinder, cone, sphere or torus.
         Extend,
         /// Reduce the radius so the contact follows the edge.
         Shrink,
@@ -179,7 +180,8 @@ setting! {
     }
 }
 
-/// The section across a fillet. Only a circular section takes the other fillet settings.
+/// The section across a fillet. Of the other fillet settings, a section that is not circular
+/// takes only [`RimOther::Extend`], which no ball is needed to define.
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 pub enum FilletSection {
@@ -432,10 +434,14 @@ pub(super) fn fillet_in(
     }
     // What the build takes goes back to its default, so `check_settings` finds only the rest.
     let mut unbuilt = options.clone();
+    let rim = options.rim_other;
     match (radius, &options.section) {
         (Constant(_), Circular) => unbuilt.chain_angle = CHAIN_ANGLE,
         (Constant(_), _) => unbuilt.section = Circular,
         _ => {}
+    }
+    if rim == RimOther::Extend {
+        unbuilt.rim_other = RimOther::Ride;
     }
     let picked = match (radius, &options.section) {
         // The build picks these edges itself, so pick them here only if a setting stops it.
@@ -451,8 +457,9 @@ pub(super) fn fillet_in(
         }
         Ok(())
     };
-    let with =
-        |radii: &[f64]| -> Vec<_> { ids.iter().copied().zip(radii.iter().copied()).collect() };
+    let with = |ids: &[EdgeId], radii: &[f64]| -> Vec<_> {
+        ids.iter().copied().zip(radii.iter().copied()).collect()
+    };
     match radius {
         Constant(_) => {}
         Variable { r_from, r_to, .. } => {
@@ -466,7 +473,7 @@ pub(super) fn fillet_in(
         }
         PerEdge(radii) => {
             one_each(radii)?;
-            shaped::check_radii(body, &with(radii))?;
+            shaped::check_radii(body, &with(&ids, radii))?;
         }
         Setback { setbacks, .. } => {
             one_each(setbacks)?;
@@ -475,39 +482,87 @@ pub(super) fn fillet_in(
     }
     check_keep(body, &picked, &options.keep)?;
     unbuilt.check_settings()?;
-    match (radius, &options.section) {
-        (Constant(r), Circular) => match edges {
+    if let (Constant(r), Circular) = (radius, &options.section) {
+        return match edges {
             Edges::Names(pairs) => {
-                super::fillet_named_in(ctx, body, Pairs(pairs, chain_angle), r, feature)
+                super::fillet_named_in(ctx, body, Pairs(pairs, chain_angle, rim), r, feature)
             }
             Edges::Ids(ids) | Edges::OnFace(ids, _) => {
                 let kind = Kind::Fillet { radius: r };
-                super::blend_edges(ctx, body, ids, chain_angle, kind, feature)
+                super::blend_edges(ctx, body, ids, chain_angle, rim, kind, feature)
             }
-        },
+        };
+    }
+    let build = |body: &Brep, ids: &[EdgeId]| match (radius, &options.section) {
         (Constant(_), Conic { measure, .. }) if *measure != Measure::Straight => {
             unsupported("measure")
         }
         (Constant(r), Conic { rho, .. }) => {
-            shaped::fillet_conic_in(ctx, body, &ids, r, *rho, feature)
+            shaped::fillet_conic_in(ctx, body, ids, r, *rho, feature)
         }
         (Constant(r), CurvatureContinuous { center }) => {
-            shaped::fillet_g2_in(ctx, body, &ids, r, *center, feature)
+            shaped::fillet_g2_in(ctx, body, ids, r, *center, feature)
         }
         (Constant(r), Given { ctrl, weights }) => {
-            shaped::fillet_section_in(ctx, body, &ids, r, ctrl, weights, feature)
+            shaped::fillet_section_in(ctx, body, ids, r, ctrl, weights, feature)
         }
+        (Constant(_), Circular) => unreachable!("built above"),
         (Variable { from, r_from, r_to }, _) => {
             shaped::fillet_variable_in(ctx, body, ids[0], from, r_from, r_to, feature)
         }
-        (PerEdge(radii), _) => shaped::fillet_radii_in(ctx, body, &with(radii), feature),
+        (PerEdge(radii), _) => shaped::fillet_radii_in(ctx, body, &with(ids, radii), feature),
         (Setback { radius, setbacks }, _) => {
             if setbacks.iter().any(|&s| s != setbacks[0]) {
                 return Err(Error::Unsupported("unequal setbacks".into()));
             }
-            shaped::fillet_setback_in(ctx, body, &ids, radius, setbacks[0], feature)
+            shaped::fillet_setback_in(ctx, body, ids, radius, setbacks[0], feature)
         }
+    };
+    if rim != RimOther::Extend {
+        return build(body, &ids);
     }
+    // Each edge of the chains with the reach of its own blend: a section's setback along its
+    // faces, a round's radius, the larger where it varies.
+    let chain = super::run_on(body, picked.clone(), chain_angle);
+    let size = |pk: &Picked| match radius {
+        Constant(d) => Kind::Chamfer { setback: [d; 2] },
+        Variable { r_from, r_to, .. } => Kind::Fillet {
+            radius: r_from.max(r_to),
+        },
+        PerEdge(radii) => Kind::Fillet {
+            radius: pk.pairs.first().map_or(radii[0], |&i| radii[i]),
+        },
+        Setback { radius, .. } => Kind::Fillet { radius },
+    };
+    let sized: Vec<(&Picked, Kind)> = chain.iter().map(|pk| (pk, size(pk))).collect();
+    let (rims, left) = super::rims_passed(body, &sized);
+    // These builders roll no ball on a face's own surface run on, as the plain round's do.
+    if left {
+        return Err(Error::Unsupported(
+            "blend setting rim_other: extend past a rim that no pad runs its face on past, with \
+             a size or section of its own"
+                .into(),
+        ));
+    }
+    if rims.is_empty() {
+        return build(body, &ids);
+    }
+    let reach = sized.iter().fold(0.0f64, |most, (_, kind)| match *kind {
+        Kind::Fillet { radius } => most.max(radius),
+        Kind::Chamfer { setback } => most.max(setback[0]),
+    });
+    super::blend_extended(ctx, body, &rims, &sized, reach, feature, |padded| {
+        let carried: Option<Vec<EdgeId>> = ids
+            .iter()
+            .map(|&e| super::carried(body, e, padded))
+            .collect();
+        match carried {
+            Some(ids) => build(padded, &ids),
+            None => Err(Error::Unsupported(
+                "blend setting rim_other: extend, where a picked edge ends on the rim".into(),
+            )),
+        }
+    })
 }
 
 pub(super) fn chamfer_in(
@@ -560,16 +615,25 @@ pub(super) fn chamfer_in(
         return super::chamfer_apart(ctx, body, apart, size, chain_angle, feature);
     }
     match (edges, size) {
-        (Edges::Names(pairs), Distance(d)) => {
-            super::chamfer_named_in(ctx, body, Pairs(pairs, chain_angle), d, feature)
-        }
-        (Edges::Names(pairs), Two(a, b)) => {
-            super::chamfer_two_named_in(ctx, body, Pairs(pairs, chain_angle), a, b, feature)
-        }
+        (Edges::Names(pairs), Distance(d)) => super::chamfer_named_in(
+            ctx,
+            body,
+            Pairs(pairs, chain_angle, RimOther::Ride),
+            d,
+            feature,
+        ),
+        (Edges::Names(pairs), Two(a, b)) => super::chamfer_two_named_in(
+            ctx,
+            body,
+            Pairs(pairs, chain_angle, RimOther::Ride),
+            a,
+            b,
+            feature,
+        ),
         (Edges::Names(pairs), DistanceAngle { distance, angle }) => super::angled(
             ctx,
             body,
-            Pairs(pairs, chain_angle),
+            Pairs(pairs, chain_angle, RimOther::Ride),
             &Skip::default(),
             distance,
             angle,
@@ -577,7 +641,7 @@ pub(super) fn chamfer_in(
         ),
         (Edges::Ids(ids), Distance(d)) => {
             let kind = Kind::Chamfer { setback: [d; 2] };
-            super::blend_edges(ctx, body, ids, chain_angle, kind, feature)
+            super::blend_edges(ctx, body, ids, chain_angle, RimOther::Ride, kind, feature)
         }
         _ => invalid("an asymmetric chamfer needs a first face"),
     }
