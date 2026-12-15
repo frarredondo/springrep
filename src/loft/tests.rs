@@ -23,6 +23,40 @@ fn square(side: f64, z: f64) -> Section {
     sec(Profile::rect(Vec2::ZERO, side, side), at_z(z))
 }
 
+#[test]
+fn a_guide_crossing_sections_at_its_interior_knots() {
+    let widths = [4., 6., 7., 6., 5., 4.];
+    let sections: Vec<_> = widths
+        .iter()
+        .enumerate()
+        .map(|(i, &w)| square(w, i as f64 * 5.))
+        .collect();
+    let points: Vec<_> = widths
+        .iter()
+        .enumerate()
+        .map(|(i, &w)| Vec3::new(w / 2., w / 2., i as f64 * 5.))
+        .collect();
+    let spline =
+        crate::geom::BSpline::interpolate_at(&points, &[0., 0.2, 0.4, 0.6, 0.8, 1.]).unwrap();
+    let guide = Guide {
+        curve: Curve::BSpline(spline.clone()),
+        range: (0., 1.),
+    };
+    let b = loft_guided(&sections, &[guide], None, "lf").unwrap();
+    for t in [0.1, 0.4, 0.5, 0.6, 0.9] {
+        let p = spline.eval(t);
+        for name in ["u_max", "v_max"] {
+            let f = b
+                .face_ids()
+                .find(|&f| b.face(f).names.contains(&FaceName::new("lf", name)))
+                .unwrap();
+            let surface = &b.face(f).surface;
+            let uv = surface.project(p);
+            assert!(surface.eval(uv.x, uv.y).dist(p) < tol::LINEAR);
+        }
+    }
+}
+
 fn normal_ends(magnitude: f64) -> LoftOptions {
     let condition = EndCondition::Normal { magnitude };
     LoftOptions::default()

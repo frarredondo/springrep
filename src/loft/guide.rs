@@ -61,7 +61,16 @@ fn crossing(g: &Rail, s: &Section) -> Result<f64> {
         prev = cur;
     }
     match found[..] {
-        [t] if t > 0.0 && t < 1.0 => Ok(t),
+        [t] if t > 0.0 && t < 1.0 => {
+            // Bisection can land a rounding step off an existing knot. Use that
+            // knot before reparameterizing: inserting another full break and
+            // then merging the two in make_compatible leaves an extra pole.
+            let knot = g
+                .breaks()
+                .into_iter()
+                .find(|&k| (k - t).abs() <= rail::KNOT_TOL && g.at(k).dist(g.at(t)) <= tol::LINEAR);
+            Ok(knot.unwrap_or(t))
+        }
         _ => invalid("a loft's guide must cross each section between its ends once"),
     }
 }

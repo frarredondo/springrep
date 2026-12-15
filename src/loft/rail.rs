@@ -14,6 +14,9 @@ use crate::{
 /// `(w·x, w·y, w·z, w)`.
 pub(crate) type Hom = [f64; 4];
 
+/// Knots this close on normalized rails are matched as one.
+pub(super) const KNOT_TOL: f64 = 1e-12;
+
 pub(crate) fn hom(p: Point3, w: f64) -> Hom {
     [p.x * w, p.y * w, p.z * w, w]
 }
@@ -375,7 +378,7 @@ pub(crate) fn make_compatible(rails: &mut [Rail]) {
                 .knots
                 .iter()
                 .zip(&w[1].knots)
-                .all(|(a, b)| (a - b).abs() <= 1e-12)
+                .all(|(a, b)| (a - b).abs() <= KNOT_TOL)
     });
     if same {
         let knots = rails[0].knots.clone();
@@ -389,14 +392,14 @@ pub(crate) fn make_compatible(rails: &mut [Rail]) {
     all.sort_by(f64::total_cmp);
     let mut breaks: Vec<f64> = Vec::new();
     for k in all {
-        if breaks.last().is_none_or(|&l| k - l > 1e-12) {
+        if breaks.last().is_none_or(|&l| k - l > KNOT_TOL) {
             breaks.push(k);
         }
     }
     for r in rails.iter_mut() {
         let mut e = r.elevated(q);
         for k in &mut e.knots {
-            if let Some(&b) = breaks.iter().find(|&&b| (b - *k).abs() <= 1e-12) {
+            if let Some(&b) = breaks.iter().find(|&&b| (b - *k).abs() <= KNOT_TOL) {
                 *k = b;
             }
         }
