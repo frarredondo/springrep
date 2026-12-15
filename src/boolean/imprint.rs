@@ -1,15 +1,21 @@
 //! Contacts between parts. Split in one pool, as for a boolean, but keep both copies of a
 //! contact and sew each part to its own plan, without merging neighbours on one surface.
 
+mod partial;
+mod rim;
+mod seam;
+
 use super::{
-    Work, padded, same_domain,
+    Work, classify,
+    domain::{Domain, Where},
+    padded, same_domain,
     sew::{self, OutFace, SolidPlan},
-    twins,
+    ssi, twins,
 };
 use crate::{
     Error, Result, check,
     ctx::{Ctx, Stage},
-    geom::Surface,
+    geom::{Curve, Surface},
     hash::{HashMap, HashSet},
     math::Vec2,
     measure,
@@ -38,8 +44,9 @@ pub struct Contact {
     pub a: (usize, FaceId),
     /// The later part and its face.
     pub b: (usize, FaceId),
-    /// Corresponding edges in `a` and `b`, in the order of `a`'s loops, holes included. The
-    /// two edges have the same curve, range and end points; the faces run along them opposite ways.
+    /// Corresponding edges in the order they first occur in `a`'s loops, holes included. A seam
+    /// occurs once. The two edges have the same curve, range and end points, and the faces run
+    /// along them opposite ways.
     pub edges: Vec<(EdgeId, EdgeId)>,
 }
 
@@ -55,14 +62,18 @@ pub struct Imprinted {
     pub contacts: Vec<Contact>,
 }
 
-/// Cut the planar faces of `parts` where they lie on each other, keeping each part a solid of
+/// Cut the faces of `parts` where they lie on each other, keeping each part a solid of
 /// its own. A piece keeps the names of its input face. The boundary of a contact is split at
 /// the same vertices in every part that uses it, including where three or more parts meet.
 ///
-/// Only contacts of positive area between planes are imprinted. A meeting at a point or along
-/// a curve alone cuts nothing. To avoid missing a curved contact, opposing non-planar faces of
-/// different parts on the [same surface](same_domain) with overlapping boxes give
-/// [`Error::Unsupported`], even if their trimmed regions may be apart.
+/// Only contacts of positive area are imprinted. A meeting at a point or along a curve alone
+/// cuts nothing. Full cylindrical, conical, spherical and toroidal bands about one axis
+/// take a common meridian. Seams held at different angles and a ball meeting an open
+/// socket with a different polar axis can give [`Error::Unsupported`].
+///
+/// Coincidence on swept and spline surfaces is tested by sampling. A detected disagreement
+/// within a common outline or a partial overlap the splitter cannot place is refused.
+///
 /// With [`Glue::Off`], shared material is [`Error::InvalidInput`] naming the two part indices.
 pub fn imprint(parts: &[&Brep], glue: Glue) -> Result<Imprinted> {
     twins::imprint(&Ctx::NONE, parts, glue)
@@ -100,17 +111,36 @@ fn imprint_parts(ctx: &Ctx, parts: &[&Brep], active: &[usize]) -> Result<Imprint
     }
     let mut w = Work::for_parts(parts, active);
     w.ctx = ctx;
-    let planes = w.opposed_planes()?;
-    if planes.is_empty() {
+    let (closed, pairs): (Vec<_>, Vec<_>) = w
+        .opposed_faces()?
+        .into_iter()
+        .partition(|&(a, b)| w.closed(a) && w.closed(b));
+    if pairs.is_empty() && closed.is_empty() {
         return Ok(unchanged());
+    }
+    let moved = w.align_seams(&pairs)?;
+    if !moved.is_empty() {
+        let aligned: Vec<_> = parts
+            .iter()
+            .enumerate()
+            .map(|(i, &part)| moved.get(&i).unwrap_or(part))
+            .collect();
+        w = Work::for_parts(&aligned, active);
+        w.ctx = ctx;
+    }
+    // Every crossing goes into the pool before any edge is split.
+    for &(fa, fb) in &pairs {
+        ctx.poll()?;
+        let found = w.edge_crossings(&w.face_bases(fa), &w.face_bases(fb));
+        w.place_edge_crossings(found);
     }
     w.split_curves();
     w.dedup();
-    let rims = w.contact_rims(&planes)?;
-    if rims.is_empty() {
+    let rims = w.contact_rims(&pairs)?;
+    if rims.is_empty() && closed.is_empty() {
         return Ok(unchanged());
     }
-    w.sew_parts(rims)
+    w.sew_parts(rims, closed)
 }
 
 /// Only boxes whose interiors overlap can share material. Boxes that just meet still have
@@ -147,67 +177,89 @@ fn candidates(ctx: &Ctx, parts: &[&Brep]) -> Result<Vec<usize>> {
     Ok((0..parts.len()).filter(|&i| active[i]).collect())
 }
 
-/// The two input faces and a canonical edge piece bounding their contact.
-type Rim = (usize, usize, usize);
+/// From each input face and directed edge piece bounding a contact to the face
+/// across the contact. A seam can bound contact on both sides.
+type Rims = HashMap<(usize, usize, bool), usize>;
+type Boundary = Vec<(usize, bool)>;
+
+/// Compare the normals at one point in space. A spline can end at its face's
+/// boundary, so try from the smaller patch too.
+fn opposed(a: &Domain, b: &Domain) -> Result<bool> {
+    if matches!(
+        (&a.surface, &b.surface),
+        (Surface::Plane(_), Surface::Plane(_))
+    ) {
+        return Ok(same_domain(&a.surface, &b.surface)
+            && a.outward(Vec2::ZERO).dot(b.outward(Vec2::ZERO)) < 0.0);
+    }
+    if ssi::same_rulings(&a.surface, &b.surface) {
+        // The normal does not vary along a ruling. Equal parameters give points
+        // on the same ruling even where one patch ends short of the other.
+        if let Some(uv) = a.interior_point() {
+            return Ok(a.outward(uv).dot(b.outward(uv)) < 0.0);
+        }
+    }
+    if !ssi::same_domain_faces(a, b) {
+        if partial::possible(a, b) {
+            return Err(Error::Unsupported(
+                "a common patch extends over only part of both surface windows".into(),
+            ));
+        }
+        return Ok(false);
+    }
+    for (from, to) in [(a, b), (b, a)] {
+        if let Some(uv) = from.interior_point()
+            && let Some(q) = to
+                .surface
+                .point_within(from.surface.eval(uv.x, uv.y), tol::LINEAR)
+        {
+            return Ok(from.outward(uv).dot(to.outward(q)) < 0.0);
+        }
+    }
+    Err(Error::Unsupported(
+        "no common point for the normals of coincident faces".into(),
+    ))
+}
 
 impl Work<'_> {
-    /// The planar faces of different parts on one plane, facing opposite ways, in pairs. Every
-    /// crossing of a pair's outlines goes into the pool before any edge is split.
-    fn opposed_planes(&mut self) -> Result<Vec<(usize, usize)>> {
+    /// A sphere or torus that is a shell by itself has no neighbour to meet at its seams
+    /// or poles. The second can simply take the first's, even with different polar axes.
+    fn closed(&self, fi: usize) -> bool {
+        let f = &self.faces[fi];
+        let b = self.breps[f.side];
+        matches!(f.dom.surface, Surface::Sphere(_) | Surface::Torus(_))
+            && b.face(f.id)
+                .shell
+                .is_some_and(|s| b.shell(s).faces.len() == 1)
+    }
+
+    /// Faces of different parts on one surface, facing opposite ways.
+    fn opposed_faces(&self) -> Result<Vec<(usize, usize)>> {
         let boxes = Bvh::of_boxes(self.faces.iter().map(|f| f.bbox).collect());
         let mut near = Vec::new();
-        let mut planes = Vec::new();
+        let mut pairs = Vec::new();
         for (fa, a) in self.faces.iter().enumerate() {
             self.ctx.poll()?;
-            let planar = matches!(a.dom.surface, Surface::Plane(_));
             boxes.query(&a.bbox, &mut near);
             for &fb in &near {
                 let b = &self.faces[fb];
-                if a.side >= b.side
-                    || planar != matches!(b.dom.surface, Surface::Plane(_))
-                    || !same_domain(&a.dom.surface, &b.dom.surface)
-                {
+                if a.side >= b.side {
                     continue;
                 }
-                let (ua, ub) = if planar {
-                    (Vec2::ZERO, Vec2::ZERO)
-                } else {
-                    // Compare normals at one point in space: the seams need not line up.
-                    let uv = a.dom.interior_point().ok_or_else(|| {
-                        self.at_faces(
-                            Error::Numerical("no interior point for the normal".into()),
-                            &[fa],
-                        )
-                    })?;
-                    let p = a.dom.surface.eval(uv.x, uv.y);
-                    (uv, b.dom.surface.project(p))
-                };
-                if a.dom.outward(ua).dot(b.dom.outward(ub)) >= 0.0 {
-                    continue;
+                if opposed(&a.dom, &b.dom)? && !rim::edge_only(&a.dom, &b.dom) {
+                    pairs.push((fa, fb));
                 }
-                if !planar {
-                    return Err(Error::Unsupported(format!(
-                        "parts {} and {} may touch on a curved surface; imprint only cuts planes",
-                        a.side, b.side
-                    )));
-                }
-                planes.push((fa, fb));
             }
         }
-        planes.sort_unstable();
-        for &(fa, fb) in &planes {
-            self.ctx.poll()?;
-            let found = self.edge_crossings(&self.face_bases(fa), &self.face_bases(fb));
-            self.place_edge_crossings(found);
-        }
-        Ok(planes)
+        pairs.sort_unstable();
+        Ok(pairs)
     }
 
     /// A stretch inside the other face cuts it. On both outlines it bounds common area only
     /// where the faces traverse it opposite ways: then both interiors lie on the same side.
-    fn contact_rims(&mut self, planes: &[(usize, usize)]) -> Result<HashSet<Rim>> {
-        let mut rims = HashSet::default();
-        for &(fa, fb) in planes {
+    fn contact_rims(&mut self, pairs: &[(usize, usize)]) -> Result<Rims> {
+        let mut rims = Rims::default();
+        for &(fa, fb) in pairs {
             self.ctx.poll()?;
             let [a, b] = [fa, fb].map(|f| {
                 self.boundary_trims(f)
@@ -217,13 +269,23 @@ impl Work<'_> {
                     .map(|t| (t.piece, t.forward))
                     .collect::<HashSet<_>>()
             });
-            for (from, other, into) in [(&a, &b, fb), (&b, &a, fa)] {
+            for (f, from, g, other) in [(fa, &a, fb, &b), (fb, &b, fa, &a)] {
                 for &(pi, forward) in from {
-                    if other.contains(&(pi, !forward)) {
-                        rims.insert((fa, fb, pi));
-                    } else if !other.contains(&(pi, forward)) && self.piece_inside(pi, into) {
-                        self.cut_faces[pi].push(into);
-                        rims.insert((fa, fb, pi));
+                    if !other.contains(&(pi, !forward)) {
+                        if other.contains(&(pi, forward)) || !self.piece_inside(pi, g) {
+                            continue;
+                        }
+                        self.cut_faces[pi].push(g);
+                    }
+                    for (here, dir, there) in [(f, forward, g), (g, !forward, f)] {
+                        if rims
+                            .insert((here, pi, dir), there)
+                            .is_some_and(|old| old != there)
+                        {
+                            return Err(Error::Numerical(
+                                "a contact has more than one mate".into(),
+                            ));
+                        }
                     }
                 }
             }
@@ -233,13 +295,12 @@ impl Work<'_> {
 
     /// Keep the ends of each input edge's runs along a contact, and the junctions of those
     /// runs. A third part touching the middle of a run at a point alone must not split it.
-    fn keep_rims(&mut self, rims: &mut HashSet<Rim>) -> Vec<bool> {
+    fn keep_rims(&mut self, rims: &mut Rims) -> Vec<bool> {
         let mut rebuild = vec![false; self.breps.len()];
         let mut shared = vec![false; self.pieces.len()];
         let mut degree = vec![0; self.pool.len()];
-        for &(fa, fb, pi) in rims.iter() {
-            rebuild[self.faces[fa].side] = true;
-            rebuild[self.faces[fb].side] = true;
+        for &(fi, pi, _) in rims.keys() {
+            rebuild[self.faces[fi].side] = true;
             if !shared[pi] {
                 shared[pi] = true;
                 let p = &self.pieces[pi];
@@ -282,18 +343,26 @@ impl Work<'_> {
         for (pi, ci) in self.canon.iter_mut().enumerate() {
             *ci = joined[if shared[*ci] { *ci } else { pi }];
         }
-        rims.retain(|&(_, _, pi)| joined[pi] == pi);
+        rims.retain(|&(_, pi, _), _| joined[pi] == pi);
         rebuild
     }
 
-    fn sew_parts(&mut self, mut rims: HashSet<Rim>) -> Result<Imprinted> {
-        let rebuild = self.keep_rims(&mut rims);
+    fn sew_parts(&mut self, mut rims: Rims, closed: Vec<(usize, usize)>) -> Result<Imprinted> {
+        let mut rebuild = self.keep_rims(&mut rims);
+        for &(fa, fb) in &closed {
+            rebuild[self.faces[fa].side] = true;
+            rebuild[self.faces[fb].side] = true;
+        }
         let (mut regions, poles, intact) = self.split_faces()?;
         let mut pieces = self.piece_geoms();
         pieces.extend(poles);
         let mut parts = Vec::new();
         let mut sources = Vec::new();
         let mut patches = Patches {
+            closed: closed
+                .into_iter()
+                .flat_map(|(a, b)| [(a, b), (b, a)])
+                .collect(),
             rims,
             ..Patches::default()
         };
@@ -326,7 +395,7 @@ impl Work<'_> {
                                 memo: intact[fi].then(|| b.shared_memo(f)),
                                 side: Some(i),
                             };
-                            sheet.push(patches.add(fi, out)?);
+                            sheet.push(patches.add(self, fi, out)?);
                             from.push(f);
                         }
                     }
@@ -354,38 +423,67 @@ impl Work<'_> {
 #[derive(Default)]
 struct Patches {
     faces: Vec<OutFace>,
-    rims: HashSet<Rim>,
-    waiting: HashMap<Vec<usize>, (usize, usize)>,
+    rims: Rims,
+    waiting: HashMap<(usize, Boundary), usize>,
+    closed: HashMap<usize, usize>,
     paired: Vec<(usize, usize)>,
 }
 
 impl Patches {
-    /// A bounded planar region is determined by all its boundary edges, holes included.
-    /// Give its mate the very same plane and loops, but not its names.
-    fn add(&mut self, fi: usize, mut face: OutFace) -> Result<usize> {
-        let id = self.faces.len();
-        if matches!(face.surface, Surface::Plane(_)) {
-            let mut key: Vec<_> = face.loops.iter().flatten().map(|t| t.piece).collect();
-            key.sort_unstable();
-            if let Some((other, first)) = self.waiting.remove(&key) {
-                if !key.iter().all(|&pi| self.rims.remove(&(other, fi, pi))) {
+    /// Look up the reversed boundary on the same pair of input faces. A cap and
+    /// the curved face it closes can have the same edges. Poles bound no area.
+    fn mate(&mut self, fi: usize, face: &OutFace) -> Result<Option<usize>> {
+        let mut key = Vec::new();
+        let other = if let Some(fb) = self.closed.remove(&fi) {
+            fb
+        } else {
+            let mut mate = None;
+            for t in face.loops.iter().flatten().filter(|t| t.curve.is_some()) {
+                let Some(fb) = self.rims.remove(&(fi, t.piece, t.forward)) else {
+                    if mate.is_none() {
+                        return Ok(None);
+                    }
+                    return Err(Error::Numerical("incomplete contact boundary".into()));
+                };
+                if mate.replace(fb).is_some_and(|prev| prev != fb) {
                     return Err(Error::Numerical("inconsistent contact boundary".into()));
                 }
-                face.surface = self.faces[first].surface.clone();
-                face.reversed = self.faces[first].reversed;
-                face.loops.clone_from(&self.faces[first].loops);
-                face.flip();
-                self.paired.push((first, id));
-            } else {
-                self.waiting.insert(key, (fi, id));
+                // Read the boundary in the earlier face's direction.
+                key.push((t.piece, if fi < fb { t.forward } else { !t.forward }));
             }
+            key.sort_unstable();
+            let Some(fb) = mate else { return Ok(None) };
+            fb
+        };
+        if fi < other {
+            self.waiting.insert((other, key), self.faces.len());
+            Ok(None)
+        } else {
+            self.waiting
+                .remove(&(fi, key))
+                .map(Some)
+                .ok_or_else(|| Error::Numerical("a contact boundary has no matching face".into()))
+        }
+    }
+
+    fn add(&mut self, work: &Work<'_>, fi: usize, mut face: OutFace) -> Result<usize> {
+        let id = self.faces.len();
+        if let Some(first) = self.mate(fi, &face)? {
+            let a = &self.faces[first];
+            work.check_patch(a, &face)?;
+            work.check_patch(&face, a)?;
+            face.surface = a.surface.clone();
+            face.reversed = a.reversed;
+            face.loops.clone_from(&a.loops);
+            face.flip();
+            self.paired.push((first, id));
         }
         self.faces.push(face);
         Ok(id)
     }
 
     fn contacts(self, parts: &[Brep], placed: &[(usize, FaceId)]) -> Result<Vec<Contact>> {
-        if !self.rims.is_empty() {
+        if !self.rims.is_empty() || !self.closed.is_empty() || !self.waiting.is_empty() {
             return Err(Error::Numerical(
                 "a contact boundary has no matching face".into(),
             ));
@@ -395,13 +493,94 @@ impl Patches {
             let (a, b) = (placed[first], placed[second]);
             let (x, y) = (&parts[a.0], &parts[b.0]);
             let mut edges = Vec::new();
+            let mut seen = HashSet::default();
             for (&l, &r) in x.face(a.1).loops.iter().zip(&y.face(b.1).loops) {
                 for (&c, &d) in x.lp(l).coedges.iter().zip(y.lp(r).coedges.iter().rev()) {
-                    edges.push((x.coedge(c).edge, y.coedge(d).edge));
+                    if seen.insert(x.coedge(c).edge) {
+                        edges.push((x.coedge(c).edge, y.coedge(d).edge));
+                    }
                 }
             }
             contacts.push(Contact { a, b, edges });
         }
         Ok(contacts)
+    }
+}
+
+/// Sample the inside of each span and its interior knots. At a knot a rational
+/// patch can depart much further from its mate than anywhere sampled between knots.
+fn samples(lo: f64, hi: f64, knots: Vec<f64>, degree: usize) -> Vec<f64> {
+    let mut out = Vec::new();
+    let mut start = lo;
+    for end in knots.into_iter().chain([hi]) {
+        if start > lo {
+            out.push(start);
+        }
+        for i in 1..=degree + 1 {
+            out.push(start + (end - start) * i as f64 / (degree + 2) as f64);
+        }
+        start = end;
+    }
+    out
+}
+
+impl Work<'_> {
+    /// Check both parameterisations before giving a patch its mate's surface.
+    /// A short span of a swept profile can hide a recess or a protrusion between
+    /// the samples that first put the faces on one surface.
+    fn check_patch(&self, a: &OutFace, b: &OutFace) -> Result<()> {
+        if a.surface == b.surface {
+            return Ok(());
+        }
+        let degree = |c: &Curve| match c {
+            Curve::Nurbs(n) => n.degree(),
+            Curve::BSpline(s) => s.degree(),
+            _ => 2,
+        };
+        let (du, dv) = match &a.surface {
+            Surface::Nurbs(s) => s.degrees(),
+            Surface::Extrusion(s) => (degree(&s.curve), 1),
+            Surface::Revolution(s) => (2, degree(&s.curve)),
+            Surface::Ruled(s) => (degree(&s.a).max(degree(&s.b)), 1),
+            _ => return Ok(()),
+        };
+        let dom = Domain::new(a.surface.clone(), a.reversed, a.loops.clone());
+        let (lo, hi) = (dom.lo, dom.hi);
+        let us = samples(lo.x, hi.x, a.surface.u_breakpoints(lo.x, hi.x), du);
+        let vs = samples(lo.y, hi.y, a.surface.v_breakpoints(lo.y, hi.y), dv);
+        for u in us {
+            self.ctx.poll()?;
+            for &v in &vs {
+                let p = a.surface.eval(u, v);
+                if b.surface.point_within(p, tol::LINEAR).is_some()
+                    || dom.winding(Vec2::new(u, v)) == 0
+                {
+                    continue;
+                }
+                // A boundary point strictly inside the other part proves shared
+                // material even when the regularized intersection missed it.
+                let i = a.side.expect("input part");
+                let j = b.side.expect("input part");
+                let faces: Vec<_> = self
+                    .faces
+                    .iter()
+                    .filter(|f| f.side == j)
+                    .map(|f| (&f.dom, f.bbox))
+                    .collect();
+                if faces.iter().all(|(d, _)| d.locate(p) == Where::Outside)
+                    && classify::contains(&faces, p) == Some(true)
+                {
+                    return Err(Error::InvalidInput(format!(
+                        "parts {} and {} share material",
+                        i.min(j),
+                        i.max(j)
+                    )));
+                }
+                return Err(Error::Unsupported(
+                    "contact faces disagree inside their common boundary".into(),
+                ));
+            }
+        }
+        Ok(())
     }
 }
