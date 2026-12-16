@@ -1074,8 +1074,8 @@ fn apexes(sheet: &Brep) -> Vec<(VertexId, FaceId)> {
 }
 
 /// The part of the ball of radius `d` about apex `v` of cone face `f` that the front normals there
-/// sweep, where the front leans out from the axis and so turns convex at the apex: the sector from
-/// a normal to the axis, turned about it.
+/// sweep, where the front leans out from the axis and so turns convex at the apex, far enough that
+/// the moved face ends off the axis: the sector from a normal to the axis, turned about it.
 fn apex(sheet: &Brep, v: VertexId, f: FaceId, d: f64, feature: &str) -> Result<Option<Brep>> {
     let face = sheet.face(f);
     let Surface::Cone(cone) = &face.surface else {
@@ -1091,7 +1091,7 @@ fn apex(sheet: &Brep, v: VertexId, f: FaceId, d: f64, feature: &str) -> Result<O
     let Some(out) = (off - axis * off.dot(axis)).unit() else {
         return unsupported("a cone face on its axis");
     };
-    if n.dot(out) <= tol::ANGULAR {
+    if d * n.dot(out) <= tol::LINEAR {
         return Ok(None);
     }
     let axis = if n.dot(axis) > 0.0 { axis } else { -axis };
