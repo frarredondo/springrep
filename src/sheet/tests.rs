@@ -365,6 +365,17 @@ fn a_cone_too_flat_to_open_at_its_apex_still_offsets() {
 }
 
 #[test]
+fn a_sharp_thicken_over_a_cones_apex_is_refused() {
+    // Sharp, the moved side would run on past the apex to a point of its own.
+    let c = crate::primitive::cone(&Frame::WORLD, 5.5, 0.0, 6.0, "c").unwrap();
+    let side = from_faces(&c, &named(&c, &["c.side"])).unwrap();
+    assert!(matches!(
+        thicken(&side, 0.4, 0.0, Corners::Sharp, "t"),
+        Err(Error::Unsupported(_))
+    ));
+}
+
+#[test]
 fn offset_joins_moved_faces_on_one_surface() {
     let (a, b) = (5.0, 3.0);
     let arc = |start, sweep, name| {
