@@ -402,6 +402,11 @@ enum Leg {
     Past,
 }
 
+/// How far into the span, as a part of it, a crossing or a cusp edge must run before it is read
+/// as leaving its end line: one that comes back over that line without running deeper lies along
+/// the sheet's line there, the grazing curve itself, within the reading of its places.
+pub(super) const ALONG: f64 = 1e-3;
+
 /// The plan of the cuts of the sheet `map` sweeps, the grazing curve of face `f`; `None` where it
 /// does not fold, or where its jets do not hold.
 pub(super) fn plan(ctx: &Ctx, map: &CharMap, f: usize) -> Result<Option<Plan>> {
@@ -461,9 +466,15 @@ pub(super) fn plan(ctx: &Ctx, map: &CharMap, f: usize) -> Result<Option<Plan>> {
         };
         let mut prev: Option<(f64, Vec2)> = None;
         chains.push(pts.iter().map(|z| sheet.at(*z)).collect());
+        // A cusp edge that comes back over its end line within [`ALONG`] holds no place off it.
+        let inward = |z: &[f64; 2]| if r.end == 0 { z[0] } else { 1.0 - z[0] };
+        let along =
+            pts.last().is_some_and(|z| inward(z) < 0.0) && pts.iter().all(|z| inward(z) <= ALONG);
         for z in &pts[..pts.len() - 1] {
             let q = sheet.at(*z);
-            folds.push(Vec2::new(q.x, wrap(q.y)));
+            if !along {
+                folds.push(Vec2::new(q.x, wrap(q.y)));
+            }
             let Some((v, _)) = sheet.tail(q) else {
                 continue;
             };
@@ -541,11 +552,12 @@ pub(super) fn plan(ctx: &Ctx, map: &CharMap, f: usize) -> Result<Option<Plan>> {
         // once it is set: its points, that sign, and whether it stopped where the rate changes
         // sign (meeting the grazing curve) or past the span's other end.
         let run = |z0: [f64; 2], into: [f64; 2], mut sign: Option<f64>| {
-            let (mut met, mut past) = (false, false);
+            let (mut met, mut past, mut back) = (false, false, false);
             let mut n = 0usize;
             let pts = tails::follow(&cross, z0, into, h, limit, &mut |z| {
                 n += 1;
                 if inward(z) < 0.0 {
+                    back = true;
                     return Step::Stop;
                 }
                 // Past the span's other end, where the grazing curve there lies on the face, the
@@ -564,7 +576,7 @@ pub(super) fn plan(ctx: &Ctx, map: &CharMap, f: usize) -> Result<Option<Plan>> {
                     return Step::Stop;
                 };
                 match sign {
-                    None if inward(z) > 1e-3 => {
+                    None if inward(z) > ALONG => {
                         sign = Some(g.signum());
                         Step::On
                     }
@@ -575,9 +587,13 @@ pub(super) fn plan(ctx: &Ctx, map: &CharMap, f: usize) -> Result<Option<Plan>> {
                     _ => Step::On,
                 }
             });
-            (pts, sign, met, past)
+            (pts, sign, met, past, back)
         };
-        let (pts, sign, mut met, mut past) = run(z0, into, None);
+        let (pts, sign, mut met, mut past, returned) = run(z0, into, None);
+        // Back over the end line within [`ALONG`]: the crossing cuts nothing.
+        if pts.is_some() && sign.is_none() && returned {
+            continue;
+        }
         let (Some(mut pts), Some(mut sign)) = (pts, sign) else {
             return unsupported("where its crossing with the body cannot be followed");
         };
@@ -621,7 +637,7 @@ pub(super) fn plan(ctx: &Ctx, map: &CharMap, f: usize) -> Result<Option<Plan>> {
             }
             sign = -sign;
             let again;
-            (again, _, met, past) = run(q, [d[0] / l, d[1] / l], Some(sign));
+            (again, _, met, past, _) = run(q, [d[0] / l, d[1] / l], Some(sign));
             let Some(again) = again else {
                 return unsupported("where its crossing with the body cannot be followed");
             };

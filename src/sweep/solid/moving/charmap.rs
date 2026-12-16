@@ -282,7 +282,7 @@ impl<'c, 'a> CharMap<'c, 'a> {
     /// The velocity at `tau`, or at an end where the face moves within its own surface, its rate
     /// of change: there the velocity is the rounding of terms that cancel, and its grazing curve
     /// would jump from the one just inside.
-    fn twist(&self, tau: f64) -> Twist {
+    pub(super) fn twist(&self, tau: f64) -> Twist {
         let (span, len) = (self.ctx.span, self.ctx.span.1 - self.ctx.span.0);
         let hair = 1e-9 * len;
         match self.ends {

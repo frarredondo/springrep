@@ -1033,6 +1033,15 @@ fn a_ring_whose_folds_cross_its_seam_round_the_tube_is_bounded_where_it_never_ho
     ring_after_its_graze_is_bounded_where_it_never_holds_a_point(54.0);
 }
 
+// From 52° a fold's crossing with the ring where the motion starts bends sharply a little way in
+// from that end, and a cusp edge and its crossing there come back over the end line within a
+// thousandth of the span, lying along the grazing curve: the one is followed through the bend,
+// the others cut nothing.
+#[test]
+fn a_ring_whose_fold_bends_near_where_the_motion_starts_is_bounded_where_it_never_holds_a_point() {
+    ring_after_its_graze_is_bounded_where_it_never_holds_a_point(52.0);
+}
+
 // A rod of radius r along x from −m to l crosses the z axis, which pierces its side where its
 // grazing curves pass. At height z its two arms either side of the axis are rods turned about a
 // line through an end, as above, with w = √(r² − z²), each sweeping 2wL + θ(L² + w²)/2 +
