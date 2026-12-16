@@ -35,5 +35,5 @@ pub(crate) use pipe::PIPE_FIT;
 pub(crate) use pipe::Pipe;
 pub(crate) use pipe::{BallSection, ball_strip};
 pub(crate) use steady::{Steady, Swept};
-pub(crate) use surface::Meridian;
 pub use surface::{Cone, Cylinder, Extrusion, Plane, Revolution, Ruled, Sphere, Surface, Torus};
+pub(crate) use surface::{Meridian, extrusion_near};

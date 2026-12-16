@@ -1148,7 +1148,7 @@ impl Surface {
 
 /// The nearest point of an extrusion by Newton's method on the curve parameter alone, from `u`:
 /// across the extrusion's direction the surface is its curve, and `v` follows in closed form.
-fn extrusion_near(e: &Extrusion, p: Point3, mut u: f64) -> Option<Vec2> {
+pub(crate) fn extrusion_near(e: &Extrusion, p: Point3, mut u: f64) -> Option<Vec2> {
     let flat = |w: Vec3| w - e.dir * w.dot(e.dir);
     let mut step = f64::INFINITY;
     for _ in 0..30 {
