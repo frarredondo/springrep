@@ -104,6 +104,8 @@ use std::f64::consts::{PI, TAU};
 use super::{Fallback, Law, Measure, Picked, RimOther, Rims, Spine, outward, run};
 
 mod piece;
+mod stations;
+pub(super) use stations::piecewise;
 #[cfg(test)]
 mod slight;
 pub(super) mod tool;

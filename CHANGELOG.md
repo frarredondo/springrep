@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+`fillet_with` accepts `Radius::Piecewise` for circular sections square
+to an edge, with the radius varying linearly between points on it. The
+points may lie along a straight edge with square ends or around a closed
+planar rim with upright walls, including pockets, convex rims and boss
+bases. The radius stays constant along each circular arc.
+
 Offsets of polynomial spline surfaces can now use degree six along a
 cubic direction that would otherwise need many subdivisions. The fit
 keeps the original knot breaks and the same distance tolerance.
