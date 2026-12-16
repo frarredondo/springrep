@@ -96,6 +96,8 @@ fn clear_of_contacts<'a>(b: &Brep, faces: impl IntoIterator<Item = &'a FaceId>) 
 
 /// `b` with each of `faces` tilted by `angle` about the line where it meets the `neutral` plane, its
 /// outward normal turned towards the plane's normal: positive angles narrow the part along it.
+/// A complete elliptic extrusion with square ends can be drafted along its axis. Its wall
+/// becomes two ruled spline faces carrying the wall's names, split at the major axis.
 pub fn draft(b: &Brep, faces: &[FaceId], neutral: &Frame, angle: f64) -> Result<Brep> {
     let hinged = faces.iter().map(|&f| (f, neutral));
     drafted(b, hinged, neutral.z, angle, Some(neutral))
@@ -105,7 +107,8 @@ pub fn draft(b: &Brep, faces: &[FaceId], neutral: &Frame, angle: f64) -> Result<
 /// turns about its line on its neutral plane until its outward unit normal has component
 /// `sin(angle)` along the pull. A cylinder along the pull becomes a cone through its circle on the
 /// neutral plane. Drafting a cylinder about a plane not square to the pull returns
-/// [`Error::Unsupported`].
+/// [`Error::Unsupported`]. A complete elliptic extrusion has the same square-plane
+/// requirement as a cylinder and must be drafted alone.
 pub fn draft_faces(b: &Brep, hinged: &[(FaceId, Frame)], pull: Vec3, angle: f64) -> Result<Brep> {
     let Some((_, first)) = hinged.first() else {
         return invalid("a draft needs a face");
@@ -125,16 +128,26 @@ pub fn draft_faces(b: &Brep, hinged: &[(FaceId, Frame)], pull: Vec3, angle: f64)
 
 fn drafted<'a>(
     b: &Brep,
-    hinged: impl Iterator<Item = (FaceId, &'a Frame)>,
+    hinged: impl ExactSizeIterator<Item = (FaceId, &'a Frame)>,
     k: Vec3,
     angle: f64,
     common: Option<&Frame>,
 ) -> Result<Brep> {
+    let single = hinged.len() == 1;
     let mut moved = HashMap::default();
     let mut cones = HashMap::default();
     for (g, neutral) in hinged {
         let square = neutral.z.cross(k).norm() <= tol::ANGULAR;
         let face = b.face(g);
+        if single
+            && square
+            && let Surface::Extrusion(ex) = &face.surface
+            && let Curve::Ellipse(ellipse) = &ex.curve
+            && ex.dir.cross(k).norm() <= tol::ANGULAR
+            && ellipse.frame.z.cross(k).norm() <= tol::ANGULAR
+        {
+            return elliptic::draft(b, g, ellipse, neutral.origin, k, angle);
+        }
         // A cylinder along the pull becomes the cone through its circle on the neutral plane:
         // narrowing along the pull where the material lies inside it, widening a bore.
         if let Surface::Cylinder(c) = &face.surface
@@ -2111,6 +2124,7 @@ fn keep_memos() -> bool {
     }
 }
 
+mod elliptic;
 mod meeting;
 #[cfg(test)]
 mod tests;

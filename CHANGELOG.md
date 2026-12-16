@@ -27,3 +27,7 @@ in the same connected group cannot be sewn. Separate groups can still use cuttin
 `corner_other` also applies at a kink at or below the chain angle, whether one edge
 or both were picked. On a short bowed rim the miter can be cut separately from the
 round that ends on the toe.
+
+`draft` and `draft_faces` now draft the wall of a full elliptic extrusion
+along its axis about a square neutral plane. The two ruled spline faces
+follow the ellipse's normal offsets and retain the original wall's names.
