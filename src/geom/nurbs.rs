@@ -322,13 +322,13 @@ impl Basis {
     }
 
     // The normal costs one derivative at each inner knot. Keep at least continuity of position.
-    fn offset_knots(&self) -> Vec<f64> {
-        let p = self.degree;
+    fn offset_knots(&self, p: usize) -> Vec<f64> {
         let (a, b) = self.domain();
         let mut knots = vec![a; p + 1];
-        for run in self.knots[p + 1..self.n].chunk_by(|x, y| x == y) {
+        for run in self.knots[self.degree + 1..self.n].chunk_by(|x, y| x == y) {
             if a < run[0] && run[0] < b {
-                knots.extend(std::iter::repeat_n(run[0], (run.len() + 1).min(p)));
+                let multiplicity = run.len() + 1 + (p - self.degree);
+                knots.extend(std::iter::repeat_n(run[0], multiplicity.min(p)));
             }
         }
         knots.extend(std::iter::repeat_n(b, p + 1));
@@ -2136,8 +2136,18 @@ impl NurbsSurface {
         at: &dyn Fn(f64, f64) -> Point3,
         accuracy: f64,
     ) -> Option<Self> {
-        let (pu, pv) = self.degrees();
-        let (mut ku, mut kv) = (self.bu.offset_knots(), self.bv.offset_knots());
+        self.offset_fit(at, accuracy, self.degrees())
+    }
+
+    fn offset_fit(
+        &self,
+        at: &dyn Fn(f64, f64) -> Point3,
+        accuracy: f64,
+        (pu, pv): (usize, usize),
+    ) -> Option<Self> {
+        let elevated = (pu, pv) != self.degrees();
+        let mut try_higher = !elevated && self.weights.is_none() && (pu == 3 || pv == 3);
+        let (mut ku, mut kv) = (self.bu.offset_knots(pu), self.bv.offset_knots(pv));
         for pass in 0..=12 {
             let (nu, nv) = (ku.len() - pu - 1, kv.len() - pv - 1);
             // Allow a few more local splits at tight bends, within the
@@ -2184,7 +2194,10 @@ impl NurbsSurface {
 
             // A quadratic's middle can itself be a collocation point. Test at the quarters.
             let (u, v) = (fit.bu.spans(), fit.bv.spans());
-            let samples = |s: &[f64]| [0., 0.25, 0.5, 0.75].map(|f| s[0] + f * (s[1] - s[0]));
+            let steps = if elevated { 8 } else { 4 };
+            let samples = |s: &[f64]| {
+                std::array::from_fn::<_, 8, _>(|i| s[0] + (i as f64 / steps as f64) * (s[1] - s[0]))
+            };
             let miss = |a, b| fit.eval(a, b).dist(at(a, b));
             // After a local split a span boundary need not be a Greville
             // site. A miss there can come entirely from the other axis.
@@ -2194,13 +2207,13 @@ impl NurbsSurface {
                 let xs = samples(a);
                 finer_u[i] = vs
                     .iter()
-                    .any(|&y| xs.iter().any(|&x| miss(x, y) > accuracy));
+                    .any(|&y| xs[..steps].iter().any(|&x| miss(x, y) > accuracy));
             }
             for (j, b) in v.windows(2).enumerate() {
                 let ys = samples(b);
                 finer_v[j] = us
                     .iter()
-                    .any(|&x| ys.iter().any(|&y| miss(x, y) > accuracy));
+                    .any(|&x| ys[..steps].iter().any(|&y| miss(x, y) > accuracy));
             }
             // Where only the combined error is too large, split both
             // spans. A cell already due to split is tested on the next fit.
@@ -2210,9 +2223,9 @@ impl NurbsSurface {
                         continue;
                     }
                     let (qu, qv) = (samples(a), samples(b));
-                    if qu
+                    if qu[..steps]
                         .iter()
-                        .any(|&x| qv.iter().any(|&y| miss(x, y) > accuracy))
+                        .any(|&x| qv[..steps].iter().any(|&y| miss(x, y) > accuracy))
                     {
                         finer_u[i] = true;
                         finer_v[j] = true;
@@ -2221,6 +2234,33 @@ impl NurbsSurface {
             }
             if !finer_u.contains(&true) && !finer_v.contains(&true) {
                 return Some(fit);
+            }
+            // Keep exact and small fits in their original basis. If splitting
+            // a polynomial cubic again would cost more than raising its degree,
+            // try degree six from the original breaks. Keep the original fit
+            // as a fallback and never raise an axis which needs no refinement.
+            if try_higher && pass >= 2 {
+                let degree = |basis: &Basis, count: usize, finer: &[bool]| {
+                    let splits = finer.iter().filter(|&&f| f).count();
+                    if basis.degree == 3
+                        && splits > 0
+                        && count + splits > basis.offset_knots(6).len() - 7
+                    {
+                        6
+                    } else {
+                        basis.degree
+                    }
+                };
+                let raised = (
+                    degree(&self.bu, nu, &finer_u),
+                    degree(&self.bv, nv, &finer_v),
+                );
+                if raised != (pu, pv) {
+                    try_higher = false;
+                    if let Some(smaller) = self.offset_fit(at, accuracy, raised) {
+                        return Some(smaller);
+                    }
+                }
             }
             (ku, kv) = (fit.bu.knots, fit.bv.knots);
             for (knots, spans, finer) in [(&mut ku, u, finer_u), (&mut kv, v, finer_v)] {

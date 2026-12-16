@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+Offsets of polynomial spline surfaces can now use degree six along a
+cubic direction that would otherwise need many subdivisions. The fit
+keeps the original knot breaks and the same distance tolerance.
+
 A floor fillet that runs past the axis of a drafted corner between tangent
 plane walls now closes with a patch tangent to the cone and both straight
 fillets. This works on the pocket and on the solid used to cut it.

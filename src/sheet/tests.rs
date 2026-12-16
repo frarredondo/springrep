@@ -467,6 +467,65 @@ fn offsets_on_both_sides_of_a_tight_natural_loft() {
 }
 
 #[test]
+fn a_parabolic_loft_offset_stays_compact_in_both_directions() {
+    use crate::loft::{EndCondition, LoftOptions, loft_with};
+    // y = x²/60, carried sideways by a natural cubic g(z) through
+    // (0,0), (15,10), (30,0). The wall is a bicubic with two spans.
+    let curve = BSpline::new(
+        3,
+        vec![0., 0., 0., 0., 1., 1., 1., 1.],
+        vec![
+            Vec3::ZERO,
+            Vec3::new(10., 0., 0.),
+            Vec3::new(20., 5., 0.),
+            Vec3::new(30., 15., 0.),
+        ],
+    )
+    .unwrap();
+    let profile = Profile::outline(vec![
+        NamedSegment::new(
+            Segment::Spline {
+                curve,
+                reversed: false,
+            },
+            "curve",
+        ),
+        NamedSegment::line(Vec2::new(30., 15.), Vec2::new(0., 15.), "a"),
+        NamedSegment::line(Vec2::new(0., 15.), Vec2::ZERO, "b"),
+    ]);
+    let sections =
+        [(0., 0.), (10., 15.), (0., 30.)].map(|(y, z)| Section::new(profile.clone(), at(0., y, z)));
+    let options = LoftOptions::default()
+        .start(EndCondition::Natural)
+        .end(EndCondition::Natural);
+    let body = loft_with(&sections, None, false, &options, "l").unwrap();
+    let side = from_faces(&body, &named(&body, &["l.curve"])).unwrap();
+    let moved = offset(&side, 1., "o").unwrap();
+    assert!(check::check_sheet(&moved).is_empty());
+    let Surface::Nurbs(net) = &moved.face(moved.face_ids().next().unwrap()).surface else {
+        panic!("expected a fitted offset")
+    };
+    // Allow a generous grid for each of the two smooth patches.
+    assert!(
+        net.control_points().len() < 2 * 32 * 32,
+        "{:?}",
+        net.counts()
+    );
+    for i in 0..=160 {
+        let v = f64::from(i) / 160.;
+        let t = 2. * v.min(1. - v);
+        let g = 5. * (3. * t - t.powi(3));
+        let slope = (1. - t * t) * (0.5 - v).signum();
+        for j in 0..=160 {
+            let u = f64::from(j) / 160.;
+            let p = Vec3::new(30. * u, 15. * u * u + g, 30. * v);
+            let normal = Vec3::new(u, -1., slope).unit().unwrap();
+            assert!(net.eval(u, v).dist(p + normal) < tol::LINEAR, "{u}, {v}");
+        }
+    }
+}
+
+#[test]
 fn a_loft_offset_keeps_both_edge_derivatives_at_a_curvature_jump() {
     use crate::loft::{EndCondition, LoftOptions, loft_with};
     // At x = 3 the section changes from a straight line to y = 4(x-3)²/9.
