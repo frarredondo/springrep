@@ -222,9 +222,10 @@ fn offset_in(ctx: &Ctx, sheet: &Brep, distance: f64, feature: &str) -> Result<Br
     for f in turned.face_ids() {
         let face = turned.face(f);
         for &lp in face.loops.iter().filter(|&&lp| turned.is_vertex_loop(lp)) {
-            let edge = turned.edge(turned.coedge(turned.lp(lp).coedges[0]).edge);
+            let c = turned.lp(lp).coedges[0];
+            let edge = turned.edge(turned.coedge(c).edge);
             let q = turned.vertex(edge.start).point;
-            let uv = face.surface.project(q);
+            let uv = turned.coedge_uvs(c, &[edge.range.0])[0];
             let n = face.surface.normal(uv.x, uv.y);
             let n = if face.reversed { -n } else { n };
             let p = q + n * d;
