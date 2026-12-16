@@ -60,6 +60,26 @@ fn a_straight_blend_refuses_to_run_past_a_hollow_its_section_misses() {
 }
 
 #[test]
+fn a_straight_blend_refuses_to_run_across_a_notch_centred_on_its_rim() {
+    let plate = primitive::block(&Frame::WORLD, Vec3::new(60.0, 40.0, 10.0), "p").unwrap();
+
+    // Each notch is centred on the rim, so the 3 mm strip's top contact at y = 3 misses it, and the
+    // front faces either side of it are coplanar: nothing past the notch ends the strip.
+    for r in [1.0, 1.5, 2.0, 2.5] {
+        let at = Frame::WORLD.translated(Vec3::new(30.0, 0.0, -1.0));
+        let notch = primitive::cylinder(&at, r, 12.0, "h").unwrap();
+        let body = boolean::difference(&plate, &notch).unwrap();
+        let (rim, _) = measure::edge_at(&body, Point3::new(10.0, 0.0, 10.0)).unwrap();
+        for blend in [chamfer_edges, fillet_edges] {
+            assert!(
+                matches!(blend(&body, &[rim], 3.0, "f"), Err(Error::Unsupported(_))),
+                "r {r}"
+            );
+        }
+    }
+}
+
+#[test]
 fn a_round_run_on_past_an_inward_kink_is_cut_only_by_the_small_wall_past_it() {
     let (big, small, h) = (30.0_f64, 6.0_f64, 10.0);
     let (start, turn, sweep) = (-PI / 9.0, PI / 9.0, 5.0 * PI / 18.0);
