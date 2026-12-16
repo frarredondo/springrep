@@ -334,6 +334,26 @@ fn offset_across_a_crease_and_a_corner() {
 }
 
 #[test]
+fn an_outward_offset_of_a_closed_cone_caps_its_apex() {
+    // The side's normal rises at s = R/L. The parallel side ends at z = H + ds, and a spherical
+    // cap of height d(1 − s) closes the tip. The base round turns from -z to the side's normal.
+    let (r, h, d) = (5.5_f64, 6.0, 0.4);
+    let l = r.hypot(h);
+    let s = r / l;
+    let c = crate::primitive::cone(&Frame::WORLD, r, 0.0, h, "c").unwrap();
+    let closed = from_faces(&c, &c.face_ids().collect::<Vec<_>>()).unwrap();
+    let out = offset(&closed, d, "o").unwrap();
+    assert!(check::check_sheet(&out).is_empty());
+    assert_eq!(boundary(&out), 0);
+    close(measure::bbox(&out).max.z, h + d);
+    let base = PI * r * r;
+    let side = PI * (r * l + 2.0 * d * h);
+    let round = TAU * d * (r * (-s).acos() + d * (1.0 + s));
+    let cap = TAU * d * d * (1.0 - s);
+    close(measure::area(&out), base + side + round + cap);
+}
+
+#[test]
 fn offset_joins_moved_faces_on_one_surface() {
     let (a, b) = (5.0, 3.0);
     let arc = |start, sweep, name| {
