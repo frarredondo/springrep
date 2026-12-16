@@ -1992,11 +1992,15 @@ impl Roll<'_> {
             .is_some_and(|r| r.0.dist(sec.contact[k]) <= tol::LINEAR)
     }
 
+    fn rim_steps(&self, lo: f64, hi: f64) -> usize {
+        (((hi - lo) / (0.25 * self.radius)).ceil() as usize).clamp(8, 1024)
+    }
+
     /// Where between `lo` and `hi` side `k`'s contact comes onto a [`Rim`] of the own face `own`
     /// or leaves one: there the contact's path turns from the face's surface onto the edge, and
     /// the sections lose their smoothness. Each is found by halving.
     fn rode(&self, k: usize, own: FaceId, lo: f64, hi: f64) -> Result<Vec<f64>> {
-        let steps = (((hi - lo) / (0.25 * self.radius)).ceil() as usize).clamp(8, 1024);
+        let steps = self.rim_steps(lo, hi);
         let guess = std::cell::Cell::new(None);
         let on = |t: f64| -> Result<bool> {
             let sec = self.raw_section(t, guess.get())?;
@@ -2030,17 +2034,24 @@ impl Roll<'_> {
     /// passes the point `p` of the rim: a vertex of the rim's edge, which the faces either side
     /// of the rim keep and the contact must run through. The contact's distance from `p` falls
     /// to nothing there; each least distance the scan brackets is found by golden section and
-    /// kept where it is within the tolerance and the contact rides.
-    fn passes(&self, k: usize, own: FaceId, p: Point3, lo: f64, hi: f64) -> Result<Vec<f64>> {
-        let steps = (((hi - lo) / (0.25 * self.radius)).ceil() as usize).clamp(8, 1024);
+    /// kept where it is within the tolerance and the contact rides. `contacts` holds the two
+    /// contacts at even steps over this stretch, including both ends.
+    fn passes(
+        &self,
+        k: usize,
+        own: FaceId,
+        p: Point3,
+        lo: f64,
+        hi: f64,
+        contacts: &[[Point3; 2]],
+    ) -> Result<Vec<f64>> {
+        let steps = contacts.len() - 1;
         let step = (hi - lo) / steps as f64;
         let away = |t: f64| -> Result<(f64, Section)> {
             let sec = self.raw_section(t, None)?;
             Ok((sec.contact[k].dist(p), sec))
         };
-        let ds: Vec<f64> = (0..=steps)
-            .map(|m| away(lo + step * m as f64).map(|x| x.0))
-            .collect::<Result<_>>()?;
+        let ds: Vec<f64> = contacts.iter().map(|c| c[k].dist(p)).collect();
         let g = 0.5 * (5f64.sqrt() - 1.0);
         let mut out = Vec::new();
         for m in 0..=steps {
@@ -6464,6 +6475,10 @@ fn rolled(
     }
     // Where each side's contact comes onto a rim of its own face or leaves one.
     let mut rode: Vec<f64> = Vec::new();
+    let mut sampled = None;
+    let mut contacts = Vec::new();
+    let mut scanned = BTreeSet::new();
+    let mut rim_vertices = BTreeSet::new();
     for rim in &roll.rims {
         let v = rim.k as f64;
         let seam = 0.5 * roll.links[n - 1].len;
@@ -6488,9 +6503,32 @@ fn rolled(
         // The contact comes onto the rim and leaves it there, and where it rides past a vertex
         // of the rim's edge it runs through that vertex, which the faces either side keep.
         let x = body.edge(rim.edge);
-        let mut ts = roll.rode(rim.k, rim.own, from, to)?;
+        // On a closed chain every rim scans the same stretch. A scan for riding
+        // considers all rims of the face, and each vertex need only be tried once
+        // on that side of that face over the same stretch.
+        let span = (from.to_bits(), to.to_bits());
+        let side = (span, rim.k, rim.own);
+        let mut ts = if scanned.insert(side) {
+            roll.rode(rim.k, rim.own, from, to)?
+        } else {
+            Vec::new()
+        };
         for v in BTreeSet::from([x.start, x.end]) {
-            ts.extend(roll.passes(rim.k, rim.own, body.vertex(v).point, from, to)?);
+            if !rim_vertices.insert((side, v)) {
+                continue;
+            }
+            if sampled != Some(span) {
+                // The grid for vertex searches depends only on the stretch. Keep it
+                // apart from `rode`, which starts Newton from the preceding section.
+                let steps = roll.rim_steps(from, to);
+                let step = (to - from) / steps as f64;
+                contacts.clear();
+                for m in 0..=steps {
+                    contacts.push(roll.raw_section(from + step * m as f64, None)?.contact);
+                }
+                sampled = Some(span);
+            }
+            ts.extend(roll.passes(rim.k, rim.own, body.vertex(v).point, from, to, &contacts)?);
         }
         for t in ts {
             if (closed || (t > lo + margin && t < hi - margin))
