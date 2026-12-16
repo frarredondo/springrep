@@ -1573,10 +1573,13 @@ impl Roll<'_> {
     }
 
     /// The foot of `q` on face `f`'s surface, an extrusion of a curve that is not closed, by
-    /// Newton on the curve's parameter from its projection `uv`, and the outward normal there.
-    /// The projection stops at the ends of the curve's parameters; the steps run on past them as
-    /// its end spans' polynomials, as a spline surface's foot does ([`extended_foot`]). None where
-    /// they do not settle on a point that is no farther from `q`.
+    /// Newton on the curve's parameter from `uv`, and the outward normal there. A projection's
+    /// steps leave out the curve's bend, so they overshoot and stop short where the ball's radius
+    /// nears the curve's own, and it seeks only within the curve's parameters; these steps follow
+    /// the bend and run on past the curve's ends as its end spans' polynomials, as a spline
+    /// surface's foot does ([`extended_foot`]). None where they do not settle on a point that is
+    /// no farther from `q`, or where the curve runs there at under half its speed at `uv`, as its
+    /// run on does nearing a cusp, where its normal turns at once.
     fn foot_on_extrusion(&self, f: FaceId, q: Point3, uv: Vec2) -> Option<(Point3, Vec3, Vec2)> {
         let s = self.surface(f);
         let Surface::Extrusion(e) = s else {
@@ -1587,7 +1590,9 @@ impl Roll<'_> {
         }
         let foot = extrusion_near(e, q, uv.x)?;
         let p = s.eval(foot.x, foot.y);
-        if p.dist(q) > s.eval(uv.x, uv.y).dist(q) + tol::LINEAR {
+        let speed = |u: f64| e.curve.d1(u).1.cross(e.dir).norm();
+        if p.dist(q) > s.eval(uv.x, uv.y).dist(q) + tol::LINEAR || speed(foot.x) < 0.5 * speed(uv.x)
+        {
             return None;
         }
         let nrm = s.normal(foot.x, foot.y);
