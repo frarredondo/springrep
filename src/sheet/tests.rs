@@ -376,6 +376,26 @@ fn an_outward_offset_of_a_cone_joined_from_halves_caps_its_apex() {
 }
 
 #[test]
+fn an_hourglass_meeting_at_one_apex_is_offset_without_a_cap() {
+    // Two nappes of one double cone, each from radius 2 to the apex over 3. Moved d out along
+    // (3, 2)/L, each runs from radius 2 + 3d/L at its rim to 13d/3L where the two meet.
+    let p = Vec2::new;
+    let run = [
+        NamedSegment::line(p(2.0, 0.0), p(0.0, 3.0), "bottom"),
+        NamedSegment::line(p(0.0, 3.0), p(2.0, 6.0), "top"),
+    ];
+    let plane = Frame::new(Vec3::ZERO, -Vec3::Y, Vec3::X).unwrap();
+    let hourglass = sheet::revolve(&run, &plane, Vec3::ZERO, Vec3::Z, TAU, "h").unwrap();
+    let (d, l) = (0.4, 13f64.sqrt());
+    let (outer, inner) = (2.0 + 3.0 * d / l, 13.0 * d / (3.0 * l));
+    let out = offset(&hourglass, d, "o").unwrap();
+    assert_eq!(boundary(&out), 2);
+    let slant = (outer - inner) * l / 2.0;
+    close(measure::area(&out), 2.0 * PI * (outer + inner) * slant);
+    assert!(thicken(&hourglass, d, 0.0, Corners::Sharp, "t").is_ok());
+}
+
+#[test]
 fn a_cone_too_flat_to_open_at_its_apex_still_offsets() {
     // The moved side ends 5e-8 from the axis, within the tolerance: no cap is needed.
     let c = crate::primitive::cone(&Frame::WORLD, 10.0, 0.0, 1e-3, "c").unwrap();
