@@ -5,15 +5,19 @@ use super::{
     near::{Source, front},
 };
 use crate::{
-    boolean::{self, domain::Where},
+    boolean::{
+        self,
+        domain::{OnBoundary, Where},
+    },
     check,
     ctx::Ctx,
     edit,
     error::{Error, Result, invalid},
     geom::Surface,
+    math::Vec2,
     pick::convex_edges,
     tol,
-    topo::{Brep, FaceId},
+    topo::{Brep, CoedgeSpec, FaceId, PCurve, VertexId},
 };
 
 /// How a thickened sheet closes the gap its moved faces leave where they part, at a crease its
@@ -203,6 +207,60 @@ fn offset_in(ctx: &Ctx, sheet: &Brep, distance: f64, feature: &str) -> Result<Br
         }
     }
     let faces: Vec<_> = moved.into_iter().flatten().chain(rounds).collect();
+    let mut kept: Vec<VertexId> = faces
+        .iter()
+        .flat_map(|&g| &solid.face(g).loops)
+        .flat_map(|&lp| &solid.lp(lp).coedges)
+        .flat_map(|&c| {
+            let edge = solid.edge(solid.coedge(c).edge);
+            [edge.start, edge.end]
+        })
+        .collect();
+    // A vertex loop holds a point inside its face. The point moves along the face's normal there,
+    // and stays where it lands inside a moved face or on its seam, unless a vertex kept already
+    // is there.
+    for f in turned.face_ids() {
+        let face = turned.face(f);
+        for &lp in face.loops.iter().filter(|&&lp| turned.is_vertex_loop(lp)) {
+            let c = turned.lp(lp).coedges[0];
+            let edge = turned.edge(turned.coedge(c).edge);
+            let q = turned.vertex(edge.start).point;
+            let uv = turned.coedge_uvs(c, &[edge.range.0])[0];
+            let n = face.surface.normal(uv.x, uv.y);
+            let n = if face.reversed { -n } else { n };
+            let p = q + n * d;
+            let held = joins.iter().find_map(|(g, joined)| match joined.locate(p) {
+                Where::Inside(uv) => Some((*g, uv)),
+                Where::Boundary if joined.boundary_at(p) == Some(OnBoundary::Seam) => {
+                    let uv = joined.surface.project(p);
+                    joined.images(uv).first().map(|&uv| (*g, uv))
+                }
+                _ => None,
+            });
+            let taken = kept
+                .iter()
+                .any(|&w| tol::within(p.dist(solid.vertex(w).point), solid.vertex_tolerance(w), p));
+            if let Some((g, uv)) = held
+                && !taken
+            {
+                let v = solid.add_vertex(p);
+                kept.push(v);
+                let edge = solid.add_degenerate_edge(v, (0.0, 1.0));
+                let pcurve = PCurve::Affine {
+                    origin: uv,
+                    dir: Vec2::ZERO,
+                };
+                solid.add_loop(
+                    g,
+                    vec![CoedgeSpec {
+                        edge,
+                        reversed: false,
+                        pcurve,
+                    }],
+                );
+            }
+        }
+    }
     copied(&solid, &faces, back)
 }
 

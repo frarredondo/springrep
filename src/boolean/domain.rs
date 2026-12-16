@@ -1222,7 +1222,7 @@ impl<T: Run, C: Cells> DomainOf<T, C> {
     }
 
     /// `uv` and its images a whole number of periods away within the domain's parameter window.
-    fn images(&self, uv: Vec2) -> Vec<Vec2> {
+    pub(crate) fn images(&self, uv: Vec2) -> Vec<Vec2> {
         let images = |x: f64, lo: f64, hi: f64, period: Option<f64>| -> Vec<f64> {
             let Some(p) = period else { return vec![x] };
             let eps = 1e-9 * p;
