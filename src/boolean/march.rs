@@ -102,6 +102,102 @@ fn onto_domain_edge(
     None
 }
 
+/// Whether the intersection leaves a bounded surface's parameter domain between two of its
+/// points inside it, `(p, uv, t)` with `t` the unit direction there and `(r, ruv, sign)` with the
+/// sign the walk heads by. Where the curve grazes a domain edge it can pass out and back within
+/// one step, both ends and the step's midpoint inside, and the walk would carry on across where
+/// there is no surface. The distance to each edge along the step is the cubic Hermite through its
+/// values and its rates at the two ends, and a step is refused where that cubic falls below zero.
+fn leaves_domain(
+    a: &Surface,
+    b: &Surface,
+    (p, uv, t): (Point3, UvPair, Vec3),
+    (r, ruv, sign): (Point3, UvPair, f64),
+) -> bool {
+    let Some(tr) = tangent(a, b, ruv) else {
+        return false;
+    };
+    let tr = tr * sign;
+    let len = p.dist(r);
+    let rates = |s: &Surface, at: Vec2, dir: Vec3| {
+        let (_, su, sv) = s.d1(at.x, at.y);
+        solve2(
+            su.dot(su),
+            su.dot(sv),
+            sv.dot(su),
+            sv.dot(sv),
+            su.dot(dir),
+            sv.dot(dir),
+        )
+    };
+    for (s, at0, at1) in [(a, uv.0, ruv.0), (b, uv.1, ruv.1)] {
+        let Surface::Nurbs(n) = s else { continue };
+        let ((u0, u1), (v0, v1)) = n.domain();
+        let (Some(d0), Some(d1)) = (rates(s, at0, t), rates(s, at1, tr)) else {
+            continue;
+        };
+        let along = [
+            (
+                s.u_period().is_none(),
+                (at0.x, at1.x),
+                (d0.0, d1.0),
+                (u0, u1),
+            ),
+            (
+                s.v_period().is_none(),
+                (at0.y, at1.y),
+                (d0.1, d1.1),
+                (v0, v1),
+            ),
+        ];
+        for (bounded, (x0, x1), (dx0, dx1), (lo, hi)) in along {
+            if !bounded {
+                continue;
+            }
+            for (g0, g1, m0, m1) in [
+                (x0 - lo, x1 - lo, dx0 * len, dx1 * len),
+                (hi - x0, hi - x1, -dx0 * len, -dx1 * len),
+            ] {
+                if g0 > 0.0 && g1 > 0.0 && hermite_min(g0, g1, m0, m1) < 0.0 {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// The least value over `[0, 1]` of the cubic with values `g0`, `g1` and slopes `m0`, `m1` at its
+/// ends, from the roots of its derivative.
+fn hermite_min(g0: f64, g1: f64, m0: f64, m1: f64) -> f64 {
+    let c2 = 3.0 * (g1 - g0) - 2.0 * m0 - m1;
+    let c3 = 2.0 * (g0 - g1) + m0 + m1;
+    let at = |x: f64| g0 + x * (m0 + x * (c2 + x * c3));
+    let mut least = g0.min(g1);
+    // H'(x) = m0 + 2·c2·x + 3·c3·x²
+    let (qa, qb, qc) = (3.0 * c3, 2.0 * c2, m0);
+    let mut stationary = |x: f64| {
+        if x > 0.0 && x < 1.0 {
+            least = least.min(at(x));
+        }
+    };
+    if qa.abs() <= f64::EPSILON * (qb.abs() + qc.abs()) {
+        if qb != 0.0 {
+            stationary(-qc / qb);
+        }
+    } else {
+        let disc = qb * qb - 4.0 * qa * qc;
+        if disc >= 0.0 {
+            let q = -0.5 * (qb + qb.signum() * disc.sqrt());
+            if q != 0.0 {
+                stationary(qc / q);
+            }
+            stationary(q / qa);
+        }
+    }
+    least
+}
+
 /// The direction of the intersection at a point of it, from its parameters on both surfaces.
 fn tangent(a: &Surface, b: &Surface, (ua, ub): UvPair) -> Option<Vec3> {
     let n = a.normal(ua.x, ua.y).cross(b.normal(ub.x, ub.y));
@@ -456,7 +552,13 @@ fn walk(
                 // Refinement can land behind `p` on the same curve, or on another branch; a step
                 // must go the way the tangent points, or the walk can shuttle between two points.
                 let ahead = (r - p).dot(t) > 0.5 * step;
-                if step > 0.3 * h && step < 1.7 * h && turn_ok && ahead && linked(r) {
+                if step > 0.3 * h
+                    && step < 1.7 * h
+                    && turn_ok
+                    && ahead
+                    && linked(r)
+                    && !leaves_domain(a, b, (p, uv, t), (r, ruv, sign))
+                {
                     accepted = Some((r, ruv));
                     break;
                 }

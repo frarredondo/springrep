@@ -31,6 +31,7 @@ mod sewn;
 mod uneven;
 mod upright;
 mod variable;
+pub(super) use variable::{square_ends, tapered};
 
 pub use variable::{chamfer_variable, fillet_variable_section};
 

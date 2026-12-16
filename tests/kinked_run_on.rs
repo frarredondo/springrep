@@ -19,7 +19,7 @@ use springrep::{
     boolean, check,
     math::{Frame, Point3, Vec2, Vec3},
     measure, primitive,
-    profile::{NamedSegment, Profile},
+    profile::{NamedSegment, Profile, Segment},
     sweep::extrude,
     topo::Brep,
 };
@@ -32,6 +32,33 @@ fn simpson(f: impl Fn(f64) -> f64, a: f64, b: f64) -> f64 {
         .map(|i| f(a + h * i as f64) * if i % 2 == 1 { 4.0 } else { 2.0 })
         .sum();
     (f(a) + f(b) + inner) * h / 3.0
+}
+
+/// Adaptive Simpson's rule over `[a, b]`: each piece is halved until its halves agree with it to
+/// within `tol`.
+fn adaptive_simpson(f: &dyn Fn(f64) -> f64, a: f64, b: f64, tol: f64) -> f64 {
+    fn piece(
+        f: &dyn Fn(f64) -> f64,
+        (a, b): (f64, f64),
+        (fa, fm, fb): (f64, f64, f64),
+        whole: f64,
+        tol: f64,
+        depth: u32,
+    ) -> f64 {
+        let m = 0.5 * (a + b);
+        let (fl, fr) = (f(0.5 * (a + m)), f(0.5 * (m + b)));
+        let left = (m - a) / 6.0 * (fa + 4.0 * fl + fm);
+        let right = (b - m) / 6.0 * (fm + 4.0 * fr + fb);
+        let delta = left + right - whole;
+        if depth == 0 || delta.abs() <= 15.0 * tol {
+            return left + right + delta / 15.0;
+        }
+        piece(f, (a, m), (fa, fl, fm), left, 0.5 * tol, depth - 1)
+            + piece(f, (m, b), (fm, fr, fb), right, 0.5 * tol, depth - 1)
+    }
+    let (fa, fm, fb) = (f(a), f(0.5 * (a + b)), f(b));
+    let whole = (b - a) / 6.0 * (fa + 4.0 * fm + fb);
+    piece(f, (a, b), (fa, fm, fb), whole, tol, 50)
 }
 
 #[test]
@@ -56,6 +83,44 @@ fn a_straight_blend_refuses_to_run_past_a_hollow_its_section_misses() {
                 Err(springrep::Error::Unsupported(_))
             ));
         }
+    }
+}
+
+#[test]
+fn a_straight_blend_refuses_to_run_across_a_notch_centred_on_its_rim() {
+    let plate = primitive::block(&Frame::WORLD, Vec3::new(60.0, 40.0, 10.0), "p").unwrap();
+
+    // Each notch is centred on the rim, so the 3 mm strip's top contact at y = 3 misses it, and the
+    // front faces either side of it are coplanar: nothing past the notch ends the strip.
+    for r in [1.0, 1.5, 2.0, 2.5] {
+        let at = Frame::WORLD.translated(Vec3::new(30.0, 0.0, -1.0));
+        let notch = primitive::cylinder(&at, r, 12.0, "h").unwrap();
+        let body = boolean::difference(&plate, &notch).unwrap();
+        let (rim, _) = measure::edge_at(&body, Point3::new(10.0, 0.0, 10.0)).unwrap();
+        for blend in [chamfer_edges, fillet_edges] {
+            assert!(
+                matches!(blend(&body, &[rim], 3.0, "f"), Err(Error::Unsupported(_))),
+                "r {r}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_straight_blend_refuses_to_run_across_a_notch_centred_inside_the_plate() {
+    let plate = primitive::block(&Frame::WORLD, Vec3::new(60.0, 40.0, 10.0), "p").unwrap();
+
+    // The notch reaches 2.5 mm into the plate, so the 3 mm strip's top contact misses it on the far
+    // side of its axis from the rim. Its seam faces away from the plate, leaving the far rim whole.
+    let at = Frame::new(Point3::new(30.0, 0.5, -1.0), Vec3::Z, -Vec3::Y).unwrap();
+    let notch = primitive::cylinder(&at, 2.0, 12.0, "h").unwrap();
+    let body = boolean::difference(&plate, &notch).unwrap();
+    let (rim, _) = measure::edge_at(&body, Point3::new(10.0, 0.0, 10.0)).unwrap();
+    for blend in [chamfer_edges, fillet_edges] {
+        assert!(matches!(
+            blend(&body, &[rim], 3.0, "f"),
+            Err(Error::Unsupported(_))
+        ));
     }
 }
 
@@ -311,6 +376,139 @@ fn the_two_runs_on_a_split_rim_must_meet_across_a_shallow_notch() {
             Err(Error::Unsupported(_))
         ));
     }
+}
+
+#[test]
+fn a_blend_runs_on_past_the_start_of_a_bezier_wall_to_a_sloping_cut() {
+    // A plate whose wall is a Bézier of degree 6, cut by a plane through the wall 0.05 above its
+    // start. The top contact runs back before the curve's start to meet the cut, where the wall
+    // is the curve's polynomial run on.
+    let ctrl = [
+        Vec2::new(10.0, 0.0),
+        Vec2::new(10.0, 2.0),
+        Vec2::new(14.0, 4.0),
+        Vec2::new(4.0, 6.0),
+        Vec2::new(8.0, 8.0),
+        Vec2::new(2.0, 10.0),
+        Vec2::new(0.0, 10.0),
+    ];
+    let profile = Profile::outline(vec![
+        NamedSegment::line(Vec2::new(0.0, -5.0), Vec2::new(10.0, -5.0), "base"),
+        NamedSegment::line(Vec2::new(10.0, -5.0), Vec2::new(10.0, 0.0), "right"),
+        NamedSegment::new(
+            Segment::Bezier {
+                ctrl: ctrl.to_vec(),
+                weights: vec![1.0; 7],
+            },
+            "arc",
+        ),
+        NamedSegment::line(Vec2::new(0.0, 10.0), Vec2::new(0.0, -5.0), "left"),
+    ]);
+    let plate = extrude(&profile, &Frame::WORLD, 6.0, "p").unwrap();
+    let hit = 10.001015832234177;
+    let (part, _) = boolean::split(
+        &plate,
+        Point3::new(hit, 0.05, 0.0),
+        Vec3::new(-0.8, 1.0, 0.0),
+    )
+    .unwrap();
+    let rim = measure::edge_at(&part, Point3::new(7.6875, 5.96875, 6.0))
+        .unwrap()
+        .0;
+
+    // The curve at t by de Casteljau on its points, and its derivatives on their differences.
+    let at = |pts: &[Vec2], t: f64| {
+        let mut p = pts.to_vec();
+        for k in (1..p.len()).rev() {
+            for i in 0..k {
+                p[i] = p[i] * (1.0 - t) + p[i + 1] * t;
+            }
+        }
+        p[0]
+    };
+    let diff = |pts: &[Vec2]| -> Vec<Vec2> {
+        let n = (pts.len() - 1) as f64;
+        pts.windows(2).map(|w| (w[1] - w[0]) * n).collect()
+    };
+    let (d1, d2) = (diff(&ctrl), diff(&diff(&ctrl)));
+    let d = 1.2_f64;
+    // At distance u in along the left normal N the section is `depth(u)` deep. Its strip at t
+    // takes `∫ depth(u)·|C′|(1 − κu) du` over the u that keep x ≥ 0 and stay above the cut,
+    // `section(κ, u)` giving that integral's antiderivative.
+    let removed = |section: &dyn Fn(f64, f64) -> f64| {
+        let strip = |t: f64| {
+            let (c, c1, c2) = (at(&ctrl, t), at(&d1, t), at(&d2, t));
+            let speed = c1.x.hypot(c1.y);
+            let n = Vec2::new(-c1.y, c1.x) * (1.0 / speed);
+            let kappa = (c1.x * c2.y - c1.y * c2.x) / speed.powi(3);
+            // Each condition is `a + b·u ≥ 0`.
+            let (mut lo, mut hi) = (0.0_f64, d);
+            for (a, b) in [
+                (c.x, n.x),
+                (c.y - 0.05 - 0.8 * (c.x - hit), n.y - 0.8 * n.x),
+            ] {
+                if b > 0.0 {
+                    lo = lo.max(-a / b);
+                } else if b < 0.0 {
+                    hi = hi.min(-a / b);
+                } else if a < 0.0 {
+                    hi = lo;
+                }
+            }
+            if hi <= lo {
+                return 0.0;
+            }
+            speed * (section(kappa, hi) - section(kappa, lo))
+        };
+        adaptive_simpson(&strip, -0.15, 1.0, 1e-12)
+    };
+    // A chamfer d − u deep, and a fillet d − s deep with s = √(d² − w²), w = d − u, whose
+    // `∫ s du = −m` and `∫ u·s du = −d·m − s³/3` with m = (w·s + d²·asin(w/d))/2.
+    let chamfer = removed(&|k, u| d * u - (1.0 + d * k) * u * u / 2.0 + k * u.powi(3) / 3.0);
+    let fillet = removed(&|k, u| {
+        let w = d - u;
+        let s = (d * d - w * w).max(0.0).sqrt();
+        let m = (w * s + d * d * (w / d).clamp(-1.0, 1.0).asin()) / 2.0;
+        d * (u - k * u * u / 2.0) + m - k * (d * m + s.powi(3) / 3.0)
+    });
+
+    for (out, want) in [
+        (chamfer_edges(&part, &[rim], d, "c"), chamfer),
+        (fillet_edges(&part, &[rim], d, "f"), fillet),
+    ] {
+        let out = out.unwrap();
+        assert!(check::check(&out).is_empty(), "{:?}", check::check(&out));
+        let got = measure::volume(&part) - measure::volume(&out);
+        assert!((got - want).abs() < 1e-6, "removed {got}, want {want}");
+    }
+}
+
+#[test]
+fn a_bevel_on_a_bezier_wall_that_starts_almost_still_folds_back_at_its_start() {
+    // The wall's second point lies 1e-6 above its first, so the curve leaves its start at a speed
+    // of 3e-6 and bends there as x − 10 = −10·(y/15)^(3/2), tighter than any radius: a bevel of 1
+    // folds back past the centre of curvature.
+    let p = Vec2::new;
+    let profile = Profile::outline(vec![
+        NamedSegment::line(p(0.0, -5.0), p(10.0, -5.0), "base"),
+        NamedSegment::line(p(10.0, -5.0), p(10.0, 0.0), "right"),
+        NamedSegment::new(
+            Segment::Bezier {
+                ctrl: vec![p(10.0, 0.0), p(10.0, 1e-6), p(10.0, 5.0), p(0.0, 10.0)],
+                weights: vec![1.0; 4],
+            },
+            "arc",
+        ),
+        NamedSegment::line(p(0.0, 10.0), p(0.0, -5.0), "left"),
+    ]);
+    let plate = extrude(&profile, &Frame::WORLD, 6.0, "p").unwrap();
+    let rim = measure::edge_at(&plate, Point3::new(8.125, 5.0, 6.0))
+        .unwrap()
+        .0;
+    assert!(matches!(
+        chamfer_edges(&plate, &[rim], 1.0, "c"),
+        Err(Error::InvalidInput(_))
+    ));
 }
 
 #[test]

@@ -2168,6 +2168,10 @@ at), the face has passed the face it meets, and the move is refused as invalid i
 every edge of that face's loop is on a face moved by the same distance (a hole's wall, a band
 round a plane's outline), the loop moves as a whole, and the face grows or shrinks to meet it:
 an edge carried off the face across that loop, its strip never over the face, has not passed it.
+For a single planar end moving inward, a hole in a perpendicular plane does not limit the
+move either. The reach check leaves out inner loops whose edges are all convex, keeping the
+outer boundary and the feet of bosses. The slab cuts the actual solid, so the bore trims the
+moved end and can split it in two.
 
 ### Faces taken out
 

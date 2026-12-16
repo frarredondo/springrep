@@ -278,7 +278,8 @@ pub(crate) fn planes_or_faces(b: &Brep, moved: &HashMap<FaceId, Frame>) -> Resul
 }
 
 /// `b` with each face of `by` moved that far along its outward normal, onto its offset surface;
-/// empty where every face closes on the way.
+/// empty where every face closes on the way. A planar end moving inward
+/// between perpendicular walls can split as it crosses a hole.
 #[allow(clippy::disallowed_types)]
 pub fn offset_faces(b: &Brep, by: &std::collections::HashMap<FaceId, f64>) -> Result<Brep> {
     super::twins::offset_faces(&Ctx::NONE, b, by)
@@ -410,6 +411,34 @@ fn slabbed(ctx: &Ctx, b: &Brep, by: &HashMap<FaceId, f64>) -> Result<Brep> {
         if df == 0.0 || dg == 0.0 {
             let (moved, d, stays) = if df != 0.0 { (f, df, g) } else { (g, dg, f) };
             let dom = crate::boolean::face_domain(b, stays);
+            // An inward cut can open a hole in a perpendicular wall. Its mouth
+            // is not the end of that wall: the slab cuts only the material on
+            // either side. Keep the outer boundary and any boss feet as limits.
+            let wall = b.face(stays);
+            let dom = if d < 0.0
+                && by.len() == 1
+                && convex.contains(&e)
+                && matches!(b.face(moved).surface, Surface::Plane(_))
+                && matches!(wall.surface, Surface::Plane(_))
+                && wall.loops.len() > 1
+            {
+                let loops = wall
+                    .loops
+                    .iter()
+                    .zip(dom.loops)
+                    .filter_map(|(&lp, trims)| {
+                        let opening = lp != wall.loops[0]
+                            && b.lp(lp)
+                                .coedges
+                                .iter()
+                                .all(|&c| convex.contains(&b.coedge(c).edge));
+                        (!opening).then_some(trims)
+                    })
+                    .collect();
+                crate::boolean::domain::Domain::new(dom.surface, dom.reversed, loops)
+            } else {
+                dom
+            };
             let outside =
                 |q: Point3| matches!(dom.locate(q), crate::boolean::domain::Where::Outside);
             let whole = b.face(stays).loops.iter().any(|&lp| {

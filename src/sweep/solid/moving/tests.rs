@@ -425,3 +425,112 @@ fn a_fold_search_along_the_reversed_crossing_finds_each_change_of_sign() {
     }
     assert!(most >= 4, "{most}");
 }
+
+// The crossing of the sheet with the face at each end of `ctx`'s span, its function `C` the sheet's
+// distance from the face over `w²`, read by quadrature of the distance's second derivatives near the
+// end line and directly further in. Each check is held to the error it carries: the readings agree
+// where they hand over to the quotient's rounding there and the rule's own; the end line's jet and
+// the quadrature agree to the trapezoid rule's error, read from the rates themselves; and the
+// curvature read a hundred-thousandth apart is the curvature read further apart, to that reading's
+// error and rounding over its step's square, through the band where the quotient lost the places'
+// rounding over `w²`.
+fn crossing_reads_smoothly(ctx: &Ctx, map: &CharMap) {
+    use super::tails::{NEAR, Sheet, cap_crossing};
+    let eps = f64::EPSILON;
+    let sheet = Sheet::new(map);
+    for (end, tau) in [(0.0, ctx.span.0), (1.0, ctx.span.1)] {
+        let cross = cap_crossing(&sheet, ctx.pose(tau), end);
+        // At `w` in from the end line: `C`, its rate along `w` and its rate along `x`.
+        let inward = if end == 0.0 { 1.0 } else { -1.0 };
+        let at = |w: f64, x: f64| {
+            let (v, g) = cross(&[end + inward * w, x]).unwrap();
+            (v[0], inward * g[0][0], g[0][1])
+        };
+        for k in 0..16 {
+            let x = (k as f64 + 0.5) / 16.0;
+            let c = at(0.0, x).0;
+            // The rounding the rule's reading carries, relative to its size: its integrand, second
+            // derivatives of a distance read by jets from places near unit size, carries some six
+            // hundred times rounding.
+            let rule = |v: f64| 1e3 * eps * (1.0 + v.abs());
+            // Where the readings hand over: the quotient loses the places' rounding over `w²`,
+            // and its rate over `w³`.
+            let places = ctx.size;
+            let (inner, outer) = (at(NEAR - 1e-12, x), at(NEAR, x));
+            let gap = 1e-12 * (1.0 + outer.1.abs());
+            assert!(
+                (inner.0 - outer.0).abs()
+                    <= rule(outer.0) + 16.0 * eps * places / (NEAR * NEAR) + gap,
+                "{end} {x} {inner:?} {outer:?}"
+            );
+            // The rates: the two readings have been seen to part by up to three parts in ten
+            // thousand million, more than either's rounding and not yet explained (two rules agree
+            // with each other there), and far less than a Newton step or a tangent minds.
+            for (a, b) in [(inner.1, outer.1), (inner.2, outer.2)] {
+                assert!(
+                    (a - b).abs() <= 1e-9 * (1.0 + b.abs()),
+                    "{end} {x} {inner:?} {outer:?}"
+                );
+            }
+            // The trapezoid rule from the end line's jet, against its error `−w³·C‴/12`, `C‴` read
+            // from the rates at the end line, halfway and at `w`, taken twice for the next order,
+            // and the readings' rounding. A wrong value or rate at the end line would stand off by
+            // far more.
+            let edge = at(0.0, x);
+            let w = 1e-3;
+            let (mid, far) = (at(0.5 * w, x), at(w, x));
+            let third = (far.1 - 2.0 * mid.1 + edge.1) / (0.25 * w * w);
+            let residual = far.0 - edge.0 - 0.5 * w * (edge.1 + far.1);
+            let bound = 2.0 * w.powi(3) * third.abs() / 12.0 + 4.0 * rule(c) + w * rule(edge.1);
+            assert!(residual.abs() <= bound, "{end} {x} {residual} {bound}");
+            // The curvature, centred: a hundred-thousandth apart against five times that, whose
+            // own error is `h²·C⁗/12`, `C⁗` read from the same places.
+            let f = |w: f64| at(w, x).0;
+            let second = |w: f64, h: f64| (f(w - h) - 2.0 * f(w) + f(w + h)) / (h * h);
+            for w in [1.5e-4, 1e-3, 5e-3] {
+                let (hf, hc) = (1e-5, 5e-5);
+                let (fine, coarse) = (second(w, hf), second(w, hc));
+                let fourth = (f(w - 2.0 * hc) - 4.0 * f(w - hc) + 6.0 * f(w) - 4.0 * f(w + hc)
+                    + f(w + 2.0 * hc))
+                    / hc.powi(4);
+                let bound = hc * hc * fourth.abs() / 12.0 * 2.0
+                    + 4.0 * rule(f(w)) / (hf * hf)
+                    + 16.0 * rule(f(w)) / (hc * hc);
+                assert!(
+                    (fine - coarse).abs() <= bound,
+                    "{end} {x} {w} {fine} {coarse} {bound}"
+                );
+            }
+        }
+    }
+}
+
+// The ring turned about two skew lines, over the last quarter of its motion but a hundredth: its
+// sheets fold, and the crossing of one with the ring where the span starts leaves the end line
+// bending sharply. Its crossings read smoothly from both end lines, and every plane's fins are
+// planned, none refused. The ring turned the other way about the second line over the whole
+// motion, four times the span and so each derivative in the scaled plane four times the more per
+// order, reads as smoothly.
+#[test]
+fn a_crossing_with_the_face_at_a_span_end_reads_smoothly_from_its_end_line() {
+    for (turn, at) in [(1.0, (0.76, 1.0)), (-1.0, (0.0, 0.5))] {
+        let (ring, motion) = crossed(turn);
+        let span = Span {
+            at,
+            held: (false, false),
+        };
+        let ctx = Ctx::new(&crate::ctx::Ctx::NONE, &ring, &motion, span, None).unwrap();
+        let mut planned = 0;
+        for f in 0..ctx.faces.len() {
+            for map in CharMap::of(&ctx, f).unwrap() {
+                crossing_reads_smoothly(&ctx, &map);
+                let sheet = super::tails::Sheet::new(&map);
+                if turn == 1.0 && !sheet.roots_along(span.at.0, 2048).is_empty() {
+                    assert!(super::fins::plan(&ctx, &map, f).unwrap().is_some());
+                    planned += 1;
+                }
+            }
+        }
+        assert!(turn != 1.0 || planned >= 2, "{planned}");
+    }
+}

@@ -396,7 +396,7 @@ fn blended(ctx: &Ctx, s: &Brep, ed: &Edge, ends: [End; 2], made: &str) -> Result
             }
         }
     }
-    let tool = tool(ed, &stops, &conics, made)?;
+    let tool = tool(ed, &stops, &conics, ["face0", "face1"], made)?;
     if ed.convex {
         boolean::twins::difference_in(ctx, s, &tool)
     } else {
@@ -411,7 +411,13 @@ fn blended(ctx: &Ctx, s: &Brep, ed: &Edge, ends: [End; 2], made: &str) -> Result
 /// their weighted control points, so each of its lines joins the two points where one line of the
 /// blend crosses the end planes, and it is the blend surface exactly: an apex where both curves'
 /// points are one, and a line where one is a line along a face.
-fn tool(ed: &Edge, stops: &[Stop; 2], conics: &[Conic; 2], made: &str) -> Result<Brep> {
+fn tool(
+    ed: &Edge,
+    stops: &[Stop; 2],
+    conics: &[Conic; 2],
+    sides: [&str; 2],
+    made: &str,
+) -> Result<Brep> {
     let flat = |at: Point3, n: Vec3, spans: Vec<Span>, name: &str| -> Result<Piece> {
         Ok(Piece::bounded(
             Surface::Plane(Plane {
@@ -440,9 +446,9 @@ fn tool(ed: &Edge, stops: &[Stop; 2], conics: &[Conic; 2], made: &str) -> Result
         )
     };
     let mut pieces = Vec::new();
-    for k in 0..2 {
+    for (k, side) in sides.into_iter().enumerate() {
         let strip = [ed.p[0], ed.p[1], conics[1].0[2 * k], conics[0].0[2 * k]];
-        pieces.push(flat(ed.p[0], ed.n[k], lines(&strip)?, &format!("face{k}"))?);
+        pieces.push(flat(ed.p[0], ed.n[k], lines(&strip)?, side)?);
     }
     for (j, (c, st)) in conics.iter().zip(stops).enumerate() {
         let [x0, q, x1] = c.0;
@@ -479,6 +485,58 @@ fn tool(ed: &Edge, stops: &[Stop; 2], conics: &[Conic; 2], made: &str) -> Result
     )?;
     pieces.push(Piece::whole(surface, "blend")?);
     sew(&pieces, tol::LINEAR, made)
+}
+
+pub(in crate::blend) fn square_ends(s: &Brep, e: EdgeId) -> Result<()> {
+    let ed = edge_of(s, e, s.vertex(s.edge(e).start).point)?;
+    for j in 0..2 {
+        if stop(s, &ed, j)?.n.cross(ed.d).norm() > tol::ANGULAR {
+            return Err(Error::Unsupported(
+                "a piecewise round with oblique ends".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// An interval between two square sections. Its ends may be stations inside
+/// one edge, so the section planes come from the edge, not adjacent faces.
+pub(in crate::blend) fn tapered(
+    s: &Brep,
+    pk: &crate::blend::Picked,
+    r: [f64; 2],
+    feature: &str,
+) -> Result<Brep> {
+    let ed = edge_of(s, pk.edge, s.vertex(s.edge(pk.edge).start).point)?;
+    let half = ed.theta / 2.;
+    let ends = [0, 1].map(|j| Stop {
+        at: ed.p[j],
+        n: if j == 0 { ed.d } else { -ed.d },
+        beyond: vec![],
+    });
+    let arcs = [0, 1].map(|j| {
+        let p = ed.p[j];
+        let [a, b] = ed.m.map(|m| p + m * (r[j] / half.tan()));
+        ([a, p, b], [1., half.sin(), 1.])
+    });
+    // Check the actual contacts, not the maximum radius along the whole
+    // edge: a high station may still fit beneath a sloping rim.
+    for (k, face) in ed.faces.into_iter().enumerate() {
+        let domain = boolean::face_domain(s, face);
+        if arcs
+            .iter()
+            .any(|(p, _)| domain.locate(p[2 * k]) == boolean::domain::Where::Outside)
+        {
+            return Err(Error::InvalidInput(
+                "a fillet station whose contact leaves its face".into(),
+            ));
+        }
+    }
+    let mut sides = crate::blend::SIDES;
+    if pk.faces != ed.faces {
+        sides.reverse();
+    }
+    tool(&ed, &ends, &arcs, sides, feature)
 }
 
 /// `s` with the straight edge `e` between two planes rounded by a circular section square to the

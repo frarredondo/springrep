@@ -38,6 +38,16 @@ pub enum Radius<'a> {
         r_from: f64,
         r_to: f64,
     },
+    /// Circular sections square to one tangent chain. Each pair gives a point on
+    /// the chain and a positive radius. Interpolate linearly by arc length in
+    /// chain order, including across the seam of a closed chain. An open edge
+    /// needs stations at both ends and square end planes. On a closed planar
+    /// rim with upright walls, keep the radius constant on each circular arc.
+    /// Where the round lies inside the arc (a pocket floor or convex top),
+    /// its radius cannot exceed the arc's. A boss base rounds outward and
+    /// has no such limit. Slope changes leave creases.
+    /// Select one seed edge. The faces are named `<feature>.round`.
+    Piecewise { stations: &'a [(Point3, f64)] },
     /// One radius per edge, as in [`super::fillet_radii`]. Each name must pick one edge.
     PerEdge(&'a [f64]),
     /// One setback per edge. [`super::fillet_setback`] builds equal setbacks.
@@ -445,6 +455,12 @@ fn check_angle(angle: f64) -> Result<()> {
 fn check_radius(radius: Radius) -> Result<()> {
     let fits = match radius {
         Radius::Constant(r) => positive(r),
+        Radius::Piecewise { stations } => {
+            if stations.len() < 2 || stations.iter().any(|(p, _)| !p.is_finite()) {
+                return invalid("a piecewise fillet needs at least two finite station points");
+            }
+            stations.iter().all(|&(_, r)| positive(r))
+        }
         Radius::Variable { from, r_from, r_to } => {
             if !from.is_finite() {
                 return invalid("a variable fillet starts nearest a finite point");
@@ -599,6 +615,7 @@ fn fillet_keeping(
     };
     let size = match radius {
         Radius::Constant(r) => r,
+        Radius::Piecewise { .. } => unreachable!("piecewise fillets refuse keep"),
         Radius::Variable { r_from, r_to, .. } => r_from.max(r_to),
         Radius::PerEdge(radii) => radii.iter().copied().fold(0.0, f64::max),
         Radius::Setback { radius, setbacks } => setbacks.iter().copied().fold(radius, f64::max),
@@ -850,6 +867,21 @@ pub(super) fn fillet_in(
     }
     // What the build takes goes back to its default, so `check_settings` finds only the rest.
     let mut unbuilt = options.clone();
+    if let Piecewise { stations } = radius {
+        unbuilt.chain_angle = CHAIN_ANGLE;
+        unbuilt.check_settings()?;
+        let picked = edges.selected(body)?;
+        if picked.len() != 1 {
+            return invalid("a piecewise fillet takes one seed edge");
+        }
+        return rolling::piecewise(
+            ctx,
+            body,
+            super::run_on(body, picked, chain_angle),
+            stations,
+            feature,
+        );
+    }
     let rim = options.rim_other;
     match (radius, &options.section) {
         (Constant(_), Circular) => {
@@ -894,6 +926,7 @@ pub(super) fn fillet_in(
         ids.iter().copied().zip(radii.iter().copied()).collect()
     };
     match radius {
+        Piecewise { .. } => unreachable!("built above"),
         Constant(_) => {}
         Variable { r_from, r_to, .. } => {
             if ids.len() != 1 {
@@ -943,6 +976,7 @@ pub(super) fn fillet_in(
         };
     }
     let build = |body: &Brep, ids: &[EdgeId]| match (radius, &options.section) {
+        (Piecewise { .. }, _) => unreachable!("built above"),
         (Constant(r), Conic { rho, measure }) => {
             shaped::fillet_conic_in(ctx, body, ids, r, (*rho, *measure), feature)
         }
@@ -980,6 +1014,7 @@ pub(super) fn fillet_in(
     // faces, a round's radius, the larger where it varies.
     let chain = super::run_on(body, picked.clone(), chain_angle);
     let size = |pk: &Picked| match radius {
+        Piecewise { .. } => unreachable!("built above"),
         Constant(d) => Kind::Chamfer {
             setback: [d; 2],
             measure: Measure::Straight,

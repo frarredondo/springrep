@@ -425,11 +425,30 @@ fn level(s: &Surface, p: Jet3) -> Option<Jet> {
     Some(if flip { -l } else { l })
 }
 
+/// Where [`cap_crossing`]'s readings hand over, in from the end line in the scaled plane. The
+/// quotient loses the rounding of the places over `w²`, which at a tenth of the span is near a
+/// hundred times the rounding of the places themselves; inside it the integral is read by a fixed
+/// composite rule.
+pub(super) const NEAR: f64 = 0.1;
+
+/// The largest turn of the body over one panel of [`cap_crossing`]'s rule, in radians: the
+/// twenty-four-point rule reads the integral over a tenth of the span of a ring turned half a radian
+/// there to the rounding of its integrand (a test checks it), and a panel holds half that turn.
+const TURN: f64 = 0.25;
+
 /// The sheet's crossing with the body's face at an end of the span, `pose` the pose there: where
 /// the sheet meets the face off the grazing curve it is tangent to it along. Its signed distance
-/// from the face rises from that line `w` in as `w²`, and the crossing is where the distance over
-/// `w²` vanishes, regular as `w` falls to zero at the cusp edge's end (read there from the
-/// distance's jet). In the scaled plane coordinates, `end` the end's (0 or 1).
+/// `i` from the face rises from that line `w` in as `w²`, and the crossing is where `i / w²`
+/// vanishes, regular as `w` falls to zero at the cusp edge's end. In the scaled plane coordinates,
+/// `end` the end's (0 or 1).
+///
+/// `i` and its rate across the line vanish along it, so near it `i` is a small difference of the
+/// sheet's and the face's places, and `i / w²` read from it loses the rounding of those places
+/// over `w²`: more than Newton's method can settle within, a little way in. There it is read by
+/// Taylor's theorem with the integral remainder instead, `i / w² = ∫₀¹ (1 − t)·i_ww(w·t) dt`,
+/// whose second derivatives carry no such loss, by the twenty-four-point Gauss–Legendre rule on
+/// panels each holding at most [`TURN`] of the body's turn, the same panels for the value and both
+/// rates.
 pub(super) fn cap_crossing<'s>(
     sheet: &'s Sheet,
     pose: Transform,
@@ -438,7 +457,11 @@ pub(super) fn cap_crossing<'s>(
     let back = pose.inverse();
     let inward = if end >= 0.5 { 1.0 } else { -1.0 };
     let surface = sheet.map.surface_of();
-    let near = 1e-4;
+    // The body's turn per unit of `w` across the band the rule reads.
+    let (lt, lo) = (sheet.len.x, sheet.lo.x);
+    let spin = |z0: f64| sheet.map.twist(lo + lt * z0).omega.norm() * lt;
+    let rate = spin(end).max(spin(end - inward * NEAR));
+    let rule = crate::numeric::gauss(24);
     move |z: &[f64; 2]| {
         let w = inward * (end - z[0]);
         let (lt, lx) = (sheet.len.x, sheet.len.y);
@@ -454,13 +477,38 @@ pub(super) fn cap_crossing<'s>(
             let l = sheet.local(sheet.at(zz))?;
             level(surface, turn(l.p) + Jet3::constant(back.t))
         };
-        if w >= near {
+        if w >= NEAR {
             let i = level_at(*z)?;
             let g = i.grad();
             let w2 = w * w;
             let gw = -inward * g[0] * lt;
             let dz0 = -inward * (gw / w2 - 2.0 * i.value() / (w2 * w));
             Some((vec![i.value() / w2], vec![[dz0, g[1] * lx / w2]]))
+        } else if w > 0.0 {
+            // τ − τ_end = −inward·w·lt, so `i_ww = lt²·i_ττ` and `i_www = −inward·lt³·i_τττ`.
+            // With `s = w·t`, `d/dw ∫₀¹ (1 − t)·i_ww(w·t) dt = ∫₀¹ (1 − t)·t·i_www(w·t) dt`.
+            let part = |t: f64| {
+                let i = level_at([end - inward * w * t, z[1]])?;
+                Some([
+                    i.d([2, 0, 0]) * lt * lt,
+                    -inward * i.d([3, 0, 0]) * lt * lt * lt,
+                    i.d([2, 1, 0]) * lt * lt,
+                ])
+            };
+            let panels = ((w * rate / TURN).ceil() as usize).max(1);
+            let (mut g, mut dw, mut dx) = (0.0, 0.0, 0.0);
+            for k in 0..panels {
+                let (a, b) = (k as f64 / panels as f64, (k + 1) as f64 / panels as f64);
+                for &(x, weight) in rule {
+                    let t = 0.5 * (a + b) + 0.5 * (b - a) * x;
+                    let [q, q3, qx] = part(t)?;
+                    let k = 0.5 * (b - a) * weight * (1.0 - t);
+                    g += k * q;
+                    dw += k * t * q3;
+                    dx += k * qx;
+                }
+            }
+            Some((vec![g], vec![[-inward * dw, dx * lx]]))
         } else {
             let i = level_at([end, z[1]])?;
             let (i2, i3, i2x) = (i.d([2, 0, 0]), i.d([3, 0, 0]), i.d([2, 1, 0]));

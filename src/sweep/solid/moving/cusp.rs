@@ -597,6 +597,13 @@ pub(super) fn plan(
             if raw_zs.len() < 2 {
                 continue;
             }
+            // A cusp edge that keeps within [`fins::ALONG`] of an end line lies along the sheet's
+            // line there, as the fins read it, and splits nothing.
+            if raw_zs.iter().all(|z| z[0] <= fins::ALONG)
+                || raw_zs.iter().all(|z| z[0] >= 1.0 - fins::ALONG)
+            {
+                continue;
+            }
             let n = raw_zs.len();
             let mut z_in = raw_zs[n - 2];
             let mut z_out = raw_zs[n - 1];

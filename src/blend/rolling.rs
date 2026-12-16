@@ -104,6 +104,8 @@ use std::f64::consts::{PI, TAU};
 use super::{Fallback, Law, Measure, Picked, RimOther, Rims, Spine, outward, run};
 
 mod piece;
+mod stations;
+pub(super) use stations::piecewise;
 #[cfg(test)]
 mod slight;
 pub(super) mod tool;
@@ -116,7 +118,10 @@ use crate::{
     },
     check,
     ctx::Ctx,
-    geom::{BSpline, Circle, Curve, NurbsCurve, NurbsSurface, Pipe, Sphere, Surface, Torus},
+    geom::{
+        BSpline, Circle, Curve, NurbsCurve, NurbsSurface, Pipe, Sphere, Surface, Torus,
+        extrusion_near,
+    },
     math::{Aabb, Frame, Point3, Vec2, Vec3},
     tol,
     topo::{Brep, CoedgeId, CoedgeSpec, EdgeId, FaceId, FaceName, PCurve, VertexId},
@@ -1524,8 +1529,9 @@ impl Roll<'_> {
     }
 
     /// The nearest point to `q` on face `f`'s surface, and the outward normal there. A spline
-    /// surface runs on past the edge of its parameters as its end spans' polynomials, so a ball
-    /// rolling on past the chain's end keeps a smooth contact instead of one held at that edge.
+    /// surface, and an extrusion of a curve that is not closed, runs on past the edge of its
+    /// parameters as its end spans' polynomials, so a ball rolling on past the chain's end keeps
+    /// a smooth contact instead of one held at that edge.
     fn foot_on(&self, f: FaceId, q: Point3) -> (Point3, Vec3) {
         let (p, nrm, _) = self.foot_on_at(f, q);
         (p, nrm)
@@ -1561,8 +1567,43 @@ impl Roll<'_> {
             let uv = extended_foot(n, q, uv).unwrap_or(uv);
             return self.foot_there(f, n, q, uv);
         }
+        if let Some(foot) = self.foot_on_extrusion(f, q, uv) {
+            return foot;
+        }
         let p = s.eval(uv.x, uv.y);
         (p, outward(self.body, f, p), uv)
+    }
+
+    /// The foot of `q` on face `f`'s surface, an extrusion of a curve that is not closed, by
+    /// Newton on the curve's parameter from `uv`, and the outward normal there. A projection's
+    /// steps leave out the curve's bend, so they overshoot and stop short where the ball's radius
+    /// nears the curve's own, and it seeks only within the curve's parameters; these steps follow
+    /// the bend and run on past the curve's ends as its end spans' polynomials, as a spline
+    /// surface's foot does ([`extended_foot`]). None where they do not settle on a point that is
+    /// no farther from `q`, or where the curve runs there at under half its speed at `uv`, as its
+    /// run on does nearing a cusp, where its normal turns at once.
+    fn foot_on_extrusion(&self, f: FaceId, q: Point3, uv: Vec2) -> Option<(Point3, Vec3, Vec2)> {
+        let s = self.surface(f);
+        let Surface::Extrusion(e) = s else {
+            return None;
+        };
+        if e.curve.period().is_some() {
+            return None;
+        }
+        let foot = extrusion_near(e, q, uv.x)?;
+        let p = s.eval(foot.x, foot.y);
+        let speed = |u: f64| e.curve.d1(u).1.cross(e.dir).norm();
+        if p.dist(q) > s.eval(uv.x, uv.y).dist(q) + tol::LINEAR || speed(foot.x) < 0.5 * speed(uv.x)
+        {
+            return None;
+        }
+        let nrm = s.normal(foot.x, foot.y);
+        let nrm = if self.body.face(f).reversed {
+            -nrm
+        } else {
+            nrm
+        };
+        Some((p, nrm, foot))
     }
 
     /// The foot of `q` on face `f`'s spline surface `n` found at `uv`, polished by Newton to the
@@ -1608,6 +1649,9 @@ impl Roll<'_> {
                 start
             };
             return self.foot_there(f, ns, q, uv);
+        }
+        if let Some(foot) = self.foot_on_extrusion(f, q, hint) {
+            return foot;
         }
         let (uv, p, n) = s.project_onward_at(q, hint);
         (p, if reversed { -n } else { n }, uv)
@@ -6889,24 +6933,52 @@ fn rolled(
     // trims, one face across each end. Running on straight, they are: the sections' turning kinks
     // there, which no one cubic follows.
     let mut cuts = anchors.clone();
-    let margin = 0.25 * roll.radius;
+    // The margin past the trim at `s` on end link `link`, `way` outward. A curve run on past its
+    // end may bend tighter within it than the sections reach, as a Bézier's polynomial curls
+    // where its parameter runs much slower than length: where the section at its end folds back
+    // or does not settle, the margin is taken as that length along the curve, at the chain's
+    // speed there, where that is shorter, and halved until the section at its end settles
+    // without folding.
+    let margin = |s: f64, link: usize, way: f64| {
+        let settles = |m: f64| {
+            let at = roll.place_in(link, s + way * m);
+            let folds = roll
+                .section_at(at, None)
+                .and_then(|sec| roll.folds(at, &sec));
+            matches!(folds, Ok(false))
+        };
+        let mut m = 0.25 * roll.radius;
+        if roll.past == Past::Straight || settles(m) {
+            return m;
+        }
+        let speed = roll.chain_d2(roll.on(link, s)).1.norm();
+        m = if speed > 1.0 { m / speed } else { 0.5 * m };
+        for _ in 0..8 {
+            if settles(m) {
+                break;
+            }
+            m *= 0.5;
+        }
+        m
+    };
     let (lo, hi) = match square {
         _ if closed => (0.0, total),
         Some((_, span)) => span,
-        None => (
-            end_lo(&roll, &ends, true)
-                - if roll.vanish[0].is_some() {
+        None => {
+            let (s0, s1) = (end_lo(&roll, &ends, true), end_lo(&roll, &ends, false));
+            (
+                s0 - if roll.vanish[0].is_some() {
                     0.0
                 } else {
-                    margin
+                    margin(s0, 0, -1.0)
                 },
-            end_lo(&roll, &ends, false)
-                + if roll.vanish[1].is_some() {
+                s1 + if roll.vanish[1].is_some() {
                     0.0
                 } else {
-                    margin
+                    margin(s1, n - 1, 1.0)
                 },
-        ),
+            )
+        }
     };
     if !closed {
         cuts.retain(|&t| t > lo && t < hi);

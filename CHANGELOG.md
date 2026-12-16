@@ -2,9 +2,25 @@
 
 ## Unreleased
 
+`offset_faces` can move a planar end inward across a hole in a perpendicular
+wall, opening the hole into a notch. Both pieces of a split end keep its names.
+
+A straight chamfer or constant-radius fillet along a flat face's outer
+edge can now cross a hole in that face. The hole's walls trim the blend.
+
+`fillet_with` accepts `Radius::Piecewise` for circular sections square
+to an edge, with the radius varying linearly between points on it. The
+points may lie along a straight edge with square ends or around a closed
+planar rim with upright walls, including pockets, convex rims and boss
+bases. The radius stays constant along each circular arc.
+
 Offsets of polynomial spline surfaces can now use degree six along a
 cubic direction that would otherwise need many subdivisions. The fit
 keeps the original knot breaks and the same distance tolerance.
+
+A boolean between a loft face and a surface whose intersection with it passes just
+past the end of the loft surface's run-on, and back, no longer fails with "intersection
+point did not converge": the branch now ends on the run-on's edge.
 
 A floor fillet that runs past the axis of a drafted corner between tangent
 plane walls now closes with a patch tangent to the cone and both straight
