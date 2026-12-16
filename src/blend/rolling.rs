@@ -1648,6 +1648,9 @@ impl Roll<'_> {
             };
             return self.foot_there(f, ns, q, uv);
         }
+        if let Some(foot) = self.foot_on_extrusion(f, q, hint) {
+            return foot;
+        }
         let (uv, p, n) = s.project_onward_at(q, hint);
         (p, if reversed { -n } else { n }, uv)
     }
