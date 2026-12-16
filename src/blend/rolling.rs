@@ -4815,6 +4815,9 @@ fn meets_cylinder(
         .chain([roll.total])
         .collect();
     let mut out = Vec::new();
+    // Refining the search for contacts need not change the stretch that
+    // failed. Its fit already tried every resolution, independently of n.
+    let mut failed = None;
     for &n in &SAMPLES {
         ctx.poll()?;
         // The branches over `n` steps: each the steps whose sections cross, and how it ends.
@@ -4882,9 +4885,15 @@ fn meets_cylinder(
             cuts.push(b);
             let mut crease = Vec::with_capacity(cuts.len() - 1);
             for w in cuts.windows(2) {
+                let stretch = (w[0].to_bits(), w[1].to_bits());
+                if failed == Some(stretch) {
+                    fits = false;
+                    break 'branches;
+                }
                 match fit_round_the_cylinder(ctx, w[0], w[1], &point, &angle)? {
                     Some(curve) => crease.push(curve),
                     None => {
+                        failed = Some(stretch);
                         fits = false;
                         break 'branches;
                     }
