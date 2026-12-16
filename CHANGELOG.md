@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+`offset_faces` can move a planar end inward across a hole in a perpendicular
+wall, opening the hole into a notch. Both pieces of a split end keep its names.
+
 A straight chamfer or constant-radius fillet along a flat face's outer
 edge can now cross a hole in that face. The hole's walls trim the blend.
 
