@@ -1067,8 +1067,10 @@ pub(super) fn apexes(sheet: &Brep, d: f64) -> Result<Vec<(Frame, Vec2)>> {
                 || (y.start != v && y.end != v)
                 || (uses.len() == 2
                     && uses.iter().all(|&u| {
-                        let g = sheet.face(sheet.coedge_face(u));
-                        g.surface == face.surface && g.reversed == face.reversed
+                        boolean::same_domain(
+                            &sheet.face(sheet.coedge_face(u)).surface,
+                            &face.surface,
+                        )
                     }))
         });
         if !closed {
