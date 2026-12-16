@@ -1041,10 +1041,10 @@ fn corner(
 }
 
 /// The apexes of the cone faces of `sheet` that its front turns convex at, where the faces close
-/// round the apex and the faces moved `d` end off the axis: every other edge there joins two faces
-/// of the one cone, and the front leans out from the axis. Each comes with the frame of a plane
-/// through the axis, its origin at the apex, its x axis out from the axis and its y axis along
-/// the way the front leans, and the front normal in that plane.
+/// round the apex and the faces moved `d` end off the axis: every face there lies on the one nappe
+/// of the one cone, no edge there is free, and the front leans out from the axis. Each comes with
+/// the frame of a plane through the axis, its origin at the apex, its x axis out from the axis and
+/// its y axis along the way the front leans, and the front normal in that plane.
 pub(super) fn apexes(sheet: &Brep, d: f64) -> Result<Vec<(Frame, Vec2)>> {
     let mut seen = Vec::new();
     let mut out = Vec::new();
@@ -1060,25 +1060,29 @@ pub(super) fn apexes(sheet: &Brep, d: f64) -> Result<Vec<(Frame, Vec2)>> {
             continue;
         }
         seen.push(v);
+        let p = sheet.vertex(v).point;
+        let side = |g: FaceId| {
+            let uv = boolean::face_domain(sheet, g).interior_point()?;
+            Some((sheet.face(g).surface.eval(uv.x, uv.y) - p).dot(cone.frame.z))
+        };
+        let Some(uv) = boolean::face_domain(sheet, f).interior_point() else {
+            return unsupported("a cone face with no interior point");
+        };
+        let own = (face.surface.eval(uv.x, uv.y) - p).dot(cone.frame.z);
         let closed = sheet.edge_ids().all(|e| {
             let y = sheet.edge(e);
             let uses = sheet.edge_uses(e);
-            y.curve.is_none()
-                || (y.start != v && y.end != v)
-                || (uses.len() == 2
+            (y.start != v && y.end != v)
+                || ((y.curve.is_none() || uses.len() == 2)
                     && uses.iter().all(|&u| {
-                        boolean::same_domain(
-                            &sheet.face(sheet.coedge_face(u)).surface,
-                            &face.surface,
-                        )
+                        let g = sheet.coedge_face(u);
+                        boolean::same_domain(&sheet.face(g).surface, &face.surface)
+                            && side(g).is_some_and(|s| s * own > 0.0)
                     }))
         });
         if !closed {
             continue;
         }
-        let Some(uv) = boolean::face_domain(sheet, f).interior_point() else {
-            return unsupported("a cone face with no interior point");
-        };
         let n = face.surface.normal(uv.x, uv.y);
         let n = if face.reversed { -n } else { n };
         let axis = cone.frame.z;
@@ -1090,11 +1094,7 @@ pub(super) fn apexes(sheet: &Brep, d: f64) -> Result<Vec<(Frame, Vec2)>> {
             continue;
         }
         let axis = if n.dot(axis) > 0.0 { axis } else { -axis };
-        let plane = Frame::new(
-            sheet.vertex(v).point,
-            -axis.cross(cone.frame.x),
-            cone.frame.x,
-        )?;
+        let plane = Frame::new(p, -axis.cross(cone.frame.x), cone.frame.x)?;
         out.push((plane, Vec2::new(n.dot(away), n.dot(axis))));
     }
     Ok(out)
