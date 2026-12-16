@@ -14,7 +14,7 @@ use crate::{
     math::Vec2,
     pick::convex_edges,
     tol,
-    topo::{Brep, CoedgeSpec, FaceId, PCurve},
+    topo::{Brep, CoedgeSpec, FaceId, PCurve, VertexId},
 };
 
 /// How a thickened sheet closes the gap its moved faces leave where they part, at a crease its
@@ -203,8 +203,18 @@ fn offset_in(ctx: &Ctx, sheet: &Brep, distance: f64, feature: &str) -> Result<Br
             solid.set_face_names(g, names);
         }
     }
+    let faces: Vec<_> = moved.into_iter().flatten().chain(rounds).collect();
+    let mut kept: Vec<VertexId> = faces
+        .iter()
+        .flat_map(|&g| &solid.face(g).loops)
+        .flat_map(|&lp| &solid.lp(lp).coedges)
+        .flat_map(|&c| {
+            let edge = solid.edge(solid.coedge(c).edge);
+            [edge.start, edge.end]
+        })
+        .collect();
     // A vertex loop holds a point inside its face. The point moves along the face's normal there,
-    // and stays where it lands inside a moved face.
+    // and stays where it lands inside a moved face, unless a vertex kept already is there.
     for f in turned.face_ids() {
         let face = turned.face(f);
         for &lp in face.loops.iter().filter(|&&lp| turned.is_vertex_loop(lp)) {
@@ -218,8 +228,14 @@ fn offset_in(ctx: &Ctx, sheet: &Brep, distance: f64, feature: &str) -> Result<Br
                 Where::Inside(uv) => Some((*g, uv)),
                 _ => None,
             });
-            if let Some((g, uv)) = held {
+            let taken = kept
+                .iter()
+                .any(|&w| tol::within(p.dist(solid.vertex(w).point), solid.vertex_tolerance(w), p));
+            if let Some((g, uv)) = held
+                && !taken
+            {
                 let v = solid.add_vertex(p);
+                kept.push(v);
                 let edge = solid.add_degenerate_edge(v, (0.0, 1.0));
                 let pcurve = PCurve::Affine {
                     origin: uv,
@@ -236,7 +252,6 @@ fn offset_in(ctx: &Ctx, sheet: &Brep, distance: f64, feature: &str) -> Result<Br
             }
         }
     }
-    let faces: Vec<_> = moved.into_iter().flatten().chain(rounds).collect();
     copied(&solid, &faces, back)
 }
 
