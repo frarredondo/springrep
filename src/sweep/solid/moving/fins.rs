@@ -496,48 +496,103 @@ pub(super) fn plan(ctx: &Ctx, map: &CharMap, f: usize) -> Result<Option<Plan>> {
         let inward = |z: &[f64; 2]| if r.end == 0 { z[0] } else { 1.0 - z[0] };
         let z0 = sheet.scaled(Vec2::new(tau, r.x));
         let into = if r.end == 0 { [1.0, 0.0] } else { [-1.0, 0.0] };
-        let mut sign: Option<f64> = None;
-        let mut met = false;
-        let mut past = false;
-        let pts = tails::follow(&cross, z0, into, h, limit, &mut |z| {
-            if inward(z) < 0.0 {
-                return Step::Stop;
-            }
-            // Past the span's other end, where the grazing curve there lies on the face, the
-            // sheet is no part of the sweep.
-            if inward(z) > 1.0 {
-                let q = sheet.at(*z);
-                let on_face = map.uv(q.x, q.y).is_some_and(|uv| {
-                    !matches!(dom.locate(surface.eval(uv.x, uv.y)), Where::Outside)
-                });
-                if on_face {
-                    past = true;
+        // The crossing followed from `z0` along `into`, the face's rate keeping the sign `sign`
+        // once it is set: its points, that sign, and whether it stopped where the rate changes
+        // sign (meeting the grazing curve) or past the span's other end.
+        let run = |z0: [f64; 2], into: [f64; 2], mut sign: Option<f64>| {
+            let (mut met, mut past) = (false, false);
+            let mut n = 0usize;
+            let pts = tails::follow(&cross, z0, into, h, limit, &mut |z| {
+                n += 1;
+                if inward(z) < 0.0 {
                     return Step::Stop;
                 }
-            }
-            let Some(g) = cap_rate(z) else {
-                return Step::Stop;
-            };
-            match sign {
-                None if inward(z) > 1e-3 => {
-                    sign = Some(g.signum());
-                    Step::On
+                // Past the span's other end, where the grazing curve there lies on the face, the
+                // sheet is no part of the sweep.
+                if inward(z) > 1.0 {
+                    let q = sheet.at(*z);
+                    let on_face = map.uv(q.x, q.y).is_some_and(|uv| {
+                        !matches!(dom.locate(surface.eval(uv.x, uv.y)), Where::Outside)
+                    });
+                    if on_face {
+                        past = true;
+                        return Step::Stop;
+                    }
                 }
-                Some(s) if g.signum() != s => {
-                    met = true;
-                    Step::Stop
+                let Some(g) = cap_rate(z) else {
+                    return Step::Stop;
+                };
+                match sign {
+                    None if inward(z) > 1e-3 => {
+                        sign = Some(g.signum());
+                        Step::On
+                    }
+                    Some(s) if n > 2 && g.signum() != s => {
+                        met = true;
+                        Step::Stop
+                    }
+                    _ => Step::On,
                 }
-                _ => Step::On,
-            }
-        });
-        let (Some(mut pts), Some(sign)) = (pts, sign) else {
+            });
+            (pts, sign, met, past)
+        };
+        let (pts, sign, mut met, mut past) = run(z0, into, None);
+        let (Some(mut pts), Some(mut sign)) = (pts, sign) else {
             return unsupported("where its crossing with the body cannot be followed");
         };
         // The part of the body's face the sweep keeps: carried outward where the span ends,
-        // inward where it starts.
-        let keep = (sign > 0.0) == (r.end == 1);
-        if !keep {
-            continue;
+        // inward where it starts. A crossing that starts on the other part and meets the grazing
+        // curve goes on over the part kept from there, where the sheet passes through that
+        // curve: it is kept from that place, which starts a double curve as one that ends there
+        // does.
+        let mut start: Option<(Traced<2>, usize)> = None;
+        if (sign > 0.0) != (r.end == 1) {
+            if !met {
+                continue;
+            }
+            let first = Traced {
+                f: &cross,
+                pts,
+                straight: false,
+            };
+            let n = first.pts.len();
+            let g = |z: &[f64; 2]| cap_rate(z).unwrap_or(0.0) * sign;
+            let Some(q) = first.root(n - 2, &g, 0.0) else {
+                return unsupported("where its crossing meets the grazing curve at no place found");
+            };
+            let mut back_pts = first.pts;
+            back_pts[n - 1] = q;
+            let first = Traced {
+                f: &cross,
+                pts: back_pts,
+                straight: false,
+            };
+            let Some((p, _, _)) = sheet.d1(sheet.at(q)) else {
+                return unsupported("where a crossing has no point");
+            };
+            plan.points.push(p);
+            let q_id = plan.points.len() - 1;
+            let prev = first.pts[n - 2];
+            let d = [q[0] - prev[0], q[1] - prev[1]];
+            let l = d[0].hypot(d[1]);
+            if l <= 0.0 {
+                return unsupported("where its crossing meets the grazing curve at no place found");
+            }
+            sign = -sign;
+            let again;
+            (again, _, met, past) = run(q, [d[0] / l, d[1] / l], Some(sign));
+            let Some(again) = again else {
+                return unsupported("where its crossing with the body cannot be followed");
+            };
+            // Back to an end line or the grazing curve it runs as another crossing does, from
+            // the far side: that one is followed from its own start.
+            if !past {
+                plan.points.pop();
+                continue;
+            }
+            pts = again;
+            pts[0] = q;
+            start = Some((first, q_id));
         }
         let leg = if past {
             Leg::Past
@@ -606,7 +661,10 @@ pub(super) fn plan(ctx: &Ctx, map: &CharMap, f: usize) -> Result<Option<Plan>> {
         } else {
             traced
         };
-        let a_id = point_of(&mut plan, k)?;
+        let a_id = match &start {
+            Some((_, q_id)) => *q_id,
+            None => point_of(&mut plan, k)?,
+        };
         let b_id = match leg {
             Leg::Direct(j) => {
                 let pair = (k.min(j), k.max(j));
@@ -725,6 +783,19 @@ pub(super) fn plan(ctx: &Ctx, map: &CharMap, f: usize) -> Result<Option<Plan>> {
                 divide: false,
             });
             from = to;
+        }
+        if let Some((first, q_id)) = &start {
+            double_from(
+                ctx,
+                &sheet,
+                map,
+                &mut plan,
+                first,
+                (*q_id, r.end, tau),
+                &tails_at,
+                &mut lines,
+                period,
+            )?;
         }
         if let Leg::Meets = leg {
             double_from(

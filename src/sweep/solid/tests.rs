@@ -973,14 +973,11 @@ fn a_tumbling_cube_is_bounded_where_the_cube_never_holds_a_point() {
     });
 }
 
-// A thin ring turned about two skew lines at once, over the last stretch of the motion that grazes
-// it along a whole meridian (above), after that graze. Each of its two sheets folds, and the
-// crossings of a sheet with the ring where the motion starts run across the whole span to where it
-// ends: there the ring as it ends passes through the ring as it starts, and the two cross from
-// there to the next such crossing. A point is in the swept solid where, at some instant, it lies
-// within the tube's radius of the ring's middle circle.
-#[test]
-fn a_ring_whose_folds_cross_the_whole_span_is_bounded_where_it_never_holds_a_point() {
+/// A thin ring turned about two skew lines at once, as the ring grazing along a whole meridian
+/// (above) is, over that motion's last stretch from `from` (in degrees) on, after the graze. A
+/// point is in the swept solid where, at some instant, it lies within the tube's radius of the
+/// ring's middle circle.
+fn ring_after_its_graze_is_bounded_where_it_never_holds_a_point(from: f64) {
     let (center, big, small) = (Point3::new(3.0, 0.0, 2.0), 1.0, 0.22);
     let frame = Frame::new(center, Vec3::Z, Vec3::X).unwrap();
     let ring = crate::primitive::torus(&frame, big, small, "ring").unwrap();
@@ -989,7 +986,7 @@ fn a_ring_whose_folds_cross_the_whole_span_is_bounded_where_it_never_holds_a_poi
         45f64.to_radians(),
         20f64.to_radians(),
     );
-    let (from, to) = (64f64.to_radians(), 100f64.to_radians());
+    let (from, to) = (from.to_radians(), 100f64.to_radians());
     let motion = Motion::Then(
         Box::new(Motion::Turn {
             origin: Point3::new(2.0, 0.0, 0.0),
@@ -1009,6 +1006,23 @@ fn a_ring_whose_folds_cross_the_whole_span_is_bounded_where_it_never_holds_a_poi
         let d = q - center;
         small - ((d.x * d.x + d.y * d.y).sqrt() - big).hypot(d.z)
     });
+}
+
+// From 64° each of the ring's two sheets folds, and the crossings of a sheet with the ring where
+// the motion starts run across the whole span to where it ends: there the ring as it ends passes
+// through the ring as it starts, and the two cross from there to the next such crossing.
+#[test]
+fn a_ring_whose_folds_cross_the_whole_span_is_bounded_where_it_never_holds_a_point() {
+    ring_after_its_graze_is_bounded_where_it_never_holds_a_point(64.0);
+}
+
+// From 56° a sheet's crossing with the ring where the motion starts begins on the part of the ring
+// the sweep does not keep, meets the grazing curve, and runs on over the part it keeps across the
+// whole span.
+#[test]
+fn a_ring_whose_fold_crosses_the_grazing_curve_and_then_the_span_is_bounded_where_it_never_holds_a_point()
+ {
+    ring_after_its_graze_is_bounded_where_it_never_holds_a_point(56.0);
 }
 
 // A rod of radius r along x from −m to l crosses the z axis, which pierces its side where its
