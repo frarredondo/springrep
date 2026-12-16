@@ -1056,7 +1056,7 @@ pub(super) fn apexes(sheet: &Brep, d: f64) -> Result<Vec<(Frame, Vec2)>> {
         let Surface::Cone(cone) = &face.surface else {
             continue;
         };
-        if x.curve.is_some() || seen.contains(&v) {
+        if x.curve.is_some() || sheet.is_vertex_loop(sheet.coedge(c).lp) || seen.contains(&v) {
             continue;
         }
         seen.push(v);
