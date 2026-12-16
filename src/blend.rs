@@ -6674,9 +6674,7 @@ fn trimmed(
 }
 
 /// Whether a contact line of a straight piece passes outside the cylinder or cone that trims end
-/// `k`, on the vertex's side of its axis, or on either side where the vertex lies in the plane
-/// through the axis along the piece. That surface then ends only part of the strip, and the rest
-/// runs on to the tool's own end.
+/// `k`. That surface then ends only part of the strip, and the rest runs on to the tool's own end.
 fn passes_beside(s: &Section, o: &Outline, end: End, k: usize) -> bool {
     let (
         Path::Prism { frame, .. },
@@ -6691,15 +6689,10 @@ fn passes_beside(s: &Section, o: &Outline, end: End, k: usize) -> bool {
     else {
         return false;
     };
-    let across = frame.z.cross(axis);
-    let from_axis = |q: Vec2| s.path.place(q, k == 1) - origin;
-    let side = from_axis(s.p).dot(across);
     o.reach.iter().any(|&(dir, width)| {
-        let p = from_axis(s.p + dir * width);
+        let p = s.path.place(s.p + dir * width, k == 1) - origin;
         let [a, b, c, slack] = off_round(p, frame.z, axis, r0, slope);
-        a > 0.0
-            && c - b * b / a > slack
-            && (side.abs() <= tol::LINEAR || side * p.dot(across) > 0.0)
+        a > 0.0 && c - b * b / a > slack
     })
 }
 
