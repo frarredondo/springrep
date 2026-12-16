@@ -1221,7 +1221,7 @@ pub(super) fn blend(
 }
 
 /// The centre of the circle through `a`, `b` and `c`, or none where they lie on a line.
-fn circumcentre(a: Point3, b: Point3, c: Point3) -> Option<Point3> {
+pub(super) fn circumcentre(a: Point3, b: Point3, c: Point3) -> Option<Point3> {
     let (u, v) = (b - a, c - a);
     let n = u.cross(v);
     let nn = n.dot(n);

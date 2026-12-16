@@ -80,6 +80,7 @@ mod saddle_patch;
 #[cfg(test)]
 pub(crate) use saddle::corner as saddle_corner;
 mod over_rounds;
+mod past_round;
 mod prism;
 mod rim;
 mod rolled_cross;
@@ -1539,7 +1540,21 @@ fn blend_selected(
         }
         make(body, chain)
     };
-    let out = made.map_err(|e| too_big(body, &picked, kind, e))?;
+    let out = made.or_else(|e| {
+        if matches!(e, Error::Unsupported(_))
+            && matches!(kind, Kind::Fillet { .. })
+            && spines.is_empty()
+            && pairs.2 == Rims::RIDE
+            && convex.iter().all(|&c| c == Some(false))
+        {
+            match past_round::blend(ctx, body, &picked, kind, feature) {
+                Ok(Some(out)) if check::check(&out).is_empty() => return Ok(out),
+                Err(Error::Canceled) => return Err(Error::Canceled),
+                _ => {}
+            }
+        }
+        Err(too_big(body, &picked, kind, e))
+    })?;
     // A wall that trims a piece at its end can meet it again along the picked edge.
     if picked.iter().any(|pk| remains(body, pk.edge, &out)) {
         return Err(Error::Unsupported(

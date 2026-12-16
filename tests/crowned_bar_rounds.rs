@@ -424,6 +424,61 @@ fn assert_close(what: &str, got: f64, expected: f64) {
 }
 
 #[test]
+fn a_straight_root_ends_on_the_round_of_a_cylindrical_wall() {
+    use springrep::{
+        boolean::intersection,
+        primitive::{block, cylinder},
+    };
+    let base = block(
+        &Frame::WORLD.translated(Vec3::new(-20., -20., -3.)),
+        Vec3::new(40., 40., 3.),
+        "base",
+    )
+    .unwrap();
+    let post = cylinder(&Frame::WORLD.translated(-Vec3::Z), 10., 12., "post").unwrap();
+    let strip = block(
+        &Frame::WORLD.translated(Vec3::new(-5., -2., -1.)),
+        Vec3::new(10., 16., 12.),
+        "strip",
+    )
+    .unwrap();
+    let core = intersection(&strip, &post).unwrap();
+    let root = |part: &Brep, p: [f64; 3], name: &str| {
+        let edge = measure::edge_at(part, Vec3::from_array(p)).unwrap().0;
+        springrep::blend::fillet_edges(part, &[edge], 1., name).unwrap()
+    };
+    let end = |b: &Brep| root(b, [0., 10., 0.], "end");
+    let side = |b: &Brep| root(b, [5., 2., 0.], "side");
+    let joined = |b: &Brep| union(&base, b).unwrap();
+    let out = side(&end(&joined(&core)));
+    let expected = intersection(&side(&joined(&strip)), &end(&joined(&post))).unwrap();
+    assert!(check::check(&out).is_empty());
+    assert!((measure::volume(&out) - measure::volume(&expected)).abs() < 1e-6);
+    assert!((measure::area(&out) - measure::area(&expected)).abs() < 1e-6);
+}
+
+#[test]
+fn the_wall_round_runs_under_the_crown_rounded_first() {
+    let expected = rounded(&[&[HUB_WALL], &[HUB_CROWN]]);
+    let b = rounded(&[&[HUB_CROWN], &[HUB_WALL]]);
+    assert!(watertight(&b));
+    assert_close(
+        "crown then wall",
+        measure::volume(&b),
+        measure::volume(&expected),
+    );
+    assert!(assert_ball_touches(&b, "s0").0 >= 4);
+}
+
+#[test]
+fn the_flat_round_runs_under_the_crown_and_wall_rounds() {
+    let expected = rounded(&[&[HUB_WALL, HUB_CROWN, HUB_FLAT]]);
+    let b = rounded(&[&[HUB_WALL], &[HUB_CROWN], &[HUB_FLAT]]);
+    assert!(watertight(&b));
+    assert_close("flat last", measure::volume(&b), measure::volume(&expected));
+}
+
+#[test]
 fn the_crown_s_round_crosses_the_flat_s_round_made_first() {
     // The flat lies a little below the crown's highest line, so the crown cut the flat's round
     // all along when that was made; the crown's round, run on over the flat, puts back what lies
