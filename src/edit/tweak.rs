@@ -319,7 +319,7 @@ pub(crate) fn offset_faces_traced(
             // A face moved through another or past the face it meets is refused as it is: the
             // other ways of building the move would give a solid the move does not describe.
             let refused = |r: Error| match r {
-                Error::InvalidInput(_) => r,
+                Error::Canceled | Error::InvalidInput(_) => r,
                 _ => e.clone(),
             };
             // A face moved past its radius of curvature, or whose offset runs through itself
