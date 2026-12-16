@@ -2,7 +2,7 @@
 
 use super::{
     copy::{copied, flipped},
-    near::{Source, front},
+    near::{Source, apexes, front},
 };
 use crate::{
     boolean::{self, domain::Where},
@@ -209,16 +209,24 @@ fn offset_in(ctx: &Ctx, sheet: &Brep, distance: f64, feature: &str) -> Result<Br
 /// `sheet` thickened `d` to its front. Rounded, the points within `d` of it on that side. Sharp,
 /// the sheet's faces moved `d` out of the solid of the points within `d` of it on its back, whose
 /// faces beside the sheet's boundary lie along the sheet's normals there: that solid with them
-/// moved, less it. The two differ only at a crease the front turns convex at, so with none the
-/// sharp side is built as the rounded one, and by moving the faces where the rounded one is not
-/// built, as at a concave crease closing to an acute wedge along a curve.
+/// moved, less it. The two differ only at a crease or a cone's apex the front turns convex at, so
+/// with neither the sharp side is built as the rounded one, and by moving the faces where the
+/// rounded one is not built, as at a concave crease closing to an acute wedge along a curve. With
+/// no such crease, the point the moved cone runs on to past such an apex is not built.
 fn one_side(ctx: &Ctx, sheet: &Brep, d: f64, corners: Corners, feature: &str) -> Result<Brep> {
     match corners {
         Corners::Rounded => Ok(front(ctx, sheet, d, feature)?.0),
-        Corners::Sharp if convex_edges(sheet)?.is_empty() => match front(ctx, sheet, d, feature) {
-            Err(Error::Unsupported(_)) => moved(ctx, sheet, d, feature),
-            built => Ok(built?.0),
-        },
+        Corners::Sharp if convex_edges(sheet)?.is_empty() => {
+            if !apexes(sheet, d)?.is_empty() {
+                return Err(Error::Unsupported(
+                    "sharp corners of a sheet at a cone's apex its front turns convex at".into(),
+                ));
+            }
+            match front(ctx, sheet, d, feature) {
+                Err(Error::Unsupported(_)) => moved(ctx, sheet, d, feature),
+                built => Ok(built?.0),
+            }
+        }
         Corners::Sharp => moved(ctx, sheet, d, feature),
     }
 }
