@@ -354,6 +354,28 @@ fn an_outward_offset_of_a_closed_cone_caps_its_apex() {
 }
 
 #[test]
+fn an_outward_offset_of_a_cone_joined_from_halves_caps_its_apex() {
+    // Each half turned from its own side of the axis, so their frames differ.
+    let half = |x: Vec3| {
+        let profile = Profile::polygon(
+            &[Vec2::ZERO, Vec2::new(5.5, 0.0), Vec2::new(0.0, 6.0)],
+            &["bottom", "side", "axis"],
+        );
+        let plane = Frame::new(Vec3::ZERO, x.cross(Vec3::Z), x).unwrap();
+        revolve(&profile, &plane, Vec3::ZERO, Vec3::Z, PI, "c").unwrap()
+    };
+    let (a, b) = (half(Vec3::X), half(-Vec3::X));
+    let faces: Vec<_> = [&a, &b]
+        .into_iter()
+        .flat_map(|h| named(h, &["c.side"]).into_iter().map(move |f| (h, f)))
+        .collect();
+    let sheet = from_faces_of(&faces, None).unwrap();
+    let out = offset(&sheet, 0.4, "o").unwrap();
+    assert!(check::check_sheet(&out).is_empty());
+    close(measure::bbox(&out).max.z, 6.4);
+}
+
+#[test]
 fn a_cone_too_flat_to_open_at_its_apex_still_offsets() {
     // The moved side ends 5e-8 from the axis, within the tolerance: no cap is needed.
     let c = crate::primitive::cone(&Frame::WORLD, 10.0, 0.0, 1e-3, "c").unwrap();
