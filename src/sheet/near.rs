@@ -137,6 +137,9 @@ fn assembled(
             cuts,
         )?);
     }
+    for (v, f) in apexes(sheet) {
+        parts.extend(apex(sheet, v, f, d, feature)?);
+    }
     let union =
         |cells: &[Brep]| boolean::twins::union_all_in(ctx, &cells.iter().collect::<Vec<_>>());
     let joined = || match join_caps(&parts) {
@@ -1035,4 +1038,69 @@ fn corner(
         }
     }
     Ok(piece)
+}
+
+/// The apexes of the cone faces of `sheet`, each with one of its faces, where the faces close
+/// round the apex: every other edge there joins two faces of the one cone.
+fn apexes(sheet: &Brep) -> Vec<(VertexId, FaceId)> {
+    let mut out: Vec<(VertexId, FaceId)> = Vec::new();
+    for c in sheet.coedge_ids() {
+        let f = sheet.coedge_face(c);
+        let x = sheet.edge(sheet.coedge(c).edge);
+        let v = x.start;
+        let face = sheet.face(f);
+        if x.curve.is_some()
+            || !matches!(face.surface, Surface::Cone(_))
+            || out.iter().any(|&(w, _)| w == v)
+        {
+            continue;
+        }
+        let closed = sheet.edge_ids().all(|e| {
+            let y = sheet.edge(e);
+            let uses = sheet.edge_uses(e);
+            y.curve.is_none()
+                || (y.start != v && y.end != v)
+                || (uses.len() == 2
+                    && uses.iter().all(|&u| {
+                        let g = sheet.face(sheet.coedge_face(u));
+                        g.surface == face.surface && g.reversed == face.reversed
+                    }))
+        });
+        if closed {
+            out.push((v, f));
+        }
+    }
+    out
+}
+
+/// The part of the ball of radius `d` about apex `v` of cone face `f` that the front normals there
+/// sweep, where the front leans out from the axis and so turns convex at the apex: the sector from
+/// a normal to the axis, turned about it.
+fn apex(sheet: &Brep, v: VertexId, f: FaceId, d: f64, feature: &str) -> Result<Option<Brep>> {
+    let face = sheet.face(f);
+    let Surface::Cone(cone) = &face.surface else {
+        return Ok(None);
+    };
+    let Some(uv) = boolean::face_domain(sheet, f).interior_point() else {
+        return unsupported("a cone face with no interior point");
+    };
+    let q = face.surface.eval(uv.x, uv.y);
+    let n = outward(sheet, f, q);
+    let (axis, x0) = (cone.frame.z, cone.frame.x);
+    let off = q - cone.frame.origin;
+    let Some(out) = (off - axis * off.dot(axis)).unit() else {
+        return unsupported("a cone face on its axis");
+    };
+    if n.dot(out) <= tol::ANGULAR {
+        return Ok(None);
+    }
+    let axis = if n.dot(axis) > 0.0 { axis } else { -axis };
+    let normal = Vec2::new(n.dot(out), n.dot(axis));
+    let p = sheet.vertex(v).point;
+    let profile = sector_profile(Vec2::ZERO, normal, Vec2::new(0.0, 1.0), d, feature);
+    let plane = Frame::new(p, -axis.cross(x0), x0)?;
+    Ok(Some(rounded(
+        revolve(&profile, &plane, p, axis, TAU, feature)?,
+        feature,
+    )))
 }
