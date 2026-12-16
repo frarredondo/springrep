@@ -6,8 +6,12 @@ use std::f64::consts::PI;
 use springrep::{
     boolean::{difference, intersection, union},
     check,
-    math::{Frame, Point3, Transform, Vec3},
-    measure, primitive, step,
+    loft::{Section, loft},
+    math::{Frame, Point3, Transform, Vec2, Vec3},
+    measure, primitive,
+    profile::Profile,
+    step,
+    sweep::extrude,
     topo::Brep,
 };
 
@@ -407,4 +411,55 @@ fn a_curve_turning_back_where_a_swept_sheet_folds_ends_both_its_cuts_at_one_vert
         "{u} + {i} against {a} + {b}"
     );
     assert!(i > 1e-2 * b, "{i}");
+}
+
+#[test]
+fn a_pin_whose_top_just_passes_a_lofts_run_on_still_cuts_its_side() {
+    // A ruled loft from a circle of radius 10 at z = 0 to one of radius 8 at z = 10: a frustum,
+    // whose side surface runs on a tenth of its height past each rim, to z = 11. A pin of
+    // diameter 1.4 along x from x = −12 to −7, its axis at z = zc, has its top 10 µm past z = 11:
+    // its intersection with the side's surface leaves that surface for 6.6 µm about y = 0 and
+    // comes back, inside one step of a walk along it.
+    let zc = 10.3 + 1e-5;
+    let up = |z: f64| Frame::new(Point3::new(0.0, 0.0, z), Vec3::Z, Vec3::X).unwrap();
+    let sections = [
+        Section::new(Profile::circle(Vec2::ZERO, 20.0), up(0.0)),
+        Section::new(Profile::circle(Vec2::ZERO, 16.0), up(10.0)),
+    ];
+    let frustum = loft(&sections, true, "frustum").unwrap();
+    let along_x = Frame::new(Point3::new(-12.0, 0.0, 0.0), Vec3::X, Vec3::Y).unwrap();
+    let pin = extrude(
+        &Profile::circle(Vec2::new(0.0, zc), 1.4),
+        &along_x,
+        5.0,
+        "pin",
+    )
+    .unwrap();
+    let cut = difference(&frustum, &pin).unwrap();
+    assert!(check::check(&cut).is_empty());
+    // The pin takes, below z = 10, from x = −√(ρ² − y²) on the side to x = −7, where
+    // ρ = 10 − z/5. Across the pin at z = zc − 0.7·cos θ, its chord is |y| ≤ w = 0.7·sin θ, over
+    // which ∫√(ρ² − y²) dy = w·√(ρ² − w²) + ρ²·asin(w/ρ); θ runs from 0 to where z = 10.
+    let theta_top = ((zc - 10.0) / 0.7).acos();
+    let slice = |theta: f64| {
+        let z = zc - 0.7 * theta.cos();
+        let w = 0.7 * theta.sin();
+        let rho = 10.0 - z / 5.0;
+        let chord = w * (rho * rho - w * w).sqrt() + rho * rho * (w / rho).asin() - 14.0 * w;
+        chord * 0.7 * theta.sin()
+    };
+    let taken = simpson(slice, 0.0, theta_top);
+    let want = PI * 10.0 / 3.0 * (100.0 + 80.0 + 64.0) - taken;
+    let got = measure::volume(&cut);
+    assert!((got - want).abs() < 1e-9 * want, "{got} vs {want}");
+}
+
+/// Composite Simpson's rule over `[a, b]`.
+fn simpson(f: impl Fn(f64) -> f64, a: f64, b: f64) -> f64 {
+    const N: usize = 2000;
+    let h = (b - a) / N as f64;
+    let inner: f64 = (1..N)
+        .map(|i| f(a + h * i as f64) * if i % 2 == 1 { 4.0 } else { 2.0 })
+        .sum();
+    (f(a) + f(b) + inner) * h / 3.0
 }
