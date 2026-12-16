@@ -418,6 +418,20 @@ fn a_sharp_thicken_over_a_cones_apex_is_refused() {
 }
 
 #[test]
+fn a_sharp_thicken_into_a_closed_cone_shrinks_it_about_its_inscribed_sphere() {
+    // The base and side both touch the inscribed sphere, so moving them in by d scales the cone
+    // about its centre by (ρ − d)/ρ.
+    let (r, h, d) = (5.5_f64, 6.0, 0.4);
+    let rho = r * h / (r + r.hypot(h));
+    let c = crate::primitive::cone(&Frame::WORLD, r, 0.0, h, "c").unwrap();
+    let closed = from_faces(&c, &c.face_ids().collect::<Vec<_>>()).unwrap();
+    let out = thicken(&closed, 0.0, d, Corners::Sharp, "t").unwrap();
+    assert!(check::check(&out).is_empty());
+    let (volume, k) = (PI * r * r * h / 3.0, (rho - d) / rho);
+    close(measure::volume(&out), volume * (1.0 - k.powi(3)));
+}
+
+#[test]
 fn an_open_pencil_offset_out_closes_over_its_tip() {
     let p = Vec2::new;
     let plane = Frame::new(Vec3::ZERO, -Vec3::Y, Vec3::X).unwrap();
