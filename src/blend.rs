@@ -5007,8 +5007,21 @@ fn check_width(
             })
             .flat_map(|&v| run::chain(body, pk, s, o, k, v))
             .collect();
-        for &lp in &body.face(f).loops {
+        let face = body.face(f);
+        for &lp in &face.loops {
             let coedges = &body.lp(lp).coedges;
+            // A straight cut from the outer boundary can cross a hole in a flat
+            // face. The Boolean cut trims the bevel or round against its walls.
+            // A boss also has an inner loop, but its foot bends the other way.
+            if s.convex
+                && matches!(s.path, Path::Prism { .. })
+                && matches!(face.surface, Surface::Plane(_))
+                && lp != face.loops[0]
+                && body.coedge(pk.coedges[k]).lp == face.loops[0]
+                && coedges.iter().all(|&c| run::convex(body, c) == Some(true))
+            {
+                continue;
+            }
             for &c in coedges {
                 let id = body.coedge(c).edge;
                 let seam = coedges

@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+A straight chamfer or constant-radius fillet along a flat face's outer
+edge can now cross a hole in that face. The hole's walls trim the blend.
+
 `fillet_with` accepts `Radius::Piecewise` for circular sections square
 to an edge, with the radius varying linearly between points on it. The
 points may lie along a straight edge with square ends or around a closed
