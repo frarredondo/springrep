@@ -6514,12 +6514,71 @@ fn end_reach(s: &Section, o: &Outline, end: End, k: usize) -> Result<(Point3, f6
                 Some(run) => run,
                 None => {
                     let ext = overrun(o, &clip, at, along)?;
-                    (ext, ext)
+                    ring_run(s, o, &clip, k, ext)?.unwrap_or((ext, ext))
                 }
             }
         }
     };
     Ok((at, ext, back))
+}
+
+/// A ring's run past end `k` onto a cylinder or cone about another axis, as where a rim ends at a
+/// cross hole: the tangent plane's run `ext` can leave the end section partly on the side `clip`
+/// keeps, past the hole's far wall. The run is then the middle of the first stretch short of
+/// `ext` over which every point of the end section lies on the side `clip` takes away, measured
+/// at the section's point nearest the axis as [`piece`] turns it; and with it how far from the
+/// vertex the trim may take material, `ext` or as far as the end section reaches there. None
+/// where the end is not of that kind, or the section clears the surface at `ext`. A section that
+/// never clears it, as a blend wider than the hole, is refused.
+fn ring_run(
+    s: &Section,
+    o: &Outline,
+    clip: &Clip,
+    k: usize,
+    ext: f64,
+) -> Result<Option<(f64, f64)>> {
+    const STEPS: usize = 64;
+    let Path::Ring {
+        circle,
+        t0,
+        span,
+        full: false,
+    } = s.path
+    else {
+        return Ok(None);
+    };
+    let Clip::About { axis, .. } = *clip else {
+        return Ok(None);
+    };
+    let inner = nearest_axis(&o.profile.loops[0].segments);
+    if parallel(circle.z, axis) || inner <= tol::LINEAR {
+        return Ok(None);
+    }
+    let cap = cap_points(o);
+    let end = if k == 1 { t0 + span } else { t0 };
+    let way = if k == 1 { 1.0 } else { -1.0 };
+    let at =
+        |turn: f64, q: Vec2| circle.origin + circle.radial(end + way * turn) * q.x + circle.z * q.y;
+    let gone = |turn: f64| cap.iter().all(|&q| clip_takes(clip, at(turn, q)));
+    let most = ext / inner;
+    if gone(most) {
+        return Ok(None);
+    }
+    let turns: Vec<f64> = (1..STEPS).map(|i| most * i as f64 / STEPS as f64).collect();
+    let Some(first) = turns.iter().position(|&t| gone(t)) else {
+        return Err(Error::Unsupported(
+            "a blend on a circle whose end section never clears the cylinder or cone it ends on"
+                .into(),
+        ));
+    };
+    let stretch = turns[first..].iter().take_while(|&&t| gone(t)).count();
+    let turn = turns[first + stretch / 2];
+    let vertex = s.path.place(s.p, k == 1);
+    let reach = cap
+        .iter()
+        .map(|&q| at(turn, q).dist(vertex))
+        .fold(ext, f64::max);
+    Ok(Some((turn * inner, reach)))
 }
 
 /// How each piece ends, as the sewing reads it.
