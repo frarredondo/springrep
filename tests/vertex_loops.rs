@@ -80,3 +80,47 @@ fn an_imported_cylindrical_sheet_keeps_its_area_when_turned_over() {
     let area = 2.0 * PI * radius * height;
     assert!((measure::area(&flipped) - area).abs() <= 2.0 * PI * (radius + height) * tol::LINEAR);
 }
+
+#[test]
+fn a_point_held_on_a_cone_moves_with_its_offset() {
+    use springrep::{geom::Surface, math::Frame, primitive::cone, sheet, tol};
+
+    // The side of a frustum whose radius is 4 + z, holding the point (0, 6.5, 2.5) on it, where
+    // its outward normal is (0, 1, −1)/√2.
+    let frustum = cone(&Frame::WORLD, 4.0, 9.0, 5.0, "c").unwrap();
+    let text = step::write(&frustum, "cone")
+        .unwrap()
+        .replace("ADVANCED_FACE('c.side',(", "ADVANCED_FACE('c.side',(#904,")
+        .replace(
+            "DATA;",
+            "DATA;
+#901=CARTESIAN_POINT('',(0.,6.5,2.5));
+#902=VERTEX_POINT('',#901);
+#903=VERTEX_LOOP('',#902);
+#904=FACE_BOUND('',#903,.T.);",
+        );
+    let body = step::read_part(text.as_bytes(), "in").unwrap();
+    let side = body
+        .face_ids()
+        .find(|&f| matches!(body.face(f).surface, Surface::Cone(_)))
+        .unwrap();
+    let side = sheet::from_faces(&body, &[side]).unwrap();
+    for d in [-0.4, 0.4] {
+        let moved = sheet::offset(&side, d, "o").unwrap();
+        assert!(check::check_sheet(&moved).is_empty(), "{d}");
+        let held: Vec<_> = moved
+            .loop_ids()
+            .filter(|&lp| moved.is_vertex_loop(lp))
+            .map(|lp| {
+                let edge = moved.coedge(moved.lp(lp).coedges[0]).edge;
+                moved.vertex(moved.edge(edge).start).point
+            })
+            .collect();
+        let s = d / 2.0_f64.sqrt();
+        let want = springrep::math::Point3::new(0.0, 6.5 + s, 2.5 - s);
+        assert!(
+            held.len() == 1 && held[0].dist(want) <= tol::LINEAR,
+            "{d}: {held:?}"
+        );
+    }
+}
