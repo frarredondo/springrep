@@ -446,6 +446,34 @@ fn a_blend_runs_on_past_the_start_of_a_bezier_wall_to_a_sloping_cut() {
 }
 
 #[test]
+fn a_bevel_on_a_bezier_wall_that_starts_almost_still_folds_back_at_its_start() {
+    // The wall's second point lies 1e-6 above its first, so the curve leaves its start at a speed
+    // of 3e-6 and bends there as x − 10 = −10·(y/15)^(3/2), tighter than any radius: a bevel of 1
+    // folds back past the centre of curvature.
+    let p = Vec2::new;
+    let profile = Profile::outline(vec![
+        NamedSegment::line(p(0.0, -5.0), p(10.0, -5.0), "base"),
+        NamedSegment::line(p(10.0, -5.0), p(10.0, 0.0), "right"),
+        NamedSegment::new(
+            Segment::Bezier {
+                ctrl: vec![p(10.0, 0.0), p(10.0, 1e-6), p(10.0, 5.0), p(0.0, 10.0)],
+                weights: vec![1.0; 4],
+            },
+            "arc",
+        ),
+        NamedSegment::line(p(0.0, 10.0), p(0.0, -5.0), "left"),
+    ]);
+    let plate = extrude(&profile, &Frame::WORLD, 6.0, "p").unwrap();
+    let rim = measure::edge_at(&plate, Point3::new(8.125, 5.0, 6.0))
+        .unwrap()
+        .0;
+    assert!(matches!(
+        chamfer_edges(&plate, &[rim], 1.0, "c"),
+        Err(Error::InvalidInput(_))
+    ));
+}
+
+#[test]
 fn a_straight_bevel_reaches_the_wall_after_a_short_hollow() {
     let frame = |x, y| Frame::WORLD.translated(Vec3::new(x, y, 0.0));
     let block = primitive::block(&frame(-20.0, 0.0), Vec3::new(27.0, 30.0, 10.0), "b").unwrap();
