@@ -2138,8 +2138,14 @@ impl NurbsSurface {
     ) -> Option<Self> {
         let (pu, pv) = self.degrees();
         let (mut ku, mut kv) = (self.bu.offset_knots(), self.bv.offset_knots());
-        for _ in 0..=8 {
+        for pass in 0..=12 {
             let (nu, nv) = (ku.len() - pu - 1, kv.len() - pv - 1);
+            // Allow a few more local splits at tight bends, within the
+            // block fitter's grid budget. Keep the original eight passes
+            // available even to surfaces with many knots to begin with.
+            if pass > 8 && nu * nv > 512 * 512 {
+                return None;
+            }
             let bu = Basis::new(pu, ku, nu).ok()?;
             let bv = Basis::new(pv, kv, nv).ok()?;
             let (us, along_u) = bu.collocation().ok()?;
@@ -2178,20 +2184,39 @@ impl NurbsSurface {
 
             // A quadratic's middle can itself be a collocation point. Test at the quarters.
             let (u, v) = (fit.bu.spans(), fit.bv.spans());
-            let quarters = |s: &[f64]| [0.25, 0.75].map(|f| s[0] + f * (s[1] - s[0]));
+            let samples = |s: &[f64]| [0., 0.25, 0.5, 0.75].map(|f| s[0] + f * (s[1] - s[0]));
             let miss = |a, b| fit.eval(a, b).dist(at(a, b));
+            // After a local split a span boundary need not be a Greville
+            // site. A miss there can come entirely from the other axis.
+            // Hold that axis at a collocation site to isolate each error.
             let (mut finer_u, mut finer_v) = (vec![false; u.len() - 1], vec![false; v.len() - 1]);
             for (i, a) in u.windows(2).enumerate() {
+                let xs = samples(a);
+                finer_u[i] = vs
+                    .iter()
+                    .any(|&y| xs.iter().any(|&x| miss(x, y) > accuracy));
+            }
+            for (j, b) in v.windows(2).enumerate() {
+                let ys = samples(b);
+                finer_v[j] = us
+                    .iter()
+                    .any(|&x| ys.iter().any(|&y| miss(x, y) > accuracy));
+            }
+            // Where only the combined error is too large, split both
+            // spans. A cell already due to split is tested on the next fit.
+            for (i, a) in u.windows(2).enumerate() {
                 for (j, b) in v.windows(2).enumerate() {
-                    let (qu, qv) = (quarters(a), quarters(b));
-                    let across_u = miss(qu[0], b[0]).max(miss(qu[1], b[0]));
-                    let across_v = miss(a[0], qv[0]).max(miss(a[0], qv[1]));
-                    let inside = across_u.max(across_v) <= accuracy
-                        && qu
-                            .iter()
-                            .any(|&x| qv.iter().any(|&y| miss(x, y) > accuracy));
-                    finer_u[i] |= across_u > accuracy || inside && across_u >= across_v;
-                    finer_v[j] |= across_v > accuracy || inside && across_v > across_u;
+                    if finer_u[i] || finer_v[j] {
+                        continue;
+                    }
+                    let (qu, qv) = (samples(a), samples(b));
+                    if qu
+                        .iter()
+                        .any(|&x| qv.iter().any(|&y| miss(x, y) > accuracy))
+                    {
+                        finer_u[i] = true;
+                        finer_v[j] = true;
+                    }
                 }
             }
             if !finer_u.contains(&true) && !finer_v.contains(&true) {

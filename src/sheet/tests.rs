@@ -429,6 +429,104 @@ fn offset_of_loft_walls_with_straight_spline_creases() {
 }
 
 #[test]
+fn offsets_on_both_sides_of_a_tight_natural_loft() {
+    use crate::loft::{EndCondition, LoftOptions, loft_with};
+    let sections = [(0., 0.), (90., 30.), (0., 60.)]
+        .map(|(y, z)| Section::new(Profile::rect(Vec2::new(0., y), 10., 10.), at(0., 0., z)));
+    let options = LoftOptions::default()
+        .start(EndCondition::Natural)
+        .end(EndCondition::Natural);
+    let body = loft_with(&sections, None, false, &options, "l").unwrap();
+    let side = from_faces(&body, &named(&body, &["l.v_min"])).unwrap();
+    // The natural cubic on the first half, t = z/30, has y''(0) = 0
+    // and y'(1) = 0 by symmetry. The other half is its reflection.
+    // The tightest bend at z = 30 has radius 30²/270 = 10/3.
+    for d in [-2., 0.3] {
+        let moved = offset(&side, d, "s").unwrap();
+        assert!(check::check_sheet(&moved).is_empty());
+        assert_eq!(moved.face_count(), 1);
+        let surface = &moved.face(moved.face_ids().next().unwrap()).surface;
+        for i in 0..=1000 {
+            let v = f64::from(i) / 1000.;
+            let t = 2. * v.min(1. - v);
+            let y = 45. * (3. * t - t.powi(3)) - 5.;
+            let slope = 4.5 * (1. - t * t) * (0.5 - v).signum();
+            let n = Vec3::new(0., -1., slope).unit().unwrap();
+            for u in [0., 0.37, 1.] {
+                let want = Vec3::new(10. * u - 5., y, 60. * v) + n * d;
+                assert!(
+                    surface.eval(u, v).dist(want) < tol::LINEAR,
+                    "{d} at {u}, {v}"
+                );
+            }
+        }
+    }
+    assert!(
+        matches!(offset(&side,4.,"s"),Err(Error::Unsupported(why)) if why.contains("radius of curvature"))
+    );
+}
+
+#[test]
+fn a_loft_offset_keeps_both_edge_derivatives_at_a_curvature_jump() {
+    use crate::loft::{EndCondition, LoftOptions, loft_with};
+    // At x = 3 the section changes from a straight line to y = 4(x-3)²/9.
+    // The tangent agrees but the offset's speed changes there. Moving
+    // the middle section sideways makes the normal vary along both axes.
+    let ctrl = [
+        (0., 0.),
+        (1., 0.),
+        (2., 0.),
+        (4., 0.),
+        (5., 4. / 3.),
+        (6., 4.),
+    ]
+    .map(|(x, y)| Vec3::new(x, y, 0.))
+    .to_vec();
+    let curve = BSpline::new(3, vec![0., 0., 0., 0., 0.5, 0.5, 1., 1., 1., 1.], ctrl).unwrap();
+    let p = Profile::outline(vec![
+        NamedSegment::new(
+            Segment::Spline {
+                curve,
+                reversed: false,
+            },
+            "curve",
+        ),
+        NamedSegment::line(Vec2::new(6., 4.), Vec2::new(0., 4.), "a"),
+        NamedSegment::line(Vec2::new(0., 4.), Vec2::ZERO, "b"),
+    ]);
+    let sections =
+        [(0., 0.), (3., 10.), (0., 20.)].map(|(y, z)| Section::new(p.clone(), at(0., y, z)));
+    let opts = LoftOptions::default()
+        .start(EndCondition::Natural)
+        .end(EndCondition::Natural);
+    let body = loft_with(&sections, None, false, &opts, "l").unwrap();
+    let side = from_faces(&body, &named(&body, &["l.curve"])).unwrap();
+    for d in [-0.1, -0.5, 0.3] {
+        let moved = offset(&side, d, "s").unwrap();
+        assert!(check::check_sheet(&moved).is_empty());
+        let face = moved.face(moved.face_ids().next().unwrap());
+        // For y = f(x) + g(z) the outward normal is (f', -1, g') normalized.
+        for i in 0..=100 {
+            let v = f64::from(i) / 100.;
+            let t = 2. * v.min(1. - v);
+            let g = 1.5 * (3. * t - t.powi(3));
+            let dg = 0.45 * (1. - t * t) * (0.5 - v).signum();
+            for j in 0..=100 {
+                let u = f64::from(j) / 100.;
+                let x = 6. * u;
+                let w = (x - 3.).max(0.);
+                let n = Vec3::new(8. * w / 9., -1., dg).unit().unwrap();
+                let want = Vec3::new(x, 4. * w * w / 9. + g, 20. * v) + n * d;
+                assert!(
+                    face.surface.eval(u, v).dist(want) < tol::LINEAR,
+                    "{d} at {u}, {v}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn a_torus_offset_past_its_axis_keeps_its_outer_part() {
     let (major, minor) = (2.1, 2.0);
     let ring = torus(&Frame::WORLD, major, minor, "ring").unwrap();

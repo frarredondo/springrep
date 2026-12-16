@@ -370,6 +370,24 @@ fn face_slab(
         let names = if on {
             sources.push((domain, Source::OnSheet));
             sheet.face(f).names.clone()
+        } else if matches!(surface, Surface::Nurbs(_))
+            && matches!(domain.surface, Surface::Nurbs(_))
+            && domain.interior_point().is_some_and(|uv| {
+                // The fitted offset keeps the sheet's parameters. Its
+                // position is fitted to tolerance, its derivatives are
+                // not. Test the displacement along the original normal
+                // and check that no nearer part of the sheet intervenes.
+                let p = domain.surface.eval(uv.x, uv.y);
+                let q = surface.eval(uv.x, uv.y);
+                let sign = if sheet.face(f).reversed { -1. } else { 1. };
+                let want = q + surface.normal(uv.x, uv.y) * (sign * d);
+                let st = surface.project(p);
+                p.dist(want) <= tol::LINEAR
+                    && (p.dist(surface.eval(st.x, st.y)) - d).abs() <= tol::LINEAR
+            })
+        {
+            sources.push((domain, Source::Moved(f)));
+            sheet.face(f).names.clone()
         } else if far_side(&out, g, sheet, f, d) {
             // Past an axis or a center the far side can lie nearer the sheet than `d`: named after
             // the face, it is no offset of it.

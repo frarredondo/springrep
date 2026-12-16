@@ -1899,12 +1899,18 @@ refused. An extrusion's offset is the extrusion of its curve's offset and a revo
 its turned curve lies in one plane through the axis (decided on the curve's control points), the
 revolution of its meridian's, so only that curve is fitted: a C¹ cubic through the true offset and
 its derivative at nodes that include the curve's own knots (where the offset's curvature jumps, so a
-C² interpolant would converge only as h²), with a double knot at each node.
+C² interpolant would converge only as h²), with a double knot at each node. At a curvature jump
+of the original face the offset edge itself can change speed. On an open edge keep both one-sided
+derivatives at a triple knot if using one would move a control point by more than the fit tolerance.
 
 Where the face's parameter box lies in its domain or wraps a whole period, a B-spline surface's
 offset is first fitted with its own degrees and weights. Each inner knot gains one copy up to the
 degree, since the normal loses one derivative there. The fit takes the weighted offset at the
-Greville abscissae and halves spans that miss at their quarters up to eight times.
+Greville abscissae. To tell which spans to halve, test each direction with the other parameter
+held at those abscissae: after uneven refinement a knot need not be a collocation point.
+Test also between the abscissae, splitting both directions if only their combined error is too
+large. After eight halvings allow up to four more for a tight bend while the net has at most
+512² points.
 
 Otherwise, or if that fit fails, the surface (a spline, a ruled surface or a revolution of a curve
 off every plane through its axis, as a hyperboloid turned from a skew line) is fitted as a bicubic
