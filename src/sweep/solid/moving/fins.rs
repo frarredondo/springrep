@@ -229,6 +229,47 @@ fn crossings<const N: usize>(
     Ok(())
 }
 
+/// The places a traced curve crosses the face's seam along the parameter the plane does not hold
+/// (see [`CharMap::seam`]), `h` its place in the plane: where the face meets itself, and so where
+/// the grazing curve along that seam is cut.
+fn seam_crossings<const N: usize>(
+    tr: &Traced<N>,
+    h: &dyn Fn(&[f64; N]) -> Vec2,
+    map: &CharMap,
+    out: &mut Cuts<N>,
+) -> Result<()> {
+    let Some((i, lo, period)) = map.seam() else {
+        return Ok(());
+    };
+    let failed = std::cell::Cell::new(false);
+    let at = |y: &[f64; N]| {
+        let q = h(y);
+        match map.uv(q.x, q.y) {
+            Some(uv) => [uv.x, uv.y][i],
+            None => {
+                failed.set(true);
+                lo
+            }
+        }
+    };
+    crossings(tr, &at, lo, period, Host::Graze, out)?;
+    if failed.get() {
+        return unsupported("along a curve that leaves the face's map");
+    }
+    Ok(())
+}
+
+/// Whether `q` of the plane lies on the face's seam along the parameter the plane does not hold.
+fn on_seam(map: &CharMap, q: Vec2) -> bool {
+    let Some((i, lo, period)) = map.seam() else {
+        return false;
+    };
+    map.uv(q.x, q.y).is_some_and(|uv| {
+        let r = ([uv.x, uv.y][i] - lo).rem_euclid(period);
+        r.min(period - r) <= 1e-9 * period
+    })
+}
+
 /// The places a traced curve crosses the dividing lines, `h` its place in the plane; not its own
 /// ends, as where a double curve ends at the swallowtail point the lines run through.
 fn divide_crossings<const N: usize>(
@@ -721,6 +762,7 @@ pub(super) fn plan(ctx: &Ctx, map: &CharMap, f: usize) -> Result<Option<Plan>> {
             crossings(&traced, &hx, lo.y, p, Host::Graze, &mut cuts)?;
         }
         let hq = |z: &[f64; 2]| sheet.at(*z);
+        seam_crossings(&traced, &hq, map, &mut cuts)?;
         divide_crossings(&traced, &hq, &lines, period, &mut cuts)?;
         // The body's face's seams, where its domain closes round.
         let full = |a: f64, b: f64, p: f64| (b - a - p).abs() <= 1e-9 * p;
@@ -1127,6 +1169,8 @@ fn double_from(
     }
     let qa = |y: &[f64; 4]| tails::ends_of(sheet, y).0;
     let qb = |y: &[f64; 4]| tails::ends_of(sheet, y).1;
+    seam_crossings(&traced, &qa, map, &mut cuts)?;
+    seam_crossings(&traced, &qb, map, &mut cuts)?;
     divide_crossings(&traced, &qa, lines, period, &mut cuts)?;
     divide_crossings(&traced, &qb, lines, period, &mut cuts)?;
     let parts = stretches(&traced, &mut cuts);
@@ -1159,10 +1203,12 @@ fn double_from(
             let (a, b) = tails::ends_of(sheet, &y);
             let on = |q: Vec2| match hosts[i].0 {
                 Host::Divide(k) => lines.holds(k, q, period, len),
-                _ => period.is_some_and(|p| {
-                    let r = (q.y - lo.y).rem_euclid(p);
-                    r.min(p - r) <= 1e-9 * p
-                }),
+                _ => {
+                    period.is_some_and(|p| {
+                        let r = (q.y - lo.y).rem_euclid(p);
+                        r.min(p - r) <= 1e-9 * p
+                    }) || on_seam(map, q)
+                }
             };
             let q = if on(a) { a } else { b };
             match hosts[i].0 {
@@ -1269,6 +1315,59 @@ fn divide(
                 };
                 at.push((lo.y, a));
                 at.push((lo.y + len.y, b));
+            }
+            // Where the line crosses the face's seam along the parameter the plane does not hold.
+            if let Some((i, slo, sp)) = map.seam() {
+                let (s0, s1) = (at[at.len() - 2].0, at[at.len() - 1].0);
+                let place = |s: f64| {
+                    if by_x {
+                        Vec2::new(s, c)
+                    } else {
+                        Vec2::new(c, s)
+                    }
+                };
+                let value = |s: f64| {
+                    let q = place(s);
+                    map.uv(q.x, q.y).map(|uv| [uv.x, uv.y][i])
+                };
+                let m = 64;
+                let Some(mut prev) = value(s0) else {
+                    return unsupported("along a dividing line that leaves the face's map");
+                };
+                for j in 1..=m {
+                    let (sa, sb) = (
+                        s0 + (s1 - s0) * (j - 1) as f64 / m as f64,
+                        s0 + (s1 - s0) * j as f64 / m as f64,
+                    );
+                    let Some(next) = value(sb).map(|v| near_turn(v, prev, sp)) else {
+                        return unsupported("along a dividing line that leaves the face's map");
+                    };
+                    if (next - prev).abs() > 0.25 * sp {
+                        return unsupported(
+                            "along a dividing line on which the face's seam turns too fast",
+                        );
+                    }
+                    let (ja, jb) = (((prev - slo) / sp).floor(), ((next - slo) / sp).floor());
+                    if ja != jb {
+                        let target = slo + ja.max(jb) * sp;
+                        let start = prev;
+                        let below = prev < target;
+                        let (mut a, mut b) = (sa, sb);
+                        for _ in 0..60 {
+                            let mid = 0.5 * (a + b);
+                            let v = value(mid).map_or(start, |v| near_turn(v, start, sp));
+                            if (v < target) == below {
+                                a = mid;
+                            } else {
+                                b = mid;
+                            }
+                        }
+                        let s = 0.5 * (a + b);
+                        let id = bound(plan, Host::Graze, place(s))?;
+                        at.push((s, id));
+                    }
+                    prev = next;
+                }
             }
             at.sort_by(|a, b| a.0.total_cmp(&b.0));
             // Where the cusp edges cross the line, along it.

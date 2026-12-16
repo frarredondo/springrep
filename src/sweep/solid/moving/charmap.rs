@@ -250,6 +250,23 @@ impl<'c, 'a> CharMap<'c, 'a> {
         ((hi - lo - p).abs() <= 1e-9 * p).then_some(p)
     }
 
+    /// The face's seam along the parameter the plane does not hold, where the face spans a whole
+    /// period of it: which parameter (0 for `u`, 1 for `v`), its value there and the period. The
+    /// face meets itself along that seam, whose grazing curve runs through the plane wherever the
+    /// curve of the instant crosses it, rather than along one of the plane's bounds.
+    pub(super) fn seam(&self) -> Option<(usize, f64, f64)> {
+        let s = self.surface();
+        let dom = &self.ctx.faces[self.face].dom;
+        let (i, p, lo, hi) = match self.kind {
+            Kind::Line => return None,
+            Kind::Linear | Kind::Harmonic { .. } | Kind::Solved { along: 1, .. } => {
+                (1, s.v_period()?, dom.lo.y, dom.hi.y)
+            }
+            Kind::Across { .. } | Kind::Solved { .. } => (0, s.u_period()?, dom.lo.x, dom.hi.x),
+        };
+        ((hi - lo - p).abs() <= 1e-9 * p).then_some((i, lo, p))
+    }
+
     /// The face's surface, in the body's frame.
     pub(super) fn surface_of(&self) -> &Surface {
         self.surface()

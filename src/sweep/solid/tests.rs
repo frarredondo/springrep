@@ -1025,6 +1025,14 @@ fn a_ring_whose_fold_crosses_the_grazing_curve_and_then_the_span_is_bounded_wher
     ring_after_its_graze_is_bounded_where_it_never_holds_a_point(56.0);
 }
 
+// From 54° a fold's crossing with the ring where the motion starts, and a dividing line, cross the
+// ring's seam round its tube, which wanders through the plane of the ring's curves rather than
+// running along its edge: each is cut there, as is the grazing curve along the seam.
+#[test]
+fn a_ring_whose_folds_cross_its_seam_round_the_tube_is_bounded_where_it_never_holds_a_point() {
+    ring_after_its_graze_is_bounded_where_it_never_holds_a_point(54.0);
+}
+
 // A rod of radius r along x from −m to l crosses the z axis, which pierces its side where its
 // grazing curves pass. At height z its two arms either side of the axis are rods turned about a
 // line through an end, as above, with w = √(r² − z²), each sweeping 2wL + θ(L² + w²)/2 +
