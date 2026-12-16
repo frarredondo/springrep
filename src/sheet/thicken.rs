@@ -11,9 +11,10 @@ use crate::{
     edit,
     error::{Error, Result, invalid},
     geom::Surface,
+    math::Vec2,
     pick::convex_edges,
     tol,
-    topo::{Brep, FaceId},
+    topo::{Brep, CoedgeSpec, FaceId, PCurve},
 };
 
 /// How a thickened sheet closes the gap its moved faces leave where they part, at a crease its
@@ -200,6 +201,39 @@ fn offset_in(ctx: &Ctx, sheet: &Brep, distance: f64, feature: &str) -> Result<Br
         for g in joined {
             let names = solid.face(g).names.union(&face.names).cloned().collect();
             solid.set_face_names(g, names);
+        }
+    }
+    // A vertex loop holds a point inside its face. The point moves along the face's normal there,
+    // and stays where it lands inside a moved face.
+    for f in turned.face_ids() {
+        let face = turned.face(f);
+        for &lp in face.loops.iter().filter(|&&lp| turned.is_vertex_loop(lp)) {
+            let edge = turned.edge(turned.coedge(turned.lp(lp).coedges[0]).edge);
+            let q = turned.vertex(edge.start).point;
+            let uv = face.surface.project(q);
+            let n = face.surface.normal(uv.x, uv.y);
+            let n = if face.reversed { -n } else { n };
+            let p = q + n * d;
+            let held = joins.iter().find_map(|(g, joined)| match joined.locate(p) {
+                Where::Inside(uv) => Some((*g, uv)),
+                _ => None,
+            });
+            if let Some((g, uv)) = held {
+                let v = solid.add_vertex(p);
+                let edge = solid.add_degenerate_edge(v, (0.0, 1.0));
+                let pcurve = PCurve::Affine {
+                    origin: uv,
+                    dir: Vec2::ZERO,
+                };
+                solid.add_loop(
+                    g,
+                    vec![CoedgeSpec {
+                        edge,
+                        reversed: false,
+                        pcurve,
+                    }],
+                );
+            }
         }
     }
     let faces: Vec<_> = moved.into_iter().flatten().chain(rounds).collect();
