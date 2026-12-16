@@ -159,3 +159,13 @@ fn two_points_held_on_a_cone_meet_on_its_inward_offset() {
     let s = 5.0 / 2.0_f64.sqrt();
     offset_holds(&side, -5.0, Point3::new(0.0, 6.5 - s, 2.5 + s));
 }
+
+#[test]
+fn a_point_held_on_a_cones_seam_moves_with_its_offset() {
+    // The side's seam runs up its +x generator, where the outward normal is (1, 0, −1)/√2.
+    let side = frustum_holding(&[[6.5, 0.0, 2.5]]);
+    for d in [-0.4, 0.4] {
+        let s = d / 2.0_f64.sqrt();
+        offset_holds(&side, d, Point3::new(6.5 + s, 0.0, 2.5 - s));
+    }
+}
