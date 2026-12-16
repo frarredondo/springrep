@@ -11,7 +11,9 @@
 use std::f64::consts::PI;
 
 use springrep::{
-    check, measure,
+    check,
+    math::Point3,
+    measure,
     mesh::{self, MeshOptions},
     step,
 };
@@ -81,46 +83,79 @@ fn an_imported_cylindrical_sheet_keeps_its_area_when_turned_over() {
     assert!((measure::area(&flipped) - area).abs() <= 2.0 * PI * (radius + height) * tol::LINEAR);
 }
 
-#[test]
-fn a_point_held_on_a_cone_moves_with_its_offset() {
-    use springrep::{geom::Surface, math::Frame, primitive::cone, sheet, tol};
+/// The side of a frustum whose radius is 4 + z, as a sheet holding `points`.
+fn frustum_holding(points: &[[f64; 3]]) -> springrep::topo::Brep {
+    use springrep::{geom::Surface, math::Frame, primitive::cone, sheet};
 
-    // The side of a frustum whose radius is 4 + z, holding the point (0, 6.5, 2.5) on it, where
-    // its outward normal is (0, 1, −1)/√2.
     let frustum = cone(&Frame::WORLD, 4.0, 9.0, 5.0, "c").unwrap();
+    let (mut bounds, mut entities) = (String::new(), String::new());
+    for (k, [x, y, z]) in points.iter().enumerate() {
+        let id = 901 + 4 * k;
+        bounds += &format!("#{},", id + 3);
+        entities += &format!(
+            "\n#{id}=CARTESIAN_POINT('',({x:?},{y:?},{z:?}));\n#{}=VERTEX_POINT('',#{id});\n\
+             #{}=VERTEX_LOOP('',#{});\n#{}=FACE_BOUND('',#{},.T.);",
+            id + 1,
+            id + 2,
+            id + 1,
+            id + 3,
+            id + 2
+        );
+    }
     let text = step::write(&frustum, "cone")
         .unwrap()
-        .replace("ADVANCED_FACE('c.side',(", "ADVANCED_FACE('c.side',(#904,")
         .replace(
-            "DATA;",
-            "DATA;
-#901=CARTESIAN_POINT('',(0.,6.5,2.5));
-#902=VERTEX_POINT('',#901);
-#903=VERTEX_LOOP('',#902);
-#904=FACE_BOUND('',#903,.T.);",
-        );
+            "ADVANCED_FACE('c.side',(",
+            &format!("ADVANCED_FACE('c.side',({bounds}"),
+        )
+        .replace("DATA;", &format!("DATA;{entities}"));
     let body = step::read_part(text.as_bytes(), "in").unwrap();
     let side = body
         .face_ids()
         .find(|&f| matches!(body.face(f).surface, Surface::Cone(_)))
         .unwrap();
-    let side = sheet::from_faces(&body, &[side]).unwrap();
+    sheet::from_faces(&body, &[side]).unwrap()
+}
+
+/// The points `b`'s vertex loops hold.
+fn held(b: &springrep::topo::Brep) -> Vec<Point3> {
+    b.loop_ids()
+        .filter(|&lp| b.is_vertex_loop(lp))
+        .map(|lp| {
+            let edge = b.coedge(b.lp(lp).coedges[0]).edge;
+            b.vertex(b.edge(edge).start).point
+        })
+        .collect()
+}
+
+/// The frustum's side `sheet` offset by `d`, which must hold one point, within the tolerance of
+/// `want`.
+fn offset_holds(sheet: &springrep::topo::Brep, d: f64, want: Point3) {
+    let moved = springrep::sheet::offset(sheet, d, "o").unwrap();
+    assert!(check::check_sheet(&moved).is_empty(), "{d}");
+    let held = held(&moved);
+    assert!(
+        held.len() == 1 && held[0].dist(want) <= springrep::tol::LINEAR,
+        "{d}: {held:?}"
+    );
+}
+
+#[test]
+fn a_point_held_on_a_cone_moves_with_its_offset() {
+    // Its outward normal at (0, 6.5, 2.5) is (0, 1, −1)/√2.
+    let side = frustum_holding(&[[0.0, 6.5, 2.5]]);
     for d in [-0.4, 0.4] {
-        let moved = sheet::offset(&side, d, "o").unwrap();
-        assert!(check::check_sheet(&moved).is_empty(), "{d}");
-        let held: Vec<_> = moved
-            .loop_ids()
-            .filter(|&lp| moved.is_vertex_loop(lp))
-            .map(|lp| {
-                let edge = moved.coedge(moved.lp(lp).coedges[0]).edge;
-                moved.vertex(moved.edge(edge).start).point
-            })
-            .collect();
         let s = d / 2.0_f64.sqrt();
-        let want = springrep::math::Point3::new(0.0, 6.5 + s, 2.5 - s);
-        assert!(
-            held.len() == 1 && held[0].dist(want) <= tol::LINEAR,
-            "{d}: {held:?}"
-        );
+        offset_holds(&side, d, Point3::new(0.0, 6.5 + s, 2.5 - s));
     }
+}
+
+#[test]
+fn two_points_held_on_a_cone_meet_on_its_inward_offset() {
+    // Two points 2e-7 apart at r = 6.5, turned about the axis: offset by −5 along the normal
+    // (0, 1, −1)/√2, both lie at r = 6.5 − 5/√2, under 1e-7 apart, so they are one point.
+    let turn = 2e-7_f64 / 6.5;
+    let side = frustum_holding(&[[0.0, 6.5, 2.5], [-6.5 * turn.sin(), 6.5 * turn.cos(), 2.5]]);
+    let s = 5.0 / 2.0_f64.sqrt();
+    offset_holds(&side, -5.0, Point3::new(0.0, 6.5 - s, 2.5 + s));
 }
