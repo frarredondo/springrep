@@ -5,7 +5,10 @@ use super::{
     near::{Source, front},
 };
 use crate::{
-    boolean::{self, domain::Where},
+    boolean::{
+        self,
+        domain::{OnBoundary, Where},
+    },
     check,
     ctx::Ctx,
     edit,
@@ -214,7 +217,8 @@ fn offset_in(ctx: &Ctx, sheet: &Brep, distance: f64, feature: &str) -> Result<Br
         })
         .collect();
     // A vertex loop holds a point inside its face. The point moves along the face's normal there,
-    // and stays where it lands inside a moved face, unless a vertex kept already is there.
+    // and stays where it lands inside a moved face or on its seam, unless a vertex kept already
+    // is there.
     for f in turned.face_ids() {
         let face = turned.face(f);
         for &lp in face.loops.iter().filter(|&&lp| turned.is_vertex_loop(lp)) {
@@ -226,6 +230,10 @@ fn offset_in(ctx: &Ctx, sheet: &Brep, distance: f64, feature: &str) -> Result<Br
             let p = q + n * d;
             let held = joins.iter().find_map(|(g, joined)| match joined.locate(p) {
                 Where::Inside(uv) => Some((*g, uv)),
+                Where::Boundary if joined.boundary_at(p) == Some(OnBoundary::Seam) => {
+                    let uv = joined.surface.project(p);
+                    joined.images(uv).first().map(|&uv| (*g, uv))
+                }
                 _ => None,
             });
             let taken = kept
