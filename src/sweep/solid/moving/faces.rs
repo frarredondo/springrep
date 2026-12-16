@@ -232,8 +232,8 @@ fn build_plane(
     let mut cuts: HashSet<usize> = HashSet::default();
     let mut ends: Vec<usize> = Vec::new();
     let np0 = ctx.cut0.pieces.len();
-    let range = map.range();
-    let mut plane = Plane::new(Vec2::new(ctx.span.1 - ctx.span.0, range.1 - range.0));
+    let (blo, bhi) = map.bounds();
+    let mut plane = Plane::new(bhi - blo);
     let mut any = false;
     for (tau, first) in [(ctx.span.0, true), (ctx.span.1, false)] {
         let (cut, pshift) = if first {
@@ -290,11 +290,13 @@ fn build_plane(
                 let pq = &ctx.pieces[q];
                 let a = plane.node(Vec2::new(tau, xs[i]), Some(pq.v0));
                 let b = plane.node(Vec2::new(tau, xs[i + 1]), Some(pq.v1));
-                plane.link(
+                // The line of the instant `tau`, exactly.
+                plane.link_as(
                     a,
                     b,
                     vec![Vec2::new(tau, xs[i]), Vec2::new(tau, xs[i + 1])],
                     Along::Piece(q, true),
+                    true,
                 );
                 ends.push(q);
             }
@@ -319,7 +321,7 @@ fn build_plane(
                 .pts
                 .iter()
                 .zip(&uvs)
-                .map(|(q, &uv)| map.coord(q.x, uv).map(|x| Vec2::new(q.x, x)))
+                .map(|(q, &uv)| map.plane_of(q.x, uv))
                 .collect::<Option<Vec<Vec2>>>()
                 .ok_or_else(|| Error::Numerical("a grazing curve runs off its face".into()))?;
             // A seam whose two sides differ only in the parameter the plane does not hold (a
@@ -339,20 +341,17 @@ fn build_plane(
                 if let Some(p) = applied.and_then(|a| a.at.get(&v)) {
                     at.push(*p);
                 } else {
-                    let pv = ctx.pool[v];
-                    let best = pts
-                        .iter()
-                        .copied()
-                        .min_by(|a, b| {
-                            let pa = map.point(a.x, a.y).map(|p| ctx.pose(a.x).point(p));
-                            let pb = map.point(b.x, b.y).map(|p| ctx.pose(b.x).point(p));
-                            pa.map_or(f64::INFINITY, |p| p.dist(pv))
-                                .total_cmp(&pb.map_or(f64::INFINITY, |p| p.dist(pv)))
-                        })
-                        .ok_or_else(|| {
-                            Error::Numerical("a grazing curve is cut at no known place".into())
-                        })?;
-                    at.push(best);
+                    // Where the piece's image in the edge's plane `(τ, t)` ends: the same place
+                    // on the curve in every plane it is read in. The plane's own map would carry
+                    // the cut's point to the place of either branch's curve.
+                    let (_, image, range, _) = ctx.images.get(&q).ok_or_else(|| {
+                        Error::Numerical("a grazing curve is cut at no known place".into())
+                    })?;
+                    let p = image.eval(range.1);
+                    let uv = ctx.body.coedge_uvs(c, &[p.y])[0];
+                    at.push(map.plane_of(p.x, uv).ok_or_else(|| {
+                        Error::Numerical("a grazing curve is cut off its face".into())
+                    })?);
                 }
             }
             let parts = split_polyline(&pts, &at, period, plane.scale())?;
@@ -388,7 +387,7 @@ fn build_plane(
             }
         }
     }
-    let reach = 1e-3 * (ctx.span.1 - ctx.span.0).min(range.1 - range.0);
+    let reach = 1e-3 * plane.scale().x.min(plane.scale().y);
     let regions = plane.regions(reach)?;
     // The places on cusp edges away from the cuts' ends, where a cusp edge meets them.
     let folds: Vec<Vec2> = match applied {
@@ -451,8 +450,8 @@ fn make_sides(
     let reach = *reach;
     let mut used_pieces: HashSet<usize> = HashSet::default();
     let place = |q: Vec2| -> Point3 {
-        let p = map.point(q.x, q.y).unwrap_or(Point3::ZERO);
-        ctx.pose(q.x).point(p)
+        let p = map.point_at(q).unwrap_or(Point3::ZERO);
+        ctx.pose(map.tau(q)).point(p)
     };
     // The surface need follow the map only where the curve's point is on or near the face: beside
     // it the point may run off far, as where a cylinder's curve leaves past its end.
@@ -467,7 +466,7 @@ fn make_sides(
         None => x >= lo - m && x <= hi + m,
     };
     let care = |q: Vec2| {
-        map.uv(q.x, q.y).is_some_and(|uv| {
+        map.uv_at(q).is_some_and(|uv| {
             within(uv.x, dlo.x, dhi.x, margin.x, periods.0)
                 && within(uv.y, dlo.y, dhi.y, margin.y, periods.1)
         })
@@ -485,7 +484,7 @@ fn make_sides(
             .filter(|&(r, _)| !removed[r])
             .filter_map(|(_, reg)| {
                 let at = plane.inside(reg, reach)?;
-                let uv = map.uv(at.x, at.y)?;
+                let uv = map.uv_at(at)?;
                 let p = ctx.faces[f].surface.eval(uv.x, uv.y);
                 matches!(ctx.faces[f].dom.locate(p), Where::Inside(_)).then(|| {
                     let ring = graph::outline(&plane.links, reg);
@@ -493,8 +492,9 @@ fn make_sides(
                         .map(|i| ring[i].cross(ring[(i + 1) % ring.len()]))
                         .sum::<f64>()
                         .abs();
-                    let side = if map.rise(at.x, uv) >= 0.0 { 1.0 } else { -1.0 };
-                    let outward = ctx.pose(at.x).vector(map.normal(uv) * side);
+                    let tau = map.tau(at);
+                    let side = if map.rise(tau, uv) >= 0.0 { 1.0 } else { -1.0 };
+                    let outward = ctx.pose(tau).vector(map.normal(uv) * side);
                     let h = plane.scale() * 1e-6;
                     let dx = place(at + Vec2::new(h.x, 0.0)) - place(at - Vec2::new(h.x, 0.0));
                     let dy = place(at + Vec2::new(0.0, h.y)) - place(at - Vec2::new(0.0, h.y));
@@ -522,7 +522,7 @@ fn make_sides(
         let at = plane
             .inside(region, reach)
             .ok_or_else(|| Error::Numerical("a region of a face's sweep has no inside".into()))?;
-        let Some(uv) = map.uv(at.x, at.y) else {
+        let Some(uv) = map.uv_at(at) else {
             continue;
         };
         let p = ctx.faces[f].surface.eval(uv.x, uv.y);
@@ -532,8 +532,9 @@ fn make_sides(
         // The face reaches back from the grazing curve against the velocity. Where that is the
         // side the face moves outward on, it folds back over that side and faces the other way:
         // on the outer side of a turn the curve bounds what that side sweeps from within.
-        let side = if map.rise(at.x, uv) >= 0.0 { 1.0 } else { -1.0 };
-        let mut outward = ctx.pose(at.x).vector(map.normal(uv) * side);
+        let tau = map.tau(at);
+        let side = if map.rise(tau, uv) >= 0.0 { 1.0 } else { -1.0 };
+        let mut outward = ctx.pose(tau).vector(map.normal(uv) * side);
         if let Some(want_flip) = base_flip {
             let h = plane.scale() * 1e-6;
             let dx = place(at + Vec2::new(h.x, 0.0)) - place(at - Vec2::new(h.x, 0.0));

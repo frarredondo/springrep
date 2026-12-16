@@ -19,6 +19,7 @@ use super::charmap::CharMap;
 use super::fins;
 use super::graph::{self, Link, Region};
 use super::region::{Along, Plane};
+use super::roots::{Event, on_segment};
 use super::tails::{self, Sheet, Step};
 use crate::{
     Result,
@@ -36,7 +37,6 @@ pub(super) fn surface_folds_in(
     plane: &Plane,
     region: &Region,
     map: &dyn Fn(Vec2) -> Point3,
-    span: (f64, f64),
 ) -> bool {
     let Surface::Nurbs(ns) = surface else {
         return false;
@@ -53,7 +53,7 @@ pub(super) fn surface_folds_in(
     }
     let scale = plane.scale();
     let h = Vec2::new(
-        1e-6 * (span.1 - span.0).max(1e-300),
+        1e-6 * plane.scale().x.max(1e-300),
         1e-6 * (hi.y - lo.y).max(1e-300),
     );
     let normal = |q: Vec2| {
@@ -203,6 +203,17 @@ struct BoundRoot {
     seg: usize,
     frac: f64,
     q: Vec2,
+    /// The node it lies at, where it lies at an end of its link.
+    node: Option<usize>,
+}
+
+/// What the search along a side proves, in order along it: a sign the cusp function keeps, or a
+/// root, by its index among the plane's; or a side read by sampling, where nothing is proved.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Mark {
+    Sign(i8),
+    Root(usize),
+    Gap,
 }
 
 /// A planned set of cusp curves to split folded regions of a face's plane.
@@ -220,19 +231,19 @@ pub(super) fn plan(
     regions: &[Region],
     removed: &[bool],
 ) -> Result<Option<CuspPlan>> {
-    let sheet = Sheet::new(ctx, map);
-    let (span, len) = (ctx.span, sheet.len);
-    let mid_tau = 0.5 * (span.0 + span.1);
+    let sheet = Sheet::new(map);
+    let ((blo, bhi), len) = (map.bounds(), sheet.len);
     if sheet
-        .d1(Vec2::new(mid_tau, sheet.lo.y + 0.5 * len.y))
+        .d1(Vec2::new(0.5 * (blo.x + bhi.x), sheet.lo.y + 0.5 * len.y))
         .is_none()
     {
         return Ok(None);
     }
-    // Clamp τ a hair inside a held span end where `uv_jet` is degenerate (L'Hôpital limit).
-    let tau_eps = 1e-7 * (span.1 - span.0);
-    let tau_lo = span.0 + if ctx.bounds.held.0 { tau_eps } else { 0.0 };
-    let tau_hi = span.1 - if ctx.bounds.held.1 { tau_eps } else { 0.0 };
+    // Clamp the plane's first coordinate a hair inside an end on a held span end, where `uv_jet`
+    // is degenerate (L'Hôpital limit).
+    let (held, eps) = (map.held(), 1e-7 * (bhi.x - blo.x));
+    let tau_lo = blo.x + if held.0 { eps } else { 0.0 };
+    let tau_hi = bhi.x - if held.1 { eps } else { 0.0 };
     let clamp_q = |q: Vec2| Vec2::new(q.x.clamp(tau_lo, tau_hi), q.y);
     let cusp_at = |q: Vec2| sheet.cusp(clamp_q(q));
 
@@ -246,12 +257,12 @@ pub(super) fn plan(
         return Ok(None);
     }
 
-    let is_line = matches!(ctx.faces[map.face_index()].surface, Surface::Plane(_));
     let scale = plane.scale();
     let unit = |d: Vec2| Vec2::new(d.x / scale.x, d.y / scale.y).norm();
-    // Scale-invariant sign in normalized `[0, 1]^2` coordinates; points within the `1e-12`
-    // continuation settling budget of `c = 0` (such as swallowtail corners) read as zero rather
-    // than taking a sign from floating-point rounding.
+
+    // Scale-invariant sign in normalized `[0, 1]^2` coordinates for a sampled side; points within
+    // the `1e-12` continuation settling budget of `c = 0` (such as swallowtail corners) read as
+    // zero rather than taking a sign from floating-point rounding.
     let cusp_sign = |c: f64, g: [f64; 2]| -> i8 {
         if c.abs() <= 1e-12 * g[0].hypot(g[1]) {
             0
@@ -262,194 +273,223 @@ pub(super) fn plan(
         }
     };
 
-    // 1. Find all exact 1D roots of `c(τ, x) = 0` along the boundary links of kept regions.
+    // 1. Every root of the cusp function along the sides of kept regions. Along a side whose
+    // points are it exactly ([`Plane::exact`]), each root is proved and so is the sign between
+    // ([`super::roots`]). Along a side that is a curve its points sample, a grazing curve or a
+    // double curve, the cusp function is read in floating point at each point and its roots
+    // bisected between points of opposite sign: a sampled decision, not a proved one, as the
+    // straight segments between are not the side. A root at a side's end is its node's, found
+    // once and shared by the sides that meet there; one at a bend of a side, its bend's.
     let mut roots: Vec<BoundRoot> = Vec::new();
     let mut link_signs: BTreeMap<usize, (bool, bool)> = BTreeMap::new();
-    let record_sign = |signs: &mut BTreeMap<usize, (bool, bool)>, k: usize, s: i8| {
-        if s != 0 {
-            let entry = signs.entry(k).or_insert((false, false));
-            if s > 0 {
-                entry.0 = true;
-            } else {
-                entry.1 = true;
-            }
-        }
-    };
+    // Along each side, in order: the signs the cusp function keeps and the roots between, proved;
+    // a sampled side is a gap.
+    let mut along: BTreeMap<usize, Vec<Mark>> = BTreeMap::new();
+    let mut at_node: BTreeMap<usize, usize> = BTreeMap::new();
     for &k in &kept_links {
-        let pts = &plane.links[k].pts;
+        let link = &plane.links[k];
+        let pts = &link.pts;
         if pts.len() < 2 {
             continue;
         }
-        if pts.len() == 2 && (pts[0].x - pts[1].x).abs() <= 1e-12 * scale.x {
-            let tau = pts[0].x;
-            let (x0, x1) = (pts[0].y, pts[1].y);
-            if is_line {
-                if let (Some((c0, g0)), Some((c1, g1))) =
-                    (cusp_at(Vec2::new(tau, x0)), cusp_at(Vec2::new(tau, x1)))
-                {
-                    let (s0, s1) = (cusp_sign(c0, g0), cusp_sign(c1, g1));
-                    record_sign(&mut link_signs, k, s0);
-                    record_sign(&mut link_signs, k, s1);
-                    if s0 == 0 {
-                        roots.push(BoundRoot {
-                            link: k,
-                            seg: 0,
-                            frac: 0.0,
-                            q: pts[0],
-                        });
-                    }
-                    if s1 == 0 {
-                        roots.push(BoundRoot {
-                            link: k,
-                            seg: 0,
-                            frac: 1.0,
-                            q: pts[1],
-                        });
-                    }
-                    if s0 * s1 < 0 && (c1 - c0).abs() > 1e-300 {
-                        let f = (-c0 / (c1 - c0)).clamp(0.0, 1.0);
-                        let q = pts[0].lerp(pts[1], f);
-                        roots.push(BoundRoot {
-                            link: k,
-                            seg: 0,
-                            frac: f,
-                            q,
-                        });
-                    }
-                }
+        let last = pts.len() - 1;
+        let mut at_bend: BTreeMap<usize, usize> = BTreeMap::new();
+        // The root at bend `j` of the side, one for each node or bend.
+        let mut at_vertex = |roots: &mut Vec<BoundRoot>, j: usize| -> usize {
+            let node = if j == 0 {
+                Some(link.a)
+            } else if j == last {
+                Some(link.b)
             } else {
-                let mut stack = vec![(0.0f64, 1.0f64, 0u32)];
-                let mut found = Vec::new();
-                if let Some((c0, g0)) = cusp_at(pts[0]) {
-                    let s0 = cusp_sign(c0, g0);
-                    record_sign(&mut link_signs, k, s0);
-                    if s0 == 0 {
-                        found.push(0.0);
+                None
+            };
+            let known = match node {
+                Some(n) => at_node.get(&n),
+                None => at_bend.get(&j),
+            };
+            if let Some(&r) = known {
+                return r;
+            }
+            let (seg, frac) = if j < last { (j, 0.0) } else { (j - 1, 1.0) };
+            roots.push(BoundRoot {
+                link: k,
+                seg,
+                frac,
+                q: pts[j],
+                node,
+            });
+            let r = roots.len() - 1;
+            match node {
+                Some(n) => at_node.insert(n, r),
+                None => at_bend.insert(j, r),
+            };
+            r
+        };
+        let mut sign_of = |k: usize, sign: i8| {
+            if sign != 0 {
+                let entry = link_signs.entry(k).or_insert((false, false));
+                if sign > 0 {
+                    entry.0 = true;
+                } else {
+                    entry.1 = true;
+                }
+            }
+        };
+        if !plane.exact[k] {
+            along.insert(k, vec![Mark::Gap]);
+            let sgns: Vec<Option<i8>> = pts
+                .iter()
+                .map(|&q| cusp_at(q).map(|(c, g)| cusp_sign(c, g)))
+                .collect();
+            for (j, &s) in sgns.iter().enumerate() {
+                if let Some(s) = s {
+                    sign_of(k, s);
+                    if s == 0 {
+                        at_vertex(&mut roots, j);
                     }
                 }
-                if let Some((c1, g1)) = cusp_at(pts[1]) {
-                    let s1 = cusp_sign(c1, g1);
-                    record_sign(&mut link_signs, k, s1);
-                    if s1 == 0 {
-                        found.push(1.0);
-                    }
+            }
+            for i in 0..last {
+                let (Some(s0), Some(s1)) = (sgns[i], sgns[i + 1]) else {
+                    continue;
+                };
+                if s0 * s1 >= 0 {
+                    continue;
                 }
-                while let Some((s0, s1, d)) = stack.pop() {
-                    let q0 = pts[0].lerp(pts[1], s0);
-                    let q1 = pts[0].lerp(pts[1], s1);
-                    let (Some((c0, g0)), Some((c1, g1))) = (cusp_at(q0), cusp_at(q1)) else {
-                        continue;
+                let (mut lo, mut hi, pos) = (0.0f64, 1.0f64, s0 > 0);
+                for _ in 0..56 {
+                    let m = 0.5 * (lo + hi);
+                    let Some((cm, _)) = cusp_at(pts[i].lerp(pts[i + 1], m)) else {
+                        break;
                     };
-                    let (sgn0, sgn1) = (cusp_sign(c0, g0), cusp_sign(c1, g1));
-                    record_sign(&mut link_signs, k, sgn0);
-                    record_sign(&mut link_signs, k, sgn1);
-                    if sgn0 * sgn1 < 0 {
-                        let mut lo = s0;
-                        let mut hi = s1;
-                        let pos = sgn0 > 0;
-                        for _ in 0..56 {
-                            let m = 0.5 * (lo + hi);
-                            let Some((cm, _)) = cusp_at(pts[0].lerp(pts[1], m)) else {
-                                break;
-                            };
-                            if (cm >= 0.0) == pos {
-                                lo = m;
-                            } else {
-                                hi = m;
-                            }
-                        }
-                        found.push(0.5 * (lo + hi));
-                    } else if d < 6 {
-                        let dy = (x1 - x0) * (s1 - s0) / len.y;
-                        let slope = g0[1].abs().max(g1[1].abs()) * dy.abs();
-                        let split = if sgn0 == 0 && sgn1 == 0 {
-                            true
-                        } else if sgn0 == 0 {
-                            g0[1] * (x1 - x0) * c1 < 0.0 || (g0[1] >= 0.0) != (g1[1] >= 0.0)
-                        } else if sgn1 == 0 {
-                            g1[1] * (x1 - x0) * c0 > 0.0 || (g0[1] >= 0.0) != (g1[1] >= 0.0)
-                        } else {
-                            c0.abs().min(c1.abs()) <= 2.0 * slope
-                                || (g0[1] >= 0.0) != (g1[1] >= 0.0)
-                        };
-                        if split {
-                            let sm = 0.5 * (s0 + s1);
-                            stack.push((sm, s1, d + 1));
-                            stack.push((s0, sm, d + 1));
-                        }
+                    if (cm >= 0.0) == pos {
+                        lo = m;
+                    } else {
+                        hi = m;
                     }
                 }
-                found.sort_by(f64::total_cmp);
-                found.dedup_by(|a, b| (*a - *b).abs() <= 1e-9);
-                let mut stops = vec![0.0];
-                stops.extend(&found);
-                stops.push(1.0);
-                for w in stops.windows(2) {
-                    if w[1] - w[0] > 1e-9
-                        && let Some((cm, gm)) = cusp_at(pts[0].lerp(pts[1], 0.5 * (w[0] + w[1])))
-                    {
-                        record_sign(&mut link_signs, k, cusp_sign(cm, gm));
-                    }
-                }
-                for f in found {
-                    roots.push(BoundRoot {
-                        link: k,
-                        seg: 0,
-                        frac: f,
-                        q: pts[0].lerp(pts[1], f),
-                    });
-                }
+                let f = 0.5 * (lo + hi);
+                roots.push(BoundRoot {
+                    link: k,
+                    seg: i,
+                    frac: f,
+                    q: pts[i].lerp(pts[i + 1], f),
+                    node: None,
+                });
             }
             continue;
         }
-        let sgns: Vec<Option<i8>> = pts
-            .iter()
-            .map(|&q| cusp_at(q).map(|(c, g)| cusp_sign(c, g)))
-            .collect();
-        for (i, &s) in sgns.iter().enumerate() {
-            if let Some(s) = s {
-                record_sign(&mut link_signs, k, s);
-                if s == 0 {
-                    let (seg, frac) = if i + 1 < pts.len() {
-                        (i, 0.0)
-                    } else {
-                        (i - 1, 1.0)
-                    };
-                    roots.push(BoundRoot {
-                        link: k,
-                        seg,
-                        frac,
-                        q: pts[i],
-                    });
+        let mut marks: Vec<Mark> = Vec::new();
+        for i in 0..last {
+            for event in on_segment(map, pts[i], pts[i + 1])? {
+                let index = match event {
+                    Event::Sign(sign) => {
+                        sign_of(k, sign);
+                        if marks.last() != Some(&Mark::Sign(sign)) {
+                            marks.push(Mark::Sign(sign));
+                        }
+                        continue;
+                    }
+                    Event::Root(0.0) => at_vertex(&mut roots, i),
+                    Event::Root(1.0) => at_vertex(&mut roots, i + 1),
+                    Event::Root(at) => {
+                        roots.push(BoundRoot {
+                            link: k,
+                            seg: i,
+                            frac: at,
+                            q: pts[i].lerp(pts[i + 1], at),
+                            node: None,
+                        });
+                        roots.len() - 1
+                    }
+                };
+                if marks.last() != Some(&Mark::Root(index)) {
+                    marks.push(Mark::Root(index));
                 }
             }
         }
-        for i in 0..pts.len() - 1 {
-            let (Some(s0), Some(s1)) = (sgns[i], sgns[i + 1]) else {
-                continue;
-            };
-            if s0 * s1 >= 0 {
-                continue;
-            }
-            let (mut lo, mut hi, pos) = (0.0f64, 1.0f64, s0 > 0);
-            for _ in 0..56 {
-                let m = 0.5 * (lo + hi);
-                let Some((cm, _)) = cusp_at(pts[i].lerp(pts[i + 1], m)) else {
-                    break;
+        along.insert(k, marks);
+    }
+
+    // Round each loop of each kept region, between two proved signs with only proved sides
+    // between, the cusp function changes sign at each root inside a side, and at a root at a node
+    // exactly where the signs either side of it differ once the roots inside sides between are
+    // counted: there a cusp curve crosses the loop; where they agree it only touches it at the
+    // corner, and no chain leaves from there into the region. A node root next to a sampled side
+    // may start a chain. Signs that change with no root between, or two roots at nodes with no
+    // proved sign between, are an internal error and a refusal: either would leave a fold uncut
+    // or cut one where there is none.
+    let mut touches: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); regions.len()];
+    for (ri, region) in regions.iter().enumerate() {
+        if removed[ri] {
+            continue;
+        }
+        for (li, lp) in region.loops.iter().enumerate() {
+            let mut walk: Vec<Mark> = Vec::new();
+            for &(k, forward) in lp {
+                let Some(marks) = along.get(&k) else {
+                    continue;
                 };
-                if (cm >= 0.0) == pos {
-                    lo = m;
+                let ordered: Vec<Mark> = if forward {
+                    marks.clone()
                 } else {
-                    hi = m;
+                    marks.iter().rev().copied().collect()
+                };
+                for m in ordered {
+                    if walk.last() != Some(&m) || m == Mark::Gap {
+                        walk.push(m);
+                    }
                 }
             }
-            let f = 0.5 * (lo + hi);
-            roots.push(BoundRoot {
-                link: k,
-                seg: i,
-                frac: f,
-                q: pts[i].lerp(pts[i + 1], f),
-            });
+            if walk.len() > 1 && walk.first() == walk.last() && walk[0] != Mark::Gap {
+                walk.pop();
+            }
+            let Some(start) = walk.iter().position(|m| matches!(m, Mark::Sign(_))) else {
+                continue;
+            };
+            let Mark::Sign(mut sign) = walk[start] else {
+                unreachable!("a sign");
+            };
+            let (mut flips, mut corners, mut gap) = (0usize, Vec::new(), false);
+            for step in 1..=walk.len() {
+                match walk[(start + step) % walk.len()] {
+                    Mark::Gap => gap = true,
+                    Mark::Root(r) if roots[r].node.is_some() => corners.push(r),
+                    Mark::Root(_) => flips += 1,
+                    Mark::Sign(s) => {
+                        let change = (flips % 2 == 1) != (s != sign);
+                        match corners.as_slice() {
+                            _ if gap => {}
+                            [] if change => {
+                                let why = format!(
+                                    "the cusp function's proved signs and roots round loop {li} \
+                                     of region {ri} of a face's plane disagree: {flips} roots \
+                                     between signs {sign} and {s}"
+                                );
+                                // Tests fail here, not on whatever path a sweep takes next.
+                                if cfg!(test) {
+                                    panic!("{why}");
+                                }
+                                return Err(crate::Error::Numerical(why));
+                            }
+                            [] => {}
+                            &[r] => {
+                                if !change {
+                                    touches[ri].insert(r);
+                                }
+                            }
+                            _ => {
+                                return Err(crate::Error::Unsupported(format!(
+                                    "cusp curves meet the corners of loop {li} of region {ri} of \
+                                     a face's plane with no side between them proved of one sign"
+                                )));
+                            }
+                        }
+                        (sign, flips, gap) = (s, 0, false);
+                        corners.clear();
+                    }
+                }
+            }
         }
     }
 
@@ -483,16 +523,17 @@ pub(super) fn plan(
         if !(has_pos && has_neg) {
             continue;
         }
-        let mut reg_root_idxs: Vec<usize> = Vec::new();
-        for i in 0..roots.len() {
-            if reg_links.contains(&roots[i].link)
-                && !reg_root_idxs
-                    .iter()
-                    .any(|&j| unit(roots[j].q - roots[i].q) <= 1e-9)
-            {
-                reg_root_idxs.push(i);
-            }
-        }
+        // The region's roots: those on its sides, and those at nodes its sides meet at.
+        let reg_nodes: BTreeSet<usize> = reg_links
+            .iter()
+            .flat_map(|&k| [plane.links[k].a, plane.links[k].b])
+            .collect();
+        let reg_root_idxs: Vec<usize> = (0..roots.len())
+            .filter(|&i| match roots[i].node {
+                Some(n) => reg_nodes.contains(&n) && !touches[ri].contains(&i),
+                None => reg_links.contains(&roots[i].link),
+            })
+            .collect();
         if reg_root_idxs.len() < 2 {
             continue;
         }
@@ -623,8 +664,8 @@ pub(super) fn plan(
     }
 
     let place = |q: Vec2| -> Point3 {
-        let p = map.point(q.x, q.y).unwrap_or(Point3::ZERO);
-        ctx.pose(q.x).point(p)
+        let p = map.point_at(q).unwrap_or(Point3::ZERO);
+        ctx.pose(map.tau(q)).point(p)
     };
     let snap_end = |br: &BoundRoot| -> Point3 {
         let link = &plane.links[br.link];

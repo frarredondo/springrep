@@ -149,6 +149,40 @@ impl Iv {
     pub(crate) fn sin(self) -> Iv {
         Iv::out(self.lo - FRAC_PI_2, self.hi - FRAC_PI_2).cos()
     }
+
+    /// `1 / self`, `None` where the interval holds zero.
+    pub(crate) fn recip(self) -> Option<Iv> {
+        (!self.holds_zero()).then(|| Iv::out(1.0 / self.hi, 1.0 / self.lo))
+    }
+
+    /// `self / o`, `None` where `o` holds zero.
+    pub(crate) fn div(self, o: Iv) -> Option<Iv> {
+        Some(self.mul(o.recip()?))
+    }
+
+    /// The square root, `None` where the interval reaches below zero.
+    pub(crate) fn sqrt(self) -> Option<Iv> {
+        (self.lo >= 0.0).then(|| {
+            let out = Iv::out(self.lo.sqrt(), self.hi.sqrt());
+            Iv {
+                lo: out.lo.max(0.0),
+                hi: out.hi,
+            }
+        })
+    }
+
+    /// Whether `o` lies strictly inside.
+    pub(crate) fn holds_inside(self, o: Iv) -> bool {
+        self.lo < o.lo && o.hi < self.hi
+    }
+
+    /// The smallest interval holding both.
+    pub(crate) fn hull(self, o: Iv) -> Iv {
+        Iv {
+            lo: self.lo.min(o.lo),
+            hi: self.hi.max(o.hi),
+        }
+    }
 }
 
 /// Three intervals, a box in space or the bounds of a vector.
@@ -273,6 +307,195 @@ impl D {
             d: self.v.sin().neg().mul(self.d),
         }
     }
+
+    pub(crate) fn neg(self) -> D {
+        D {
+            v: self.v.neg(),
+            d: self.d.neg(),
+        }
+    }
+
+    /// `1 / self`, `None` where its values hold zero.
+    pub(crate) fn recip(self) -> Option<D> {
+        let r = self.v.recip()?;
+        Some(D {
+            v: r,
+            d: self.d.mul(r.sqr()).neg(),
+        })
+    }
+
+    /// The square root, `None` where its values do not stay above zero.
+    pub(crate) fn sqrt(self) -> Option<D> {
+        if self.v.lo <= 0.0 {
+            return None;
+        }
+        let r = self.v.sqrt()?;
+        Some(D {
+            v: r,
+            d: self.d.div(r.scale(2.0))?,
+        })
+    }
+}
+
+/// An interval of values with the intervals of their first three derivatives along one
+/// parameter: for bounding a rate's own rates of change.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct D2 {
+    pub v: Iv,
+    pub d: Iv,
+    pub dd: Iv,
+    pub ddd: Iv,
+}
+
+impl D2 {
+    /// The parameter itself over `[lo, hi]`.
+    pub(crate) fn var(lo: f64, hi: f64) -> D2 {
+        D2 {
+            v: Iv::new(lo, hi),
+            d: Iv::point(1.0),
+            dd: Iv::ZERO,
+            ddd: Iv::ZERO,
+        }
+    }
+}
+
+/// The arithmetic the bounded poses and twists are built with, over [`D`] or [`D2`].
+pub(crate) trait Ad: Copy {
+    fn constant(x: f64) -> Self;
+    fn add(self, o: Self) -> Self;
+    fn sub(self, o: Self) -> Self;
+    fn mul(self, o: Self) -> Self;
+    fn scale(self, k: f64) -> Self;
+    fn plus(self, k: f64) -> Self;
+    fn sin(self) -> Self;
+    fn cos(self) -> Self;
+    /// Its values widened by `e` either way.
+    fn widen(self, e: f64) -> Self;
+}
+
+impl Ad for D {
+    fn constant(x: f64) -> D {
+        D::constant(x)
+    }
+    fn add(self, o: D) -> D {
+        D::add(self, o)
+    }
+    fn sub(self, o: D) -> D {
+        D::sub(self, o)
+    }
+    fn mul(self, o: D) -> D {
+        D::mul(self, o)
+    }
+    fn scale(self, k: f64) -> D {
+        D::scale(self, k)
+    }
+    fn plus(self, k: f64) -> D {
+        D::plus(self, k)
+    }
+    fn sin(self) -> D {
+        D::sin(self)
+    }
+    fn cos(self) -> D {
+        D::cos(self)
+    }
+    fn widen(self, e: f64) -> D {
+        D {
+            v: self.v.spread(e),
+            ..self
+        }
+    }
+}
+
+impl Ad for D2 {
+    fn constant(x: f64) -> D2 {
+        D2 {
+            v: Iv::point(x),
+            d: Iv::ZERO,
+            dd: Iv::ZERO,
+            ddd: Iv::ZERO,
+        }
+    }
+    fn add(self, o: D2) -> D2 {
+        D2 {
+            v: self.v.add(o.v),
+            d: self.d.add(o.d),
+            dd: self.dd.add(o.dd),
+            ddd: self.ddd.add(o.ddd),
+        }
+    }
+    fn sub(self, o: D2) -> D2 {
+        D2 {
+            v: self.v.sub(o.v),
+            d: self.d.sub(o.d),
+            dd: self.dd.sub(o.dd),
+            ddd: self.ddd.sub(o.ddd),
+        }
+    }
+    // Leibniz: `(fg)'' = f''g + 2f'g' + fg''`, `(fg)''' = f'''g + 3f''g' + 3f'g'' + fg'''`.
+    fn mul(self, o: D2) -> D2 {
+        D2 {
+            v: self.v.mul(o.v),
+            d: self.d.mul(o.v).add(self.v.mul(o.d)),
+            dd: self
+                .dd
+                .mul(o.v)
+                .add(self.d.mul(o.d).scale(2.0))
+                .add(self.v.mul(o.dd)),
+            ddd: self
+                .ddd
+                .mul(o.v)
+                .add(self.dd.mul(o.d).scale(3.0))
+                .add(self.d.mul(o.dd).scale(3.0))
+                .add(self.v.mul(o.ddd)),
+        }
+    }
+    fn scale(self, k: f64) -> D2 {
+        D2 {
+            v: self.v.scale(k),
+            d: self.d.scale(k),
+            dd: self.dd.scale(k),
+            ddd: self.ddd.scale(k),
+        }
+    }
+    fn plus(self, k: f64) -> D2 {
+        D2 {
+            v: self.v.add(Iv::point(k)),
+            ..self
+        }
+    }
+    // `sin(f)'' = cos f·f'' − sin f·f'²`, `sin(f)''' = cos f·(f''' − f'³) − 3 sin f·f'f''`.
+    fn sin(self) -> D2 {
+        let (s, c) = (self.v.sin(), self.v.cos());
+        let cube = self.d.sqr().mul(self.d);
+        D2 {
+            v: s,
+            d: c.mul(self.d),
+            dd: c.mul(self.dd).sub(s.mul(self.d.sqr())),
+            ddd: c
+                .mul(self.ddd.sub(cube))
+                .sub(s.mul(self.d.mul(self.dd)).scale(3.0)),
+        }
+    }
+    // `cos(f)'' = −sin f·f'' − cos f·f'²`, `cos(f)''' = −sin f·(f''' − f'³) − 3 cos f·f'f''`.
+    fn cos(self) -> D2 {
+        let (s, c) = (self.v.sin(), self.v.cos());
+        let cube = self.d.sqr().mul(self.d);
+        D2 {
+            v: c,
+            d: s.neg().mul(self.d),
+            dd: s.mul(self.dd).add(c.mul(self.d.sqr())).neg(),
+            ddd: s
+                .mul(self.ddd.sub(cube))
+                .add(c.mul(self.d.mul(self.dd)).scale(3.0))
+                .neg(),
+        }
+    }
+    fn widen(self, e: f64) -> D2 {
+        D2 {
+            v: self.v.spread(e),
+            ..self
+        }
+    }
 }
 
 /// Three of [`D`]: a vector and its derivative.
@@ -304,6 +527,17 @@ impl D3 {
             a[2].mul(b[0]).sub(a[0].mul(b[2])),
             a[0].mul(b[1]).sub(a[1].mul(b[0])),
         ])
+    }
+
+    pub(crate) fn dot(self, o: D3) -> D {
+        self.0[0]
+            .mul(o.0[0])
+            .add(self.0[1].mul(o.0[1]))
+            .add(self.0[2].mul(o.0[2]))
+    }
+
+    pub(crate) fn scale(self, k: D) -> D3 {
+        D3(self.0.map(|x| x.mul(k)))
     }
 
     pub(crate) fn value(self) -> Iv3 {
@@ -344,6 +578,31 @@ mod tests {
             }
             assert!(cl - c.lo < 1e-5 && c.hi - ch < 1e-5, "{lo} {hi}: {c:?}");
             assert!(sl - s.lo < 1e-5 && s.hi - sh < 1e-5, "{lo} {hi}: {s:?}");
+        }
+    }
+
+    // Each of `D2`'s derivatives holds the slope of the one below it between any two points:
+    // `f = sin(3t)·cos t + t²` over `[0.3, 0.5]`.
+    #[test]
+    fn a_product_of_sines_carries_its_second_derivative() {
+        let t = D2::var(0.3, 0.5);
+        let f = Ad::add(Ad::mul(Ad::sin(t.scale(3.0)), Ad::cos(t)), Ad::mul(t, t));
+        let g = |x: f64| (3.0 * x).sin() * x.cos() + x * x;
+        let dg = |x: f64| 3.0 * (3.0 * x).cos() * x.cos() - (3.0 * x).sin() * x.sin() + 2.0 * x;
+        // `g'' = −10 sin 3x cos x − 6 cos 3x sin x + 2`.
+        let ddg =
+            |x: f64| -10.0 * (3.0 * x).sin() * x.cos() - 6.0 * (3.0 * x).cos() * x.sin() + 2.0;
+        for k in 0..20 {
+            let (a, b) = (0.3 + 0.01 * k as f64, 0.3 + 0.01 * (k + 1) as f64);
+            assert!(f.d.lo <= (g(b) - g(a)) / (b - a) && (g(b) - g(a)) / (b - a) <= f.d.hi);
+            let slope = (dg(b) - dg(a)) / (b - a);
+            assert!(f.dd.lo <= slope && slope <= f.dd.hi, "{slope} {:?}", f.dd);
+            let slope = (ddg(b) - ddg(a)) / (b - a);
+            assert!(
+                f.ddd.lo <= slope && slope <= f.ddd.hi,
+                "{slope} {:?}",
+                f.ddd
+            );
         }
     }
 

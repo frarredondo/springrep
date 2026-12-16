@@ -8,7 +8,6 @@
 //! fold runs out of the span. All of it is found from closed forms: the sheet's jets carry its
 //! derivatives exactly, and each curve is followed by Newton steps on its own equations.
 
-use super::Ctx;
 use super::charmap::CharMap;
 use crate::{
     geom::Surface,
@@ -25,7 +24,6 @@ struct Local {
 /// The sheet a grazing curve sweeps, read through its exact jets.
 pub(super) struct Sheet<'m, 'c, 'a> {
     map: &'m CharMap<'c, 'a>,
-    ctx: &'c Ctx<'a>,
     /// The plane's corner and extent, its coordinates' scale.
     pub lo: Vec2,
     pub len: Vec2,
@@ -190,24 +188,18 @@ pub(super) fn follow<const N: usize>(
 }
 
 impl<'m, 'c, 'a> Sheet<'m, 'c, 'a> {
-    pub(super) fn new(ctx: &'c Ctx<'a>, map: &'m CharMap<'c, 'a>) -> Sheet<'m, 'c, 'a> {
-        let range = map.range();
+    pub(super) fn new(map: &'m CharMap<'c, 'a>) -> Sheet<'m, 'c, 'a> {
+        let (lo, hi) = map.bounds();
         Sheet {
             map,
-            ctx,
-            lo: Vec2::new(ctx.span.0, range.0),
-            len: Vec2::new(ctx.span.1 - ctx.span.0, range.1 - range.0),
+            lo,
+            len: hi - lo,
         }
     }
 
     fn local(&self, q: Vec2) -> Option<Local> {
-        let uv = self.map.uv_jet(q.x, q.y)?;
-        let (p, n) = self.map.point_jet(uv)?;
-        let pose = self.ctx.motion.pose_jet(Jet::var(0, q.x))?;
-        Some(Local {
-            p: pose.point(p),
-            n: pose.vector(n),
-        })
+        let (p, n) = self.map.sheet_jet(q)?;
+        Some(Local { p, n })
     }
 
     /// The plane's point at the scaled coordinates `z`.

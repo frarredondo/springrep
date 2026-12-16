@@ -43,7 +43,7 @@ pub(crate) mod iv;
 #[cfg(test)]
 mod tests;
 
-use self::iv::{D, D3, Iv, Iv3};
+use self::iv::{Ad, D, D2, D3, Iv, Iv3};
 use super::motion::Motion;
 use crate::{
     Error, Result,
@@ -712,14 +712,38 @@ impl Nets {
 }
 
 /// A rigid move with entries bounded with their derivatives: `x ↦ r·x + t`.
-struct Pose {
-    r: [[D; 3]; 3],
-    t: D3,
+struct Pose<T> {
+    r: [[T; 3]; 3],
+    t: [T; 3],
 }
 
-impl Pose {
-    fn translation(t: D3) -> Pose {
-        let (zero, one) = (D::constant(0.0), D::constant(1.0));
+fn add3<T: Ad>(a: [T; 3], b: [T; 3]) -> [T; 3] {
+    std::array::from_fn(|k| a[k].add(b[k]))
+}
+
+fn sub3<T: Ad>(a: [T; 3], b: [T; 3]) -> [T; 3] {
+    std::array::from_fn(|k| a[k].sub(b[k]))
+}
+
+fn cross3<T: Ad>(a: [T; 3], b: [T; 3]) -> [T; 3] {
+    [
+        a[1].mul(b[2]).sub(a[2].mul(b[1])),
+        a[2].mul(b[0]).sub(a[0].mul(b[2])),
+        a[0].mul(b[1]).sub(a[1].mul(b[0])),
+    ]
+}
+
+fn along3<T: Ad>(v: Vec3, k: T) -> [T; 3] {
+    [k.scale(v.x), k.scale(v.y), k.scale(v.z)]
+}
+
+fn constant3<T: Ad>(v: Vec3) -> [T; 3] {
+    [T::constant(v.x), T::constant(v.y), T::constant(v.z)]
+}
+
+impl<T: Ad> Pose<T> {
+    fn translation(t: [T; 3]) -> Pose<T> {
+        let (zero, one) = (T::constant(0.0), T::constant(1.0));
         Pose {
             r: [[one, zero, zero], [zero, one, zero], [zero, zero, one]],
             t,
@@ -727,9 +751,9 @@ impl Pose {
     }
 
     /// As [`super::motion`]'s jet of the same rotation, entry for entry.
-    fn rotation(origin: Point3, k: Vec3, angle: D) -> Pose {
+    fn rotation(origin: Point3, k: Vec3, angle: T) -> Pose<T> {
         let (s, c) = (angle.sin(), angle.cos());
-        let v = D::constant(1.0).sub(c);
+        let v = T::constant(1.0).sub(c);
         let r = [
             [
                 c.add(v.scale(k.x * k.x)),
@@ -747,38 +771,38 @@ impl Pose {
                 c.add(v.scale(k.z * k.z)),
             ],
         ];
-        let o = D3::constant(origin);
+        let o = constant3(origin);
         let turned = Pose {
             r,
-            t: D3::constant(Vec3::ZERO),
+            t: constant3(Vec3::ZERO),
         };
         Pose {
             r,
-            t: o.sub(turned.vector(o)),
+            t: sub3(o, turned.vector(o)),
         }
     }
 
-    fn vector(&self, v: D3) -> D3 {
+    fn vector(&self, v: [T; 3]) -> [T; 3] {
         let r = &self.r;
-        D3(std::array::from_fn(|i| {
+        std::array::from_fn(|i| {
             r[i][0]
-                .mul(v.0[0])
-                .add(r[i][1].mul(v.0[1]))
-                .add(r[i][2].mul(v.0[2]))
-        }))
+                .mul(v[0])
+                .add(r[i][1].mul(v[1]))
+                .add(r[i][2].mul(v[2]))
+        })
     }
 
-    fn back_vector(&self, v: D3) -> D3 {
+    fn back_vector(&self, v: [T; 3]) -> [T; 3] {
         let r = &self.r;
-        D3(std::array::from_fn(|i| {
+        std::array::from_fn(|i| {
             r[0][i]
-                .mul(v.0[0])
-                .add(r[1][i].mul(v.0[1]))
-                .add(r[2][i].mul(v.0[2]))
-        }))
+                .mul(v[0])
+                .add(r[1][i].mul(v[1]))
+                .add(r[2][i].mul(v[2]))
+        })
     }
 
-    fn then(&self, next: &Pose) -> Pose {
+    fn then(&self, next: &Pose<T>) -> Pose<T> {
         let r = std::array::from_fn(|i| {
             std::array::from_fn(|j| {
                 next.r[i][0]
@@ -789,14 +813,14 @@ impl Pose {
         });
         Pose {
             r,
-            t: next.vector(self.t).add(next.t),
+            t: add3(next.vector(self.t), next.t),
         }
     }
 }
 
-fn pose(m: &Motion, tau: D) -> Option<Pose> {
+fn pose<T: Ad>(m: &Motion, tau: T) -> Option<Pose<T>> {
     Some(match m {
-        Motion::Slide(d) => Pose::translation(D3::along(*d, tau)),
+        Motion::Slide(d) => Pose::translation(along3(*d, tau)),
         Motion::Turn {
             origin,
             axis,
@@ -811,7 +835,7 @@ fn pose(m: &Motion, tau: D) -> Option<Pose> {
             let k = screw.axis.unit_or_zero();
             let turn = tau.scale(to - from).plus(*from);
             Pose::rotation(screw.origin, k, turn.scale(screw.sign))
-                .then(&Pose::translation(D3::along(k * screw.rise, turn)))
+                .then(&Pose::translation(along3(k * screw.rise, turn)))
         }
         Motion::Along { .. } => return None,
         Motion::Then(a, b) => pose(a, tau)?.then(&pose(b, tau)?),
@@ -821,26 +845,33 @@ fn pose(m: &Motion, tau: D) -> Option<Pose> {
 /// The body twist `(ω, v)` over the span `tau` runs over, with its derivatives: `None` for a
 /// frame along a path. As [`Motion::body_twist_jet`], which it bounds.
 fn twist(m: &Motion, tau: D) -> Option<(D3, D3)> {
+    let (o, v) = twist_of(m, tau)?;
+    Some((D3(o), D3(v)))
+}
+
+/// [`twist`] with its derivatives to the second order.
+pub(crate) fn twist2(m: &Motion, tau: D2) -> Option<([D2; 3], [D2; 3])> {
+    twist_of(m, tau)
+}
+
+fn twist_of<T: Ad>(m: &Motion, tau: T) -> Option<([T; 3], [T; 3])> {
     match m {
         Motion::Slide(_) | Motion::Turn { .. } | Motion::Screw { .. } => {
             // The same at every instant; widened past the rounding of its computation.
             let tw = m.body_twist(0.0);
-            let wide = |v: Vec3| {
+            let wide = |v: Vec3| -> [T; 3] {
                 let e = 16.0 * f64::EPSILON * v.norm();
-                D3(std::array::from_fn(|k| D {
-                    v: Iv::point(v[k]).spread(e),
-                    d: Iv::ZERO,
-                }))
+                std::array::from_fn(|k| T::constant(v[k]).widen(e))
             };
             Some((wide(tw.omega), wide(tw.v)))
         }
         Motion::Along { .. } => None,
         Motion::Then(a, b) => {
             let pa = pose(a, tau)?;
-            let (oa, va) = twist(a, tau)?;
-            let (ob, vb) = twist(b, tau)?;
-            let omega = pa.back_vector(ob).add(oa);
-            let v = pa.back_vector(vb.sub(pa.t.cross(ob))).add(va);
+            let (oa, va) = twist_of(a, tau)?;
+            let (ob, vb) = twist_of(b, tau)?;
+            let omega = add3(pa.back_vector(ob), oa);
+            let v = add3(pa.back_vector(sub3(vb, cross3(pa.t, ob))), va);
             Some((omega, v))
         }
     }

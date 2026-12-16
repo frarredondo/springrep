@@ -7,8 +7,9 @@
 
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
-use super::Ctx;
+use super::{Ctx, roots};
 use crate::sweep::solid::funnel;
+use crate::sweep::solid::funnel::iv::{D, Iv};
 use crate::sweep::solid::motion::Twist;
 use crate::{
     Error, Result,
@@ -252,10 +253,6 @@ impl<'c, 'a> CharMap<'c, 'a> {
     /// The face's surface, in the body's frame.
     pub(super) fn surface_of(&self) -> &Surface {
         self.surface()
-    }
-
-    pub(super) fn face_index(&self) -> usize {
-        self.face
     }
 
     /// The rate the face moves outward at `uv` at `tau`.
@@ -582,5 +579,249 @@ impl<'c, 'a> CharMap<'c, 'a> {
     /// The face's outward normal at `uv`.
     pub(super) fn normal(&self, uv: Vec2) -> Vec3 {
         self.surface().normal(uv.x, uv.y) * self.ctx.faces[self.face].out
+    }
+
+    // The map's plane read through its points alone: callers never take a coordinate of the plane
+    // for the instant, so a map whose plane has other coordinates serves them as well.
+
+    /// The instant at the plane's point `q`.
+    pub(super) fn tau(&self, q: Vec2) -> f64 {
+        q.x
+    }
+
+    /// The plane's corners: the span by the coordinate's range.
+    pub(super) fn bounds(&self) -> (Vec2, Vec2) {
+        let (span, range) = (self.ctx.span, self.range());
+        (Vec2::new(span.0, range.0), Vec2::new(span.1, range.1))
+    }
+
+    /// The instants of the span's ends where the motion holds this face in its own surface, so its
+    /// rate vanishes all over it, as the sweep's end cuts and this map's curves there take it to:
+    /// the ends the cusp search reads through `F̃` ([`roots`]), whose bounds rest on it.
+    pub(super) fn still_ends(&self) -> [Option<f64>; 2] {
+        let span = self.ctx.span;
+        [self.ends[0].map(|_| span.0), self.ends[1].map(|_| span.1)]
+    }
+
+    /// Whether each of the plane's two ends along its first coordinate lies at an end of the span
+    /// where the face moves within its own surface, where the curve is read a hair inside.
+    pub(super) fn held(&self) -> (bool, bool) {
+        self.ctx.bounds.held
+    }
+
+    /// The face's point at the plane's point `q`, in its parameters.
+    pub(super) fn uv_at(&self, q: Vec2) -> Option<Vec2> {
+        self.uv(q.x, q.y)
+    }
+
+    /// The face's point at the plane's point `q`, on the body.
+    pub(super) fn point_at(&self, q: Vec2) -> Option<Point3> {
+        self.point(q.x, q.y)
+    }
+
+    /// The plane's point where the curve at `tau` passes the face's point `uv`.
+    pub(super) fn plane_of(&self, tau: f64, uv: Vec2) -> Option<Vec2> {
+        Some(Vec2::new(tau, self.coord(tau, uv)?))
+    }
+
+    /// The sheet's point and the face's outward normal at the plane's point `q`, carried to where
+    /// the body is then, as jets in the plane's two coordinates (variables 0 and 1). `None` where
+    /// [`CharMap::uv_jet`] or the motion's pose has none.
+    pub(super) fn sheet_jet(&self, q: Vec2) -> Option<(Jet3, Jet3)> {
+        let uv = self.uv_jet(q.x, q.y)?;
+        let (p, n) = self.point_jet(uv)?;
+        let pose = self.ctx.motion.pose_jet(Jet::var(0, q.x))?;
+        Some((pose.point(p), pose.vector(n)))
+    }
+
+    /// The face's point `(u, v, τ)` along the segment of the plane from `q0` to `q1`, over the
+    /// piece `s` of it, each with its derivative along the segment: by the closed forms of a plane's
+    /// line and of a rate affine along `v`, else where the rate vanishes along the coordinate the
+    /// plane does not hold, proved the one zero in an interval by Krawczyk's test with the segment's
+    /// parameter in the piece (R. Krawczyk, Computing 4, 1969; Moore, Kearfott and Cloud, sec. 8.4).
+    /// `None` where the test fails over the piece. `still`, a held end of the span and whether it is
+    /// the span's end rather than its start, where the curve is read as the zero set of `F̃`
+    /// ([`roots`]).
+    pub(super) fn enclose(
+        &self,
+        q0: Vec2,
+        q1: Vec2,
+        still: Option<(f64, bool)>,
+        s: Iv,
+    ) -> Option<[D; 3]> {
+        let d = q1 - q0;
+        let coord = |o: f64, k: f64| D {
+            v: Iv::point(o).add(s.scale(k)),
+            d: Iv::point(k),
+        };
+        let (first, second) = (coord(q0.x, d.x), coord(q0.y, d.y));
+        let surface = self.surface();
+        let out = self.ctx.faces[self.face].out;
+        let center = surface.eval(self.centre.x, self.centre.y);
+        let k = D::constant;
+        match self.kind {
+            Kind::Line => {
+                // The line's direction follows the rate's gradient: `F̃` has `F`'s sign inside the
+                // span, so it gives the same line the same way.
+                let tw = self.twist_over(first, still, center)?;
+                let f = |u: f64, v: f64| -> Option<D> {
+                    let p = roots::Patch::of(surface, k(u), k(v))?;
+                    Some(roots::rates(&p, &tw, still.is_some()).f.scale(out))
+                };
+                let c = f(0.0, 0.0)?;
+                let a = f(1.0, 0.0)?.sub(c);
+                let b = f(0.0, 1.0)?.sub(c);
+                let l2 = a.mul(a).add(b.mul(b));
+                let (inv_l2, inv_l) = (l2.recip()?, l2.sqrt()?.recip()?);
+                let g = a.scale(self.centre.x).add(b.scale(self.centre.y)).add(c);
+                let x = second;
+                // `foot + dir·x`, `foot = centre − (a, b)·g/l²`, `dir = (−b, a)/l`.
+                let u = a
+                    .mul(g)
+                    .mul(inv_l2)
+                    .neg()
+                    .sub(b.mul(x).mul(inv_l))
+                    .plus(self.centre.x);
+                let v = b
+                    .mul(g)
+                    .mul(inv_l2)
+                    .neg()
+                    .add(a.mul(x).mul(inv_l))
+                    .plus(self.centre.y);
+                Some([u, v, first])
+            }
+            Kind::Linear => {
+                let tw = self.twist_over(first, still, center)?;
+                let dom = &self.ctx.faces[self.face].dom;
+                let (v0, v1) = (dom.lo.y, dom.hi.y);
+                let g = |v: f64| -> Option<D> {
+                    let p = roots::Patch::of(surface, second, k(v))?;
+                    Some(roots::rates(&p, &tw, still.is_some()).f)
+                };
+                let (g0, g1) = (g(v0)?, g(v1)?);
+                let v = g0.mul(g1.sub(g0).recip()?).scale(-(v1 - v0)).plus(v0);
+                Some([second, v, first])
+            }
+            Kind::Harmonic { .. } | Kind::Across { .. } => {
+                let along_v = matches!(self.kind, Kind::Harmonic { .. });
+                let at = q0.lerp(q1, s.mid());
+                let uv = self.uv(at.x, at.y)?;
+                let y_mid = if along_v { uv.y } else { uv.x };
+                let y = self.krawczyk((q0, q1, still), along_v, y_mid, s)?;
+                Some(if along_v {
+                    [second, y, first]
+                } else {
+                    [y, second, first]
+                })
+            }
+            Kind::Solved { .. } => None,
+        }
+    }
+
+    /// The zero `y` of the rate along `v` (`along_v`) or `u`, over the piece `s` of the segment
+    /// from `q0` to `q1` of a plane of `(τ, x)` with `x` the other coordinate, from its value
+    /// `y_mid` at the piece's middle.
+    fn krawczyk(
+        &self,
+        (q0, q1, still): (Vec2, Vec2, Option<(f64, bool)>),
+        along_v: bool,
+        y_mid: f64,
+        s: Iv,
+    ) -> Option<D> {
+        let surface = self.surface();
+        let center = surface.eval(self.centre.x, self.centre.y);
+        let d = q1 - q0;
+        let m = s.mid();
+        let coords = |s: Iv| {
+            (
+                D {
+                    v: Iv::point(q0.y).add(s.scale(d.y)),
+                    d: Iv::point(d.y),
+                },
+                D {
+                    v: Iv::point(q0.x).add(s.scale(d.x)),
+                    d: Iv::point(d.x),
+                },
+            )
+        };
+        let at = |x: D, tau: D, y: Iv| -> Option<roots::Rates> {
+            let y = D { v: y, d: Iv::ZERO };
+            let (u, v) = if along_v { (x, y) } else { (y, x) };
+            let p = roots::Patch::of(surface, u, v)?;
+            Some(roots::rates(
+                &p,
+                &self.twist_over(tau, still, center)?,
+                still.is_some(),
+            ))
+        };
+        let (xm, tm) = coords(Iv::point(m));
+        let r0 = at(xm, tm, Iv::point(y_mid))?;
+        let c = if along_v { r0.fv } else { r0.fu }.v.mid();
+        if c == 0.0 || !c.is_finite() {
+            return None;
+        }
+        let ic = 1.0 / c;
+        let lead = r0.f.v.scale(ic);
+        let ds = Iv::new(s.lo - m, s.hi - m);
+        let (x, tau) = coords(s);
+        let mut r = 2.0 * (lead.mag() + r0.f.d.mag() * ds.mag() * ic.abs())
+            + 4.0 * f64::EPSILON * (1.0 + y_mid.abs());
+        for _ in 0..8 {
+            let yb = Iv::new(y_mid - r, y_mid + r);
+            let rb = at(x, tau, yb)?;
+            let fy = if along_v { rb.fv } else { rb.fu }.v;
+            // The rate's change along the segment with `y` held: `F_x·x' + F_τ·τ'`.
+            let fs = rb.f.d;
+            let k = Iv::point(y_mid).sub(lead).sub(fs.scale(ic).mul(ds)).add(
+                Iv::point(1.0)
+                    .sub(fy.scale(ic))
+                    .mul(yb.sub(Iv::point(y_mid))),
+            );
+            if yb.holds_inside(k) {
+                return Some(D {
+                    v: k,
+                    d: fs.neg().div(fy)?,
+                });
+            }
+            let reach = (k.lo - y_mid).abs().max((k.hi - y_mid).abs());
+            if !reach.is_finite() {
+                return None;
+            }
+            r = (2.0 * reach).max(2.0 * r);
+        }
+        None
+    }
+
+    /// The fold invariant [`roots::fold`] over the piece `s` of the segment from `q0` to `q1`.
+    pub(super) fn fold_over(
+        &self,
+        q0: Vec2,
+        q1: Vec2,
+        still: Option<(f64, bool)>,
+        s: Iv,
+    ) -> Option<D> {
+        let [u, v, tau] = self.enclose(q0, q1, still, s)?;
+        let surface = self.surface();
+        let center = surface.eval(u.v.mid(), v.v.mid());
+        let p = roots::Patch::of(surface, u, v)?;
+        let tw = roots::Twist::of(self.ctx.motion, tau, center)?;
+        let toward = match still {
+            Some(end) => Some(roots::Twist::toward(self.ctx.motion, end, tau, center)?),
+            None => None,
+        };
+        Some(roots::fold(&p, &tw, toward.as_ref()))
+    }
+
+    /// The twist at the instant `tau`, or toward the held end `still` from it.
+    fn twist_over(
+        &self,
+        tau: D,
+        still: Option<(f64, bool)>,
+        center: Point3,
+    ) -> Option<roots::Twist> {
+        match still {
+            Some(end) => roots::Twist::toward(self.ctx.motion, end, tau, center),
+            None => roots::Twist::of(self.ctx.motion, tau, center),
+        }
     }
 }

@@ -356,7 +356,7 @@ enum Leg {
 /// The plan of the cuts of the sheet `map` sweeps, the grazing curve of face `f`; `None` where it
 /// does not fold, or where its jets do not hold.
 pub(super) fn plan(ctx: &Ctx, map: &CharMap, f: usize) -> Result<Option<Plan>> {
-    let sheet = Sheet::new(ctx, map);
+    let sheet = Sheet::new(map);
     let (span, lo, len) = (ctx.span, sheet.lo, sheet.len);
     if sheet.d1(lo + len * 0.5).is_none() {
         return Ok(None);

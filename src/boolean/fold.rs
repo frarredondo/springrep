@@ -89,14 +89,27 @@ pub(crate) fn crossing(
 
 /// Every point where `s` crosses itself, one sheet at parameters of `first` and the other at
 /// parameters of `second`, where those points are isolated, as an edge on one sheet passes
-/// through another; with `all` false, the first found. [`Undecided`] where the search cannot tell,
-/// none being found: past [`BUDGET`], at a fold, or where Newton's method does not settle.
+/// through another; with `all` false, the first found. [`Undecided`] where the search cannot tell
+/// of any pair, whatever it found elsewhere: past [`BUDGET`], at a fold, or where Newton's method
+/// does not settle.
 pub(crate) fn crossings(
     s: &NurbsSurface,
     first: &Part,
     second: &Part,
     all: bool,
     known: &dyn Fn(&Bezier, &Bezier) -> Known,
+) -> Result<Vec<Crossing>, Undecided> {
+    search(s, first, second, all, known, BUDGET)
+}
+
+/// [`crossings`], giving up past `budget` splits.
+fn search(
+    s: &NurbsSurface,
+    first: &Part,
+    second: &Part,
+    all: bool,
+    known: &dyn Fn(&Bezier, &Bezier) -> Known,
+    budget: usize,
 ) -> Result<Vec<Crossing>, Undecided> {
     let pair = |p: &Node, q: &Node| {
         overlap(&p.bbox, &q.bbox)
@@ -133,7 +146,7 @@ pub(crate) fn crossings(
         count += 1;
         // The pairs the search starts from are the surface's own patches: the budget is for
         // what it splits them into.
-        if count > BUDGET + initial {
+        if count > budget + initial {
             open.get_or_insert(Undecided {
                 at: p.bbox.center(),
             });
@@ -304,8 +317,10 @@ pub(crate) fn crossings(
             }
         }
     }
-    if out.is_empty()
-        && let Some(u) = open
+    // A pair left unsettled may hold a crossing the ones found do not stand for; asked for the
+    // first, one found is the answer.
+    if let Some(u) = open
+        && (all || out.is_empty())
     {
         return Err(u);
     }
@@ -1496,6 +1511,90 @@ mod tests {
         let cusp = NurbsSurface::new((3, 1), knots, (4, 2), ctrl, None).unwrap();
         assert!(one_place(&cusp, at(-1e-4), at(1e-4)));
         assert!(!one_place(&cusp, at(-1e-2), at(1e-2)));
+    }
+
+    // The quintic (x, y) = (t², t⁵ − 5t³ + 4t) = (t², t(t² − 1)(t² − 4)), drawn up z from 0 to 1,
+    // crosses itself along two nodes: at (1, 0), where t is ±1, and at (4, 0), where t is ±2. A
+    // search for every crossing that gives up before it is done may have found one node and not
+    // the other: it reports itself undecided, and never one node as the whole answer.
+    #[test]
+    fn a_search_for_every_crossing_cut_short_is_undecided() {
+        let (a, b) = (-2.5f64, 2.5f64);
+        // Each coordinate's value and derivatives at `a`, from its coefficients in powers of t.
+        let jet = |c: &[f64], j: usize| -> f64 {
+            (j..c.len())
+                .map(|k| {
+                    let falling: f64 = (k - j + 1..=k).map(|m| m as f64).product();
+                    c[k] * falling * a.powi((k - j) as i32)
+                })
+                .sum()
+        };
+        let (cx, cy) = ([0.0, 0.0, 1.0], [0.0, 4.0, 0.0, -5.0, 0.0, 1.0]);
+        // The Bézier points over [a, b] by blossoming the Taylor expansion at `a`: the i-th is
+        // the sum over j ≤ i of C(i, j) / C(n, j) · (b − a)^j / j! · f⁽ʲ⁾(a).
+        let n = 5;
+        let choose = |n: usize, k: usize| -> f64 {
+            (0..k).map(|m| (n - m) as f64 / (m + 1) as f64).product()
+        };
+        let mut ctrl = Vec::new();
+        for i in 0..=n {
+            let mut q = Vec2::new(0.0, 0.0);
+            for j in 0..=i {
+                let w = choose(i, j) / choose(n, j) * (b - a).powi(j as i32)
+                    / (1..=j).map(|m| m as f64).product::<f64>();
+                q = q + Vec2::new(jet(&cx, j), jet(&cy, j)) * w;
+            }
+            for z in [0.0, 1.0] {
+                ctrl.push(Point3::new(q.x, q.y, z));
+            }
+        }
+        let knots = (
+            vec![a; n + 1].into_iter().chain(vec![b; n + 1]).collect(),
+            vec![0.0, 0.0, 1.0, 1.0],
+        );
+        let s = NurbsSurface::new((n, 1), knots, (n + 1, 2), ctrl, None).unwrap();
+        let every = Part {
+            patch: &|_: &Bezier| true,
+            at: &|_: Vec2| true,
+            curve: None,
+            plane: None,
+        };
+        // Which nodes the points found lie on; points along a node's line all lie on it.
+        let nodes = |found: &[Crossing]| -> [bool; 2] {
+            assert!(
+                found.iter().all(|x| x.p.y.abs() <= tol::LINEAR),
+                "{found:?}"
+            );
+            assert!(
+                found
+                    .iter()
+                    .all(|x| [1.0, 4.0].iter().any(|n| (x.p.x - n).abs() <= tol::LINEAR))
+            );
+            [1.0, 4.0].map(|n| found.iter().any(|x| (x.p.x - n).abs() <= tol::LINEAR))
+        };
+        let full = crossings(&s, &every, &every, true, &|_, _| Known::Open).unwrap();
+        assert_eq!(nodes(&full), [true, true]);
+        // Every budget short of the search's own: undecided.
+        let mut short = 0;
+        for budget in 0.. {
+            match search(&s, &every, &every, true, &|_, _| Known::Open, budget) {
+                Ok(found) => {
+                    assert_eq!(nodes(&found), [true, true], "budget {budget}");
+                    break;
+                }
+                Err(_) => short += 1,
+            }
+        }
+        // Among them, budgets the search finds a point of one node within and gives up past
+        // before it reaches the other: one node is not the whole answer.
+        let first = (0..short).find(|&budget| {
+            search(&s, &every, &every, false, &|_, _| Known::Open, budget)
+                .is_ok_and(|x| x.len() == 1)
+        });
+        assert!(
+            first.is_some(),
+            "a node is found only once the search is done"
+        );
     }
 
     #[test]
