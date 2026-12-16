@@ -1177,11 +1177,11 @@ edge that continues it tangentially between faces that continue its own, so a fi
 tangent chain, and every edge it runs on into at a kink of at most the chain angle (5° by default,
 0 for tangent edges only) over a face the two share, both convex or both concave; such an edge's
 blend face carries the names of the pair that reached it. At a kink the two pieces meet as at any
-corner of two named edges: kinked away
-from their material over a concave upright, the ball swings round the upright, whether the walls
-are planes or cylinders square to the shared face; kinked toward it, each piece ends on its own
-section at the vertex and the two cut one after the other, so the solid loses the larger cut where
-they overlap. An edge two
+corner of two named edges: the pieces meet in a miter by default. Kinked away from their
+material over a concave upright, two rounds run past it to their common crease; with
+`corner_other: Sweep` the ball turns around the upright instead. Kinked toward their material,
+each piece ends on its own section at the vertex and the two cut one after the other, so the
+solid loses the larger cut where they overlap. An edge two
 pairs pick is blended once, its face named for both. An exact pair takes only the edges where faces
 carrying the two names themselves meet, not every face on their surfaces: where a boss's underside
 lies on the block's top plane, the pair of the boss's side and the underside picks the convex edge
@@ -1231,7 +1231,7 @@ The result is made from the pieces by surgery, the blend sewn in as a face (Jack
 tool, facing out of the body. The two faces the edge joins give up the edge for the tool's contact
 curves; every other edge at the edge's ends is cut back to where its own piece's contact curve ends
 on it; a face a piece ends on takes the tool's end section across the corner it loses; an end
-section two pieces share (a tangent joint, a mitre) is one edge of both; and a sphere corner is a
+section two pieces share (a tangent joint, a miter) is one edge of both; and a sphere corner is a
 face bounded by its three pieces' end arcs. Every curve and point of the result is one the sweeps or
 the tools' own trims made, or one already on the body. The sewn solid is checked, testing only face
 pairs the blend made or changed for crossings, and blend faces on one surface that share an edge (a
@@ -1301,13 +1301,26 @@ Each piece ends where its edge does, in one of ten ways:
 - **On a neighbour's section.** Pieces whose edges continue each other tangentially share their end
   section exactly. They are glued into one tool along it without a boolean: the two blend surfaces
   touch tangentially there, which intersection cannot resolve.
-- **On a mitre.** Two pieces on one face whose other faces are planes mirrored across the plane
+- **On a miter.** Two pieces on one face whose other faces are planes mirrored across the plane
   between them, where that mirror also takes the shared face onto itself: a plane square to it (a
   box's top edges, a pocket's corners), or a sphere centred on it (a square post standing on the
   middle of a ball). The mirror then takes one blend surface onto the other, so they cross on the
   mirror plane, and each piece runs past the corner and is cut there. Two rounds between a plane
   and a sphere are tori about different axes, and their crease is the mirror plane's cut of
   either.
+- **Room for the miter.** Beyond the two end sections the contacts bound the extra
+  region on the shared face. On a plane they are lines or circles; on a sphere they
+  are circles cut by the two contact planes. Check the face's boundary for crossings
+  of these limits and for loops wholly inside, skipping seams. A rim or hole can
+  interrupt the miter even when both strips fit and the tip lies on the face.
+- **On a cylindrical wall.** Where the walls are square to a flat face and one or both are
+  cylinders, the two wall contacts meet on the upright one radius from the face. The contacts
+  on the flat face are lines or circles. Their intersection gives the other end of the crease.
+  Solve the crossing on the strips between those points and sew them with one shared edge.
+  A plane at the other end of a short arc can cut the round before its contact reaches
+  that plane. For two convex rounds, cut the pieces to their own end sections and cut the
+  region between those sections with a third tool. Its two curved faces continue the rounds
+  to the same crease. Where neither construction works, refuse the miter.
 - **Crossing at a corner** ([`blend/strip.rs`](../src/blend/strip.rs)). Two pieces, both convex
   or both concave, sharing one face at a vertex of three faces, across a sharp edge between two
   plane walls that no plane mirrors (a post off the middle of a ball, or longer than it is wide; a
@@ -1329,7 +1342,7 @@ Each piece ends where its edge does, in one of ten ways:
   off the middle of a ball, rounded at 0.5 to 12, the solid holds the volume and area worked by
   hand to 8e-12, each corner's volume being worked two ways that agree to 1e-10.
 
-Where every piece ends square on its own section, on one plane (another face's, or a mitre's
+Where every piece ends square on its own section, on one plane (another face's, or a miter's
 mirror) or at such a corner, no tool is made and nothing is cut: each piece's section is swept a
 little past both ends, and its blend face is rebuilt alone, each contact curve stopped where the
 end's curve meets it and the end's curves put in place of the sweep's own
@@ -1339,7 +1352,7 @@ tools' are. Two pieces whose edges are stretches of one line or circle parted at
 a wall's foot is where the ball's seam meets it, are swept as one strip: its contact with the
 wall is one edge, and its contact with the ball is parted where the seam ends on it, so no two
 faces are left to merge. The strips' own sweeps are not checked, since only their blend faces
-are kept and the sewn solid is checked whole. A square post's four mitred foot rounds on a plate
+are kept and the sewn solid is checked whole. A square post's four mitered foot rounds on a plate
 take 0.23 ms this way against 3.8 cut, and on a ball 3.1 ms against 26. About 1.3 ms of the
 ball's is the fit of its four creases, each a plane's cut of a torus, which no closed form
 gives; 1.5 ms is the sewn solid's check, which settles which way the solid faces by its volume
@@ -1366,7 +1379,7 @@ its own edge does not meet, is refused: the face's boundary would cross itself.
   runs into a corner of several other planes, every edge there convex (an octahedron's apex, or a
   corner earlier chamfers have cut), runs past it and is trimmed by each of those planes: the body
   there is the region inside all of them. The tools cut such a piece; chamfering a solid's edges
-  one after another this way mitres each corner.
+  one after another this way miters each corner.
 - **At a sphere.** Three or more fillets on every edge of a corner of planes, or three on every
   edge of a corner where some of the faces are cylinders, cones, spheres or tori, all convex or all
   concave, at any angles, stop short of the corner where a sphere closes it: the rolling ball's
@@ -1423,7 +1436,7 @@ its own edge does not meet, is refused: the face's boundary would cross itself.
   the other's. The tools cut it.
 
 - **At a flat corner** ([`blend/flat_corner.rs`](../src/blend/flat_corner.rs)). Three or more
-  chamfers on every edge of a convex corner of planes, or the three at a concave one, mitre there,
+  chamfers on every edge of a convex corner of planes, or the three at a concave one, miter there,
   each trimmed by the corner's other planes as above, and the corner is then closed by the plane
   through the points where the two contact lines on each face cross: the plane a chamfer's own
   construction gives a vertex, its bevel lines' ends. It cuts a convex corner, and fills a concave
@@ -1458,11 +1471,11 @@ its own edge does not meet, is refused: the face's boundary would cross itself.
   surface on the same sides (Gregory 1974). The cube is cut from the body and the nine faces glued
   in along its walls, which match edge for edge; the convex fillets' two pieces then merge.
 
-On the tools' path, pieces that meet at a mitre or run through into air stay separate tools, cut one
+On the tools' path, pieces that meet at a miter or run through into air stay separate tools, cut one
 after the other: the second cut meets the first's blend surface across it, where a union of the two
 pieces would have to resolve their faces lying on the same walls. A run of tangent pieces is glued
 into one tool; a piece that will not glue on, as the last piece of a run that closes on itself at a
-mitre does (its far end's mitre cap lies on the first piece's), is cut as a tool of its own.
+miter does (its far end's miter cap lies on the first piece's), is cut as a tool of its own.
 
 A round about a circular edge as tight as itself (a corner arc of the fillet's own radius) reaches
 its axis at one point and turns into a sphere there. A sphere centred on a circular edge's axis
@@ -1645,7 +1658,7 @@ What the region form cannot reach comes back as `Error::Unsupported`, never as a
 - a rolling-ball fillet through a chain vertex another face meets, or whose contact runs past more
   than a run of its end face's edges; and a fillet larger than a convex corner round in its chain
   (the exact path reaches past the corner's axis);
-- blends meeting at a vertex other than as a tangent chain, a mirrored mitre, a convex corner they
+- blends meeting at a vertex other than as a tangent chain, a mirrored miter, a convex corner they
   run through, a corner they cross at, a sphere corner, a ridge or a flat corner (the error names
   the vertex and the faces), and an edge ending where several other faces meet it other than at a
   convex corner of planes, or where a face other than a plane, cylinder or cone meets it;
@@ -1658,6 +1671,21 @@ What the region form cannot reach comes back as `Error::Unsupported`, never as a
   along its edge, such as where its edge runs on, tangent, as a curve other than a line or circle;
 - a chamfer swept along a curved chain whose bevel reaches past the chain's centre of curvature,
   where it would fold over itself.
+
+`FilletOptions` and `ChamferOptions` distinguish two ways a sharp edge can lie between two
+blends. Both default to a miter, the corner users more commonly expect: blending the edges
+in one call then gives the same solid as blending them one after the other.
+
+- `corner_other` applies where the edge bends the other way. At a square post's foot,
+  `CornerOther::Miter` continues the two cylinders to their common crease, leaving a square
+  corner in each horizontal section. `CornerOther::Sweep` carries the ball around the upright,
+  leaving a quarter circle instead. Only constant circular fillets take `Sweep`. A chamfer
+  would turn its section around the edge, making a cone between planes; it refuses `Sweep`.
+- `corner_same` applies where the edge bends the same way. The ball cannot touch it.
+  `CornerSame::Miter` is the only choice.
+
+These choices are independent of the treatment of a rim beside a round and of `corner` for
+three or more chamfers.
 
 `fillet_with` takes how a round meets a sharp edge bent the other way where a face its ball
 touches ends within the ball's reach. By default the ball rides that edge. With
@@ -1726,7 +1754,7 @@ default's, bit for bit.
   round by the linear law is a cone, is rolled too.
 - **`corner`** closes three or more chamfers that meet at a corner. `flat` cuts them by the plane
   through the points where their contact lines cross, as `either` does. `point` leaves that
-  plane out, so the mitred bevels' planes run on to where they meet: it closes corners no flat
+  plane out, so the mitered bevels' planes run on to where they meet: it closes corners no flat
   does, as four chamfers at a pyramid's apex over a rectangle.
 - **`measure: along_face`** sets a chamfer's distances, and a conic's setback, along the face in
   the plane square to the edge. On a face whose section there is a circle (a cylinder beside a
@@ -1792,7 +1820,11 @@ tangent contact all round them:
   travel of that radius, shrinking evenly to the edge's own radius, and from there is the fillet's
   ball: its centre runs on a line, so it sweeps a cone, or a cylinder where the radius is the
   largest. Every face is a plane, a cylinder, a cone or a sphere, each tangent to the next. Fillets
-  of unequal radii that meet any other way are mitred, the solid less each one's region.
+  of unequal radii that meet any other way are mitered. At a post's foot or the inside
+  corner of an L the smaller radius makes the miter and the larger round runs up to it,
+  leaving the difference of the end sections exposed. The larger edge is included in
+  the smaller round there. Its own strip already covers the smaller strip, but the
+  corner past the upright needs both edges in the smaller round.
 
 Both first cut the corner away as far as each fillet's start and fillet each edge from inside the
 cut, so no fillet has to be cut against another.

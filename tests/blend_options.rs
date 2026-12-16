@@ -242,6 +242,66 @@ fn variable() -> Radius<'static> {
     }
 }
 
+#[test]
+fn a_posts_foot_is_mitered_unless_a_swept_corner_is_requested() {
+    let post = primitive::block(
+        &Frame::WORLD.translated(Vec3::new(3., 3., 9.)),
+        Vec3::new(4., 4., 6.),
+        "post",
+    )
+    .unwrap();
+    let b = union(&block(), &post).unwrap();
+    let names = ["u_min", "u_max", "v_min", "v_max"].map(|s| format!("post.{s}"));
+    let pairs = names.each_ref().map(|a| EdgeName {
+        a,
+        b: "b.end",
+        exact: true,
+    });
+    let ids = [(3., 5.), (7., 5.), (5., 3.), (5., 7.)]
+        .map(|(x, y)| measure::edge_at(&b, Vec3::new(x, y, 10.)).unwrap().0);
+    // At height z above the plate the fill is w = 1 - √(1 - (1 - z)²) wide.
+    // Four strips of length 4 and four squares of side w, or four quarter discs
+    // where the ball swings. The integrals of w and w² from 0 to 1 are below.
+    let strips = 16. * (1. - FRAC_PI_4);
+    let square = 5. / 3. - PI / 2.;
+    let base = 1000. + 4. * 4. * 5.;
+    // Two passes by opposite walls and one pass around the post give the same miter.
+    let first = fillet_named(&b, &pairs[..2], 1., "first").unwrap();
+    let split = fillet_named(&first, &pairs[2..], 1., "second").unwrap();
+    assert!(springrep::check::check(&split).is_empty());
+    let area = 600. + 16. * 5. - 16. - (36. - 16.) + 4. * (6. * PI / 2. - 2.);
+    assert!((measure::volume(&split) - (base + strips + 4. * square)).abs() < 1e-9);
+    assert!((measure::area(&split) - area).abs() < 1e-9);
+    for edges in [Edges::Names(&pairs), Edges::Ids(&ids)] {
+        // A unit bevel has w = 1-z. Its area is the integral of the perimeter
+        // 16 + 8w along the diagonal, and it covers the same strips as the round.
+        let bevel = |options: ChamferOptions| {
+            chamfer_with(&b, edges, ChamferSize::Distance(1.), &options, "bevel")
+        };
+        let opts = ChamferOptions::default();
+        assert_eq!(opts.corner_same, CornerSame::Miter);
+        let cut = bevel(opts.clone()).unwrap();
+        assert!(springrep::check::check(&cut).is_empty());
+        assert!((measure::volume(&cut) - (base + 8. + 4. / 3.)).abs() < 1e-9);
+        assert!((measure::area(&cut) - (680. - 36. + 20. * 2f64.sqrt())).abs() < 1e-9);
+        unsupported(bevel(opts.corner_other(CornerOther::Sweep)), "corner_other");
+        for rim in [RimOther::Ride, RimOther::Extend] {
+            let opts = FilletOptions::default().rim_other(rim);
+            let round = |opts: &FilletOptions| {
+                fillet_with(&b, edges, Radius::Constant(1.), opts, "root").unwrap()
+            };
+            let swung = round(&opts.clone().corner_other(CornerOther::Sweep));
+            assert!((measure::volume(&swung) - (base + strips + PI * square)).abs() < 1e-9);
+            let mitered = round(&opts);
+            assert!(springrep::check::check(&mitered).is_empty());
+            assert!((measure::volume(&mitered) - (base + strips + 4. * square)).abs() < 1e-9);
+            // Each cylindrical patch has length 4 + 2w along its quarter arc.
+            // Remove the covered strips on the post and the plate's square frame.
+            assert!((measure::area(&mitered) - area).abs() < 1e-9);
+        }
+    }
+}
+
 fn unsupported(got: Result<Brep>, setting: &str) {
     assert!(
         matches!(&got, Err(Error::Unsupported(s)) if s.contains(setting)),
@@ -270,6 +330,14 @@ fn unbuilt_settings_are_named() {
     let ids = Edges::Ids(&[e]);
     let conic = |measure| f().section(FilletSection::Conic { rho: 0.5, measure });
     let section = conic(Measure::Straight);
+    unsupported(
+        ask(ids, variable(), &f().corner_other(CornerOther::Sweep)),
+        "corner_other",
+    );
+    unsupported(
+        ask(ids, r, &section.clone().corner_other(CornerOther::Sweep)),
+        "corner_other",
+    );
     unsupported(ask(ids, variable(), &section), "section");
     unsupported(ask(ids, r, &section.clone().chain_angle(0.)), "chain_angle");
     unsupported(ask(ids, r, &section.clone().end(FilletEnd::Blend)), "end");
@@ -313,6 +381,7 @@ fn unbuilt_settings_are_named() {
     let c = ChamferOptions::default;
     let bevel =
         |options: &ChamferOptions| chamfer_with(&b, edges, ChamferSize::Distance(1.), options, "f");
+    unsupported(bevel(&c().corner_other(CornerOther::Sweep)), "corner_other");
     for options in [
         c().corner(Corner::Flat),
         c().corner(Corner::Point),

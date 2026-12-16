@@ -484,8 +484,7 @@ fn moved_and_rounded_by(
     } else {
         // The blend names its faces under a feature of its own, renamed below after the convex
         // edges of `s`, so a face of `s` that already carries `<feature>.round_<i>` keeps it.
-        let rounded =
-            blend::fillet_edges_mitred_about(ctx, &moved, &edges, distance, &spines, BLEND)?;
+        let rounded = blend::fillet_edges_about(ctx, &moved, &edges, distance, &spines, BLEND)?;
         let index = |g: FaceId, j: usize| -> Option<usize> {
             // A move that kept the topology keeps every edge's id.
             if same_topology && let Some(i) = convex.iter().position(|&e| e == edges[j]) {
@@ -947,7 +946,15 @@ mod tests {
         ];
         for (w, t, d, h, r) in cases {
             let b = prism(&[[0.0, 0.0], [w, 0.0], [w, t], [t, t], [t, d], [0.0, d]], h);
-            let out = blend::fillet_edges(&b, &convex_edges(&b).unwrap(), r, "fil").unwrap();
+            let edges = convex_edges(&b).unwrap();
+            let out = blend::fillet_with(
+                &b,
+                blend::Edges::Ids(&edges),
+                blend::Radius::Constant(r),
+                &blend::FilletOptions::default().corner_other(blend::CornerOther::Sweep),
+                "fil",
+            )
+            .unwrap();
             assert!(
                 crate::check::check(&out).is_empty(),
                 "{:?}",
@@ -967,12 +974,14 @@ mod tests {
             let ((va, sa), (vb, sb), (vc, sc)) =
                 (rounded(w, t, h), rounded(t, d, h), rounded(t, t, h));
             let core_h = h - 2.0 * r;
-            let volume = va + vb - vc - k * (core_h * r * r + 4.0 / 3.0 * r.powi(3))
-                + 2.0 * k * (5.0 / 3.0 - PI / 2.0) * r.powi(3);
-            let area = sa + sb
-                - sc
-                - k * (2.0 * core_h * r + 4.0 * r * r)
-                - 2.0 * ((2.0 - PI / 2.0) * (PI / 2.0 - 1.0) - k) * r * r;
+            let miter = blend::fillet_edges(&b, &edges, r, "fil").unwrap();
+            assert!(crate::check::check(&miter).is_empty());
+            let v = va + vb - vc - k * (core_h * r * r + 4.0 / 3.0 * r.powi(3));
+            let a = sa + sb - sc - k * (2.0 * core_h * r + 4.0 * r * r);
+            close(measure::volume(&miter), v);
+            close(measure::area(&miter), a);
+            let volume = v + 2.0 * k * (5.0 / 3.0 - PI / 2.0) * r.powi(3);
+            let area = a - 2.0 * ((2.0 - PI / 2.0) * (PI / 2.0 - 1.0) - k) * r * r;
             close(measure::volume(&out), volume);
             close(measure::area(&out), area);
             // Written and read back, the swing's torus, whose pole lies on its boundary, is

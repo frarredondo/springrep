@@ -122,7 +122,7 @@ fn moved_and_rounded(ctx: &Ctx, s: &Brep, open: &[FaceId], by: f64, feature: &st
     if edges.is_empty() {
         return Ok(moved);
     }
-    blend::fillet_edges_mitred(ctx, &moved, &edges, by.abs(), feature)
+    blend::fillet_edges_in(ctx, &moved, &edges, by.abs(), feature)
 }
 
 /// `s` less the points within `t` of its faces other than `open`: the union of those faces' slabs

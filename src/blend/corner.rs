@@ -176,7 +176,7 @@ struct BaseArc {
 /// The corners where two picked edges of one flat face, the plate, meet over a sharp edge square to
 /// it that bends the other way: convex rounds over a concave edge, as along the top of an L where
 /// its arms meet, or concave fills over a convex edge, as at a boss's foot round its corner. The
-/// ball does not stop where the two pieces would mitre: it swings round the sharp edge, touching
+/// ball does not stop where the two pieces would miter: it swings round the sharp edge, touching
 /// it, its centre on the arc of radius r about the edge, r off the plate on the ball's side. Each
 /// piece ends on the plane through the sharp edge square to its own edge, and the corner tool is
 /// what the swing leaves of the material or the air the ball stands in: the region within
@@ -263,6 +263,7 @@ pub(super) fn sharp(
 /// walls' normals into it, `walls` the two walls. A flat plate stands square to the edge; a
 /// `ball` plate is a sphere, its center and radius.
 struct Sharp {
+    upright: EdgeId,
     i: usize,
     j: usize,
     plate: FaceId,
@@ -348,6 +349,7 @@ fn sharp_at(body: &Brep, picked: &[Picked], v: VertexId, r: f64) -> Option<Sharp
         (-n, o1, o2)
     };
     Some(Sharp {
+        upright: c,
         i,
         j,
         plate,
@@ -359,6 +361,22 @@ fn sharp_at(body: &Brep, picked: &[Picked], v: VertexId, r: f64) -> Option<Sharp
         along: line.dir,
         ball,
     })
+}
+
+/// A straight upright between two walls square to the shared plane, at least one
+/// cylindrical. Both rounds reach the upright one radius from the plane.
+pub(super) fn curved_upright(
+    body: &Brep,
+    picked: &[Picked],
+    v: VertexId,
+    r: f64,
+) -> Option<EdgeId> {
+    let corner = sharp_at(body, picked, v, r)?;
+    corner
+        .walls
+        .iter()
+        .any(|&w| matches!(body.face(w).surface, Surface::Cylinder(_)))
+        .then_some(corner.upright)
 }
 
 /// Where the ball of radius `r` swinging round the sharp edge at `v` ([`sharp`]) turns through so
@@ -373,7 +391,7 @@ fn sharp_at(body: &Brep, picked: &[Picked], v: VertexId, r: f64) -> Option<Sharp
 /// the cylinder's circle is crossed outright. The balls being of one radius, the farther
 /// crossing bounds how far either piece run on lies from the swing. Both cross on the same side
 /// of the swing's circle, so the two pieces' sections on the plane lie within that bound of each
-/// other as well. Where corners are asked to mitre rather than swing, the two pieces run on
+/// other as well. With the default miter, the two pieces run on and
 /// cross within the same bound of that plane, so it serves there too.
 pub(super) fn slight_swing(
     body: &Brep,

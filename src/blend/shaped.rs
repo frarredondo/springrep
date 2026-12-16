@@ -1443,11 +1443,10 @@ fn variable_wedge(ctx: &Ctx, s: &Brep, e: EdgeId, feet: [Point3; 2], n: Vec3) ->
 
 /// `s` with each of `edges` rounded at its own radius, each edge with its tangent chain. Where
 /// three rounds of different radii meet at a corner of three planes the corner is closed without
-/// a crease (`uneven`). Where convex rounds of different radii meet any other way they are
-/// mitred, the solid less every round's region. Where concave rounds of radii `ra < rb` meet,
-/// the corner takes the round at `ra` and the edge of `rb` runs on at `rb` beside it: the solid
-/// with, for each radius `r` named, the fill of every concave edge named at `r` or more rounded at
-/// `r` added. The concave rounds are made first, and the convex ones run on round them.
+/// a crease (`uneven`). Where two rounds of radii `ra < rb` meet across an upright of the
+/// other convexity, the corner takes the miter at `ra` and the edge of `rb` runs on at `rb`
+/// beside it. Across an upright of the same convexity the rounds trim each other. The concave
+/// rounds are made first, and the convex ones run on around them.
 pub fn fillet_radii(s: &Brep, edges: &[(EdgeId, f64)], feature: &str) -> Result<Brep> {
     super::twins::fillet_radii(&Ctx::NONE, s, edges, feature)
 }
@@ -1546,10 +1545,30 @@ fn fillet_radii_falling(
     let mut radii: Vec<f64> = outer.iter().map(|e| e.1).collect();
     radii.sort_by(|a, b| b.total_cmp(a));
     radii.dedup();
+    // At the inside corner of an L, cutting the two strips separately misses the
+    // square beyond both ends. Include the larger edge in the smaller cut there:
+    // the larger cut already removes that strip, leaving just the miter to add.
+    // At an outside corner the cuts already overlap and trim each other.
+    let mut also = Vec::new();
+    if radii.len() > 1 {
+        let ids: Vec<_> = outer.iter().map(|e| e.0).collect();
+        let picked = super::Edges::Ids(&ids).selected(&filled)?;
+        for (v, at) in super::picked_at_vertices(&filled, &picked) {
+            let [i, j] = at[..] else { continue };
+            let (a, b) = (outer[i], outer[j]);
+            if a.1 != b.1 && super::bend_between(&filled, &picked, (i, j), v) == Some(false) {
+                also.push(if a.1 < b.1 { (b.0, a.1) } else { (a.0, b.1) });
+            }
+        }
+    }
     let mut out: Option<Brep> = None;
     for r in radii {
         ctx.poll()?;
-        let these: Vec<EdgeId> = outer.iter().filter(|e| e.1 == r).map(|e| e.0).collect();
+        let these: Vec<EdgeId> = outer
+            .iter()
+            .filter(|&&(edge, radius)| radius == r || also.contains(&(edge, r)))
+            .map(|e| e.0)
+            .collect();
         let round = super::fillet_edges_falling(ctx, &filled, &these, r, fallback, "\u{1}fil")?;
         out = Some(match out {
             None => round,
@@ -2221,7 +2240,7 @@ mod tests {
     }
 
     #[test]
-    fn rounds_of_two_radii_at_a_corner_meet_mitred() {
+    fn rounds_of_two_radii_at_a_corner_meet_mitered() {
         // A 10 cube, the top edge along x rounded 2 and the one along y rounded 1. Each takes
         // (1 − π/4)·r²·10; where they meet at the corner the strips share ∫ L₂(w)·L₁(w) dw over
         // the depth w below the top, L_r(w) = r − √(r² − (r − w)²) being a strip's width there.

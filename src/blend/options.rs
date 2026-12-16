@@ -82,6 +82,27 @@ setting! {
 }
 
 setting! {
+    /// How two blends meet across a sharp edge of opposite convexity, as at a post's foot.
+    /// This includes a kink within the chain angle, whether one edge or both were picked.
+    CornerOther {
+        /// Run the blends on to their common crease.
+        #[default]
+        Miter,
+        /// Sweep the section around the sharp edge. Only constant circular fillets support this.
+        Sweep,
+    }
+}
+
+setting! {
+    /// How two blends meet across a sharp edge of the same convexity.
+    CornerSame {
+        /// Trim the two blends against each other where the ball cannot touch the edge.
+        #[default]
+        Miter,
+    }
+}
+
+setting! {
     /// How a round meets an unnamed sharp edge of the same convexity.
     RimSame {
         /// Run on at full radius and cut the round by the faces it meets.
@@ -241,6 +262,11 @@ pub struct FilletOptions {
     /// Maximum turn along a chain, in radians, from 0 to π/18.
     pub chain_angle: f64,
     pub section: FilletSection,
+    /// Two rounds across a sharp edge of opposite convexity. Defaults to a miter.
+    /// Also applies at a kink followed within `chain_angle`.
+    pub corner_other: CornerOther,
+    /// Two rounds across a sharp edge of the same convexity. Always a miter.
+    pub corner_same: CornerSame,
     /// Contact reaching a sharp edge of opposite convexity.
     pub rim_other: RimOther,
     /// Contact reaching a sharp edge of matching convexity.
@@ -266,6 +292,8 @@ impl Default for FilletOptions {
         Self {
             chain_angle: CHAIN_ANGLE,
             section: FilletSection::Circular,
+            corner_other: CornerOther::Miter,
+            corner_same: CornerSame::Miter,
             rim_other: RimOther::Ride,
             rim_same: RimSame::Cut,
             fallback: Fallback::Cut,
@@ -287,6 +315,10 @@ pub struct ChamferOptions {
     pub chain_angle: f64,
     /// How three or more bevels meet.
     pub corner: Corner,
+    /// Two bevels across an edge of opposite convexity. Only a miter is built.
+    pub corner_other: CornerOther,
+    /// Two bevels across an edge of the same convexity. Always a miter.
+    pub corner_same: CornerSame,
     /// How distances are measured on a curved face.
     pub measure: Measure,
 }
@@ -296,6 +328,8 @@ impl Default for ChamferOptions {
         Self {
             chain_angle: CHAIN_ANGLE,
             corner: Corner::Either,
+            corner_other: CornerOther::Miter,
+            corner_same: CornerSame::Miter,
             measure: Measure::Straight,
         }
     }
@@ -331,11 +365,15 @@ impl FilletOptions {
         chain_angle: f64, rim_other: RimOther, rim_same: RimSame, fallback: Fallback,
         onto_other: OntoOther, onto_same: OntoSame, order: Order, end: FilletEnd,
         keep: Vec<Point3>, law: Law, section: FilletSection,
+        corner_other: CornerOther, corner_same: CornerSame,
     }
 }
 
 impl ChamferOptions {
-    builders! { chain_angle: f64, corner: Corner, measure: Measure }
+    builders! {
+        chain_angle: f64, corner: Corner, measure: Measure,
+        corner_other: CornerOther, corner_same: CornerSame,
+    }
 }
 
 /// Round the selected edges with the given settings. Unbuilt settings return
@@ -814,7 +852,10 @@ pub(super) fn fillet_in(
     let mut unbuilt = options.clone();
     let rim = options.rim_other;
     match (radius, &options.section) {
-        (Constant(_), Circular) => unbuilt.chain_angle = CHAIN_ANGLE,
+        (Constant(_), Circular) => {
+            unbuilt.chain_angle = CHAIN_ANGLE;
+            unbuilt.corner_other = CornerOther::Miter;
+        }
         (Constant(_), _) => unbuilt.section = Circular,
         _ => {}
     }
@@ -829,6 +870,7 @@ pub(super) fn fillet_in(
     let rims = Rims {
         other: rim,
         fallback: options.fallback,
+        corner_other: options.corner_other,
     };
     // Only a radius that varies along its chain has a law to follow.
     unbuilt.law = Law::Linear;

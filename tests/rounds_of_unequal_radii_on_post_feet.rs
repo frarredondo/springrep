@@ -5,15 +5,12 @@
 //! lone round's end does.
 //!
 //! On a plate each foot's round is a cylinder adding `r²(1 − π/4)` per length, ending flush with
-//! the walls beside it. Where two rounded feet meet, the ball swings round the post's upright
-//! edge: a quarter turn of the round's section about the edge, adding by Pappus `(π/2)·m`, `m`
-//! the section's first moment about the edge, `r³(5/6 − π/4)`: the square `r` wide, `r³/2`, less
-//! the quarter disc, `(πr²/4)(r − 4r/3π)`.
+//! the walls beside it. Where the feet meet, the smaller radius makes a miter.
 
 use std::f64::consts::PI;
 
 use springrep::{
-    blend::fillet_radii,
+    blend::{EdgeName, Edges, FilletOptions, Radius, fillet_radii, fillet_with},
     boolean::union,
     check,
     math::{Frame, Point3, Vec3},
@@ -43,10 +40,6 @@ fn fill(r: f64) -> f64 {
     SIDE * r * r * (1.0 - PI / 4.0)
 }
 
-fn swing(r: f64) -> f64 {
-    PI / 2.0 * r.powi(3) * (5.0 / 6.0 - PI / 4.0)
-}
-
 fn close(got: f64, want: f64) {
     assert!(
         (got - want).abs() <= 1e-9 * want.abs().max(1.0),
@@ -67,7 +60,7 @@ fn rounds_of_two_radii_on_a_post_s_opposite_feet_both_add_their_fills() {
 }
 
 #[test]
-fn rounds_of_two_radii_on_all_a_post_s_feet_swing_round_its_corners_at_the_smaller() {
+fn rounds_of_two_radii_on_all_a_post_s_feet_miter_at_the_smaller_radius() {
     let (body, feet) = post();
     let out = fillet_radii(
         &body,
@@ -75,11 +68,36 @@ fn rounds_of_two_radii_on_all_a_post_s_feet_swing_round_its_corners_at_the_small
         "f",
     )
     .unwrap();
-    assert!(check::check(&out).is_empty());
-    close(
-        measure::volume(&out),
-        measure::volume(&body) + 2.0 * (fill(RA) + fill(RB)) + 4.0 * swing(RA),
-    );
+    let names = ["post.v_min", "post.u_max", "post.v_max", "post.u_min"].map(|a| EdgeName {
+        a,
+        b: "plate.end",
+        exact: true,
+    });
+    let named = fillet_with(
+        &body,
+        Edges::Names(&names),
+        Radius::PerEdge(&[RB, RA, RB, RA]),
+        &FilletOptions::default(),
+        "f",
+    )
+    .unwrap();
+    // At height z the miter adds a square of side w = a - √(2az-z²). Integrate
+    // w² in height, and 2w along the smaller arc for the extra cylinder area.
+    // The larger round exposes the difference of the end sections at each corner.
+    let (a, b) = (RA, RB);
+    let square = a.powi(3) * (5. / 3. - PI / 2.);
+    let corner = a * a * (PI - 2.) - a * a + (b * b - a * a) * (1. - PI / 4.);
+    let volume = 20. * 20. * PLATE + SIDE * SIDE * 5. + 2. * (fill(a) + fill(b)) + 4. * square;
+    let area = 2. * 20. * 20.
+        + 80. * PLATE
+        + 4. * SIDE * 5.
+        + 2. * SIDE * (a + b) * (PI / 2. - 2.)
+        + 4. * corner;
+    for result in [out, named] {
+        assert!(check::check(&result).is_empty());
+        close(measure::volume(&result), volume);
+        close(measure::area(&result), area);
+    }
 }
 
 #[test]

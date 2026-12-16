@@ -9,6 +9,7 @@ pub(super) fn blend(
     body: &Brep,
     picked: &[Picked],
     kind: Kind,
+    rims: Rims,
     feature: &str,
 ) -> Result<Option<Brep>> {
     let Kind::Fillet { radius } = kind else {
@@ -29,7 +30,22 @@ pub(super) fn blend(
         }) {
             return Ok(None);
         }
-        return rolled(ctx, body, picked, radius, feature);
+        return rolled(ctx, body, picked, radius, rims, feature);
+    }
+    // The straight builder cuts each piece independently. It cannot
+    // supply a swept patch between two picks at a sharp upright.
+    if rims.corner_other == CornerOther::Sweep
+        && picked_at_vertices(body, picked)
+            .into_iter()
+            .any(|(v, links)| {
+                links.iter().enumerate().any(|(k, &i)| {
+                    links[k + 1..]
+                        .iter()
+                        .any(|&j| bend_between(body, picked, (i, j), v) == Some(true))
+                })
+            })
+    {
+        return Ok(None);
     }
     straight(ctx, body, picked, radius, feature)
 }
@@ -205,6 +221,7 @@ fn rolled(
     body: &Brep,
     picked: &[Picked],
     r: f64,
+    rims: Rims,
     feature: &str,
 ) -> Result<Option<Brep>> {
     use crate::boolean::twins::difference_in;
@@ -370,6 +387,7 @@ fn rolled(
                 ctx,
                 &bare,
                 &Joint {
+                    rims,
                     body,
                     hub,
                     flat,
@@ -383,19 +401,24 @@ fn rolled(
             );
         }
     }
-    let mut out = fillet_edges_in(
-        ctx,
-        &bare,
-        &edges.into_iter().collect::<Vec<_>>(),
-        r,
-        "\u{1}fresh",
-    )?;
+    let round = |body: &Brep, edges: &[EdgeId], feature: &str| {
+        blend_edges(
+            ctx,
+            body,
+            edges,
+            CHAIN_ANGLE,
+            (rims, Corner::Either),
+            Kind::Fillet { radius: r },
+            feature,
+        )
+    };
+    let mut out = round(&bare, &edges.into_iter().collect::<Vec<_>>(), "\u{1}fresh")?;
     restore(&mut out, "\u{1}fresh", &names);
     let again = between(&out, pair);
     if again.is_empty() {
         return Ok(None);
     }
-    let mut result = fillet_edges_in(ctx, &out, &again, r, "\u{1}again")?;
+    let mut result = round(&out, &again, "\u{1}again")?;
     restore(&mut result, "\u{1}again", old);
     Ok(Some(result))
 }
@@ -413,6 +436,7 @@ fn restore(out: &mut Brep, mark: &str, names: &BTreeSet<FaceName>) {
 }
 
 struct Joint<'a> {
+    rims: Rims,
     body: &'a Brep,
     hub: FaceId,
     flat: FaceId,
@@ -431,6 +455,7 @@ struct Joint<'a> {
 fn together(ctx: &Ctx, bare: &Brep, j: &Joint) -> Result<Option<Brep>> {
     use crate::boolean::twins::difference_in;
     let Joint {
+        rims,
         body,
         hub,
         flat,
@@ -553,7 +578,7 @@ fn together(ctx: &Ctx, bare: &Brep, j: &Joint) -> Result<Option<Brep>> {
     let mut new = fillet_named_in(
         ctx,
         &upper,
-        Pairs(&pairs, CHAIN_ANGLE, Rims::RIDE, Corner::Either),
+        Pairs(&pairs, CHAIN_ANGLE, rims, Corner::Either),
         r,
         "\u{1}joint",
     )?;

@@ -1,6 +1,7 @@
 //! Chamfers and fillets on small swept solids against closed-form volume and area, each result
 //! checked valid and watertight, with the blend faces named by the operation.
 
+mod common;
 use std::f64::consts::{FRAC_PI_2, PI};
 
 use springrep::{
@@ -491,19 +492,78 @@ fn a_fillet_runs_on_round_a_rim_that_bows_out_behind_its_edge_within_the_chain_a
         loops: vec![ProfileLoop { segments }],
     };
     let body = extrude(&profile, &at_z(0.0), 4.0, "p").unwrap();
-    use springrep::{blend::fillet_edges, measure::edge_at};
+    use springrep::{
+        blend::{CornerOther, Edges, FilletOptions, Radius, fillet_with},
+        measure::edge_at,
+    };
     let at_top = |x: f64, y: f64| edge_at(&body, Vec3::new(x, y, 4.0)).unwrap().0;
     let side = at_top(30.0, 0.0);
     let half = 0.5 * (at(end) + at(corners[0]));
     let mid = c + Vec2::new(half.cos(), half.sin()) * radius;
     let chain = [side, at_top(mid.x, mid.y)];
-    let one = fillet_edges(&body, &[side], 2.0, "f").unwrap();
-    let all = fillet_edges(&body, &chain, 2.0, "f").unwrap();
+    let options = FilletOptions::default().corner_other(CornerOther::Sweep);
+    let make =
+        |ids| fillet_with(&body, Edges::Ids(ids), Radius::Constant(2.), &options, "f").unwrap();
+    let one = make(&chain[..1]);
+    let all = make(&chain);
     let issues = check::check(&one);
     assert!(issues.is_empty(), "{issues:?}");
     assert_eq!(measure::volume(&one), measure::volume(&all));
     assert_eq!(measure::area(&one), measure::area(&all));
     assert_eq!(one.face_count(), all.face_count());
+    let rounds = |b: &Brep| {
+        b.face_ids()
+            .filter(|&f| b.face(f).names.iter().any(|n| n.feature == "f"))
+            .count()
+    };
+    assert_eq!(rounds(&one), 3);
+    // The toe cuts the circular strip before its top contact reaches
+    // the toe plane. Between the two end sections the miter still fits.
+    // At offset w, intersect y=w with the circle of radius R-w:
+    // (x+1)²=1-2w(R-50). The straight strip gains -x and the arc
+    // gains its change of angle times R-w. Subtract the sweep's w·phi.
+    let phi = (1_f64 / 50.).atan();
+    let extra = gauss(0., PI / 2., |t| {
+        let w = 2. * (1. - t.cos());
+        let u = (1. - 2. * w * (radius - 50.)).sqrt();
+        let turn = u.atan2(50. - w) - phi;
+        (1. - u + (radius - w) * turn - w * phi) * 2. * (1. - t.sin()) * 2. * t.sin()
+    });
+    let tip = Vec3::new((1. - 4. * (radius - 50.)).sqrt() - 1., 2., 4.);
+    let seed = fillet_edges(&body, &[side], 2., "f").unwrap();
+    let both = fillet_with(
+        &body,
+        Edges::Ids(&chain),
+        Radius::Constant(2.),
+        &FilletOptions::default(),
+        "f",
+    )
+    .unwrap();
+    assert_eq!(measure::volume(&seed), measure::volume(&both));
+    assert_eq!(measure::area(&seed), measure::area(&both));
+    for b in [
+        seed,
+        both,
+        fillet_edges(&body, &[chain[1], chain[0]], 2., "f").unwrap(),
+    ] {
+        assert!(check::check(&b).is_empty());
+        assert_eq!(rounds(&b), 2);
+        assert!(b.edge_ids().any(|e| {
+            let uses = b.edge_uses(e);
+            uses.len() == 2
+                && uses.iter().all(|&c| {
+                    b.face(b.coedge_face(c))
+                        .names
+                        .iter()
+                        .any(|n| n.feature == "f")
+                })
+        }));
+        assert!(
+            b.vertex_ids()
+                .any(|v| b.vertex(v).point.dist(tip) < tol::LINEAR)
+        );
+        assert!((measure::volume(&one) - measure::volume(&b) - extra).abs() < 1e-8);
+    }
 }
 
 /// The section a fillet of 3 fills at the foot of a wall standing on a ledge 2 wide, whose ball,
@@ -663,7 +723,7 @@ fn an_edge_two_pairs_pick_is_blended_once() {
 }
 
 #[test]
-fn chamfers_meeting_at_corners_are_mitred() {
+fn chamfers_meeting_at_corners_are_mitered() {
     let (w, d, h, c) = (20.0, 12.0, 8.0, 1.5);
     let pairs = [
         ("box.end", "box.u_min"),
@@ -1154,15 +1214,15 @@ fn chamfers_meeting_at_a_corner_close_it_with_the_plane_of_their_contacts() {
     );
     assert_eq!((b.face_count(), names(&b, "c.corner")), (26, 8));
     // The octahedron |x| + |y| + |z| ≤ 10, all edges chamfered √6 at once: four chamfers at each
-    // corner, whose contact crossings lie on the plane 4 in from it, |x| = 6. Past the mitred
+    // corner, whose contact crossings lie on the plane 4 in from it, |x| = 6. Past the mitered
     // corners (as chamfered one at a time) each corner loses the square pyramid of height 2 on
     // the square of side 4.
     let o = octahedron(10.0);
     let edges: Vec<EdgeId> = o.edge_ids().collect();
     let b = chamfer_edges(&o, &edges, 6f64.sqrt(), "c").unwrap();
-    let mitred = 4000.0 / 3.0 - 8.0 * (3.0 * 52.0 / 3.0 - 8.0);
+    let mitered = 4000.0 / 3.0 - 8.0 * (3.0 * 52.0 / 3.0 - 8.0);
     let area = 8.0 * sqrt3 / 4.0 * 32.0 + 12.0 * 4.0 * sqrt2 * 4.0 + 6.0 * 16.0;
-    assert_solid(&b, mitred - 6.0 * 16.0 * 2.0 / 3.0, area);
+    assert_solid(&b, mitered - 6.0 * 16.0 * 2.0 / 3.0, area);
     assert_eq!((b.face_count(), names(&b, "c.corner")), (26, 6));
 }
 
@@ -1407,7 +1467,7 @@ fn gauss(a: f64, b: f64, f: impl Fn(f64) -> f64) -> f64 {
 enum Stop {
     Wall(f64),
     Under(f64),
-    Mitre(f64),
+    Miter(f64),
     Swing(f64),
 }
 
@@ -1415,7 +1475,7 @@ impl Stop {
     fn at(self, x: f64) -> f64 {
         match self {
             Stop::Wall(y) | Stop::Under(y) | Stop::Swing(y) => y,
-            Stop::Mitre(sign) => sign * x,
+            Stop::Miter(sign) => sign * x,
         }
     }
 }
@@ -1567,7 +1627,7 @@ impl Foot {
             .iter()
             .map(|stop| match *stop {
                 Stop::Wall(y) => self.over_spandrel(|rho, _| rho / (rho * rho - y * y).sqrt()),
-                Stop::Under(_) | Stop::Mitre(_) | Stop::Swing(_) => 0.0,
+                Stop::Under(_) | Stop::Miter(_) | Stop::Swing(_) => 0.0,
             })
             .sum();
         face - on_wall - on_ball + ends
@@ -2208,25 +2268,42 @@ fn assert_swings(b: &Brep, swings: &[Swing]) {
 /// hand-worked torus, every crease to its hand-worked ends, and the solid to the hand-worked
 /// volume and area. A crossing corner's volume is worked two ways, which must agree.
 fn assert_foot(
-    (centre, size): (Vec2, Vec2),
+    post: (Vec2, Vec2),
     blend: Size,
     walls: &[usize],
     stops: &[[Stop; 2]],
     crossing: &[[usize; 2]],
 ) -> Brep {
+    let miter = assert_foot_with(post, blend, walls, stops, crossing, false);
+    if matches!(blend, Size::Round(_)) && walls.len() > 1 {
+        assert_foot_with(post, blend, walls, stops, crossing, true)
+    } else {
+        miter
+    }
+}
+
+fn assert_foot_with(
+    (centre, size): (Vec2, Vec2),
+    blend: Size,
+    walls: &[usize],
+    stops: &[[Stop; 2]],
+    crossing: &[[usize; 2]],
+    sweep: bool,
+) -> Brep {
     let body = post_on_ball(centre, size);
     let pairs: Vec<(&str, &str)> = walls.iter().map(|&w| (WALLS[w].0, "ball.skin")).collect();
     let b = match blend {
+        Size::Round(r) if sweep => common::swept(&body, &pairs, r, "foot"),
         Size::Round(r) | Size::Rim(r) => fillet(&body, &pairs, r, "foot"),
         Size::Bevel(d) => chamfer(&body, &pairs, d, "foot"),
     }
     .unwrap();
-    // A round's ball swings round every corner between two walls both blended, where its
+    // With Sweep the ball swings round every corner between two walls both blended, where its
     // circles keep clear along the swing ([`Swing::clear`]): its stops there are the swing's,
-    // whatever crossing or mitre a chamfer takes, and the corner is the swing's. Where one
+    // whatever crossing or miter a chamfer takes, and the corner is the swing's. Where one
     // corner's do not, the rounds cross past at every corner, as a chamfer's do.
     let swings: Vec<(usize, usize)> = match blend {
-        Size::Round(_) => (0..walls.len())
+        Size::Round(_) if sweep => (0..walls.len())
             .flat_map(|k| (0..walls.len()).map(move |l| (k, l)))
             .filter(|&(k, l)| (walls[k] + 1) % 4 == walls[l])
             .collect(),
@@ -2334,7 +2411,7 @@ fn assert_foot(
 }
 
 const FILLET: Size = Size::Round(5.92);
-const MITRED: [Stop; 2] = [Stop::Mitre(-1.0), Stop::Mitre(1.0)];
+const MITERED: [Stop; 2] = [Stop::Miter(-1.0), Stop::Miter(1.0)];
 
 const SQUARE: (Vec2, Vec2) = (Vec2::ZERO, POST);
 
@@ -2351,12 +2428,41 @@ fn under(centre: Vec2, size: Vec2, w: usize) -> [Stop; 2] {
 }
 
 #[test]
+fn a_square_post_on_a_ball_has_four_mitered_foot_rounds_by_default() {
+    let (c, s) = SQUARE;
+    let body = post_on_ball(c, s);
+    // The two tori at each upright are mirror images in the diagonal plane.
+    // Integrate each strip up to y = ±x, with no swept patch between them.
+    let foot = Foot {
+        a: s.x / 2.,
+        size: FILLET,
+        stops: MITERED,
+    };
+    let (v, a) = post_on_ball_measures(c, s);
+    let want = (v + 4. * foot.volume(), a + 4. * foot.area());
+    let pairs = WALLS.map(|(name, _)| (name, "ball.skin"));
+    let ids = WALLS.map(|(_, n)| {
+        let xy = n * (s.x / 2.) + Vec3::Z.cross(n);
+        let p = xy + Vec3::Z * (BALL * BALL - xy.dot(xy)).sqrt();
+        measure::edge_at(&body, p).unwrap().0
+    });
+    for out in [
+        fillet(&body, &pairs, 5.92, "foot"),
+        fillet_edges(&body, &ids, 5.92, "foot"),
+    ] {
+        let b = out.unwrap();
+        assert_solid(&b, want.0, want.1);
+        assert_eq!(kinds(&b, "torus"), 4);
+    }
+}
+
+#[test]
 fn a_square_post_on_a_ball_takes_fillets_swung_round_its_corners() {
     // Each corner's two walls are mirror images in a plane through the ball's centre, and the
     // ball swings round the post's edge between them: its contact there dips to that plane and
     // climbs back, so each corner's patch folds into two faces, and each torus ends on the plane
     // through the ball's centre where its contact on the wall comes to the edge.
-    let b = assert_foot(SQUARE, FILLET, &[0, 1, 2, 3], &[MITRED; 4], &[]);
+    let b = assert_foot(SQUARE, FILLET, &[0, 1, 2, 3], &[MITERED; 4], &[]);
     assert_eq!(kinds(&b, "plane"), 5);
     for k in 0..4 {
         let name = format!("foot.round_{k}");
@@ -2412,8 +2518,8 @@ fn a_foot_round_the_seam_of_the_ball_parts_is_built_as_one_face() {
 }
 
 #[test]
-fn a_square_post_on_a_ball_takes_chamfers_mitred_at_its_corners() {
-    let b = assert_foot(SQUARE, Size::Bevel(3.0), &[0, 1, 2, 3], &[MITRED; 4], &[]);
+fn a_square_post_on_a_ball_takes_chamfers_mitered_at_its_corners() {
+    let b = assert_foot(SQUARE, Size::Bevel(3.0), &[0, 1, 2, 3], &[MITERED; 4], &[]);
     for k in 0..4 {
         assert_eq!(names(&b, &format!("foot.bevel_{k}")), 1);
     }
@@ -2437,34 +2543,34 @@ fn a_foot_fillet_on_a_ball_ends_on_the_walls_beside_it() {
 }
 
 #[test]
-fn foot_fillets_on_a_ball_mitre_where_they_meet_and_end_on_a_wall_where_they_do_not() {
+fn foot_fillets_on_a_ball_miter_where_they_meet_and_end_on_a_wall_where_they_do_not() {
     let (c, s) = SQUARE;
     let ([lo, _], [_, hi]) = (free(c, s, 0), free(c, s, 2));
     let two = [
-        [lo, Stop::Mitre(1.0)],
-        [Stop::Mitre(-1.0), free(c, s, 1)[1]],
+        [lo, Stop::Miter(1.0)],
+        [Stop::Miter(-1.0), free(c, s, 1)[1]],
     ];
     assert_foot(SQUARE, FILLET, &[0, 1], &two, &[]);
-    let three = [[lo, Stop::Mitre(1.0)], MITRED, [Stop::Mitre(-1.0), hi]];
+    let three = [[lo, Stop::Miter(1.0)], MITERED, [Stop::Miter(-1.0), hi]];
     assert_foot(SQUARE, FILLET, &[0, 1, 2], &three, &[]);
 }
 
 #[test]
-fn foot_fillets_mitre_at_the_corners_whose_mirror_plane_holds_the_centre_of_the_ball() {
+fn foot_fillets_miter_at_the_corners_whose_mirror_plane_holds_the_centre_of_the_ball() {
     // Moved along its diagonal, the post keeps the plane x = y through the ball's centre as the
     // mirror of the corners between `u_max` and `v_max` and between `u_min` and `v_min`; no plane
     // mirrors the other two, where the blends cross.
     let (c, s) = (Vec2::new(4.0, 4.0), POST);
     let at = |w: usize, k: usize| under(c, s, w)[k];
     let stops = [
-        [Stop::Mitre(-1.0), at(0, 1)],
-        [at(1, 0), Stop::Mitre(1.0)],
-        [Stop::Mitre(-1.0), at(2, 1)],
-        [at(3, 0), Stop::Mitre(1.0)],
+        [Stop::Miter(-1.0), at(0, 1)],
+        [at(1, 0), Stop::Miter(1.0)],
+        [Stop::Miter(-1.0), at(2, 1)],
+        [at(3, 0), Stop::Miter(1.0)],
     ];
     assert_foot((c, s), FILLET, &[0, 1, 2, 3], &stops, &[[0, 1], [2, 3]]);
     let ([lo, _], [_, hi]) = (free(c, s, 1), free(c, s, 2));
-    let two = [[lo, Stop::Mitre(1.0)], [Stop::Mitre(-1.0), hi]];
+    let two = [[lo, Stop::Miter(1.0)], [Stop::Miter(-1.0), hi]];
     assert_foot((c, s), FILLET, &[1, 2], &two, &[]);
 }
 
@@ -2640,14 +2746,14 @@ fn a_foot_blend_that_reaches_over_a_seam_its_edge_does_not_meet_takes_that_stret
     // its end on the plane of `u_max`, or the round of `u_max` beside it, crosses it again. The
     // seam between lies under the blend, and the hole the blends leave in the ball's face runs
     // on along the seam's two sides in its parameters. The walls `u_min` and `v_min`, each 1 mm
-    // past the centre, are mirror images in the plane x = y, and their blends mitre there.
+    // past the centre, are mirror images in the plane x = y, and their blends miter there.
     let (c, s) = (Vec2::new(5.0, 16.0), Vec2::new(8.0, 30.0));
     let at = |w: usize, k: usize| under(c, s, w)[k];
     let all = [
-        [Stop::Mitre(-1.0), at(0, 1)],
+        [Stop::Miter(-1.0), at(0, 1)],
         [at(1, 0), at(1, 1)],
         [at(2, 0), at(2, 1)],
-        [at(3, 0), Stop::Mitre(1.0)],
+        [at(3, 0), Stop::Miter(1.0)],
     ];
     let two = [[free(c, s, 0)[0], at(0, 1)], [at(1, 0), free(c, s, 1)[1]]];
     for size in [Size::Round(2.0), FILLET, Size::Bevel(2.0)] {
@@ -3323,7 +3429,7 @@ fn rounds_all_round_posts_whose_round_meets_the_pole_between_its_pieces_are_sewn
 
 #[test]
 fn rounds_all_round_a_post_that_overhangs_its_ball_are_cut_beside_its_overhangs() {
-    // The post 28.5 square at (16, 16) rounded at 12 all round: `v_min` and `u_min` mitre on the
+    // The post 28.5 square at (16, 16) rounded at 12 all round: `v_min` and `u_min` miter on the
     // plane x = y; each crosses past its corner with the wall beside it, whose far end runs on
     // past the short edge where the post overhangs the ball. The solid gains those two strips as
     // cut alone, the hand-worked strips of `v_min` and `u_min`, and the two hand-worked corners.
@@ -3345,8 +3451,8 @@ fn rounds_all_round_a_post_that_overhangs_its_ball_are_cut_beside_its_overhangs(
         size: Size::Round(r),
         stops,
     };
-    let v_min = foot(0, [Stop::Mitre(-1.0), under(c, s, 0)[1]]);
-    let u_min = foot(3, [under(c, s, 3)[0], Stop::Mitre(1.0)]);
+    let v_min = foot(0, [Stop::Miter(-1.0), under(c, s, 0)[1]]);
+    let u_min = foot(3, [under(c, s, 3)[0], Stop::Miter(1.0)]);
     let u_max = foot(1, [under(c, s, 1)[0], free(c, s, 1)[1]]);
     let v_max = foot(2, [free(c, s, 2)[0], under(c, s, 2)[1]]);
     let corner = |f: &Foot, g: &Foot| {
@@ -3876,6 +3982,70 @@ fn rounds_across_a_slight_kink_toward_their_material_cross_on_a_crease() {
 }
 
 #[test]
+fn a_kink_within_the_chain_angle_miters_even_from_one_seed() {
+    // Two straight rims of length L, with square ends, turn away from
+    // the plate by phi. The unrounded plan is two trapezoids.
+    let (l, h, depth, r, phi) = (12., 5., 8., 2_f64, 4_f64.to_radians());
+    let d = Vec2::new(phi.cos(), -phi.sin());
+    let n = Vec2::new(phi.sin(), phi.cos());
+    let points = [
+        Vec2::new(-l, 0.),
+        Vec2::ZERO,
+        d * l,
+        d * l + n * depth,
+        Vec2::new(depth * (phi / 2.).tan(), depth),
+        Vec2::new(-l, depth),
+    ];
+    let profile = Profile::polygon(
+        &points,
+        &["left", "right", "cap1", "back1", "back2", "cap2"],
+    );
+    let body = extrude(&profile, &Frame::WORLD, h, "p").unwrap();
+    let pairs = [("p.left", "p.end"), ("p.right", "p.end")];
+    // At distance x from a wall the cut is r-√(2rx-x²) deep.
+    // ∫ x(r-√(2rx-x²)) dx from 0 to r = r³/2 - (πr³/4-r³/3)
+    // by shifting the quarter disk by r. Each offset line extends
+    // x tan(phi/2) to the bisector; the sweep adds arc length x phi.
+    // The difference is only m phi³/12 to leading order, so count
+    // the faces as well: a sweep leaves a third patch at small angles.
+    let m = r.powi(3) * (5. / 6. - PI / 4.);
+    let base =
+        h * (2. * l * depth + depth * depth * (phi / 2.).tan()) - 2. * l * r * r * (1. - PI / 4.);
+    let ids = [Vec3::new(-6., 0., h), Vec3::new(6. * d.x, 6. * d.y, h)]
+        .map(|p| measure::edge_at(&body, p).unwrap().0);
+    for count in [1, 2] {
+        let named = &pairs[..count];
+        for (out, extra, faces) in [
+            (
+                fillet(&body, named, r, "f").unwrap(),
+                2. * (phi / 2.).tan(),
+                2,
+            ),
+            (
+                fillet_edges(&body, &ids[..count], r, "f").unwrap(),
+                2. * (phi / 2.).tan(),
+                2,
+            ),
+            (common::swept(&body, named, r, "f").unwrap(), phi, 3),
+        ] {
+            assert!(check::check(&out).is_empty());
+            assert_eq!(
+                out.face_ids()
+                    .filter(|&f| out.face(f).names.iter().any(|name| name.feature == "f"))
+                    .count(),
+                faces
+            );
+            let got = measure::volume(&out);
+            assert!(
+                (got - (base - extra * m)).abs() < 1e-8,
+                "{got} vs {}",
+                base - extra * m
+            );
+        }
+    }
+}
+
+#[test]
 fn rounds_across_a_slight_kink_away_from_their_material_meet_halfway_round() {
     // The plate of the test above with its rim kinked away from the plate instead: the upright
     // edge at the vertex is concave, and the ball, rolling from one rim's round to the other's,
@@ -3900,7 +4070,17 @@ fn rounds_across_a_slight_kink_away_from_their_material_meet_halfway_round() {
             NamedSegment::line(center, Vec2::ZERO, "s4"),
         ]);
         let body = extrude(&profile, &at_z(0.0), h, "b").unwrap();
-        let out = fillet(&body, &[("b.rim1", "b.end"), ("b.rim2", "b.end")], r, "f").unwrap();
+        let pairs = [("b.rim1", "b.end"), ("b.rim2", "b.end")];
+        let out = common::swept(&body, &pairs, r, "f").unwrap();
+        let mitered = fillet(&body, &pairs, r, "f").unwrap();
+        assert!(check::check(&mitered).is_empty());
+        assert_eq!(
+            mitered
+                .face_ids()
+                .filter(|&f| mitered.face(f).names.iter().any(|n| n.feature == "f"))
+                .count(),
+            2
+        );
         assert!(
             check::check(&out).is_empty(),
             "{kink}: {:?}",
@@ -3923,6 +4103,27 @@ fn rounds_across_a_slight_kink_away_from_their_material_meet_halfway_round() {
         let inset = (10.0 - 3.0 * PI) / (3.0 * (4.0 - PI)) * r;
         let taken = spandrel * ((r1 - inset) * (at - from) + (r2 - inset) * sweep);
         let volume = plan * h - taken;
+        // Offset both circles inward by x. Their centers stay fixed, so
+        // a b sin²(psi/2) = r1 r2 sin²(phi/2) by the cosine rule. The
+        // two extra arcs turn through psi-phi in total. The first turn
+        // is the change in angle between the first radius and the line
+        // of centers. Integrate the extra length times the cut depth.
+        let phi = kink.abs();
+        let alpha = |a: f64, b: f64, p: f64| (b * p.sin()).atan2(a - b * p.cos());
+        let extra = gauss(0., PI / 2., |t| {
+            let x = r * (1. - t.cos());
+            let (a, b) = (r1 - x, r2 - x);
+            let psi = 2. * ((r1 * r2 / (a * b)).sqrt() * (phi / 2.).sin()).asin();
+            let first = alpha(r1, r2, phi) - alpha(a, b, psi);
+            let length = a * first + b * (psi - phi - first);
+            length * r * (1. - t.sin()) * r * t.sin()
+        });
+        let got = measure::volume(&mitered);
+        assert!(
+            (got - (volume - extra)).abs() < 4e-7,
+            "{kink}: {got} vs {}",
+            volume - extra
+        );
         let corner = 2.0 * r * r * r * kink.abs();
         let got = measure::volume(&out);
         assert!(

@@ -4,7 +4,7 @@
 //! back along the edge, and the trim there must reach only as far as the bevel does.
 //!
 //! The bevels take, at height `h` above the end face, what lies within `d − h` of the notch and
-//! inside the flange: the notch grown by `d − h` with mitred corners, a disc cut by the floor's
+//! inside the flange: the notch grown by `d − h` with mitered corners, a disc cut by the floor's
 //! line and the two walls' lines. Half of it, right of the axis of symmetry, is a quadrilateral
 //! and a circular segment, so its area is a closed form, and the volume is its integral over the
 //! bevel's height, taken by Simpson's rule on each stretch the rim's radius is smooth over.

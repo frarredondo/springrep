@@ -2658,10 +2658,10 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn mitred_chamfers_share_their_end_on_the_plane_between_them() {
+    fn mitered_chamfers_share_their_end_on_the_plane_between_them() {
         // Chamfers of 2 along the top edges at y = 0 (40 long) and x = 40 (30 long) of a
-        // 40 × 30 × 20 box, mitred at their corner. Each prism of section 2 runs along its
-        // centroid line, 2/3 in from each face, to the mitre: 40 − 2/3 and 30 − 2/3. The top keeps
+        // 40 × 30 × 20 box, mitered at their corner. Each prism of section 2 runs along its
+        // centroid line, 2/3 in from each face, to the miter: 40 − 2/3 and 30 − 2/3. The top keeps
         // 38 × 28, the two walls 18 of their height, the far ends lose a triangle each, and each
         // bevel is a trapezoid 2√2 wide between its 40 (30) long foot and 38 (28) long head.
         let d = 2.0;
@@ -2911,11 +2911,11 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn a_chain_that_closes_on_itself_at_a_mitre() {
+    fn a_chain_that_closes_on_itself_at_a_miter() {
         // Chamfer 2 round the top of a teardrop of radius 10, 5 high. Its outline is the kite of
         // the 90° corner and the circle, area r², with the 270° sector, 3π/4·r², and runs 2r
         // along the lines and 3π/2·r round the arc. The bevel's triangles, area 2, have their
-        // centroids 2/3 in, where the lines stop 2/3 short of the mitre and the arc's radius is
+        // centroids 2/3 in, where the lines stop 2/3 short of the miter and the arc's radius is
         // r − 2/3. The top keeps the teardrop of radius r − 2; each bevel band is 2√2 wide about
         // its middle line, r − 1 along each straight and at radius r − 1 round the arc.
         let (r, h, d) = (10.0, 5.0, 2.0);
@@ -2933,8 +2933,8 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn a_round_chain_that_closes_on_itself_at_a_mitre() {
-        // The teardrop rounded at radius 2: the mitre's ends are cut by the plane between the
+    fn a_round_chain_that_closes_on_itself_at_a_miter() {
+        // The teardrop rounded at radius 2: the miter's ends are cut by the plane between the
         // lines along ellipses, which the tools cannot glue, so the tools cut the last straight
         // piece on its own. The spandrel, area r²(1 − π/4), and the quarter arc, length πr/2,
         // have their centroids r(10 − 3π)/(12 − 3π) and r(1 − 2/π) in from each face (Pappus).

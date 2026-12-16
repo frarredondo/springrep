@@ -55,8 +55,7 @@ pub(super) enum Close {
         past: bool,
     },
     /// At a corner with end `end` of piece `other`, across the edge `upright` between their two
-    /// walls, which meet there at a kink too slight for either strip to run on through the other's
-    /// wall at any angle a plane of it gives: toward the material, so the two rounds cross on a
+    /// walls. At a slight kink or a cylindrical wall the two rounds cross on a
     /// crease from where both wall contacts come to `upright` to where their contacts on the face
     /// they share meet.
     Kink {
@@ -67,7 +66,7 @@ pub(super) enum Close {
     /// At a corner with end `end` of piece `other`, on the plane through `origin` square to
     /// `normal`, where the two strips' sections are one within the tolerance: both pieces run on
     /// to it, as round a sharp edge the ball swings too little to part from them.
-    Mitre {
+    Miter {
         other: usize,
         end: usize,
         origin: Point3,
@@ -178,7 +177,7 @@ impl Lane {
                 for k in 0..2 {
                     let plane = match closes[k] {
                         Close::Plane { origin, normal } => Some((origin, normal, 0.0)),
-                        Close::Mitre { origin, normal, .. } if wide => Some((origin, normal, 0.0)),
+                        Close::Miter { origin, normal, .. } if wide => Some((origin, normal, 0.0)),
                         Close::Cross { .. } if wide => walls[k],
                         _ => None,
                     };
@@ -882,7 +881,7 @@ fn corner(
     })
 }
 
-/// The two strips' ends at a corner across a slight kink toward their material between their
+/// The two strips' ends at a corner across a kink between their
 /// walls ([`Close::Kink`]): both wall contacts come to the edge `upright` between the walls at one
 /// point, and the crease runs from there to where the contacts on the face both share meet. The
 /// two blend surfaces part there by no more than the kink turns them through, so where they cross
@@ -920,6 +919,11 @@ fn kink_corner(
     if curve_distance(other, range, far).0 > tol::LINEAR {
         return Err(wide.into());
     }
+    if crate::boolean::face_domain(body, common).locate(far)
+        == crate::boolean::domain::Where::Outside
+    {
+        return Err("a miter extending past the rim of the shared face".into());
+    }
     let missed = "a blend whose contact does not reach the edge between the walls";
     let edge_i = lanes[i]
         .contact_at_edge(wi, body, picked[i].faces[wi], upright, at)
@@ -928,7 +932,7 @@ fn kink_corner(
         .contact_at_edge(wj, body, picked[j].faces[wj], upright, at)
         .ok_or(missed)?;
     if edge_i.dist(edge_j) > tol::LINEAR {
-        return Err("blends of different sizes across a slight kink".into());
+        return Err("blends of different sizes across a kink".into());
     }
     let crease = crossing(lanes[i], lanes[j].surface(), edge_i, far, true)?;
     let trim = |w: usize| Trim {
@@ -939,10 +943,154 @@ fn kink_corner(
     Ok([trim(wi), trim(wj)])
 }
 
-/// The two strips' ends at a corner where both run on to the plane `cut` ([`Close::Mitre`]): each
+pub(super) const MISSED_END: &str = "a blend whose contact does not reach the face it ends on";
+
+/// The part of a cut between two square end sections, when a wall at
+/// the far end clips one round before its contact reaches that wall.
+/// Use the same intersection as the sewn strips, not a swept patch.
+pub(super) fn kink_tool(
+    body: &Brep,
+    picked: &[Picked],
+    sections: &[Section],
+    outlines: &[Outline],
+    closes: &[[Close; 2]],
+    names: &[std::collections::BTreeSet<crate::topo::FaceName>],
+    feature: &str,
+) -> Result<Brep, String> {
+    use super::corner::{ToolFace, assemble};
+    use crate::{
+        geom::{Circle, Line},
+        topo::FaceName,
+    };
+    let k = closes[0]
+        .iter()
+        .position(|c| matches!(c, Close::Kink { .. }))
+        .ok_or("missing kink")?;
+    let Close::Kink { upright, end, .. } = closes[0][k] else {
+        unreachable!()
+    };
+    if ![closes[0][1 - k], closes[1][1 - end]]
+        .iter()
+        .all(|c| matches!(c, Close::Square | Close::Plane { .. }))
+    {
+        return Err("a miter beside another corner that cannot be sewn".into());
+    }
+    let v = if k == 0 {
+        body.edge(picked[0].edge).start
+    } else {
+        body.edge(picked[0].edge).end
+    };
+    let at = body.vertex(v).point;
+    let common = *picked[0]
+        .faces
+        .iter()
+        .find(|f| picked[1].faces.contains(f))
+        .ok_or("no common face")?;
+    let n = super::outward(body, common, at);
+    // Only the kink needs extra reach. The two ordinary cutting tools
+    // handle their own far ends, including the cut by the toe plane.
+    let lane = |i: usize| {
+        let mut reach = reaches(body, picked, sections, outlines, closes, i)?;
+        reach[1 - [k, end][i]] = 0.;
+        Lane::swept(
+            &sections[i],
+            &outlines[i],
+            closes[i],
+            reach,
+            [None; 2],
+            feature,
+        )
+    };
+    let lanes = [lane(0)?, lane(1)?];
+    let trims = kink_corner(body, picked, &[&lanes[0], &lanes[1]], (0, 1), upright, at)?;
+    let crease = &trims[0].runs[0];
+    let mut tool = Brep::new();
+    let top = tool.add_vertex(at);
+    let root = tool.add_vertex(crease.from);
+    let tip = tool.add_vertex(crease.to);
+    let line = |tool: &mut Brep, a, b| {
+        let (l, d) =
+            Line::through(tool.vertex(a).point, tool.vertex(b).point).ok_or("empty miter edge")?;
+        Ok::<_, String>(tool.add_edge(Curve::Line(l), (0., d), a, b))
+    };
+    let axis = line(&mut tool, top, root)?;
+    let forward = crease.t.0 < crease.t.1;
+    let seam = if forward {
+        tool.add_edge(crease.curve.clone(), crease.t, root, tip)
+    } else {
+        tool.add_edge(crease.curve.clone(), (crease.t.1, crease.t.0), tip, root)
+    };
+    // Each extension is bounded by its quarter circle at the upright,
+    // the plate contact to the tip and the common crease. Close the
+    // two extensions with their flat end sections and a single base.
+    let mut faces = Vec::new();
+    let mut base = Vec::new();
+    for i in 0..2 {
+        let side = usize::from(picked[i].faces[0] != common);
+        let p = lanes[i].point(side as f64, [k, end][i] as f64);
+        let corner = tool.add_vertex(p);
+        let radial = line(&mut tool, top, corner)?;
+        let (curve, range) = lanes[i].contact(side);
+        let t = curve.project(p, range.0, range.1);
+        let u = curve.project(crease.to, range.0, range.1);
+        let rim = if t < u {
+            tool.add_edge(curve.clone(), (t, u), corner, tip)
+        } else {
+            tool.add_edge(curve.clone(), (u, t), tip, corner)
+        };
+        let r = outlines[i].radius;
+        let center = p - n * r;
+        let x = crease.from - center;
+        let frame = Frame::new(center, x.cross(n), x).map_err(|e| e.to_string())?;
+        let arc = tool.add_edge(
+            Curve::Circle(Circle { frame, radius: r }),
+            (0., PI / 2.),
+            root,
+            corner,
+        );
+        let out = super::leaving(body, picked[i].edge, v).ok_or("no tangent at miter")?;
+        faces.push(ToolFace {
+            surface: plane(at, out)?,
+            out,
+            at,
+            names: Default::default(),
+            walk: vec![(axis, true, None), (arc, true, None), (radial, false, None)],
+        });
+        faces.push(ToolFace {
+            surface: lanes[i].surface().clone(),
+            out: -n,
+            at: p,
+            names: names[i].clone(),
+            walk: vec![
+                (arc, true, None),
+                (rim, t < u, None),
+                (seam, !forward, None),
+            ],
+        });
+        if i == 0 {
+            base.extend([(radial, true, None), (rim, t < u, None)])
+        } else {
+            base.extend([(rim, t > u, None), (radial, false, None)])
+        }
+    }
+    faces.push(ToolFace {
+        surface: plane(at, n)?,
+        out: n,
+        at,
+        names: [FaceName::new(
+            super::SIDE_MARK,
+            format!("r_{}", common.index()),
+        )]
+        .into(),
+        walk: base,
+    });
+    assemble(tool, faces, "a miter between square ends").map_err(|e| e.to_string())
+}
+
+/// The two strips' ends at a corner where both run on to the plane `cut` ([`Close::Miter`]): each
 /// contact of strip `i` crosses it where the other strip's does, within the tolerance, and the
 /// crease is strip `i`'s section on it, which lies within the tolerance of strip `j` too.
-fn mitre_corner(
+fn miter_corner(
     picked: &[Picked],
     lanes: &[&Lane],
     (i, j): (usize, usize),
@@ -1058,7 +1206,7 @@ fn reaches(
     for k in 0..2 {
         reach[k] = match closes[i][k] {
             Close::Square => 0.0,
-            Close::Plane { origin, normal } | Close::Mitre { origin, normal, .. } => {
+            Close::Plane { origin, normal } | Close::Miter { origin, normal, .. } => {
                 let clip = super::Clip::Plane {
                     origin,
                     keep: normal,
@@ -1067,9 +1215,14 @@ fn reaches(
                     .map_err(|e| e.to_string())?
                     .1
             }
-            // The crease runs past the end section by no more than the larger ball's radius times
-            // the tangent of half the kink, which is set only below a glancing angle.
-            Close::Kink { other, .. } => outlines[i].radius.max(outlines[other].radius),
+            // At an acute angle a, even straight contacts meet r cot(a/2)
+            // past the vertex. Allow for the turn of the circular contact too.
+            Close::Kink { other, end, .. } => {
+                let a = onward(body, picked, i, k)?;
+                let b = onward(body, picked, other, end)?;
+                let r = outlines[i].radius.max(outlines[other].radius);
+                r * ((1. + a.dot(b)) / a.cross(b).norm().max(super::GLANCING)).max(1.)
+            }
             Close::Cross { other, end, .. } => {
                 // Past the other piece's wall by all of both sections, at the angle the edge
                 // meets that wall.
@@ -1276,9 +1429,8 @@ pub(super) fn strips(
                         continue;
                     }
                     let cut = plane(origin, normal)?;
-                    let missed = "a blend whose contact does not reach the face it ends on";
-                    let a = by_piece[i].contact_on(0, &cut, at).ok_or(missed)?;
-                    let b = by_piece[i].contact_on(1, &cut, at).ok_or(missed)?;
+                    let a = by_piece[i].contact_on(0, &cut, at).ok_or(MISSED_END)?;
+                    let b = by_piece[i].contact_on(1, &cut, at).ok_or(MISSED_END)?;
                     trims[i][k] = Some(Trim {
                         stops: [a, b],
                         first: 0,
@@ -1318,14 +1470,14 @@ pub(super) fn strips(
                     trims[i][k] = Some(mine);
                     trims[other][end] = Some(yours);
                 }
-                Close::Mitre {
+                Close::Miter {
                     other,
                     end,
                     origin,
                     normal,
                 } => {
                     let [mine, yours] =
-                        mitre_corner(picked, &by_piece, (i, other), plane(origin, normal)?, at)?;
+                        miter_corner(picked, &by_piece, (i, other), plane(origin, normal)?, at)?;
                     trims[i][k] = Some(mine);
                     trims[other][end] = Some(yours);
                 }

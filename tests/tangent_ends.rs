@@ -11,7 +11,10 @@
 use std::f64::consts::{FRAC_PI_2, FRAC_PI_4, PI};
 
 use springrep::{
-    blend::{EdgeName, fillet, fillet_edges, fillet_named},
+    blend::{
+        CornerOther, EdgeName, Edges, FilletOptions, Radius, fillet, fillet_edges, fillet_named,
+        fillet_with,
+    },
     boolean::{difference, union},
     check,
     geom::Surface,
@@ -279,6 +282,37 @@ fn half_lugged() -> Brep {
 }
 
 #[test]
+fn a_sewn_miter_and_a_distant_root_cut_by_a_waist_can_share_a_call() {
+    let profile = Profile::outline(vec![
+        NamedSegment::arc(Vec2::new(20., 0.), 5., 0., PI, "arc"),
+        line((15., 0.), (25., 0.), "back"),
+    ]);
+    let post = extrude(&profile, &up(-10.), 10., "post").unwrap();
+    let b = union(&half_lugged(), &post).unwrap();
+    let names = ["post.arc", "post.back", "lug.inner"].map(|a| EdgeName {
+        a,
+        b: "plate.start",
+        exact: true,
+    });
+    let first = fillet_named(&b, &names[..2], R, "first").unwrap();
+    let separate = fillet_named(&first, &names[2..], R, "second").unwrap();
+    let together = fillet_named(&b, &names, R, "root").unwrap();
+    sound(&together);
+    near(
+        "volume",
+        measure::volume(&together),
+        measure::volume(&separate),
+        1e-9,
+    );
+    near(
+        "area",
+        measure::area(&together),
+        measure::area(&separate),
+        1e-9,
+    );
+}
+
+#[test]
 fn a_lug_root_fillet_lying_wholly_under_the_waist_is_cut_off_by_it() {
     // The lug's roots, R 2: along its side y = 10 from x = −30 to 0, and along its inner side
     // x = 0 from y = 10 to 15, where the plate's underside narrows to nothing between the root
@@ -340,7 +374,44 @@ fn a_lug_root_fillet_lying_wholly_under_the_waist_is_cut_off_by_it() {
         - R * WAIST
         - face
         + patch;
-    let b = fillet_named(&body, &named, R, "root").unwrap();
+    // At a miter the quarter disk at each height becomes a square. The
+    // two cylinders gain twice the integral of the width along the arc,
+    // and the underside loses the square instead of the quarter disk.
+    let miter_volume = 30. * section + inner + 2. * moment;
+    let miter_area =
+        30. * (FRAC_PI_2 * R - 2. * R) + section + R * R * (PI - 3.) + round - R * WAIST - face
+            + patch;
+    let ids = [Point3::new(-15., 10., 0.), Point3::new(0., 12., 0.)]
+        .map(|p| measure::edge_at(&body, p).unwrap().0);
+    for b in [
+        fillet_named(&body, &named, R, "root").unwrap(),
+        fillet_edges(&body, &ids, R, "root").unwrap(),
+    ] {
+        sound(&b);
+        near(
+            "miter volume",
+            measure::volume(&b) - measure::volume(&body),
+            miter_volume,
+            1e-8,
+        );
+        near(
+            "miter area",
+            measure::area(&b) - measure::area(&body),
+            miter_area,
+            1e-8,
+        );
+        assert_eq!(b.name_counts().get("root.round_1").copied(), Some(1));
+        near("waist's foot", waist_floor(&b), -R, 1e-6);
+    }
+    let options = FilletOptions::default().corner_other(CornerOther::Sweep);
+    let b = fillet_with(
+        &body,
+        Edges::Names(&named),
+        Radius::Constant(R),
+        &options,
+        "root",
+    )
+    .unwrap();
     sound(&b);
     near(
         "volume added",
@@ -790,7 +861,15 @@ fn a_round_whose_faces_become_tangent_where_its_chain_ends_dies_out_there() {
         .iter()
         .map(|&(a, b)| EdgeName { a, b, exact: true })
         .collect();
-    let rooted = fillet_named(&body, &named, R, "root").unwrap();
+    let options = FilletOptions::default().corner_other(CornerOther::Sweep);
+    let rooted = fillet_with(
+        &body,
+        Edges::Names(&named),
+        Radius::Constant(R),
+        &options,
+        "root",
+    )
+    .unwrap();
     let edge = |p: Point3| {
         let (e, d) = measure::edge_at(&rooted, p).unwrap();
         assert!(d < 1e-9);
@@ -803,8 +882,16 @@ fn a_round_whose_faces_become_tangent_where_its_chain_ends_dies_out_there() {
     near("back's volume taken", taken(&back), lug_back_round(), 1e-8);
     let front = fillet_edges(&rooted, &[edge(Point3::new(20.0, -10.0, 0.0))], R, "rim").unwrap();
     sound(&front);
-    // Plain `fillet` makes both, apart, after the roots.
-    let plain = fillet(&body, &roots, R, "root").unwrap();
+    // Picking by surface makes both, apart, after the roots.
+    let all = roots.map(|(a, b)| EdgeName { a, b, exact: false });
+    let plain = fillet_with(
+        &body,
+        Edges::Names(&all),
+        Radius::Constant(R),
+        &options,
+        "root",
+    )
+    .unwrap();
     sound(&plain);
     near(
         "volume taken",

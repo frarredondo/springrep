@@ -4,6 +4,7 @@
 //! tangent edge. Each result is held to the curve the ball's centre runs on and to a volume
 //! worked by hand from the body's sections.
 
+mod common;
 use std::f64::consts::{FRAC_PI_2, PI};
 
 use springrep::{
@@ -793,7 +794,12 @@ fn assert_house_eaves(tilt: f64, x: (f64, f64), y: (f64, f64), slid: [bool; 4]) 
     let plain = house_under_roof(tilt, x, y);
     let pairs = WALLS.map(|w| format!("house.{w}"));
     let pairs = pairs.each_ref().map(|w| (w.as_str(), "roof.start"));
-    let b = fillet(&plain, &pairs, R, "eave").unwrap();
+    let mitered = fillet(&plain, &pairs, R, "eave").unwrap();
+    assert!(check::check(&mitered).is_empty());
+    assert_eq!(rounds(&mitered).len(), 4);
+    let added = measure::volume(&mitered) - measure::volume(&plain);
+    assert!((added - eaves_volume(tilt, x, y, false)).abs() < 1e-7);
+    let b = common::swept(&plain, &pairs, R, "eave").unwrap();
     assert!(check::check(&b).is_empty(), "{:?}", check::check(&b));
     assert!(watertight(&b));
     // One round to each wall, and the patch of each corner the ball swings round.
@@ -870,21 +876,17 @@ fn assert_house_eaves(tilt: f64, x: (f64, f64), y: (f64, f64), slid: [bool; 4]) 
 }
 
 /// The volume the four eaves of [`house_under_roof`] add: each section's area along its wall,
-/// and each corner's volume. Made `together`, two eaves on the flat at a corner square to it
+/// and each corner's volume. With `sweep`, two eaves on the flat at a corner square to it
 /// swing round the house's upright edge there ([`swung_corner`]), as the rolling ball does.
 ///
-/// At every other corner the kernel lets the two eaves cross past it and add what both add
-/// ([`corner_volume`]): where they are made one after another, where the corner leans under a
-/// tilted roof, and where either eave rolls onto the rim's round. That is a stand-in, not the
-/// rolling ball's answer: the ball swings round the corner there too, and the crossing adds the
-/// air the swinging ball reaches. These figures hold the kernel to its present corners, to be
-/// replaced by the swing's as each is built.
-fn eaves_volume(tilt: f64, x: (f64, f64), y: (f64, f64), together: bool) -> f64 {
+/// The default miter adds what both rounds add past the corner ([`corner_volume`]).
+/// A leaning corner or one on the rim's round still crosses this way under `Sweep`.
+fn eaves_volume(tilt: f64, x: (f64, f64), y: (f64, f64), sweep: bool) -> f64 {
     let sides = eaves_of(tilt, x, y);
     (0..4)
         .map(|i| {
             let ((eave, length), (next, _)) = (&sides[i], &sides[(i + 1) % 4]);
-            let corner = if together && swings(tilt, eave, next) {
+            let corner = if sweep && swings(tilt, eave, next) {
                 swung_corner()
             } else {
                 corner_volume(eave, next)
@@ -894,9 +896,7 @@ fn eaves_volume(tilt: f64, x: (f64, f64), y: (f64, f64), together: bool) -> f64 
         .sum()
 }
 
-/// Whether the kernel swings the eaves `a` and `b`, made together, round the corner between them:
-/// on a level roof, whose house's corners are square to its flat, both on the flat. Elsewhere it
-/// crosses them, a stand-in ([`eaves_volume`]).
+/// Where `Sweep` gives a swept patch: both eaves on the flat of a level roof.
 fn swings(tilt: f64, a: &Eave, b: &Eave) -> bool {
     tilt == 0.0 && a.ball().0.x >= 0.0 && b.ball().0.x >= 0.0
 }
@@ -958,8 +958,7 @@ fn eaves_round_a_house_under_a_tilted_roof_meet_at_its_corners() {
 fn eaves_made_one_after_another_cross_at_the_corners_whatever_the_order() {
     // Each eave made alone ends on the planes of the walls either side. The next one's edge
     // runs out to that end, and crosses the earlier round past the corner: whatever the order,
-    // the house's eaves come out the same. The crossing is the kernel's stand-in for the swing a
-    // rolling ball makes round each corner ([`eaves_volume`]).
+    // the house's eaves come out the same as in one call at the defaults.
     let houses = [
         (0.0, (-3.0, 3.0), (-3.0, 3.0)),
         (0.0, (-4.2, 3.0), (-3.0, 3.0)),

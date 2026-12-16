@@ -8532,8 +8532,8 @@ pub(in crate::blend) fn round_variable_along(
         &names,
         &[],
         Rims {
-            other: RimOther::Ride,
             fallback,
+            ..Rims::RIDE
         },
     )
 }

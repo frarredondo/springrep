@@ -1,6 +1,6 @@
 //! Three or more chamfers meeting at a convex corner of planes, or three at a concave one, every
 //! edge there picked: on each face at the corner the contact lines of its two chamfers cross, and
-//! the corner is closed flat by the plane through those points. The chamfers mitre at the corner
+//! the corner is closed flat by the plane through those points. The chamfers miter at the corner
 //! as they do one after another ([`super::corner_trims`]), and the corner plane then takes off what
 //! lies past it, or at a concave corner fills what lies short of it.
 
@@ -36,7 +36,7 @@ enum Finish {
 
 /// The flat corner at `v`, where the picked edges `at` meet. Every edge there must be picked and
 /// have the same sense, and the contact lines on the faces must cross in one plane. Where
-/// `point`, none: the mitred chamfers' planes run on to where they meet, and need no plane of
+/// `point`, none: the mitered chamfers' planes run on to where they meet, and need no plane of
 /// their own to close them, whether or not their contact lines cross in one.
 pub(super) fn find(
     body: &Brep,
@@ -177,7 +177,7 @@ pub(super) fn find(
     }))
 }
 
-/// Close the mitred chamfers with flat corner faces named `<feature>.corner`.
+/// Close the mitered chamfers with flat corner faces named `<feature>.corner`.
 pub(super) fn finish(out: Brep, flats: &[Flat], feature: &str) -> Result<Brep> {
     let mut out = out;
     for flat in flats {

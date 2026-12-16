@@ -3,6 +3,7 @@
 //! with a patch tangent to every face it meets. Each result is measured against a volume worked
 //! by hand from its sections.
 
+mod common;
 use std::f64::consts::{PI, TAU};
 
 use springrep::{
@@ -284,7 +285,7 @@ fn convex_fillets_meeting_at_an_inner_corner_swing_round_it() {
     // in each slice s above its centres' plane it takes only the quarter disc of radius
     // r − √(r² − s²) about the edge, not the square, and keeps (1 − π/4)·r³(5/3 − π/2) of that.
     let r = 1.5;
-    let b = fillet(&l_block(), &[("l.end", "l.e2"), ("l.end", "l.e3")], r, "f").unwrap();
+    let b = common::swept(&l_block(), &[("l.end", "l.e2"), ("l.end", "l.e3")], r, "f").unwrap();
     let b = unify(&b).unwrap();
     assert!(check::check(&b).is_empty());
     assert!(watertight(&b));
@@ -329,7 +330,7 @@ fn concave_fillets_meeting_at_a_boss_s_sharp_corner_swing_round_it() {
     // the edge: (π/4)·r³(5/3 − π/2).
     let r = 1.5;
     let boss = on_block(&Profile::rect(Vec2::ZERO, 10.0, 10.0), false, "boss");
-    let b = fillet(
+    let b = common::swept(
         &boss,
         &[("block.end", "boss.u_max"), ("block.end", "boss.v_max")],
         r,

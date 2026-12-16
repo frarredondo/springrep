@@ -14,7 +14,8 @@ use std::f64::consts::{FRAC_PI_2, FRAC_PI_4, PI, TAU};
 use springrep::{
     Error,
     blend::{
-        Edges, FilletOptions, FilletSection, Measure, Radius, RimOther, fillet_edges, fillet_with,
+        CornerOther, Edges, FilletOptions, FilletSection, Measure, Radius, RimOther, fillet_edges,
+        fillet_with,
     },
     boolean::{difference, union},
     check, codec,
@@ -364,8 +365,8 @@ fn fronted(body: &Brep) -> Brep {
 
 #[test]
 fn rounds_that_meet_at_a_corner_stop_at_the_rim_together() {
-    // The wall's foot toward the ledge's front with one or both of the feet beside it, the ball
-    // swinging round the wall's upright corners, and with an upright itself: each is the rounds
+    // The wall's foot toward the ledge's front with one or both of the feet beside it, with
+    // both mitered and swept corners, and with an upright itself: each is the rounds
     // of the wide ledge, cut off at the narrow one's front.
     let front = Point3::new(2.0, 15.0, 4.0);
     let sets = [
@@ -388,18 +389,22 @@ fn rounds_that_meet_at_a_corner_stop_at_the_rim_together() {
                 .collect()
         };
         let (narrow, wide) = (walled_ledge(0.0), walled_ledge(-6.0));
-        let want = fronted(&fillet_edges(&wide, &edges(&wide), 3.0, "f").unwrap());
-        let ids = edges(&narrow);
-        let got = fillet_with(
-            &narrow,
-            Edges::Ids(&ids),
-            Radius::Constant(3.0),
-            &extend(),
-            "f",
-        )
-        .unwrap();
-        assert!(check::check(&got).is_empty());
-        close(measure::volume(&got), measure::volume(&want));
+        for corner in [CornerOther::Miter, CornerOther::Sweep] {
+            let make = |b: &Brep, opts: FilletOptions| {
+                fillet_with(
+                    b,
+                    Edges::Ids(&edges(b)),
+                    Radius::Constant(3.),
+                    &opts.corner_other(corner),
+                    "f",
+                )
+                .unwrap()
+            };
+            let want = fronted(&make(&wide, FilletOptions::default()));
+            let got = make(&narrow, extend());
+            assert!(check::check(&got).is_empty());
+            close(measure::volume(&got), measure::volume(&want));
+        }
     }
 }
 
