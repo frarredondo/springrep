@@ -377,6 +377,22 @@ fn an_offset_canceled_at_any_poll_is_canceled_or_the_plain_offset() {
     });
 }
 
+/// Two holes of radius 3 with axes 10 apart, in a plate 40 by 30 by 8, widened by 3 until they
+/// merge: the offset gets there only on its retry through the holes' slabs.
+#[test]
+#[allow(clippy::disallowed_types)]
+fn holes_widened_until_they_merge_canceled_at_any_poll_are_canceled_or_the_plain_offset() {
+    let holes = [15.0, 25.0].map(|x| Profile::circle(Vec2::new(x, 15.0), 6.0).loops.remove(0));
+    let plate = Profile::rect(Vec2::new(20.0, 15.0), 40.0, 30.0).with_holes(holes);
+    let b = extrude(&plate, &Frame::WORLD, 8.0, "b").unwrap();
+    let by: std::collections::HashMap<FaceId, f64> = b
+        .face_ids()
+        .filter(|&f| matches!(b.face(f).surface, crate::geom::Surface::Cylinder(_)))
+        .map(|f| (f, -3.0))
+        .collect();
+    canceled_anywhere("merged", |ctx| edit::offset_faces(ctx, &b, &by));
+}
+
 #[test]
 fn an_offset_reports_offsetting_and_ends_done_once() {
     let u = slotted();
