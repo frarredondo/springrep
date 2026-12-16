@@ -354,6 +354,17 @@ fn an_outward_offset_of_a_closed_cone_caps_its_apex() {
 }
 
 #[test]
+fn a_cone_too_flat_to_open_at_its_apex_still_offsets() {
+    // The moved side ends 5e-8 from the axis, within the tolerance: no cap is needed.
+    let c = crate::primitive::cone(&Frame::WORLD, 10.0, 0.0, 1e-3, "c").unwrap();
+    let side = from_faces(&c, &named(&c, &["c.side"])).unwrap();
+    let out = offset(&side, 5e-4, "o").unwrap();
+    assert!(check::check_sheet(&out).is_empty());
+    let out = thicken(&side, 5e-4, 0.0, Corners::Rounded, "t").unwrap();
+    assert!(check::check(&out).is_empty());
+}
+
+#[test]
 fn offset_joins_moved_faces_on_one_surface() {
     let (a, b) = (5.0, 3.0);
     let arc = |start, sweep, name| {
