@@ -80,6 +80,24 @@ fn a_straight_blend_refuses_to_run_across_a_notch_centred_on_its_rim() {
 }
 
 #[test]
+fn a_straight_blend_refuses_to_run_across_a_notch_centred_inside_the_plate() {
+    let plate = primitive::block(&Frame::WORLD, Vec3::new(60.0, 40.0, 10.0), "p").unwrap();
+
+    // The notch reaches 2.5 mm into the plate, so the 3 mm strip's top contact misses it on the far
+    // side of its axis from the rim. Its seam faces away from the plate, leaving the far rim whole.
+    let at = Frame::new(Point3::new(30.0, 0.5, -1.0), Vec3::Z, -Vec3::Y).unwrap();
+    let notch = primitive::cylinder(&at, 2.0, 12.0, "h").unwrap();
+    let body = boolean::difference(&plate, &notch).unwrap();
+    let (rim, _) = measure::edge_at(&body, Point3::new(10.0, 0.0, 10.0)).unwrap();
+    for blend in [chamfer_edges, fillet_edges] {
+        assert!(matches!(
+            blend(&body, &[rim], 3.0, "f"),
+            Err(Error::Unsupported(_))
+        ));
+    }
+}
+
+#[test]
 fn a_round_run_on_past_an_inward_kink_is_cut_only_by_the_small_wall_past_it() {
     let (big, small, h) = (30.0_f64, 6.0_f64, 10.0);
     let (start, turn, sweep) = (-PI / 9.0, PI / 9.0, 5.0 * PI / 18.0);
