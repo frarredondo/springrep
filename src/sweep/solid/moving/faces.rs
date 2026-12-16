@@ -24,6 +24,9 @@ pub(super) fn faces(ctx: &mut Ctx, feature: &str) -> Result<()> {
             continue;
         }
         let n = CharMap::of(ctx, f)?.len();
+        // The crossings with the body's faces at the span's ends that run across the span, from
+        // every plane: the cuts that join them run across the faces the planes share.
+        let mut pasts = Vec::new();
         for k in 0..n {
             // Where the sheet folds past a cusp edge, the cuts that trim its fins off; where they
             // cannot be found, the sheet is split directly along its solved cusp curves below.
@@ -32,7 +35,11 @@ pub(super) fn faces(ctx: &mut Ctx, feature: &str) -> Result<()> {
                 fins::plan(ctx, &maps[k], f)
             };
             let applied = match plan {
-                Ok(Some(plan)) => Some(fins::apply(ctx, f, plan)?),
+                Ok(Some(plan)) => {
+                    let app = fins::apply(ctx, f, plan)?;
+                    pasts.extend(app.pasts.iter().copied());
+                    Some(app)
+                }
                 Ok(None) | Err(Error::Unsupported(_) | Error::Numerical(_)) => None,
                 Err(e) => return Err(e),
             };
@@ -82,6 +89,10 @@ pub(super) fn faces(ctx: &mut Ctx, feature: &str) -> Result<()> {
             )?;
             made.extend(sides);
             ctx.dropped.extend(dropped);
+        }
+        match fins::close_ends(ctx, f, &pasts) {
+            Ok(()) | Err(Error::Unsupported(_) | Error::Numerical(_)) => {}
+            Err(e) => return Err(e),
         }
     }
     ctx.sides.extend(made);

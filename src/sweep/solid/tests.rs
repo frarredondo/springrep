@@ -858,38 +858,19 @@ fn tumble() -> Motion {
     )
 }
 
-// A cube tumbled as the torus above is: its sheets run back over where they have been, two sides
-// of one fold of a sheet crossing at an angle of a few ten-thousandths of a radian. A point is in the
-// swept solid where, at some instant, it lies behind each of the six planes of the cube placed
-// then; the test reads that over the motion by itself, densely and then by golden section about
-// the deepest few samples. Every face of the solid lies on its boundary, facing out: a point a
-// hundred-thousandth off a face's middle outward is never held, and one as far inward is held. Its
-// volume is the share of random points in its box that are held, to within four standard errors.
-#[test]
-fn a_tumbling_cube_is_bounded_where_the_cube_never_holds_a_point() {
-    let (lo, side) = (Vec3::new(2.4, -0.6, 1.4), 1.2);
-    let cube = block(
-        &Frame::WORLD.translated(lo),
-        Vec3::new(side, side, side),
-        "cube",
-    )
-    .unwrap();
-    let motion = tumble();
-    let b = solid(&cube, &motion, "sw").unwrap();
-    let issues = check::check(&b);
+/// That `b` is bounded where the body moved by `motion` never holds a point, `inside(q)` being how
+/// deep the body placed as it starts holds `q` (positive inside). The test reads that over the
+/// motion by itself, densely and then by golden section about the deepest few samples. Every face
+/// of the solid lies on its boundary, facing out: a point a hundred-thousandth off a face's middle
+/// outward is never held, and one as far inward is held. Its volume is the share of random points
+/// in its box that are held, to within four standard errors.
+fn bounded_where_never_held(b: &Brep, motion: &Motion, inside: &dyn Fn(Point3) -> f64) {
+    let issues = check::check(b);
     assert!(issues.is_empty(), "{issues:?}");
-
-    // How deep the cube placed at `τ` holds `p`: the least of how far `p` lies behind its planes.
     let n = 4096;
     let backs: Vec<_> = (0..=n)
         .map(|k| motion.rate(k as f64 / n as f64).0.inverse())
         .collect();
-    let inside = |q: Point3| {
-        let d = q - lo;
-        [d.x, d.y, d.z, side - d.x, side - d.y, side - d.z]
-            .into_iter()
-            .fold(f64::INFINITY, f64::min)
-    };
     let at = |p: Point3, tau: f64| inside(motion.rate(tau).0.inverse().point(p));
     let deepest = |p: Point3| {
         let mut samples: Vec<(f64, usize)> = backs
@@ -922,7 +903,7 @@ fn a_tumbling_cube_is_bounded_where_the_cube_never_holds_a_point() {
     for f in b.face_ids() {
         let face = b.face(f);
         let out = if face.reversed { -1.0 } else { 1.0 };
-        for uv in crate::boolean::face_domain(&b, f).interior_points() {
+        for uv in crate::boolean::face_domain(b, f).interior_points() {
             let p = face.surface.eval(uv.x, uv.y);
             let normal = face.surface.normal(uv.x, uv.y) * out;
             assert!(
@@ -936,7 +917,7 @@ fn a_tumbling_cube_is_bounded_where_the_cube_never_holds_a_point() {
         }
     }
 
-    let bbox = measure::bbox(&b);
+    let bbox = measure::bbox(b);
     let span = bbox.max - bbox.min;
     let mut seed = 0x9e37_79b9_7f4a_7c15u64;
     let mut unit = || {
@@ -960,12 +941,74 @@ fn a_tumbling_cube_is_bounded_where_the_cube_never_holds_a_point() {
     let share = held as f64 / tries as f64;
     let room = span.x * span.y * span.z;
     let error = room * (share * (1.0 - share) / tries as f64).sqrt();
-    let volume = measure::volume(&b);
+    let volume = measure::volume(b);
     assert!(
         (volume - room * share).abs() <= 4.0 * error,
         "{volume} against {} ± {error}",
         room * share
     );
+}
+
+// A cube tumbled as the torus above is: its sheets run back over where they have been, two sides
+// of one fold of a sheet crossing at an angle of a few ten-thousandths of a radian. A point is in
+// the swept solid where, at some instant, it lies behind each of the six planes of the cube placed
+// then.
+#[test]
+fn a_tumbling_cube_is_bounded_where_the_cube_never_holds_a_point() {
+    let (lo, side) = (Vec3::new(2.4, -0.6, 1.4), 1.2);
+    let cube = block(
+        &Frame::WORLD.translated(lo),
+        Vec3::new(side, side, side),
+        "cube",
+    )
+    .unwrap();
+    let motion = tumble();
+    let b = solid(&cube, &motion, "sw").unwrap();
+    // How deep the cube holds `q`: the least of how far `q` lies behind its planes.
+    bounded_where_never_held(&b, &motion, &|q: Point3| {
+        let d = q - lo;
+        [d.x, d.y, d.z, side - d.x, side - d.y, side - d.z]
+            .into_iter()
+            .fold(f64::INFINITY, f64::min)
+    });
+}
+
+// A thin ring turned about two skew lines at once, over the last stretch of the motion that grazes
+// it along a whole meridian (above), after that graze. Each of its two sheets folds, and the
+// crossings of a sheet with the ring where the motion starts run across the whole span to where it
+// ends: there the ring as it ends passes through the ring as it starts, and the two cross from
+// there to the next such crossing. A point is in the swept solid where, at some instant, it lies
+// within the tube's radius of the ring's middle circle.
+#[test]
+fn a_ring_whose_folds_cross_the_whole_span_is_bounded_where_it_never_holds_a_point() {
+    let (center, big, small) = (Point3::new(3.0, 0.0, 2.0), 1.0, 0.22);
+    let frame = Frame::new(center, Vec3::Z, Vec3::X).unwrap();
+    let ring = crate::primitive::torus(&frame, big, small, "ring").unwrap();
+    let (h, a, b) = (
+        std::f64::consts::FRAC_1_SQRT_2,
+        45f64.to_radians(),
+        20f64.to_radians(),
+    );
+    let (from, to) = (64f64.to_radians(), 100f64.to_radians());
+    let motion = Motion::Then(
+        Box::new(Motion::Turn {
+            origin: Point3::new(2.0, 0.0, 0.0),
+            axis: Vec3::Z,
+            from: 0.7 * from,
+            to: 0.7 * to,
+        }),
+        Box::new(Motion::Turn {
+            origin: Point3::new(0.0, h * a.cos(), h * a.sin()),
+            axis: Vec3::new(b.cos(), b.sin() * a.cos(), b.sin() * a.sin()),
+            from,
+            to,
+        }),
+    );
+    let b = solid(&ring, &motion, "sw").unwrap();
+    bounded_where_never_held(&b, &motion, &|q: Point3| {
+        let d = q - center;
+        small - ((d.x * d.x + d.y * d.y).sqrt() - big).hypot(d.z)
+    });
 }
 
 // A rod of radius r along x from −m to l crosses the z axis, which pierces its side where its
