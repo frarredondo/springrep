@@ -6932,7 +6932,8 @@ fn rolled(
     // end may bend tighter within it than the sections reach, as a Bézier's polynomial curls
     // where its parameter runs much slower than length: where the section at its end folds back
     // or does not settle, the margin is taken as that length along the curve, at the chain's
-    // speed there, and halved until the section at its end settles without folding.
+    // speed there, where that is shorter, and halved until the section at its end settles
+    // without folding.
     let margin = |s: f64, link: usize, way: f64| {
         let settles = |m: f64| {
             let at = roll.place_in(link, s + way * m);
@@ -6945,7 +6946,8 @@ fn rolled(
         if roll.past == Past::Straight || settles(m) {
             return m;
         }
-        m /= roll.chain_d2(roll.on(link, s)).1.norm();
+        let speed = roll.chain_d2(roll.on(link, s)).1.norm();
+        m = if speed > 1.0 { m / speed } else { 0.5 * m };
         for _ in 0..8 {
             if settles(m) {
                 break;
