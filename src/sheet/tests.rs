@@ -418,6 +418,33 @@ fn a_sharp_thicken_over_a_cones_apex_is_refused() {
 }
 
 #[test]
+fn an_open_pencil_offset_out_closes_over_its_tip() {
+    let p = Vec2::new;
+    let plane = Frame::new(Vec3::ZERO, -Vec3::Y, Vec3::X).unwrap();
+    let run = [
+        NamedSegment::line(p(2.0, 0.0), p(2.0, 4.0), "side"),
+        NamedSegment::line(p(2.0, 4.0), p(0.0, 7.0), "tip"),
+    ];
+    let pencil = sheet::revolve(&run, &plane, Vec3::ZERO, Vec3::Z, TAU, "p").unwrap();
+    let d = 0.4;
+    let out = offset(&pencil, d, "o").unwrap();
+    assert_eq!(boundary(&out), 1);
+    assert!(check::check_sheet(&out).is_empty());
+    close(measure::bbox(&out).max.z, 7.0 + d);
+    // The cylinder, the arc of the shoulder turned, the cone moved out along its normal, and the
+    // ball's cap above that cone's top circle.
+    let a = (2.0f64 / 3.0).atan();
+    let r = d * a.cos();
+    close(
+        measure::area(&out),
+        TAU * (2.0 + d) * 4.0
+            + TAU * d * (2.0 * a + d * a.sin())
+            + PI * (r + 2.0 + r) * 13.0f64.sqrt()
+            + TAU * d * d * (1.0 - a.sin()),
+    );
+}
+
+#[test]
 fn offset_joins_moved_faces_on_one_surface() {
     let (a, b) = (5.0, 3.0);
     let arc = |start, sweep, name| {
