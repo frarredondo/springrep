@@ -225,6 +225,70 @@ fn a_pocket_floor_fillet_over_smaller_corner_rounds_closes_each_corner_with_a_pa
 }
 
 #[test]
+fn a_floor_round_past_drafted_corner_axes_is_tangent_to_the_cones_and_straights() {
+    drafted_floor(3_f64.to_radians(), 1.);
+    drafted_floor(-3_f64.to_radians(), 1.5);
+}
+
+fn drafted_floor(angle: f64, r: f64) {
+    let profile = Profile::outline(vec![
+        line((-4., -5.), (4., -5.), "wall"),
+        arc((4., -4.), 1., -PI / 2., PI / 2., "wall"),
+        line((5., -4.), (5., 4.), "wall"),
+        arc((4., 4.), 1., 0., PI / 2., "wall"),
+        line((4., 5.), (-4., 5.), "wall"),
+        arc((-4., 4.), 1., PI / 2., PI / 2., "wall"),
+        line((-5., 4.), (-5., -4.), "wall"),
+        arc((-4., -4.), 1., PI, PI / 2., "wall"),
+    ]);
+    let tool = extrude(&profile, &up(6.), 4., "cut").unwrap();
+    let walls = springrep::pick::faces_named(&tool, "cut.wall")
+        .into_iter()
+        .collect::<Vec<_>>();
+    let tool = springrep::edit::draft(&tool, &walls, &up(10.), -angle).unwrap();
+    let pocket = difference(&block(), &tool).unwrap();
+    for (body, cut) in [(&tool, false), (&pocket, true)] {
+        let rounded = fillet(body, &[("cut.start", "cut.wall")], r, "floor").unwrap();
+        let b = unify(&rounded).unwrap();
+        assert!(check::check(&b).is_empty());
+        let patches = patches_of(&b);
+        assert_eq!(patches.len(), 4);
+        assert_tangent_all_round(&b, &patches);
+        assert!(watertight(&b));
+        // At height h the side has advanced k = sqrt(2rh-h²) from
+        // the floor contact. The corner axes drift from their floor
+        // positions in proportion to the gap k−h tan α to a generator.
+        let rho = 1. - 4. * angle.tan();
+        let setback = r * angle.cos() / (1. + angle.sin());
+        let section = |h: f64| {
+            let wall = rho + h * angle.tan();
+            let (half, corner) = if h < r * (1. - angle.sin()) {
+                let k = (2. * r * h - h * h).sqrt();
+                (
+                    4. + rho - setback + k,
+                    k - (setback - rho) * (k - h * angle.tan()) / setback,
+                )
+            } else {
+                (4. + wall, wall)
+            };
+            4. * half * half - (4. - PI) * corner * corner
+        };
+        // Midpoints in sqrt(h) remove the square-root singularity at zero.
+        let count = 100_000;
+        let step = 2. / count as f64;
+        let volume: f64 = (0..count)
+            .map(|i| {
+                let x = (i as f64 + 0.5) * step;
+                section(x * x) * 2. * x * step
+            })
+            .sum();
+        let want = if cut { 4000. - volume } else { volume };
+        let got = measure::volume(&b);
+        assert!((got - want).abs() < 1e-7, "{got} for {want}");
+    }
+}
+
+#[test]
 fn a_pocket_rim_fillet_rolls_round_corner_rounds_bent_the_other_way() {
     // The R1.5 rim fillet is convex and the pocket's R0.5 corners concave: the ball rolls round
     // each in a torus. At depth t below the top, with k = √(1 − ((1.5 − t)/1.5)²), the pocket is

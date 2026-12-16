@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+A floor fillet that runs past the axis of a drafted corner between tangent
+plane walls now closes with a patch tangent to the cone and both straight
+fillets. This works on the pocket and on the solid used to cut it.
+
 `fillet` and `fillet_with` at the defaults give a different solid than 2.3.1 where two
 rounds meet across a sharp edge of the other convexity. The rounds now meet in a miter,
 the corner users more commonly expect. Rounding both edges in one call then gives the
