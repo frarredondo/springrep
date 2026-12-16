@@ -2065,6 +2065,8 @@ fn blend_settled(
     check_apart(body, &picked, &sections, &outlines)?;
 
     let mut ends = vec![[End::Exact; 2]; picked.len()];
+    // The end faces of runs no trim ends, which the blend must not leave on the body.
+    let mut run_ends: Vec<(Point3, Vec3)> = Vec::new();
     let mut corners: Vec<(Vec<usize>, Ball)> = Vec::new();
     let mut ridges: Vec<Brep> = Vec::new();
     let mut saddles: Vec<saddle::Saddle> = Vec::new();
@@ -2146,6 +2148,7 @@ fn blend_settled(
                             .into(),
                     ));
                 }
+                run_ends.extend(run_end_face(s, o, ends[*i][end], end));
                 // A hollow too short to end the strip leaves the rest to the plane past it.
                 if let Ok(b) = &mut beyonds[*i][end]
                     && let [clip @ Clip::Plane { origin, keep }] = b.extra[..]
@@ -2845,7 +2848,7 @@ fn blend_settled(
             (_, out) => out,
         }
     };
-    match sewn {
+    let out = match sewn {
         // Cuts build a swept corner on a sphere as a miter, another solid, so there is nothing to
         // compare.
         Ok(out) if !verify || patch_only => Ok(out),
@@ -2860,7 +2863,14 @@ fn blend_settled(
             }
             tooled(tools)
         }
+    }?;
+    if left_on(body, &out, &run_ends) {
+        return Err(Error::Unsupported(
+            "a blend on a circle whose end section never clears the cylinder or cone it ends on"
+                .into(),
+        ));
     }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -6514,7 +6524,7 @@ fn end_reach(s: &Section, o: &Outline, end: End, k: usize) -> Result<(Point3, f6
                 Some(run) => run,
                 None => {
                     let ext = overrun(o, &clip, at, along)?;
-                    ring_run(s, o, &clip, k, ext)?.unwrap_or((ext, ext))
+                    ring_run(s, o, &clip, k, ext).unwrap_or((ext, ext))
                 }
             }
         }
@@ -6524,61 +6534,122 @@ fn end_reach(s: &Section, o: &Outline, end: End, k: usize) -> Result<(Point3, f6
 
 /// A ring's run past end `k` onto a cylinder or cone about another axis, as where a rim ends at a
 /// cross hole: the tangent plane's run `ext` can leave the end section partly on the side `clip`
-/// keeps, past the hole's far wall. The run is then the middle of the first stretch short of
-/// `ext` over which every point of the end section lies on the side `clip` takes away, measured
-/// at the section's point nearest the axis as [`piece`] turns it; and with it how far from the
-/// vertex the trim may take material, `ext` or as far as the end section reaches there. None
-/// where the end is not of that kind, or the section clears the surface at `ext`. A section that
-/// never clears it, as a blend wider than the hole, is refused.
-fn ring_run(
-    s: &Section,
-    o: &Outline,
-    clip: &Clip,
-    k: usize,
-    ext: f64,
-) -> Result<Option<(f64, f64)>> {
-    const STEPS: usize = 64;
-    let Path::Ring {
-        circle,
-        t0,
-        span,
-        full: false,
-    } = s.path
-    else {
-        return Ok(None);
-    };
-    let Clip::About { axis, .. } = *clip else {
-        return Ok(None);
-    };
-    let inner = nearest_axis(&o.profile.loops[0].segments);
-    if parallel(circle.z, axis) || inner <= tol::LINEAR {
-        return Ok(None);
-    }
+/// keeps, past the hole's far wall or short of its near one. The run is then the turn
+/// [`ring_clear`] finds, measured at the section's point nearest the axis as [`piece`] turns it;
+/// and with it how far from the vertex the trim may take material, `ext` or as far as the end
+/// section reaches there. None where it finds none.
+fn ring_run(s: &Section, o: &Outline, clip: &Clip, k: usize, ext: f64) -> Option<(f64, f64)> {
+    let turn = ring_clear(s, o, clip, k, ext)??;
     let cap = cap_points(o);
-    let end = if k == 1 { t0 + span } else { t0 };
-    let way = if k == 1 { 1.0 } else { -1.0 };
-    let at =
-        |turn: f64, q: Vec2| circle.origin + circle.radial(end + way * turn) * q.x + circle.z * q.y;
-    let gone = |turn: f64| cap.iter().all(|&q| clip_takes(clip, at(turn, q)));
-    let most = ext / inner;
-    if gone(most) {
-        return Ok(None);
-    }
-    let turns: Vec<f64> = (1..STEPS).map(|i| most * i as f64 / STEPS as f64).collect();
-    let Some(first) = turns.iter().position(|&t| gone(t)) else {
-        return Err(Error::Unsupported(
-            "a blend on a circle whose end section never clears the cylinder or cone it ends on"
-                .into(),
-        ));
-    };
-    let stretch = turns[first..].iter().take_while(|&&t| gone(t)).count();
-    let turn = turns[first + stretch / 2];
     let vertex = s.path.place(s.p, k == 1);
     let reach = cap
         .iter()
-        .map(|&q| at(turn, q).dist(vertex))
+        .map(|&q| ring_point(s, k, turn, q).dist(vertex))
         .fold(ext, f64::max);
-    Ok(Some((turn * inner, reach)))
+    Some((turn * nearest_axis(&o.profile.loops[0].segments), reach))
+}
+
+/// Where the section point `q` of a ring lies turned on `turn` past its end `k`.
+fn ring_point(s: &Section, k: usize, turn: f64, q: Vec2) -> Point3 {
+    let Path::Ring {
+        circle, t0, span, ..
+    } = s.path
+    else {
+        return s.path.place(q, k == 1);
+    };
+    let a = if k == 1 { t0 + span + turn } else { t0 - turn };
+    circle.origin + circle.radial(a) * q.x + circle.z * q.y
+}
+
+/// For a ring that ends on a cylinder or cone about another axis, where the run `ext` its tangent
+/// plane gives leaves part of the end section on the side `clip` keeps: the turn past end `k` in
+/// the middle of the first stretch over which the whole section lies on the side `clip` takes
+/// away, looked for over the turn for which the edge itself runs on through the surface; within
+/// it, None where the section never does. None where the end is not of that kind, `ext` clears
+/// it, or the edge does not run on through the surface over a turn the samples can tell.
+fn ring_clear(s: &Section, o: &Outline, clip: &Clip, k: usize, ext: f64) -> Option<Option<f64>> {
+    const STEPS: usize = 64;
+    const EDGE_STEPS: usize = 1024;
+    let Path::Ring {
+        circle,
+        span,
+        full: false,
+        ..
+    } = s.path
+    else {
+        return None;
+    };
+    let Clip::About { axis, .. } = *clip else {
+        return None;
+    };
+    let inner = nearest_axis(&o.profile.loops[0].segments);
+    if parallel(circle.z, axis) || inner <= tol::LINEAR {
+        return None;
+    }
+    let cap = cap_points(o);
+    let gone = |turn: f64| {
+        cap.iter()
+            .all(|&q| clip_takes(clip, ring_point(s, k, turn, q)))
+    };
+    if gone(ext / inner) {
+        return None;
+    }
+    let rest = (TAU - span).min(PI);
+    let out = (1..=EDGE_STEPS).position(|i| {
+        !clip_takes(
+            clip,
+            ring_point(s, k, rest * i as f64 / EDGE_STEPS as f64, s.p),
+        )
+    })?;
+    if out == 0 {
+        return None;
+    }
+    let through = rest * (out + 1) as f64 / EDGE_STEPS as f64;
+    let turns: Vec<f64> = (1..STEPS)
+        .map(|i| through * i as f64 / STEPS as f64)
+        .collect();
+    let Some(first) = turns.iter().position(|&t| gone(t)) else {
+        return Some(None);
+    };
+    let stretch = turns[first..].iter().take_while(|&&t| gone(t)).count();
+    Some(Some(turns[first + stretch / 2]))
+}
+
+/// The plane, a point of it and its normal, of the end face that end `k` of a ring leaves where
+/// [`ring_clear`] finds its section never clears the cylinder or cone about another axis it ends
+/// on, as a blend deeper than a cross hole: the piece runs on as far as the tangent plane says and
+/// ends square there, where no trim takes that face away.
+fn run_end_face(s: &Section, o: &Outline, end: End, k: usize) -> Option<(Point3, Vec3)> {
+    let (
+        Path::Ring {
+            circle, t0, span, ..
+        },
+        End::Trim(clip @ Clip::About { .. }),
+    ) = (s.path, end)
+    else {
+        return None;
+    };
+    let a = if k == 1 { t0 + span } else { t0 };
+    let at = s.path.place(s.p, k == 1);
+    let ext = overrun(o, &clip, at, circle.z.cross(circle.radial(a))).ok()?;
+    if ring_clear(s, o, &clip, k, ext) != Some(None) {
+        return None;
+    }
+    let turn = ext / nearest_axis(&o.profile.loops[0].segments);
+    let a = if k == 1 { a + turn } else { a - turn };
+    Some((circle.origin, circle.z.cross(circle.radial(a))))
+}
+
+/// Whether `out` has a face on one of the planes `faces` that `body` has none on: the end face of
+/// a run ([`run_end_face`]) that no other piece took away.
+fn left_on(body: &Brep, out: &Brep, faces: &[(Point3, Vec3)]) -> bool {
+    let on = |b: &Brep, (o, n): (Point3, Vec3)| {
+        b.face_ids().any(|f| {
+            matches!(&b.face(f).surface, Surface::Plane(p)
+                if parallel(p.frame.z, n) && (p.frame.origin - o).dot(n).abs() <= tol::LINEAR)
+        })
+    };
+    faces.iter().any(|&f| on(out, f) && !on(body, f))
 }
 
 /// How each piece ends, as the sewing reads it.
