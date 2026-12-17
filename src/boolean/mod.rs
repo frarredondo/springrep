@@ -2639,7 +2639,9 @@ impl<'a> Work<'a> {
         }
         // Vertices that split one curve less than the tolerance apart along it are one place on
         // it: faces lying within the tolerance of each other can put two corners there whose
-        // points are just over it apart, and the piece between them would have no direction.
+        // points are just over it apart, and the piece between them would have no direction. Two
+        // vertices known only to wider tolerances are one place within the two, as the result's
+        // check reads them.
         let mut parent: Vec<usize> = (0..self.pool.len()).collect();
         fn root(p: &mut [usize], mut i: usize) -> usize {
             while p[i] != i {
@@ -2650,14 +2652,14 @@ impl<'a> Work<'a> {
         }
         let shorts: Vec<Vec<bool>> = plans
             .iter()
-            .map(|(bi, ts, _)| {
+            .map(|(bi, ts, vs)| {
                 (0..ts.len().saturating_sub(1))
                     .map(|k| {
+                        let reach = tol::between(self.vtol[vs[k]], self.vtol[vs[k + 1]]);
                         self.bases[*bi].curve.as_ref().is_some_and(|c| {
                             let (t0, t1) = (ts[k], ts[k + 1]);
                             let a = c.eval(t0);
-                            a.dist(c.eval(t1)) <= tol::LINEAR
-                                && a.dist(c.eval(0.5 * (t0 + t1))) <= tol::LINEAR
+                            a.dist(c.eval(t1)) <= reach && a.dist(c.eval(0.5 * (t0 + t1))) <= reach
                         })
                     })
                     .collect()

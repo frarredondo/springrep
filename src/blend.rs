@@ -2896,6 +2896,17 @@ fn blend_settled(
                 .into(),
         ));
     }
+    if bared(
+        body,
+        &out,
+        &overhung_ends(body, &picked, &sections, &ends, &beyonds),
+    ) {
+        return Err(Error::Unsupported(
+            "a concave blend whose end face, carried on past a short edge, stops it short of the \
+             body"
+                .into(),
+        ));
+    }
     Ok(out)
 }
 
@@ -6717,6 +6728,49 @@ fn left_on(body: &Brep, out: &Brep, faces: &[(Point3, Vec3)]) -> bool {
     faces.iter().any(|&f| on(out, f) && !on(body, f))
 }
 
+/// The planes that alone end a concave piece whose strip runs on past a short edge into the body
+/// under the face it rises off ([`run::Beyond::overhung`]): the body takes in what lies past
+/// each only where it reaches it.
+fn overhung_ends(
+    body: &Brep,
+    picked: &[Picked],
+    sections: &[Section],
+    ends: &[[End; 2]],
+    beyonds: &[[std::result::Result<run::Beyond, String>; 2]],
+) -> Vec<(Point3, Vec3)> {
+    let mut out = Vec::new();
+    for (i, pk) in picked.iter().enumerate() {
+        for k in 0..2 {
+            if sections[i].convex || !beyonds[i][k].as_ref().is_ok_and(|b| b.overhung) {
+                continue;
+            }
+            let edge = body.edge(pk.edge);
+            let v = if k == 0 { edge.start } else { edge.end };
+            match ends[i][k] {
+                End::Trim(Clip::Plane { origin, keep }) => out.push((origin, keep)),
+                End::Exact => {
+                    out.extend(leaving(body, pk.edge, v).map(|d| (body.vertex(v).point, d)))
+                }
+                _ => {}
+            }
+        }
+    }
+    out
+}
+
+/// Whether `out` has a face with no name on one of the planes `faces` that `body` has none on: a
+/// piece's trim on that plane, left bare where the body does not reach it.
+fn bared(body: &Brep, out: &Brep, faces: &[(Point3, Vec3)]) -> bool {
+    let on = |b: &Brep, (o, n): (Point3, Vec3)| {
+        b.face_ids().any(|f| {
+            b.face(f).names.is_empty()
+                && matches!(&b.face(f).surface, Surface::Plane(p)
+                    if parallel(p.frame.z, n) && (p.frame.origin - o).dot(n).abs() <= tol::LINEAR)
+        })
+    };
+    faces.iter().any(|&f| on(out, f) && !on(body, f))
+}
+
 /// How each piece ends, as the sewing reads it.
 struct Ends<'a> {
     sections: &'a [Section],
@@ -7238,6 +7292,7 @@ fn piece(s: &Section, o: &Outline, ends: [End; 2], runs: [f64; 2], feature: &str
             ext[k] = ext[k].max(runs[k]);
         }
     }
+    let mut crossed = [None; 2];
     let mut tool = match s.path {
         Path::Prism { frame, length } => {
             let len = length + ext[0] + ext[1];
@@ -7260,6 +7315,7 @@ fn piece(s: &Section, o: &Outline, ends: [End; 2], runs: [f64; 2], feature: &str
             full,
         } => {
             let inner = nearest_axis(&o.profile.loops[0].segments);
+            crossed = [0, 1].map(|k| crossed_again(&circle, (t0, span), k, inner, ends[k]));
             let meridians = [0, 1].map(|k| match ends[k] {
                 End::Trim(Clip::Plane { origin, keep }) => {
                     meridian_past(&circle, t0, span, k, origin, keep)
@@ -7284,9 +7340,9 @@ fn piece(s: &Section, o: &Outline, ends: [End; 2], runs: [f64; 2], feature: &str
                 }
                 // An end every point of the section reaches: where the bound by the nearest point
                 // would go most of the way round, or stops short of the wall or comes back out
-                // through it, it turns only as far as that end needs. Where some point never
-                // reaches a plane, the blend would run on round under the face it ends on, and
-                // cutting the tool there leaves no blend.
+                // through it, or the wall crosses the ring again, it turns only as far as that end
+                // needs. Where some point never reaches a plane, the blend would run on round under
+                // the face it ends on, and cutting the tool there leaves no blend.
                 let wide = span + turn[0] + turn[1] >= TAU - 1e-3;
                 for k in 0..2 {
                     let (End::Trim(clip), None) = (ends[k], meridians[k]) else {
@@ -7298,7 +7354,9 @@ fn piece(s: &Section, o: &Outline, ends: [End; 2], runs: [f64; 2], feature: &str
                         _ => continue,
                     };
                     match ring_turn(&circle, (t0, span), k, &o.profile, &clip, 0.0) {
-                        Some([_, on, out]) if wide || turn[k] >= out => turn[k] = turn[k].min(on),
+                        Some([_, on, out]) if wide || turn[k] >= out || crossed[k].is_some() => {
+                            turn[k] = turn[k].min(on);
+                        }
                         // A plane set past the vertex, in the air, need not be reached.
                         Some([need, on, _]) if turn[k] > 0.0 && turn[k] < need && !clear => {
                             turn[k] = on;
@@ -7352,10 +7410,12 @@ fn piece(s: &Section, o: &Outline, ends: [End; 2], runs: [f64; 2], feature: &str
                     .z
                     .cross(circle.radial(if k == 1 { t0 + span } else { t0 })),
             } * if k == 1 { 1.0 } else { -1.0 };
-            let enters = cap_points(o)
+            tool = if let Some(wall) = crossed[k] {
+                clipped_short_of_mirror(&tool, wall, ats[k], reach, feature)?
+            } else if cap_points(o)
                 .into_iter()
-                .any(|q| clip_takes(&clip, s.path.place(q, k == 1)));
-            tool = if enters {
+                .any(|q| clip_takes(&clip, s.path.place(q, k == 1)))
+            {
                 clipped(&tool, &clip, ats[k], reach, feature)?
             } else {
                 clipped_past(&tool, &clip, ats[k], Some(onward), reach, feature)?
@@ -7363,6 +7423,54 @@ fn piece(s: &Section, o: &Outline, ends: [End; 2], runs: [f64; 2], feature: &str
         }
     }
     Ok(tool)
+}
+
+/// The circle of a ring that ends at `end` on a plane parallel to its axis, with the plane's
+/// point and the normal to the side it keeps: where the ring runs on past its vertex into the side
+/// the plane takes away, not along the plane, and the whole section, its nearest point `inner` from
+/// the axis, lies on the side it keeps when turned round to face along that normal. The plane then
+/// crosses the ring a second time, mirrored in the plane through the axis square to it, apart from
+/// the crossing at the vertex.
+fn crossed_again(
+    circle: &Frame,
+    (t0, span): (f64, f64),
+    k: usize,
+    inner: f64,
+    end: End,
+) -> Option<(Frame, Point3, Vec3)> {
+    let End::Trim(Clip::Plane { origin, keep }) = end else {
+        return None;
+    };
+    let vertex = if k == 1 { t0 + span } else { t0 };
+    let onward = circle.z.cross(circle.radial(vertex)) * if k == 1 { 1.0 } else { -1.0 };
+    (keep.dot(circle.z).abs() <= tol::ANGULAR
+        && onward.dot(keep) <= -GLANCING
+        && inner > (origin - circle.origin).dot(keep) + tol::LINEAR)
+        .then_some((*circle, origin, keep))
+}
+
+/// [`clipped`] for a ring whose end plane [`crossed_again`] finds, its turn past the vertex
+/// bounded short of the mirror. Across the mirror lies only the ring's own run up to the far
+/// crossing, so the trim stops at the mirror.
+fn clipped_short_of_mirror(
+    tool: &Brep,
+    (circle, origin, keep): (Frame, Point3, Vec3),
+    at: Point3,
+    reach: f64,
+    feature: &str,
+) -> Result<Brep> {
+    let o = at - keep * (at - origin).dot(keep);
+    let across = circle.z.cross(keep);
+    let side = (o - circle.origin).dot(across);
+    let near = (-reach).max(-side.abs());
+    let square = Profile::rect(
+        Vec2::new(0.5 * (near + reach), 0.0),
+        reach - near,
+        2.0 * reach,
+    );
+    let frame = Frame::new(o, -keep, across * side.signum())?;
+    let wrong = sweep::extrude(&square, &frame, reach, feature)?;
+    boolean::difference(tool, &wrong)
 }
 
 /// Whether `clip` takes `p` away: `p` lies on its wrong side by more than the tolerance. A plane
