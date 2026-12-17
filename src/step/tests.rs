@@ -3351,9 +3351,10 @@ fn on_step_surface(s: &Surface, c2: &super::write::Curve2, t: f64) -> Vec3 {
     };
     match s {
         Surface::Cone(c) => {
-            let (fr, a, _) = super::write::step_cone(c).unwrap();
+            let (sc, _) = super::write::step_cone(c).unwrap();
+            let (fr, a) = (sc.frame, sc.half_angle);
             let (u, h) = (uv.x, uv.y);
-            fr.origin + (fr.x * u.cos() + fr.y * u.sin()) * (c.radius + h * a.tan()) + fr.z * h
+            fr.origin + (fr.x * u.cos() + fr.y * u.sin()) * (sc.radius + h * a.tan()) + fr.z * h
         }
         _ => s.eval(uv.x, uv.y),
     }

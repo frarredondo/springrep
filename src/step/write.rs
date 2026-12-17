@@ -1237,12 +1237,12 @@ impl Writer {
                 Ok(self.add(format!("CYLINDRICAL_SURFACE('',#{a},{})", real(c.radius))))
             }
             Surface::Cone(c) => {
-                let (frame, angle, _) = step_cone(c)?;
-                let a = self.placement(&frame)?;
+                let (sc, _) = step_cone(c)?;
+                let a = self.placement(&sc.frame)?;
                 Ok(self.add(format!(
                     "CONICAL_SURFACE('',#{a},{},{})",
-                    real(c.radius),
-                    real(angle)
+                    real(sc.radius),
+                    real(sc.half_angle)
                 )))
             }
             Surface::Sphere(sp) => {
@@ -1598,7 +1598,7 @@ impl Writer {
         let s = self.face_surface(b, f)?;
         let names: Vec<String> = face.names.iter().map(ToString::to_string).collect();
         let flips = match &face.surface {
-            Surface::Cone(c) => step_cone(c)?.2,
+            Surface::Cone(c) => step_cone(c)?.1,
             _ => false,
         };
         let same = if (face.reversed == void) != flips {
@@ -1773,26 +1773,28 @@ impl Curve2 {
     }
 }
 
-/// How a surface's STEP parameters follow from the kernel's: `(s·u, k·v)`. A cone's STEP form
-/// measures `v` along its axis rather than its generator, and turns `u` the other way when it is
-/// written about the reversed axis; every other surface is written in the kernel's parameters but a
-/// ruled surface between conics, whose rational rails run at another rate than their angle.
-fn step_scale(s: &Surface) -> Option<Vec2> {
+/// How a surface's STEP parameters follow from the kernel's: `(s·u, k·v + h)`. A cone's STEP form
+/// measures `v` along its axis rather than its generator, from its apex where the kernel's frame
+/// stands past it, and turns `u` the other way when it is written about the reversed axis; every
+/// other surface is written in the kernel's parameters but a ruled surface between conics, whose
+/// rational rails run at another rate than their angle.
+fn step_affine(s: &Surface) -> Option<(Vec2, f64)> {
     match s {
         Surface::Cone(c) => {
-            let (frame, ..) = step_cone(c).ok()?;
-            let sign = if frame.z.dot(c.frame.z) > 0.0 {
+            let (sc, _) = step_cone(c).ok()?;
+            let sign = if sc.frame.z.dot(c.frame.z) > 0.0 {
                 1.0
             } else {
                 -1.0
             };
-            Some(Vec2::new(sign, sign * c.half_angle.cos()))
+            let h = (c.frame.origin - sc.frame.origin).dot(sc.frame.z);
+            Some((Vec2::new(sign, sign * c.half_angle.cos()), h))
         }
         Surface::Ruled(r) => {
             let conic = |c: &Curve| matches!(c, Curve::Circle(_) | Curve::Ellipse(_));
-            (!conic(&r.a) && !conic(&r.b)).then_some(Vec2::new(1.0, 1.0))
+            (!conic(&r.a) && !conic(&r.b)).then_some((Vec2::new(1.0, 1.0), 0.0))
         }
-        _ => Some(Vec2::new(1.0, 1.0)),
+        _ => Some((Vec2::new(1.0, 1.0), 0.0)),
     }
 }
 
@@ -1906,17 +1908,22 @@ pub(super) fn steady_rate(
 /// parameters where it starts. Any other is a cubic through the coedge's own parameter-plane
 /// points, at enough of them that the surface over it stays within half the tolerance of the
 /// edge's curve. `None` where no such pcurve is found, or the surface's STEP form has other
-/// parameters than the kernel's that no scale maps.
+/// parameters than the kernel's that no affine map gives.
 pub(super) fn pcurve(b: &Brep, c: CoedgeId) -> Option<Curve2> {
     let co = b.coedge(c);
     let edge = b.edge(co.edge);
     let curve = edge.curve.as_ref()?;
     let s = &b.face(b.coedge_face(c)).surface;
-    let k = step_scale(s)?;
+    let (k, h) = step_affine(s)?;
     let scaled = |p: Vec2| Vec2::new(p.x * k.x, p.y * k.y);
+    // Adding a zero `h` would write a parameter of −0 as 0.
+    let placed = |p: Vec2| {
+        let q = scaled(p);
+        if h == 0.0 { q } else { Vec2::new(q.x, q.y + h) }
+    };
     if let PCurve::Affine { origin, dir } = &co.pcurve {
         return Some(Curve2::Line {
-            origin: scaled(*origin),
+            origin: placed(*origin),
             dir: scaled(*dir),
         });
     }
@@ -1927,7 +1934,7 @@ pub(super) fn pcurve(b: &Brep, c: CoedgeId) -> Option<Curve2> {
             ctrl: uv
                 .control_points()
                 .iter()
-                .map(|p| scaled(Vec2::new(p.x, p.y)))
+                .map(|p| placed(Vec2::new(p.x, p.y)))
                 .collect(),
             weights: None,
         });
@@ -2003,7 +2010,7 @@ pub(super) fn pcurve(b: &Brep, c: CoedgeId) -> Option<Curve2> {
         };
         if let Some(dir) = steady_rate(s, curve, from, far) {
             return Some(Curve2::Line {
-                origin: scaled(from.1 - dir * from.0),
+                origin: placed(from.1 - dir * from.0),
                 dir: scaled(dir),
             });
         }
@@ -2017,7 +2024,7 @@ pub(super) fn pcurve(b: &Brep, c: CoedgeId) -> Option<Curve2> {
         ctrl: fit
             .control_points()
             .iter()
-            .map(|p| scaled(Vec2::new(p.x, p.y)))
+            .map(|p| placed(Vec2::new(p.x, p.y)))
             .collect(),
         weights: None,
     })
@@ -2505,12 +2512,13 @@ pub(super) fn assembly(
     Ok(w.finish(&n))
 }
 
-/// The STEP form of a cone, whose semi-angle must lie in `[0, π/2)`: its placement, its semi-angle,
-/// and whether that form's natural normal is opposite to `c`'s. A cone narrowing along its axis is
-/// written about the reversed axis, which keeps its normal; one whose half angle is past a right
-/// angle (opening against its axis) is the same point set as its supplement about the reversed
-/// axis, whose normal is the opposite.
-pub(super) fn step_cone(c: &Cone) -> Result<(Frame, f64, bool)> {
+/// The STEP form of a cone, whose semi-angle must lie in `[0, π/2)` and whose radius must be at
+/// least zero, and whether that form's natural normal is opposite to `c`'s. A cone narrowing along
+/// its axis is written about the reversed axis, which keeps its normal; one whose half angle is past
+/// a right angle (opening against its axis) is the same point set as its supplement about the
+/// reversed axis, whose normal is the opposite. A cone whose frame stands past its apex, where its
+/// radius is negative, is placed at the apex.
+pub(super) fn step_cone(c: &Cone) -> Result<(Cone, bool)> {
     let a = c.half_angle;
     let reversed = Frame {
         origin: c.frame.origin,
@@ -2519,7 +2527,7 @@ pub(super) fn step_cone(c: &Cone) -> Result<(Frame, f64, bool)> {
         z: -c.frame.z,
     };
     let quarter = FRAC_PI_2;
-    let out = if (0.0..quarter).contains(&a) {
+    let (mut frame, angle, flips) = if (0.0..quarter).contains(&a) {
         (c.frame, a, false)
     } else if (-quarter..0.0).contains(&a) {
         (reversed, -a, false)
@@ -2532,7 +2540,23 @@ pub(super) fn step_cone(c: &Cone) -> Result<(Frame, f64, bool)> {
             "STEP: a cone's half angle {a} has no STEP form"
         )));
     };
-    Ok(out)
+    let mut radius = c.radius;
+    if radius < 0.0 {
+        let apex = -radius / angle.tan();
+        if !apex.is_finite() {
+            return Err(Error::Unsupported(format!(
+                "STEP: a cone of radius {radius} and half angle {a} has no apex to place it at"
+            )));
+        }
+        frame.origin += frame.z * apex;
+        radius = 0.0;
+    }
+    let cone = Cone {
+        frame,
+        radius,
+        half_angle: angle,
+    };
+    Ok((cone, flips))
 }
 
 #[cfg(test)]
