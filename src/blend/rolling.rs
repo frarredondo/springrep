@@ -4260,17 +4260,57 @@ impl Segment {
 /// The blend from `a` to `b`, its control rows interpolated by cubics in `s` through 8, 16, …
 /// sections until it lies within [`FIT`] of the true one.
 fn fit(roll: &Roll, a: f64, b: f64) -> Result<Segment> {
-    match fit_or_slow(roll, a, b, false)? {
+    match fit_or_slow(roll, a, b, Fit::Piece)? {
         Some(s) => Ok(s),
         None => unsupported("whose sections do not fit within the tolerance"),
     }
 }
 
-/// [`fit`], or `None` where `hasty` and the fit falls too slowly to reach [`FIT`] by the last of
+#[derive(PartialEq)]
+enum Fit {
+    /// Try the whole span before looking for knots.
+    Whole,
+    /// Fit a piece between knots with the full sample budget.
+    Piece,
+    /// Try a short fit before bisecting again.
+    Local,
+}
+
+const LOCAL_STEPS: usize = 64;
+
+/// Between fitted supports the contact can cross hundreds of knots, yet
+/// need close spacing only where the two faces come together. Try halves
+/// before finding every crossing. Keep the finest spacing no finer than
+/// the last whole fit and accept only pieces that join as one strip.
+fn fit_halves(roll: &Roll, a: f64, b: f64) -> Result<Option<Segment>> {
+    let mut pieces = Vec::new();
+    let mut pending = vec![(a, b, LOCAL_STEPS)];
+    while let Some((lo, hi, count)) = pending.pop() {
+        // The caller has already tried the whole span at this spacing.
+        if count > LOCAL_STEPS
+            && let Some(piece) = fit_or_slow(roll, lo, hi, Fit::Local)?
+        {
+            pieces.push(piece);
+            continue;
+        }
+        if count >= SAMPLES[SAMPLES.len() - 1] {
+            return Ok(None);
+        }
+        let mid = 0.5 * (lo + hi);
+        if mid <= lo || mid >= hi {
+            return Ok(None);
+        }
+        pending.push((mid, hi, count * 2));
+        pending.push((lo, mid, count * 2));
+    }
+    Ok(joined_pieces(roll, &pieces.iter().collect::<Vec<_>>()))
+}
+
+/// [`fit`], or `None` for a whole span when the fit falls too slowly to reach [`FIT`] by the last of
 /// [`SAMPLES`]. Where the rows are C³ the error falls by 16 each time the sections double, where
 /// C² by 8 at least, but across a section where they are only C¹ by 4: from 64 sections on, the
 /// last fall, at most 16, carried on to the last count, must reach the fit.
-fn fit_or_slow(roll: &Roll, a: f64, b: f64, hasty: bool) -> Result<Option<Segment>> {
+fn fit_or_slow(roll: &Roll, a: f64, b: f64, mode: Fit) -> Result<Option<Segment>> {
     let link = roll.link_at(0.5 * (a + b));
     let dies_at = [a, b].map(|t| {
         roll.shape.ball() && {
@@ -4530,13 +4570,31 @@ fn fit_or_slow(roll: &Roll, a: f64, b: f64, hasty: bool) -> Result<Option<Segmen
         if worst <= FIT * tol::LINEAR {
             return Ok(Some(segment(splines, surface)));
         }
+        if n == LOCAL_STEPS && mode == Fit::Local {
+            return Ok(None);
+        }
+        if n == LOCAL_STEPS
+            && mode == Fit::Whole
+            && dies_out
+            && roll.shape.steady_ball()
+            && mid
+                .face
+                .iter()
+                .all(|&f| matches!(roll.surface(f), Surface::Nurbs(_)))
+        {
+            match fit_halves(roll, a, b) {
+                Ok(Some(whole)) => return Ok(Some(whole)),
+                Err(Error::Canceled) => return Err(Error::Canceled),
+                _ => {}
+            }
+        }
         // Where the blend's face is the pipe about a known spine, fitted from its exact form, this
         // fit only places its edges, the contact curves, which need the tolerance alone.
         if roll.exact.is_some() && worst <= tol::LINEAR && best.as_ref().is_none_or(|b| worst < b.0)
         {
             best = Some((worst, segment(splines, surface)));
         }
-        if hasty
+        if mode == Fit::Whole
             && n >= 64
             && let Some(prev) = last
         {
@@ -7154,7 +7212,7 @@ fn rolled(
         }
         // The whole span first, given up as soon as its fit falls too slowly; where it fits so,
         // it fits as it would given every sample count.
-        if let Some(sg) = fit_or_slow(&roll, a, b, true)? {
+        if let Some(sg) = fit_or_slow(&roll, a, b, Fit::Whole)? {
             segments.push(sg);
             continue;
         }
