@@ -1,4 +1,4 @@
-use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2, PI};
+use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2, PI, SQRT_2};
 
 use springrep::{
     Error,
@@ -300,6 +300,38 @@ fn a_chamfer_stops_on_a_wall_that_bows_forward() {
     let convex = quarter(r, rational_wall(r, r));
     let body = chamfer(&convex, &X_EDGE, d, "bevel").expect("the convex twin");
     assert_volume(&body, volume_after_x_chamfer(r, d), 1e-6, "convex twin");
+}
+
+#[test]
+fn a_chamfer_ends_where_its_contact_touches_a_hole_at_the_end_of_the_rim() {
+    // A quarter disc r/20 high less a hole of radius d = r/100 about the rim's end (r, 0), its top
+    // rim bevelled by d. The bevel's top contact, at radius r − d, touches the hole at (r − d, 0).
+    // At radius q the hole takes the angle θ(q) by the cosine rule, and the cut is q − (r − d)
+    // deep, so the bevel removes ∫ q·(π/2 − θ(q))·(q − r + d) dq from r − d to r, taken in
+    // q = r − d + t², where θ turns as the square root.
+    for r in [500.0, 50.0, 1000.0] {
+        let (d, h) = (r / 100.0, r / 20.0);
+        let theta = |q: f64| ((q * q + r * r - d * d) / (2.0 * r * q)).acos();
+        let removed = integral(0.0, d.sqrt(), |t| {
+            let q = r - d + t * t;
+            q * (FRAC_PI_2 - theta(q)) * t * t * 2.0 * t
+        });
+        // The bevel's face, d√2 wide round a quarter turn, is fitted to 1e-8 mm.
+        let tolerance = 1e-8 * d * SQRT_2 * FRAC_PI_2 * r;
+        let at = Frame::WORLD.translated(-Vec3::Z);
+        let circle = Profile::circle(Vec2::new(r, 0.0), 2.0 * d);
+        let hole = extrude(&circle, &at, h + 2.0, "hole").unwrap();
+        for (wall, case) in quarter_discs(r) {
+            let disc = extrude(&quarter_profile(r, wall), &Frame::WORLD, h, "quarter").unwrap();
+            let body = difference(&disc, &hole).unwrap();
+            let mid = Vec3::new(r * FRAC_1_SQRT_2, r * FRAC_1_SQRT_2, h);
+            let rim = measure::edge_at(&body, mid).unwrap().0;
+            let out = chamfer_edges(&body, &[rim], d, "bevel")
+                .unwrap_or_else(|e| panic!("{case} {r}: {e:?}"));
+            let want = measure::volume(&body) - removed;
+            assert_volume(&out, want, tolerance, &format!("{case} {r}"));
+        }
+    }
 }
 
 // Interpolate at chord lengths and add the two natural end conditions C″ = 0.
