@@ -8,6 +8,27 @@ import sys
 import time
 
 
+# Priority suites in launch order (longest first) mapped to their batch counts.
+# Unlisted suites run unsharded after these, tie-broken alphabetically so parallel
+# compile order cannot push a medium suite onto the tail.
+SUITES = {
+    "crowned_bar_rounds": 4,
+    "wheelhouse_eaves": 4,
+    "sweeps": 4,
+    "tumbling": 4,
+    "springrep": 16,
+    "crossed_rim_rounds": 1,
+    "blends": 1,
+    "offsets_past_curvature": 1,
+    "grazing": 1,
+    "drum_end_through_rod": 1,
+    "rim_rounds": 1,
+    "elliptic_offsets": 1,
+    "rolling_blends": 1,
+    "mirrors": 1,
+}
+
+
 def binaries():
     # Use only this build's test executables, never stale files in target/.
     build = subprocess.run(
@@ -22,16 +43,10 @@ def binaries():
 
 
 def shards(name, path):
-    # Each of these harnesses can keep a worker busy for several minutes.
+    # Harnesses with count > 1 can keep a worker busy for several minutes.
     # Interleave the sorted names to spread each module across batches. Exact
     # filters keep similarly named tests distinct; libtest still handles #[ignore].
-    count = {
-        "springrep": 16,
-        "crowned_bar_rounds": 4,
-        "wheelhouse_eaves": 4,
-        "sweeps": 4,
-        "tumbling": 4,
-    }.get(name, 1)
+    count = SUITES.get(name, 1)
     command = ["wasmtime", path]
     if count == 1:
         yield name, command
@@ -65,26 +80,10 @@ def main():
     cpus = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count()
     workers = min(4, cpus or 1)
     # Start the longest suites first, then let each free worker take the next job.
-    # Tie-break alphabetically so parallel compile order cannot push a medium suite to the tail.
-    first = [
-        "crowned_bar_rounds",
-        "wheelhouse_eaves",
-        "sweeps",
-        "tumbling",
-        "springrep",
-        "crossed_rim_rounds",
-        "blends",
-        "offsets_past_curvature",
-        "grazing",
-        "drum_end_through_rod",
-        "rim_rounds",
-        "elliptic_offsets",
-        "rolling_blends",
-        "mirrors",
-    ]
+    priority = {name: i for i, name in enumerate(SUITES)}
     jobs = sorted(
         binaries(),
-        key=lambda job: (first.index(job[0]) if job[0] in first else len(first), job[0]),
+        key=lambda job: (priority.get(job[0], len(priority)), job[0]),
     )
     if not jobs:
         raise RuntimeError("Cargo produced no WASI tests")
