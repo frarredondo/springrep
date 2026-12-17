@@ -65,4 +65,6 @@ jobs:
         run: |
           curl -sSfL "https://github.com/bytecodealliance/wasmtime/releases/download/v${WASMTIME}/wasmtime-v${WASMTIME}-x86_64-linux.tar.xz" | tar -xJ -C "$RUNNER_TEMP"
           echo "$RUNNER_TEMP/wasmtime-v${WASMTIME}-x86_64-linux" >> "$GITHUB_PATH"
-      - run: cargo test --release --locked --target wasm32-wasip1
+      - name: Run WASI test binaries in parallel
+        run: python3 .github/wasm-tests.py
+      - run: cargo test --release --locked --target wasm32-wasip1 --doc
