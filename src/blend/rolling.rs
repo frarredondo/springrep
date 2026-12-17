@@ -4798,6 +4798,7 @@ impl Grade {
 
     /// The curve's parameter at the section's `v`, the inverse of [`Grade::v`].
     fn t(self, v: f64) -> f64 {
+        let v = v.clamp(0.0, 1.0);
         match self.0 {
             [false, false] => v,
             [true, false] => v.sqrt(),
