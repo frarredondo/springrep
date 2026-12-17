@@ -536,6 +536,14 @@ fn moved_and_rounded_by(
                     continue;
                 }
                 let (_, up) = plane_of(s, g)?;
+                // The deepest point of the dimple is on the axis. Where
+                // even it lies within tolerance of the moved plane, the
+                // cut would ask the boolean to distinguish coincident faces.
+                // Rationalize d − √(d² − r²) for a small mouth.
+                let q = (distance * distance - radius * radius).sqrt();
+                if radius * radius / (distance + q) <= tol::LINEAR {
+                    continue;
+                }
                 let hollow = dimple(rim.frame.origin, up, radius, distance, feature)?;
                 let hollow = rim_named(hollow, &convex, e, feature);
                 let hollow =
@@ -574,17 +582,23 @@ fn not_near_others(
     feature: &str,
 ) -> Result<Brep> {
     let reach = measure::bbox(&hollow);
-    let grown = |mut b: Aabb| {
-        b.min -= Vec3::new(distance, distance, distance);
-        b.max += Vec3::new(distance, distance, distance);
-        b
+    // A box expanded along each axis also reaches diagonally distant
+    // corners whose slabs cannot touch the dimple. Use the shortest
+    // distance between the two boxes before building any such slab.
+    let reaches = |b: Aabb| {
+        let a = reach.min - b.max;
+        let c = b.min - reach.max;
+        Vec3::new(
+            a.x.max(c.x).max(0.),
+            a.y.max(c.y).max(0.),
+            a.z.max(c.z).max(0.),
+        )
+        .norm()
+            <= distance + tol::LINEAR
     };
     let mut near = Vec::new();
     for h in s.face_ids() {
-        if !skip.contains(&h)
-            && !walls.contains(&h)
-            && overlap(&grown(measure::face_bbox(s, h)), &reach)
-        {
+        if !skip.contains(&h) && !walls.contains(&h) && reaches(measure::face_bbox(s, h)) {
             near.push(near::slab(ctx, s, h, distance, feature)?);
         }
     }
@@ -609,7 +623,7 @@ fn not_near_others(
             a.max.y.min(b.max.y),
             a.max.z.min(b.max.z),
         );
-        if !on_wall(e) && overlap(&grown(both), &reach) {
+        if !on_wall(e) && reaches(both) {
             near.push(round_tube(s, convex, e, distance, feature)?);
         }
     }
@@ -617,7 +631,7 @@ fn not_near_others(
         let p = s.vertex(v).point;
         let mut at = Aabb::EMPTY;
         at.add(p);
-        if overlap(&grown(at), &reach) {
+        if reaches(at) {
             near.push(corner_ball(p, distance, feature)?);
         }
     }
@@ -721,26 +735,27 @@ fn renamed(
 }
 
 /// The position in `convex` (edges of `s`) of the edge round face `g` of `b` rolls along at
-/// distance `d`: the one edge a point inside the face lies `d` from, every other edge farther.
+/// distance `d`. Follow the inward normal to the rolling centre: on a short
+/// edge the distances from the surface to its two ends can both round to `d`.
 fn round_spine(s: &Brep, convex: &[EdgeId], b: &Brep, g: FaceId, d: f64) -> Option<usize> {
     let uv = boolean::face_domain(b, g).interior_point()?;
     let p = b.face(g).surface.eval(uv.x, uv.y);
+    let normal = b.face(g).surface.normal(uv.x, uv.y);
+    let centre = p + normal * if b.face(g).reversed { d } else { -d };
     let mut far: Vec<(f64, usize)> = convex
         .iter()
         .enumerate()
         .filter_map(|(i, &e)| {
             let edge = s.edge(e);
             let c = edge.curve.as_ref()?;
-            let q = c.eval(c.project(p, edge.range.0, edge.range.1));
-            Some((q.dist(p), i))
+            let q = c.eval(c.project(centre, edge.range.0, edge.range.1));
+            Some((q.dist(centre), i))
         })
         .collect();
     far.sort_by(|a, b| a.0.total_cmp(&b.0));
     let slack = 1e-6 * d.max(1.0);
     match far[..] {
-        [(near, i), ..]
-            if (near - d).abs() <= slack && far.get(1).is_none_or(|n| n.0 > near + slack) =>
-        {
+        [(near, i), ..] if near <= slack && far.get(1).is_none_or(|n| n.0 > near + slack) => {
             Some(i)
         }
         _ => None,

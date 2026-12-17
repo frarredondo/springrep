@@ -75,19 +75,43 @@ fn a_blind_bore_grown_past_its_radius_fills_and_leaves_a_dimple_over_its_mouth_o
     let bore = cylinder(&at(0.0, 0.0, 2.0), 3.0, 9.0, "bore").unwrap();
     let grown = edit::offset(&difference(&b, &bore).unwrap(), 4.0, "grown").unwrap();
 
-    // the dimple over the mouth is the inner side of the tube of radius d about the rim of radius
-    // ρ; the floor, 8 down, is too far to matter
-    let (rho, d) = (3.0f64, 4.0f64);
+    assert_dimple(&grown, grown_box(20.0, 20.0, 10.0, 4.0), 3.0, 4.0);
+}
+
+// The dimple over the mouth is the inner side of the tube of radius d about
+// the rim of radius ρ; the floor, 8 down, is too far to matter.
+fn assert_dimple(grown: &Brep, (v0, a0): (f64, f64), rho: f64, d: f64) {
     let q = (d * d - rho * rho).sqrt();
     let phi = (rho / d).asin();
-    let (v0, a0) = grown_box(20.0, 20.0, 10.0, d);
     let volume = v0
         - 2.0
             * PI
             * (d * rho * rho / 2.0 - rho / 2.0 * (rho * q + d * d * phi)
                 + (d.powi(3) - q.powi(3)) / 3.0);
     let area = a0 - PI * rho * rho + 2.0 * PI * d * (rho * phi - d * (1.0 - phi.cos()));
-    assert_solid(&grown, volume, area);
+    assert_solid(grown, volume, area);
+}
+
+#[test]
+fn a_closing_bore_in_thin_stock_or_between_large_rounds() {
+    for (x, y, f, r) in [
+        (0.0002, 20., 0., 0.00003),
+        (20., 0.0002, 0., 0.00003),
+        (20., 20., 4.995, 1.5015),
+        (20., 20., 4.999995, 1.5000015),
+    ] {
+        let mut b = block(&at(-x / 2., -y / 2., 0.), Vec3::new(x, y, 10.), "block").unwrap();
+        if f > 0. {
+            let edges = springrep::pick::convex_edges(&b).unwrap();
+            b = springrep::blend::fillet_edges(&b, &edges, f, "round").unwrap();
+        }
+        let bore = cylinder(&at(0., 0., 2.), r, 18., "bore").unwrap();
+        let grown = edit::offset(&difference(&b, &bore).unwrap(), 4., "grown")
+            .unwrap_or_else(|e| panic!("{x} {y} {f}: {e}"));
+        // The outer box is the core rounded first by f and then by d.
+        let outer = grown_box(x - 2. * f, y - 2. * f, 10. - 2. * f, f + 4.);
+        assert_dimple(&grown, outer, r, 4.);
+    }
 }
 
 #[test]

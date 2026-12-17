@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+`offset` can grow a blind bore shut in thin stock and in blocks whose
+outer rounds nearly meet, keeping the dimple where its depth exceeds
+the linear tolerance.
+
 A rolling-ball fillet can now cross onto a tangent face and back
 between two scan points when fitting finds the short contact.
 
