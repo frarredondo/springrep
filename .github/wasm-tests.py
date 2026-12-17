@@ -1,5 +1,6 @@
 """Run the WASI test harnesses in parallel. Cargo runs doctests separately."""
 
+import argparse
 import concurrent.futures
 import json
 import os
@@ -8,11 +9,11 @@ import sys
 import time
 
 
-def binaries():
+def binaries(targets):
     # Use only this build's test executables, never stale files in target/.
     build = subprocess.run(
         ["cargo", "test", "--release", "--locked", "--target", "wasm32-wasip1",
-         "--no-run", "--message-format=json-render-diagnostics"],
+         *targets, "--no-run", "--message-format=json-render-diagnostics"],
         stdout=subprocess.PIPE, text=True, check=True,
     )
     for line in build.stdout.splitlines():
@@ -48,11 +49,20 @@ def run(command):
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--lib", dest="targets", action="store_const", const=["--lib"],
+                       help="run library tests only")
+    # Cargo's --tests includes the library tests too.
+    group.add_argument("--tests", dest="targets", action="store_const", const=["--test", "*"],
+                       help="run integration tests only")
+    targets = parser.parse_args().targets or []
+
     cpus = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count()
     workers = min(4, cpus or 1)
     # Start the longest suites first, then let each free worker take the next job.
     first = ["crowned_bar_rounds", "wheelhouse_eaves", "sweeps", "tumbling", "springrep"]
-    jobs = sorted(binaries(), key=lambda job: first.index(job[0]) if job[0] in first else len(first))
+    jobs = sorted(binaries(targets), key=lambda job: first.index(job[0]) if job[0] in first else len(first))
     if not jobs:
         raise RuntimeError("Cargo produced no WASI tests")
     print(f"Running {len(jobs)} WASI binaries with {workers} workers", flush=True)

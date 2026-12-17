@@ -1073,6 +1073,19 @@ fn a_ball_turned_about_two_skew_lines_is_bounded_where_it_never_holds_a_point() 
     bounded_where_never_held(&b, &motion, &|p: Point3| r - p.dist(center));
 }
 
+// The ball above over its whole motion: past about two thirds of it the center's path bends more
+// tightly than the radius, and the tube folds on the inside of the bend, its cusp edge born inside
+// the motion and leaving through the end, where the end ball's crossing with the earlier tube
+// meets the grazing circle tangentially. A point is in the sweep where, at some instant, it lies
+// within the ball's radius of its center.
+#[test]
+fn a_ball_whose_tube_folds_inside_its_bend_is_bounded_where_it_never_holds_a_point() {
+    let d = 100f64.to_radians();
+    let (ball, motion, center, r) = ball_crossed((-0.7 * d, 0.7 * d), (-d, d));
+    let b = solid(&ball, &motion, "sw").unwrap();
+    bounded_where_never_held(&b, &motion, &|p: Point3| r - p.dist(center));
+}
+
 // The same ball with its second turn at half the speed over the whole motion: past about two
 // thirds of it the center's path bends more tightly than the radius, and the tube the ball sweeps
 // folds on the inside of the bend. Its fold plan is refused, and so is the sweep, at once, with
