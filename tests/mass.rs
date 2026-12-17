@@ -397,3 +397,24 @@ fn a_half_ring_whose_inner_arc_is_split_has_its_top_face_centroid_on_its_axis() 
         );
     }
 }
+
+#[test]
+fn a_half_disc_a_ten_thousandth_across_far_off_the_origin_has_its_centroid_to_its_own_size() {
+    // A half disc of radius r has its centroid 4r/3π from its straight side. This one is 1e-4
+    // across and 1e5 along x, and its centroid is wanted to a millionth of its own size, not of
+    // a millimetre.
+    let (r, o) = (5e-5, Vec3::new(1e5, 0.0, 0.0));
+    let half = Profile::outline(vec![
+        NamedSegment::arc(Vec2::ZERO, r, 0.0, PI, "arc"),
+        NamedSegment::line(Vec2::new(-r, 0.0), Vec2::new(r, 0.0), "flat"),
+    ]);
+    let frame = Frame::new(o, Vec3::Z, Vec3::X).unwrap();
+    let b = extrude(&half, &frame, r, "p").unwrap();
+    let (f, _) = measure::face_at(&b, o + Vec3::new(0.0, r / 2.0, r)).unwrap();
+    let want = o + Vec3::new(0.0, 4.0 * r / (3.0 * PI), r);
+    let c = measure::face_centroid(&b, f);
+    assert!(
+        (c - want).max_abs() <= 1e-6 * r,
+        "centroid {c:?} vs {want:?}"
+    );
+}
