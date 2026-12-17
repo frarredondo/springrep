@@ -7355,7 +7355,9 @@ fn piece(s: &Section, o: &Outline, ends: [End; 2], runs: [f64; 2], feature: &str
             let enters = cap_points(o)
                 .into_iter()
                 .any(|q| clip_takes(&clip, s.path.place(q, k == 1)));
-            tool = if enters {
+            tool = if let Some(wall) = crossed_again(s, o, &clip, onward) {
+                clipped_short_of_mirror(&tool, wall, ats[k], onward, reach, feature)?
+            } else if enters {
                 clipped(&tool, &clip, ats[k], reach, feature)?
             } else {
                 clipped_past(&tool, &clip, ats[k], Some(onward), reach, feature)?
@@ -7363,6 +7365,52 @@ fn piece(s: &Section, o: &Outline, ends: [End; 2], runs: [f64; 2], feature: &str
         }
     }
     Ok(tool)
+}
+
+/// The circle of a ring that ends on a plane parallel to its axis, with the plane's point and the
+/// normal to the side it keeps: where the ring runs on past its vertex into the side the plane
+/// takes away, not along the plane, and the whole section, turned round to face along that
+/// normal, lies on the side it keeps. The plane then crosses the ring a second time, mirrored in
+/// the plane through the axis square to it, apart from the crossing at the vertex.
+fn crossed_again(
+    s: &Section,
+    o: &Outline,
+    clip: &Clip,
+    onward: Vec3,
+) -> Option<(Frame, Point3, Vec3)> {
+    let (Path::Ring { circle, .. }, Clip::Plane { origin, keep }) = (s.path, *clip) else {
+        return None;
+    };
+    let h = (origin - circle.origin).dot(keep);
+    (keep.dot(circle.z).abs() <= tol::ANGULAR
+        && onward.dot(keep) <= -GLANCING
+        && nearest_axis(&o.profile.loops[0].segments) > h + tol::LINEAR)
+        .then_some((circle, origin, keep))
+}
+
+/// [`clipped`] for a ring whose end plane [`crossed_again`] finds. Behind the vertex, across the
+/// mirror, lies the ring's own run up to the far crossing, so the trim keeps what lies there.
+fn clipped_short_of_mirror(
+    tool: &Brep,
+    (circle, origin, keep): (Frame, Point3, Vec3),
+    at: Point3,
+    onward: Vec3,
+    reach: f64,
+    feature: &str,
+) -> Result<Brep> {
+    let square = Profile::rect(Vec2::ZERO, 2.0 * reach, 2.0 * reach);
+    let o = at - keep * (at - origin).dot(keep);
+    let mut wrong = sweep::extrude(&square, &Frame::from_axis(o, -keep)?, reach, feature)?;
+    let across = circle.z.cross(keep);
+    let side = (at - circle.origin).dot(across);
+    if side.abs() < reach {
+        let wide = Profile::rect(Vec2::ZERO, 4.0 * reach, 4.0 * reach);
+        let mirror = Frame::from_axis(at - across * side, across * -side.signum())?;
+        let beyond = sweep::extrude(&wide, &mirror, 2.0 * reach, feature)?;
+        let behind = sweep::extrude(&wide, &Frame::from_axis(at, -onward)?, 2.0 * reach, feature)?;
+        wrong = boolean::difference(&wrong, &boolean::intersection(&beyond, &behind)?)?;
+    }
+    boolean::difference(tool, &wrong)
 }
 
 /// Whether `clip` takes `p` away: `p` lies on its wrong side by more than the tolerance. A plane
