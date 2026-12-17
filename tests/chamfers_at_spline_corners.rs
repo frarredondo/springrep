@@ -356,14 +356,7 @@ fn a_chamfer_ends_where_its_wall_contact_touches_a_cylinder_along_either_straigh
             let rho = w * (2.0 * d - w * w).sqrt();
             2.0 * w * integral(r - w * w, r, |q| q * (FRAC_PI_2 - (rho / q).asin()))
         });
-        // About the y edge at radius 1000 the wall contact's touch, on the corner at (0, r, h − d),
-        // is found only to 3e-7 mm, more than the tolerance there, and the chamfer is refused.
-        let edges: &[Vec3] = if r < 1000.0 {
-            &[Vec3::X, Vec3::Y]
-        } else {
-            &[Vec3::X]
-        };
-        for &edge in edges {
+        for edge in [Vec3::X, Vec3::Y] {
             let at = Frame::new(Vec3::Z * (r / 20.0) - edge, edge, Vec3::Z).unwrap();
             let tool = cylinder(&at, d, r + 2.0, "tool").unwrap();
             let case = format!("cylinder {r} along {edge:?}");
