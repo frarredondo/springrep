@@ -9,7 +9,7 @@ use springrep::{
     loft::{Section, loft},
     math::{Frame, Vec2, Vec3},
     measure,
-    primitive::block,
+    primitive::{block, cylinder, sphere},
     profile::{NamedSegment, Profile, Segment},
     sweep::extrude,
     topo::Brep,
@@ -331,6 +331,69 @@ fn a_chamfer_ends_where_its_contact_touches_a_hole_at_the_end_of_the_rim() {
             let want = measure::volume(&body) - removed;
             assert_volume(&out, want, tolerance, &format!("{case} {r}"));
         }
+    }
+}
+
+/// Bevels the top rim of a quarter disc of radius `r`, r/20 high, with `wall`, less `tool`, by
+/// d = r/100, and checks that it takes `removed`, to 1e-8 mm over the bevel's face, d√2 wide round
+/// a quarter turn.
+fn assert_rim_bevel(r: f64, wall: Segment, tool: &Brep, removed: f64, case: &str) {
+    let (d, h) = (r / 100.0, r / 20.0);
+    let disc = extrude(&quarter_profile(r, wall), &Frame::WORLD, h, "quarter").unwrap();
+    let body = difference(&disc, tool).unwrap();
+    let mid = Vec3::new(r * FRAC_1_SQRT_2, r * FRAC_1_SQRT_2, h);
+    let rim = measure::edge_at(&body, mid).unwrap().0;
+    let out = chamfer_edges(&body, &[rim], d, "bevel").unwrap_or_else(|e| panic!("{case}: {e:?}"));
+    let tolerance = 1e-8 * d * SQRT_2 * FRAC_PI_2 * r;
+    assert_volume(&out, measure::volume(&body) - removed, tolerance, case);
+}
+
+#[test]
+fn a_chamfer_ends_where_its_wall_contact_touches_a_cylinder_along_the_rim_end() {
+    // The rational quadratic disc above less a cylinder of radius d about the top of its x edge,
+    // the line y = 0, z = h, in place of the hole. The bevel's wall contact touches it at
+    // (r, 0, h − d), and its top contact crosses it. At depth u the cylinder takes the band
+    // y < ρ = √(d² − u²), the angle asin(ρ/q) at radius q, so the bevel removes
+    // ∬ q·(π/2 − asin(ρ/q)) dq du over r − d + u ≤ q ≤ r, taken in u = d − w², where ρ turns as
+    // the square root.
+    for r in [500.0_f64, 50.0, 1000.0] {
+        let d = r / 100.0;
+        let removed = integral(0.0, d.sqrt(), |w| {
+            let rho = w * (2.0 * d - w * w).sqrt();
+            2.0 * w * integral(r - w * w, r, |q| q * (FRAC_PI_2 - (rho / q).asin()))
+        });
+        let at = Frame::new(Vec3::new(-1.0, 0.0, r / 20.0), Vec3::X, Vec3::Z).unwrap();
+        let tool = cylinder(&at, d, r + 2.0, "tool").unwrap();
+        let case = format!("cylinder {r}");
+        assert_rim_bevel(r, rational_wall(r, r), &tool, removed, &case);
+    }
+}
+
+#[test]
+fn a_chamfer_ends_where_both_its_contacts_touch_a_ball_at_the_rim_end() {
+    // The rational quadratic disc above less a ball of radius d about the top of the rim's end,
+    // (r, 0, h), in place of the hole. Both of the bevel's contacts touch it, the top one at
+    // (r − d, 0, h) and the wall one at (r, 0, h − d). At depth u it takes the disc of radius
+    // ρ = √(d² − u²) about (r, 0), whose edge lies at the angle 2·asin(√((ρ² − (r − q)²)/(4rq)))
+    // at radius q by the half-angle rule. So the bevel removes ∬ q·(π/2 − that angle) dq du over
+    // r − d + u ≤ q ≤ r, taken in q = r − ρ + t², where ρ² − (r − q)² = t²(2ρ − t²), and in
+    // u = d·s²(3 − 2s), which eases both ends.
+    for r in [500.0_f64, 1000.0] {
+        let d = r / 100.0;
+        let removed = integral(0.0, 1.0, |s| {
+            let u = d * s * s * (3.0 - 2.0 * s);
+            let rho = (d * d - u * u).sqrt();
+            let strip = integral((rho - d + u).sqrt(), rho.sqrt(), |t| {
+                let q = r - rho + t * t;
+                let taken = 2.0 * (t * ((2.0 * rho - t * t) / (4.0 * r * q)).sqrt()).asin();
+                2.0 * t * q * (FRAC_PI_2 - taken)
+            });
+            6.0 * d * s * (1.0 - s) * strip
+        });
+        let at = Frame::WORLD.translated(Vec3::new(r, 0.0, r / 20.0));
+        let tool = sphere(&at, d, "tool").unwrap();
+        let case = format!("ball {r}");
+        assert_rim_bevel(r, rational_wall(r, r), &tool, removed, &case);
     }
 }
 
