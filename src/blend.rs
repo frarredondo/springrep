@@ -7413,14 +7413,37 @@ fn piece(s: &Section, o: &Outline, ends: [End; 2], runs: [f64; 2], feature: &str
             } * if k == 1 { 1.0 } else { -1.0 };
             tool = if let Some(wall) = crossed[k] {
                 clipped_short_of_mirror(&tool, wall, ats[k], reach, feature)?
-            } else if cap_points(o)
-                .into_iter()
-                .any(|q| clip_takes(&clip, s.path.place(q, k == 1)))
-                || side_enters(s, o, &clip, k)
-            {
-                clipped(&tool, &clip, ats[k], reach, feature)?
             } else {
-                clipped_past(&tool, &clip, ats[k], Some(onward), reach, feature)?
+                let enters = cap_points(o)
+                    .into_iter()
+                    .any(|q| clip_takes(&clip, s.path.place(q, k == 1)))
+                    || side_enters(s, o, &clip, k);
+                // A line square to the axis of a cylinder or cone kept on the inside crosses it
+                // either side of the plane through the axis at the same distance. The near
+                // crossings are the surface's far side, which the edge's run up to the vertex
+                // keeps.
+                let axial = match (s.path, clip) {
+                    (
+                        Path::Prism { .. },
+                        Clip::About {
+                            origin,
+                            axis,
+                            inside: true,
+                            ..
+                        },
+                    ) if onward.dot(axis).abs() <= tol::ANGULAR => {
+                        // The trim's box, square to the axis, reaches √2·reach behind the vertex
+                        // at its corners.
+                        Some((ats[k] - origin).dot(onward)).filter(|&b| b > 0.0 && b < 1.5 * reach)
+                    }
+                    _ => None,
+                };
+                let past = if enters {
+                    axial.map(|b| (onward, b))
+                } else {
+                    Some((onward, 0.0))
+                };
+                clipped_past(&tool, &clip, ats[k], past, reach, feature)?
             };
         }
     }
@@ -7530,12 +7553,13 @@ fn clipped(tool: &Brep, clip: &Clip, at: Point3, reach: f64, feature: &str) -> R
     clipped_past(tool, clip, at, None, reach, feature)
 }
 
-/// [`clipped`], and with `onward` only what lies past the plane through `at` square to it.
+/// [`clipped`], and with `onward` `(d, b)` only what lies past the plane square to `d` that lies
+/// `b` behind `at`.
 fn clipped_past(
     tool: &Brep,
     clip: &Clip,
     at: Point3,
-    onward: Option<Vec3>,
+    onward: Option<(Vec3, f64)>,
     reach: f64,
     feature: &str,
 ) -> Result<Brep> {
@@ -7559,11 +7583,15 @@ fn clipped_past(
                 2.0 * reach,
                 feature,
             )?;
-            if let Some(d) = onward {
-                // The cube's half behind the plane, its corners within `√3·reach` of `at`.
+            if let Some((d, b)) = onward {
+                // The cube's part behind the plane, its corners within `√3·reach` of `at`.
                 let wide = Profile::rect(Vec2::ZERO, 4.0 * reach, 4.0 * reach);
-                let behind =
-                    sweep::extrude(&wide, &Frame::from_axis(at, -d)?, 2.0 * reach, feature)?;
+                let behind = sweep::extrude(
+                    &wide,
+                    &Frame::from_axis(at - d * b, -d)?,
+                    2.0 * reach,
+                    feature,
+                )?;
                 near = boolean::difference(&near, &behind)?;
             }
             let h = (at - origin).dot(axis);
