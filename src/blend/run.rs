@@ -4,13 +4,15 @@
 //! it lies wholly inside the strip and goes with the blend, and so does each vertex where two of
 //! them meet. The faces across the walked edges bound the blend's end, so the piece is trimmed by
 //! each of their surfaces as it is by the face at its vertex. The walk stops at an edge that rises
-//! off the end face, away from the piece, which ends beneath it; and, for a concave piece, at a
-//! convex edge its strip runs over.
+//! off the end face, away from the piece, which ends beneath it, or that sinks behind it, away
+//! from a piece in front of it, which ends on it; and, for a concave piece, at a convex edge its
+//! strip runs over.
 
 use std::collections::BTreeSet;
 
 use super::{
-    Clip, Outline, Picked, Section, Trace, about, faces_at, in_section, inward_point, outward,
+    Clip, Outline, Picked, Section, Trace, about, faces_at, in_section, inward_point, leaving,
+    outward,
 };
 use crate::{
     geom::Surface,
@@ -36,9 +38,9 @@ pub(super) struct Beyond {
     /// How far past the end the piece must run to reach `extra`, where its own wall ends only
     /// part of the strip; 0 elsewhere.
     pub run: f64,
-    /// Whether the face past the short edge rises off the end face, away from the piece: the
-    /// piece stops on the end face beneath it, and the vertex where they meet stays, so `gone`
-    /// does not say what sewing would need.
+    /// Whether the face past the short edge rises off the end face, away from the piece, or sinks
+    /// behind it, away from a piece in front of it: the piece stops on the end face, and the vertex
+    /// where they meet stays, so `gone` does not say what sewing would need.
     pub overhung: bool,
     /// Whether a contact curve ends on a vertex past the edge, which sewing cannot place.
     pub on_vertex: bool,
@@ -62,11 +64,47 @@ fn rises_off(
     end_face: FaceId,
     v: VertexId,
     curve: &crate::geom::Curve,
+    range: (f64, f64),
+    samples: usize,
+) -> bool {
+    let n = outward(body, end_face, body.vertex(v).point);
+    heads(body, v, n, curve, range, samples)
+}
+
+/// Whether the edge from `near` to `far` of `curve` leaves `v` onto the inner side of the end face
+/// at `v`, a plane square to the edge of `pk` there, where the concave piece of `pk` lies on its
+/// outer side: the piece, which stops on that plane, never reaches it.
+fn sinks_behind(
+    body: &Brep,
+    pk: &Picked,
+    s: &Section,
+    v: VertexId,
+    curve: &crate::geom::Curve,
+    range: (f64, f64),
+    samples: usize,
+) -> bool {
+    let Some(f) = end_face(body, pk, v) else {
+        return false;
+    };
+    let n = outward(body, f, body.vertex(v).point);
+    !s.convex
+        && matches!(body.face(f).surface, Surface::Plane(_))
+        && leaving(body, pk.edge, v)
+            .is_some_and(|d| d.dot(n) > 0.0 && d.cross(n).norm() <= tol::ANGULAR)
+        && heads(body, v, -n, curve, range, samples)
+}
+
+/// Whether the edge from `near` to `far` of `curve` leaves `v` toward `n`: its points lie on that
+/// side of the plane through `v` square to `n`, some of them clear of it.
+fn heads(
+    body: &Brep,
+    v: VertexId,
+    n: Vec3,
+    curve: &crate::geom::Curve,
     (near, far): (f64, f64),
     samples: usize,
 ) -> bool {
     let at = body.vertex(v).point;
-    let n = outward(body, end_face, at);
     let off: Vec<f64> = (1..=samples)
         .map(|i| (curve.eval(near + (far - near) * i as f64 / samples as f64) - at).dot(n))
         .collect();
@@ -344,6 +382,9 @@ pub(super) fn chain(
         if step > 1 && end.is_some_and(|g| rises_off(body, g, v, curve, (near, far), SAMPLES)) {
             break;
         }
+        if step > 1 && sinks_behind(body, pk, s, v, curve, (near, far), SAMPLES) {
+            break;
+        }
         if step > 1 && smooth_past(body, c) {
             break;
         }
@@ -449,6 +490,10 @@ pub(super) fn beyond(
             let f_far = f(far);
             if step == 1 && turns_away(f, near, far, SAMPLES) {
                 // The face turns away from the strip at `v`: its edge runs on past the vertex.
+                break;
+            }
+            if step > 1 && sinks_behind(body, pk, s, v, curve, (near, far), SAMPLES) {
+                out.overhung = true;
                 break;
             }
             if step > 1 && rises_off(body, *end_face, v, curve, (near, far), SAMPLES) {
