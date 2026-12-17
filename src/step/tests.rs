@@ -186,6 +186,36 @@ fn cones_round_trip_both_ways() {
     }
 }
 
+/// A cone's wall moved inward past the radius its frame holds is written with a radius of at least
+/// zero, as STEP requires, on the same cone: semi-angle α = atan(5.5/3.3), radius 5.5 − 0.4/cos α
+/// on the base and apex 0.4/sin α below the old one.
+#[test]
+fn a_cone_moved_inward_is_written_with_no_negative_radius() {
+    let body = crate::primitive::cone(&Frame::WORLD, 5.5, 0.0, 3.3, "c").unwrap();
+    let side = *crate::pick::faces_named(&body, "c.side").first().unwrap();
+    let b = crate::edit::offset_faces(&body, &[(side, -0.4)].into()).unwrap();
+    let text = write(&b, "part").unwrap();
+    let file = super::part21::parse(text.as_bytes()).unwrap();
+    let [id] = step_ids(&file, "CONICAL_SURFACE")[..] else {
+        panic!("one cone");
+    };
+    let Surface::Cone(cone) = super::geometry::Geometry::new(&file).surface(id).unwrap() else {
+        panic!("a cone");
+    };
+    assert!(cone.radius >= 0.0, "{}", cone.radius);
+    let a = (5.5f64 / 3.3).atan();
+    assert!((cone.half_angle - a).abs() < 1e-12, "{}", cone.half_angle);
+    let base = 5.5 - 0.4 / a.cos();
+    let apex = Vec3::new(0.0, 0.0, 3.3 - 0.4 / a.sin());
+    let s = Surface::Cone(cone);
+    for p in [apex, Vec3::new(base, 0.0, 0.0), Vec3::new(0.0, -base, 0.0)] {
+        let q = s.project(p);
+        assert!(s.eval(q.x, q.y).dist(p) < 1e-9, "{p:?}");
+    }
+    assert_pcurves_follow(&b);
+    round_trip(&b);
+}
+
 #[test]
 fn spline_extrusions_and_revolutions_round_trip() {
     let pts: Vec<Vec2> = (0..7)
