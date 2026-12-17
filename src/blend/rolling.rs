@@ -3899,7 +3899,8 @@ impl Roll<'_> {
     /// twice as far: each vertex lies off the least by the square of its step times the
     /// distance's third derivative, and the two together cancel that (Richardson's
     /// extrapolation). Where the least lies under the surface by more than the rounding of the
-    /// point's coordinates, the point crosses the surface twice, and `s` stays.
+    /// point's coordinates, or of the ball's radius near the origin, the point crosses the
+    /// surface twice, and `s` stays.
     fn touch_at(&self, e: &End, k: usize, s: f64) -> Result<Option<f64>> {
         let v = k as f64;
         let sec = self.section(s, None)?;
@@ -3918,7 +3919,7 @@ impl Roll<'_> {
         let near = vertex(h, side(s - h)?, side(s + h)?);
         let far = vertex(2.0 * h, side(s - 2.0 * h)?, side(s + 2.0 * h)?);
         let least = near + (near - far) / 3.0;
-        let rounding = 64.0 * f64::EPSILON * at.norm();
+        let rounding = 64.0 * f64::EPSILON * at.norm().max(self.radius);
         let touches = (least - s).abs() <= step && side(least)?.abs() <= rounding;
         Ok(Some(if touches { least } else { s }))
     }
