@@ -124,7 +124,8 @@ fn spheres_and_tori_round_trip_through_their_poles_and_seams() {
     round_trip(&half);
 }
 
-/// Cones of all four kinds of half angle, each written with a STEP semi-angle in `[0, π/2)`.
+/// Cones of all four kinds of half angle, each written with a STEP semi-angle in `[0, π/2)` and a
+/// radius of at least zero.
 #[test]
 fn cones_round_trip_both_ways() {
     for pts in [
@@ -155,11 +156,15 @@ fn cones_round_trip_both_ways() {
         }
     }
     // Each quadrant of half angle reads back as the same points, with the normal flip the face's
-    // sense undoes.
-    for a in [0.4, -0.4, PI - 0.4, 0.4 - PI] {
+    // sense undoes, and with no negative radius where its frame stands past its apex.
+    let frame = Frame::new(Vec3::new(1.0, 2.0, 3.0), Vec3::new(0.0, 0.6, 0.8), Vec3::X).unwrap();
+    for (a, radius) in [0.4, -0.4, PI - 0.4, 0.4 - PI]
+        .into_iter()
+        .flat_map(|a| [(a, 4.0), (a, -1.5)])
+    {
         let cone = Surface::Cone(Cone {
-            frame: Frame::new(Vec3::new(1.0, 2.0, 3.0), Vec3::new(0.0, 0.6, 0.8), Vec3::X).unwrap(),
-            radius: 4.0,
+            frame,
+            radius,
             half_angle: a,
         });
         let mut w = super::write::Writer::new();
@@ -172,6 +177,10 @@ fn cones_round_trip_both_ways() {
         let back = super::geometry::Geometry::new(&file)
             .surface(id as u64)
             .unwrap();
+        let Surface::Cone(read) = &back else {
+            panic!("{a}: a cone");
+        };
+        assert!(read.radius >= 0.0, "{a}: {}", read.radius);
         let flips = a.abs() > PI / 2.0;
         for (u, v) in [(0.3, 0.5), (2.0, -1.0), (4.0, 2.5)] {
             let p = cone.eval(u, v);
@@ -184,6 +193,17 @@ fn cones_round_trip_both_ways() {
             );
         }
     }
+    // A cone of half angle zero has no apex to stand its frame on.
+    let flat = Surface::Cone(Cone {
+        frame,
+        radius: -1.5,
+        half_angle: 0.0,
+    });
+    let refused = super::write::Writer::new().surface(&flat);
+    assert!(
+        matches!(refused, Err(crate::Error::Unsupported(_))),
+        "{refused:?}"
+    );
 }
 
 /// A cone's wall moved inward past the radius its frame holds is written with a radius of at least
