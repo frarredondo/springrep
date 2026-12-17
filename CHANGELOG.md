@@ -2,12 +2,42 @@
 
 ## Unreleased
 
+## 2.4.0
+
+`boolean::imprint` cuts the faces of separate parts where they lie on each
+other, keeping each part a solid of its own, and `ctx::boolean::imprint` is its
+twin under a context. It returns `Imprinted`: one arena per part, the input face
+each output face comes from, and each `Contact` with its paired edges, so the
+two faces of a contact share curves and end points. `Glue::Off` is the only mode,
+and refuses parts that share material. Planar, cylindrical, conical, spherical
+and toroidal contacts, and swept and spline faces that lie on each other, are
+imprinted.
+
+`loft_with` takes `EndCondition::Natural`, a natural cubic end with no tangent
+given, and `LoftOptions::parameters`, the parameter of each section along the
+loft, strictly increasing.
+
+`fillet_with` builds `RimOther::Extend`, which runs a round's face on past a rim
+and limits it to the side of the face beyond, and `FilletOptions::keep`,
+`Fallback::Refuse` and `Law::Cubic`. `chamfer_with` builds `Corner::Point`,
+`Corner::Flat` and `Measure::AlongFace`. These returned
+`Error::Unsupported` in 2.3.1.
+
+A fillet can continue down the tangent crease of two earlier rounds, and a
+straight fillet or chamfer that ends on a spline wall is trimmed on that wall.
+
 `offset` can grow a blind bore shut in thin stock and in blocks whose
 outer rounds nearly meet, keeping the dimple where its depth exceeds
 the linear tolerance.
 
 A rolling-ball fillet can now cross onto a tangent face and back
 between two scan points when fitting finds the short contact.
+
+Chamfers and fillets that share a face can now meet across a concave edge
+between walls that are not both planes, such as a block's side against a
+cylinder's wall. The two blends meet along the curve where their surfaces
+cross, where both reach that edge at one point. Where they reach it at
+different points the call returns `Error::Unsupported`.
 
 `offset_faces` can move a planar end inward across a hole in a perpendicular
 wall, opening the hole into a notch. Both pieces of a split end keep its names.
