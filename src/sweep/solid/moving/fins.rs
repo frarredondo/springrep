@@ -1768,6 +1768,148 @@ pub(super) fn expand(ctx: &Ctx, face: &mut super::sew::OutFace) {
 
 /// The part `face` of a body's face at an end of the span cut along the fins' `chords` across it:
 /// its regions but those beside a stretch of grazing curve no kept swept face runs along.
+/// The regions a face of one loop is cut into by chords that run across it from one node of its
+/// boundary to another, alone or joined end to end at nodes inside it where just two meet, read
+/// from where each such run ends alone: a run splits the loop that holds both its ends in two, the
+/// way along the loop from one end to the other closed by the run back. The first `along` links
+/// are the loop's, in order; the rest are the chords; nodes from `bound` on are inside the face.
+///
+/// Where a chord meets the boundary tangentially, as a crossing with the body does where it leaves
+/// a cusp edge's end on the grazing curve, the order of the links round that node cannot be read
+/// from their polylines: near the node the chord lies closer to the curve than any polyline of the
+/// curve does. The ends settle it without that order. `None` where they do not: a node inside the
+/// face where other than two chords meet, a run that closes on itself or ends twice at one node,
+/// ends that no single loop holds both of, or a loop left with no area.
+pub(super) fn split_by_ends(
+    links: &[super::graph::Link],
+    bound: usize,
+    along: usize,
+) -> Option<Vec<super::graph::Region>> {
+    let start = |&(k, fwd): &(usize, bool)| if fwd { links[k].a } else { links[k].b };
+    let run_rev = |r: &[(usize, bool)]| -> Vec<(usize, bool)> {
+        r.iter().rev().map(|&(k, fwd)| (k, !fwd)).collect()
+    };
+    let area = |lp: &[(usize, bool)]| {
+        let mut pts: Vec<Vec2> = Vec::new();
+        for &(k, fwd) in lp {
+            let l = &links[k].pts;
+            if fwd {
+                pts.extend(l.iter().copied());
+            } else {
+                pts.extend(l.iter().rev().copied());
+            }
+        }
+        let n = pts.len();
+        (0..n).map(|i| pts[i].cross(pts[(i + 1) % n])).sum::<f64>()
+    };
+    let mut first: Vec<(usize, bool)> = (0..along).map(|k| (k, true)).collect();
+    // Counter-clockwise in the plane, as the regions of the parameter graph run.
+    if area(&first) < 0.0 {
+        first.reverse();
+        for e in &mut first {
+            e.1 = !e.1;
+        }
+    }
+    // The chords joined into runs from the boundary to the boundary.
+    let chords: Vec<usize> = (along..links.len()).collect();
+    let at_node = |n: usize| -> Vec<usize> {
+        chords
+            .iter()
+            .copied()
+            .filter(|&c| links[c].a == n || links[c].b == n)
+            .collect()
+    };
+    let mut used = vec![false; links.len()];
+    // A run's ends and its links in order, each with whether it runs from `a` to `b`.
+    type Run = (usize, usize, Vec<(usize, bool)>);
+    let mut runs: Vec<Run> = Vec::new();
+    for &c0 in &chords {
+        if used[c0] {
+            continue;
+        }
+        // Walk back from `c0` to a boundary end, then forward from there to the other.
+        let (mut c, mut n) = (c0, links[c0].a);
+        let mut steps = 0;
+        while n >= bound {
+            let here = at_node(n);
+            if here.len() != 2 {
+                return None;
+            }
+            c = if here[0] == c { here[1] } else { here[0] };
+            n = if links[c].a == n {
+                links[c].b
+            } else {
+                links[c].a
+            };
+            steps += 1;
+            if steps > chords.len() {
+                return None;
+            }
+        }
+        let start_node = n;
+        let mut run = Vec::new();
+        loop {
+            if used[c] {
+                return None;
+            }
+            used[c] = true;
+            let fwd = links[c].a == n;
+            run.push((c, fwd));
+            n = if fwd { links[c].b } else { links[c].a };
+            if n < bound {
+                break;
+            }
+            let here = at_node(n);
+            if here.len() != 2 {
+                return None;
+            }
+            c = if here[0] == c { here[1] } else { here[0] };
+        }
+        runs.push((start_node, n, run));
+    }
+    let mut loops = vec![first];
+    for (a, b, run) in runs {
+        if a == b {
+            return None;
+        }
+        let at = |lp: &[(usize, bool)], n: usize| {
+            let mut hits = lp.iter().enumerate().filter(|(_, e)| start(e) == n);
+            let first = hits.next().map(|(i, _)| i);
+            first.filter(|_| hits.next().is_none())
+        };
+        let mut holding = loops
+            .iter()
+            .enumerate()
+            .filter_map(|(i, lp)| Some((i, at(lp, a)?, at(lp, b)?)));
+        let (i, ia, ib) = holding.next()?;
+        if holding.next().is_some() {
+            return None;
+        }
+        let lp = loops.swap_remove(i);
+        let n = lp.len();
+        let run_of = |from: usize, to: usize| -> Vec<(usize, bool)> {
+            let len = (to + n - from) % n;
+            (0..len).map(|j| lp[(from + j) % n]).collect()
+        };
+        let back: Vec<(usize, bool)> = run_rev(&run);
+        let mut one = run_of(ia, ib);
+        one.extend(back);
+        let mut two = run_of(ib, ia);
+        two.extend(run.iter().copied());
+        loops.push(one);
+        loops.push(two);
+    }
+    if loops.iter().any(|lp| area(lp) <= 0.0) {
+        return None;
+    }
+    Some(
+        loops
+            .into_iter()
+            .map(|lp| super::graph::Region { loops: vec![lp] })
+            .collect(),
+    )
+}
+
 pub(super) fn cut_cap(
     ctx: &Ctx,
     face: &super::sew::OutFace,
@@ -1851,7 +1993,10 @@ pub(super) fn cut_cap(
         hi = Vec2::new(hi.x.max(p.x), hi.y.max(p.y));
     }
     let reach = 1e-3 * (hi.x - lo.x).min(hi.y - lo.y).max(1e-300);
-    let regions = graph::regions(&nodes, &links, reach)?;
+    let split = (face.loops.len() == 1)
+        .then(|| split_by_ends(&links, bound, face.loops[0].len()))
+        .flatten();
+    let regions = split.map_or_else(|| graph::regions(&nodes, &links, reach), Ok)?;
     let mut out = Vec::new();
     for region in &regions {
         let beside_dropped = region.loops.iter().flatten().any(

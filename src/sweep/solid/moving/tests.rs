@@ -707,3 +707,89 @@ fn a_crossing_with_the_face_at_a_span_end_reads_smoothly_from_its_end_line() {
         assert!(turn != 1.0 || planned >= 2, "{planned}");
     }
 }
+
+/// The links of a unit-high strip two wide, counter-clockwise from (0, 0) through its corners 0 to
+/// 3, then `chords`, each as its ends and points.
+/// A chord's ends and points.
+type StripChord<'a> = (usize, usize, &'a [(f64, f64)]);
+
+fn strip_with(chords: &[StripChord]) -> Vec<super::graph::Link> {
+    use crate::math::Vec2;
+    let corners = [(0.0, 0.0), (2.0, 0.0), (2.0, 1.0), (0.0, 1.0)];
+    let mut links: Vec<super::graph::Link> = (0..4)
+        .map(|k| {
+            let (a, b): ((f64, f64), (f64, f64)) = (corners[k], corners[(k + 1) % 4]);
+            super::graph::Link {
+                a: k,
+                b: (k + 1) % 4,
+                pts: (0..=4)
+                    .map(|i| {
+                        let t = f64::from(i) / 4.0;
+                        Vec2::new(a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t)
+                    })
+                    .collect(),
+            }
+        })
+        .collect();
+    for &(a, b, pts) in chords {
+        links.push(super::graph::Link {
+            a,
+            b,
+            pts: pts.iter().map(|&(x, y)| Vec2::new(x, y)).collect(),
+        });
+    }
+    links
+}
+
+/// The links of each region, each region's sorted, and the regions in order.
+fn links_of(regions: &[super::graph::Region]) -> Vec<Vec<usize>> {
+    let mut out: Vec<Vec<usize>> = regions
+        .iter()
+        .map(|r| {
+            let mut v: Vec<usize> = r.loops.iter().flatten().map(|e| e.0).collect();
+            v.sort_unstable();
+            v
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+// A chord from corner 2 to corner 3 that leaves each tangentially to the side between them and
+// runs just outside it near both, as a crossing with the body leaves a cusp edge's ends on the
+// grazing curve, closer to that curve than its polyline: the chord's ends alone split the strip,
+// into the lens between it and that side and the rest.
+#[test]
+fn a_chord_tangent_to_a_face_side_at_its_ends_splits_the_face_by_its_ends() {
+    let chord: &[(f64, f64)] = &[
+        (2.0, 1.0),
+        (1.9, 1.001),
+        (1.0, 0.8),
+        (0.1, 1.001),
+        (0.0, 1.0),
+    ];
+    let links = strip_with(&[(2, 3, chord)]);
+    let regions = super::fins::split_by_ends(&links, 4, 4).expect("split by its ends");
+    assert_eq!(links_of(&regions), vec![vec![0, 1, 3, 4], vec![2, 4]]);
+}
+
+// Two chords joined at a node inside the strip run from corner 1 to corner 3 as one cut.
+#[test]
+fn chords_joined_inside_a_face_split_it_as_one_cut() {
+    let one: &[(f64, f64)] = &[(2.0, 0.0), (1.0, 0.5)];
+    let two: &[(f64, f64)] = &[(1.0, 0.5), (0.0, 1.0)];
+    let links = strip_with(&[(1, 4, one), (4, 3, two)]);
+    let regions = super::fins::split_by_ends(&links, 4, 4).expect("split by its ends");
+    assert_eq!(links_of(&regions), vec![vec![0, 3, 4, 5], vec![1, 2, 4, 5]]);
+}
+
+// Three chords meeting at a node inside the strip make no single cut from side to side: they are
+// left to the parameter graph.
+#[test]
+fn chords_meeting_three_at_a_node_inside_a_face_are_not_split_by_their_ends() {
+    let one: &[(f64, f64)] = &[(2.0, 0.0), (1.0, 0.5)];
+    let two: &[(f64, f64)] = &[(1.0, 0.5), (0.0, 1.0)];
+    let three: &[(f64, f64)] = &[(1.0, 0.5), (2.0, 1.0)];
+    let links = strip_with(&[(1, 4, one), (4, 3, two), (4, 2, three)]);
+    assert!(super::fins::split_by_ends(&links, 4, 4).is_none());
+}
