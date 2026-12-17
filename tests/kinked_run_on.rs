@@ -17,7 +17,7 @@ use springrep::{
     Error,
     blend::{chamfer_edges, fillet_edges},
     boolean, check,
-    math::{Frame, Point3, Vec2, Vec3},
+    math::{Frame, Point3, Transform, Vec2, Vec3},
     measure, primitive,
     profile::{NamedSegment, Profile, Segment},
     step,
@@ -626,6 +626,39 @@ fn a_bevel_on_a_rational_quadratic_rim_ends_where_its_contact_touches_a_hole() {
                 }
             }
         }
+    }
+}
+
+#[test]
+fn a_bevel_ends_where_its_contact_touches_a_hole_a_few_millionths_from_the_origin() {
+    // The rational quadratic disc of radius R = 50 less its hole of radius d = 5 about (R, 0), as
+    // above, moved so that the touch at (R − d, 0, h) lies a few millionths from the origin. The
+    // point's coordinates round far finer there than the hole's radius, and the bevel takes the
+    // same as where it was.
+    let (r, d) = (50.0, 5.0);
+    let h = 5.0 * d;
+    let frame = Frame::WORLD.translated(-Vec3::Z);
+    let hole = extrude(
+        &Profile::circle(Vec2::new(r, 0.0), 2.0 * d),
+        &frame,
+        h + 2.0,
+        "h",
+    )
+    .unwrap();
+    let mut body = boolean::difference(&quarter_disc(r, h, true), &hole).unwrap();
+    let shift = Vec3::new(1e-6 - (r - d), 2e-6, -3e-6 - h);
+    body.transform(&Transform::translation(shift));
+    let removed = |t: f64| {
+        let q = r - d + d * t * t;
+        let cos = ((q * q + r * r - d * d) / (2.0 * r * q)).min(1.0);
+        q * (PI / 2.0 - cos.acos()) * (q - (r - d)) * 2.0 * d * t
+    };
+    let want = adaptive_simpson(&removed, 0.0, 1.0, 1e-13);
+    let allowed = 0.1 * tol::LINEAR * 2f64.sqrt() * d * PI / 2.0 * (r - d / 2.0);
+    let mid = FRAC_1_SQRT_2 * r;
+    let at = Point3::new(mid, mid, h) + shift;
+    for got in bevelled(&body, at, d, false, "moved") {
+        assert!((got - want).abs() < allowed, "removed {got}, want {want}");
     }
 }
 
