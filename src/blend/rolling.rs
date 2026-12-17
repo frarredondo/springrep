@@ -3712,7 +3712,9 @@ impl Roll<'_> {
     /// change and a bracketed root ([`bracketed_root`]) where the secant strays. Both look back
     /// towards the chain first: where the arc point only touches the end face at `v` = 0 or 1,
     /// two roots part from the touch as `v` leaves it, and the one on the chain's side is the
-    /// trim.
+    /// trim. Where the secant comes to rest short of the face, the point nearest it within the
+    /// rounding of its distance ([`Roll::rounding`]), the point only touches the face there, the
+    /// two roots one, and that is the trim.
     fn trim_at(&self, e: &End, v: f64, from: f64) -> Result<f64> {
         if let Some((k, touch)) = e.tangent {
             return self.trim_tangent(e, k, touch, v, from);
@@ -3730,6 +3732,8 @@ impl Roll<'_> {
         let (mut a, mut ga) = (from, g0);
         let (mut b, mut gb) = (from - e.onward * 1e-3 * self.radius, 0.0);
         gb = if b != a { g(b)? } else { gb };
+        let mut nearest = if gb.abs() < g0.abs() { b } else { from };
+        let mut least = gb.abs().min(g0.abs());
         for _ in 0..40 {
             if gb == ga {
                 break;
@@ -3744,6 +3748,12 @@ impl Roll<'_> {
             if gb == 0.0 || (b - a).abs() <= 1e-14 * (1.0 + b.abs()) {
                 return Ok(b);
             }
+            if gb.abs() < least {
+                (nearest, least) = (b, gb.abs());
+            }
+        }
+        if least <= self.rounding(self.section(nearest, None)?.at(v)?) {
+            return Ok(nearest);
         }
         let step = 0.25 * self.radius;
         for k in 1..=80 {
@@ -3919,9 +3929,14 @@ impl Roll<'_> {
         let near = vertex(h, side(s - h)?, side(s + h)?);
         let far = vertex(2.0 * h, side(s - 2.0 * h)?, side(s + 2.0 * h)?);
         let least = near + (near - far) / 3.0;
-        let rounding = 64.0 * f64::EPSILON * at.norm().max(self.radius);
-        let touches = (least - s).abs() <= step && side(least)?.abs() <= rounding;
+        let touches = (least - s).abs() <= step && side(least)?.abs() <= self.rounding(at);
         Ok(Some(if touches { least } else { s }))
+    }
+
+    /// The rounding of a distance from the point `at` to a surface: of the point's coordinates,
+    /// or of the ball's radius near the origin.
+    fn rounding(&self, at: Point3) -> f64 {
+        64.0 * f64::EPSILON * at.norm().max(self.radius)
     }
 }
 
