@@ -2,6 +2,8 @@
 //! they cross in a crease, and a concave round that runs past a short edge is trimmed by the ramp
 //! beyond it.
 
+use std::f64::consts::PI;
+
 use springrep::{
     Error,
     blend::{chamfer_edges, fillet, fillet_edges},
@@ -295,4 +297,43 @@ fn a_concave_blend_past_a_short_edge_fills_to_an_upright_wall_beside_a_rising_gu
     assert!((got - want).abs() < 1e-9, "added {got} for {want}");
     let out = fillet_edges(&b, &[floor_edge(&b)], 1.0, "c").unwrap();
     assert!(check::check(&out).is_empty());
+}
+
+/// The pocket [`ramp_corner`] with its floor and wall run on to x = −8 and a shelf 0.5 high on the
+/// floor there, so the floor edge starts on the shelf's end plane x = 0.
+fn shelved_ramp_corner(s: f64) -> Brep {
+    let outline = |y0: f64, y1: f64| [(-8.0, y0), (0.0, y0), (0.0, y1), (-8.0, y1)];
+    let parts = [
+        prism("floor", &outline(0.0, 20.0), &up(0.0), 10.0),
+        prism("wall", &outline(12.0, 20.0), &up(10.0), 10.0),
+        prism("shelf", &outline(0.0, 12.0), &up(10.0), 0.5),
+    ];
+    parts
+        .iter()
+        .fold(ramp_corner(s), |b, p| union(&b, p).unwrap())
+}
+
+#[test]
+fn a_concave_blend_from_a_shelf_to_a_short_edge_is_ended_by_its_far_end() {
+    // The blend ends on the shelf's end plane, open above the shelf, so its end past the short
+    // edge alone decides as without the shelf: refused short of the ramp, and where the diagonal
+    // reaches past the strip the section runs from x = 0 to x + y = 24 − s. With t = y − 11 it
+    // adds ∫ (13 − s − t) over the section: (13 − s)/2 − 1/3 for the chamfer and
+    // (13 − s)(1 − π/4) − 1/6 for the fillet.
+    for s in [0.3, 0.6, 0.9] {
+        assert_eq!(both_refused(&shelved_ramp_corner(s)), Ok(()), "s {s}");
+    }
+    for s in [1.0, 1.2] {
+        let b = shelved_ramp_corner(s);
+        let wants = [
+            (13.0 - s) / 2.0 - 1.0 / 3.0,
+            (13.0 - s) * (1.0 - PI / 4.0) - 1.0 / 6.0,
+        ];
+        for (blend, want) in [chamfer_edges, fillet_edges].into_iter().zip(wants) {
+            let out = blend(&b, &[floor_edge(&b)], 1.0, "c").unwrap();
+            assert!(check::check(&out).is_empty(), "s {s}");
+            let got = measure::volume(&out) - measure::volume(&b);
+            assert!((got - want).abs() < 1e-9, "s {s}: added {got} for {want}");
+        }
+    }
 }

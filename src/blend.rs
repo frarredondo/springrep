@@ -6741,7 +6741,7 @@ fn overhung_ends(
     let mut out = Vec::new();
     for (i, pk) in picked.iter().enumerate() {
         for k in 0..2 {
-            if sections[i].convex || !beyonds[i][k].as_ref().is_ok_and(|b| b.overhung) {
+            if sections[i].convex || !beyonds[i][k].as_ref().is_ok_and(|b| b.overhung && !b.sunk) {
                 continue;
             }
             let edge = body.edge(pk.edge);
