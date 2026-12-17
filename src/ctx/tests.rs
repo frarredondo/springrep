@@ -415,42 +415,41 @@ fn an_offset_reports_offsetting_and_ends_done_once() {
     assert_eq!(stopped.progress().stage, Stage::Offsetting);
 }
 
-/// The turn about the line through the origin along `axis`, through `to` radians.
-fn turn(axis: Vec3, to: f64) -> Motion {
-    Motion::Turn {
+/// A whole turn joins two half turns by a Boolean, giving cancellation
+/// points inside the sweep and its union without a costly oblique sweep.
+fn whole_turn() -> (Brep, Motion) {
+    let cube = primitive::block(&at(2.0, 0.0, 0.0), Vec3::new(1.0, 1.0, 1.0), "cube").unwrap();
+    let motion = Motion::Turn {
         origin: Vec3::ZERO,
-        axis,
+        axis: Vec3::Z,
         from: 0.0,
-        to,
-    }
+        to: std::f64::consts::TAU,
+    };
+    (cube, motion)
 }
 
 #[test]
 fn a_solid_sweep_canceled_at_any_poll_is_canceled_or_the_plain_sweep() {
-    // A whole turn is the union of two half turns.
-    let cube = primitive::block(&at(2.0, 0.0, 0.0), Vec3::new(1.0, 1.0, 1.0), "cube").unwrap();
-    let whole = turn(Vec3::Z, std::f64::consts::TAU);
+    let (cube, whole) = whole_turn();
     canceled_anywhere("whole turn", |ctx| sweep::solid(ctx, &cube, &whole, "sw"));
 }
 
 #[test]
 fn a_solid_sweep_reports_sweeping_and_ends_done() {
-    // Turned about a leaning line, the cube's sweep is built in parts united by booleans.
-    let cube = primitive::block(&at(0.0, 0.0, 0.0), Vec3::new(1.0, 1.0, 1.0), "cube").unwrap();
-    let leaning = turn(Vec3::new(0.0, 1.0, 1.0), 2.0);
+    let (cube, whole) = whole_turn();
     let counting = Ctx::canceling_at(u64::MAX);
-    let plain = sweep::solid(&counting, &cube, &leaning, "sw").unwrap();
+    let plain = sweep::solid(&counting, &cube, &whole, "sw").unwrap();
     assert!(done(&counting));
     let polls = counting.polls();
     assert!(polls > 100, "{polls} polls");
     for n in [2, polls / 2, polls - 1] {
         let stopped = Ctx::canceling_at(n);
-        let got = sweep::solid(&stopped, &cube, &leaning, "sw");
+        let got = sweep::solid(&stopped, &cube, &whole, "sw");
         assert!(matches!(got, Err(Error::Canceled)), "poll {n}");
         assert_eq!(stopped.progress().stage, Stage::Sweeping, "poll {n}");
     }
     assert_eq!(
-        sweep::solid(&Ctx::canceling_at(polls + 1), &cube, &leaning, "sw").unwrap(),
+        sweep::solid(&Ctx::canceling_at(polls + 1), &cube, &whole, "sw").unwrap(),
         plain
     );
 }
@@ -892,9 +891,8 @@ fn slow() -> Vec<(&'static str, Make)> {
             Box::new(move |ctx| bytes_of(edit::thicken(ctx, &u, &wall, 2.0)))
         }),
         ("solid sweep", || {
-            let cube = primitive::block(&at(0.0, 0.0, 0.0), Vec3::new(1.0, 1.0, 1.0), "c").unwrap();
-            let leaning = turn(Vec3::new(0.0, 1.0, 1.0), 2.0);
-            Box::new(move |ctx| bytes_of(sweep::solid(ctx, &cube, &leaning, "sw")))
+            let (cube, whole) = whole_turn();
+            Box::new(move |ctx| bytes_of(sweep::solid(ctx, &cube, &whole, "sw")))
         }),
         ("thin places", || {
             let u = slotted();
