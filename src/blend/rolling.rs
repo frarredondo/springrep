@@ -141,7 +141,7 @@ const JOIN: f64 = 0.5;
 /// where the two all but touch, a crossing known only to the sections' own error over that sine,
 /// and the end face's surface lies within that sine squared over the two faces' curvatures'
 /// difference, below the tolerance, of the side's between that crossing and their edge.
-const NEARLY_TANGENT: f64 = 1e-3;
+pub(super) const NEARLY_TANGENT: f64 = 1e-3;
 /// Even steps along the chain at which an angled bevel's reach is measured.
 const REACH_STEPS: usize = 16;
 /// How far a settled section may miss any of its conditions, each a distance: a tenth of what the
