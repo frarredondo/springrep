@@ -973,6 +973,40 @@ fn a_tumbling_cube_is_bounded_where_the_cube_never_holds_a_point() {
     });
 }
 
+/// That a thin ring about z moved by `motion` is bounded where it never holds a point: one that
+/// lies within the tube's radius of the ring's middle circle at some instant.
+fn ring_moved_is_bounded_where_it_never_holds_a_point(motion: &Motion) {
+    let (center, big, small) = (Point3::new(3.0, 0.0, 1.5), 1.0, 0.22);
+    let frame = Frame::new(center, Vec3::Z, Vec3::X).unwrap();
+    let ring = crate::primitive::torus(&frame, big, small, "ring").unwrap();
+    let b = solid(&ring, motion, "sw").unwrap();
+    bounded_where_never_held(&b, motion, &|p: Point3| {
+        let q = p - center;
+        small - (q.x.hypot(q.y) - big).hypot(q.z)
+    });
+}
+
+// Slid aslant across its axis, a ring's outline has cusps, so its swept faces fold and are trimmed
+// to what the ring never reaches into. They are fitted, and where the ring only touches one the
+// depth reads up to the fit's tolerance: read against a hair of rounding, a curve where the ring
+// seemed to reach into one was found all along its grazing curve, with no face across it.
+#[test]
+fn a_ring_slid_aslant_across_its_axis_is_bounded_where_it_never_holds_a_point() {
+    ring_moved_is_bounded_where_it_never_holds_a_point(&Motion::Slide(Vec3::new(1.5, 1.0, 0.5)));
+}
+
+// Turned a third of a turn about a line tilted from its axis, a ring's faces fold where they meet
+// its caps at a shallow angle, and are trimmed as the slid ring's are.
+#[test]
+fn a_ring_turned_about_a_tilted_line_is_bounded_where_it_never_holds_a_point() {
+    ring_moved_is_bounded_where_it_never_holds_a_point(&Motion::Turn {
+        origin: Point3::new(1.0, 0.0, 0.0),
+        axis: Vec3::new(0.3, 0.2, 1.0),
+        from: 0.0,
+        to: 120f64.to_radians(),
+    });
+}
+
 /// A thin ring turned about two skew lines at once, as the ring grazing along a whole meridian
 /// (above) is, over that motion's last stretch from `from` (in degrees) on, after the graze. A
 /// point is in the swept solid where, at some instant, it lies within the tube's radius of the
@@ -1426,9 +1460,11 @@ fn a_leaning_drum_or_cone_screwed_far_from_the_axis_is_cut_along_its_steep_curve
 
 // A cone screwed about a line that grazes it turns back through what it swept: the sheets its rim
 // and its grazing curves sweep pass through themselves and each other, though they share edges.
-// Sewn as they stand they bound the overlap twice, 6% more than the solid.
+// Sewn as they stand they bound the overlap twice, 6% more than the solid, so the product is
+// refused; trimmed to what the cone never reaches into, they bound the swept solid. A point is in
+// it where, at some instant, it lies between the cone's base and apex planes and within its side.
 #[test]
-fn a_cone_screwed_back_through_its_own_sweep_is_no_product() {
+fn a_cone_screwed_back_through_its_own_sweep_is_no_product_but_is_trimmed() {
     let frame = Frame::new(
         Vec3::new(-1.0, -0.5, -1.0),
         Vec3::new(1.0, 1.0, 1.0),
@@ -1450,7 +1486,17 @@ fn a_cone_screwed_back_through_its_own_sweep_is_no_product() {
         product::product(&cut, &steady, "sw", None, None),
         Err(Error::InvalidResult(_))
     ));
-    assert!(solid(&body, &motion, "sw").is_err());
+    let b = solid(&body, &motion, "sw").unwrap();
+    // How deep the cone holds `q`: the least of its height above the base, below the apex, and
+    // how far inside the side, square to it (whose half angle has tangent ½).
+    let (o, axis) = (frame.origin, frame.z);
+    bounded_where_never_held(&b, &motion, &|q: Point3| {
+        let d = q - o;
+        let z = d.dot(axis);
+        let rho = (d - axis * z).norm();
+        let lateral = (1.0 - 0.5 * z - rho) * 2.0 / 5f64.sqrt();
+        z.min(2.0 - z).min(lateral)
+    });
 }
 
 // A leaning block screwed far from the axis is built in parts. What its top sweeps stands on the

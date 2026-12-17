@@ -122,7 +122,7 @@ fn sweep(ctx: &Ctx, body: &Brep, motion: &Motion, feature: &str, depth: usize) -
     ctx.poll()?;
     // Where the envelope folds, the faces are trimmed to what the moving body never reaches into.
     if product::folded(&cut, &steady)
-        && let Some(reach) = trim::Reach::new(body, motion, (0.0, 1.0))
+        && let Some(reach) = fitted_reach(body, motion)
     {
         let why = trim::Trimming::Folds;
         return product::product(&cut, &steady, feature, None, Some((&reach, why)));
@@ -145,7 +145,7 @@ fn sweep(ctx: &Ctx, body: &Brep, motion: &Motion, feature: &str, depth: usize) -
         // never reaches into, as where a face folds, and that is the sweep.
         (Err(e), true) if e != Error::Canceled => {
             ctx.poll()?;
-            match trim::Reach::new(body, motion, (0.0, 1.0)) {
+            match fitted_reach(body, motion) {
                 Some(reach) => {
                     let why = trim::Trimming::Crossings;
                     product::product(&cut, &steady, feature, None, Some((&reach, why)))
@@ -156,6 +156,15 @@ fn sweep(ctx: &Ctx, body: &Brep, motion: &Motion, feature: &str, depth: usize) -
         }
         (r, _) => r,
     }
+}
+
+/// What the body reaches into over the whole motion, read against the product's faces: the swept
+/// faces are fitted within [`grazing::FIT`], and a point on one that the body only touches may
+/// read as reached by that much, as along the grazing curve of a torus slid across its axis.
+fn fitted_reach<'a>(body: &Brep, motion: &'a Motion) -> Option<trim::Reach<'a>> {
+    let mut reach = trim::Reach::new(body, motion, (0.0, 1.0))?;
+    reach.hair = reach.hair.max(grazing::FIT);
+    Some(reach)
 }
 
 /// The sweep of [`sweep`] where the whole product is refused: built in parts, or where the unions
