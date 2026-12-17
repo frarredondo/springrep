@@ -42,6 +42,9 @@ pub(super) struct Beyond {
     /// behind it, away from a piece in front of it: the piece stops on the end face, and the vertex
     /// where they meet stays, so `gone` does not say what sewing would need.
     pub overhung: bool,
+    /// Whether `overhung` is so because the face past the short edge sinks behind the end face:
+    /// the piece ends on that face, open where it is clear of it.
+    pub sunk: bool,
     /// Whether a contact curve ends on a vertex past the edge, which sewing cannot place.
     pub on_vertex: bool,
 }
@@ -494,6 +497,7 @@ pub(super) fn beyond(
             }
             if step > 1 && sinks_behind(body, pk, s, v, curve, (near, far), SAMPLES) {
                 out.overhung = true;
+                out.sunk = true;
                 break;
             }
             if step > 1 && rises_off(body, *end_face, v, curve, (near, far), SAMPLES) {
