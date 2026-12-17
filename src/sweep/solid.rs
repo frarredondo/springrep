@@ -8,6 +8,8 @@
 mod contour;
 mod cut;
 // The moving sweep builds its faces on the funnel from the next stage of its rework on.
+#[cfg(test)]
+mod catalogue;
 #[cfg_attr(not(test), allow(dead_code))]
 mod funnel;
 mod grazing;
