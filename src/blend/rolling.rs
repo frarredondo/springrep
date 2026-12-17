@@ -142,7 +142,7 @@ const JOIN: f64 = 0.5;
 /// and the end face's surface lies within that sine squared over the two faces' curvatures'
 /// difference, below the tolerance, of the side's between that crossing and their edge. And at
 /// which the section's point at a contact's end may leave the end face's surface, at most, as the
-/// blend runs on, for it only to touch it there ([`Roll::touches`]).
+/// blend runs on, for it only to touch it there ([`Roll::touch_at`]).
 const NEARLY_TANGENT: f64 = 1e-3;
 /// Even steps along the chain at which an angled bevel's reach is measured.
 const REACH_STEPS: usize = 16;
@@ -3889,16 +3889,38 @@ impl Roll<'_> {
         Ok(e.side(q).abs().max((q - p).dot(n).abs()))
     }
 
-    /// Whether the section's point at `v` = `k` only touches end `e`'s face at `s`, its `s*`
-    /// there: running on along the blend, the point leaves the face's surface by no more than
-    /// [`NEARLY_TANGENT`] of the way it moves, as a contact does a hole it is tangent to.
-    fn touches(&self, e: &End, k: usize, s: f64) -> Result<bool> {
+    /// Where the section's point at `v` = `k` only touches end `e`'s face near `s`, its `s*`
+    /// there: `None` where, running on along the blend, the point leaves the face's surface by
+    /// more than [`NEARLY_TANGENT`] of the way it moves, unlike a contact a hole is tangent to.
+    ///
+    /// A root sought at a touch is known only to the square root of the distance's rounding. The
+    /// point comes nearest the surface at the vertex of the parabola through the sections where
+    /// it lies a ten thousandth of the ball's radius either way along its path, and through those
+    /// twice as far: each vertex lies off the least by the square of its step times the
+    /// distance's third derivative, and the two together cancel that (Richardson's
+    /// extrapolation). Where the least lies under the surface by more than the rounding of the
+    /// point's coordinates, the point crosses the surface twice, and `s` stays.
+    fn touch_at(&self, e: &End, k: usize, s: f64) -> Result<Option<f64>> {
         let v = k as f64;
         let sec = self.section(s, None)?;
+        let point = |t: f64| -> Result<Point3> { self.section(t, Some(sec.guess()))?.at(v) };
+        let side = |t: f64| -> Result<f64> { Ok(e.side(point(t)?)) };
         let step = 1e-4 * self.radius;
-        let a = self.section(s - step, Some(sec.guess()))?.at(v)?;
-        let b = self.section(s + step, Some(sec.guess()))?.at(v)?;
-        Ok((e.side(b) - e.side(a)).abs() <= NEARLY_TANGENT * b.dist(a))
+        let (a, b) = (point(s - step)?, point(s + step)?);
+        let (lo, hi) = (e.side(a), e.side(b));
+        if (hi - lo).abs() > NEARLY_TANGENT * b.dist(a) {
+            return Ok(None);
+        }
+        let at = sec.at(v)?;
+        let vertex =
+            |h: f64, lo: f64, hi: f64| s - 0.5 * h * (hi - lo) / (hi - 2.0 * e.side(at) + lo);
+        let h = step * (2.0 * step / b.dist(a)).min(1.0);
+        let near = vertex(h, side(s - h)?, side(s + h)?);
+        let far = vertex(2.0 * h, side(s - 2.0 * h)?, side(s + 2.0 * h)?);
+        let least = near + (near - far) / 3.0;
+        let rounding = 64.0 * f64::EPSILON * at.norm();
+        let touches = (least - s).abs() <= step && side(least)?.abs() <= rounding;
+        Ok(Some(if touches { least } else { s }))
     }
 }
 
@@ -4781,7 +4803,7 @@ struct Trim {
 }
 
 /// How a trim curve's parameter `t` spaces the section's `v`, both from 0 to 1: evenly, or closing
-/// up towards each end where the section's point only touches the end face ([`Roll::touches`]).
+/// up towards each end where the section's point only touches the end face ([`Roll::touch_at`]).
 /// There `s*` goes as the square root of `v`'s distance from that end, which no polynomial in `v`
 /// follows; in `t`, that distance growing as the square of `t`'s, it is smooth, and so is the trim
 /// curve.
@@ -5097,18 +5119,19 @@ fn fit_round_the_cylinder(
 }
 
 fn fit_trim(ctx: &Ctx, roll: &Roll, e: &End, from: f64) -> Result<Trim> {
-    let mut grade = Grade::default();
+    let mut touch = [None; 2];
     for (i, &n) in SAMPLES.iter().enumerate() {
-        let mut samples = trim_samples(ctx, roll, e, from, grade, n)?;
+        let mut samples = trim_samples(ctx, roll, e, from, touch, n)?;
         // The first count's ends tell where the section's point only touches the end face; a
         // nearly tangent end face is trimmed through the side's crossing instead.
         if i == 0 && e.tangent.is_none() {
             let ends = (samples[0].1, samples[n].1);
-            grade = Grade([roll.touches(e, 0, ends.0)?, roll.touches(e, 1, ends.1)?]);
-            if grade != Grade::default() {
-                samples = trim_samples(ctx, roll, e, from, grade, n)?;
+            touch = [roll.touch_at(e, 0, ends.0)?, roll.touch_at(e, 1, ends.1)?];
+            if touch != [None; 2] {
+                samples = trim_samples(ctx, roll, e, from, touch, n)?;
             }
         }
+        let grade = Grade(touch.map(|t| t.is_some()));
         let pts = samples
             .iter()
             .map(|&(v, s)| roll.section(s, None)?.at(v))
@@ -5139,22 +5162,30 @@ fn fit_trim(ctx: &Ctx, roll: &Roll, e: &End, from: f64) -> Result<Trim> {
     unsupported("whose trim by its end face does not fit within the tolerance")
 }
 
-/// `n + 1` samples `(v, s*)` of end `e`'s trim spaced as `grade` says, each sought from the
-/// last, the first from `from`.
+/// `n + 1` samples `(v, s*)` of end `e`'s trim, each sought from the last, the first from
+/// `from`: spaced as [`Grade`] says for the ends where `touch` holds the touch's `s*`
+/// ([`Roll::touch_at`]). Where one end touches, it takes that `s*`. Where both do, as a ball
+/// about the corner the two contacts end at touches them, the ends stay on the roots sought
+/// there: on the touches, one lies on the ball's seam, where the face has no single next edge.
 fn trim_samples(
     ctx: &Ctx,
     roll: &Roll,
     e: &End,
     from: f64,
-    grade: Grade,
+    touch: [Option<f64>; 2],
     n: usize,
 ) -> Result<Vec<(f64, f64)>> {
+    let grade = Grade(touch.map(|t| t.is_some()));
     let mut samples = Vec::with_capacity(n + 1);
     let mut last = from;
     for i in 0..=n {
         ctx.poll()?;
         let v = grade.v(i as f64 / n as f64);
-        let s = roll.trim_at(e, v, last)?;
+        let s = match (i, touch) {
+            (0, [Some(s), None]) => s,
+            (_, [None, Some(s)]) if i == n => s,
+            _ => roll.trim_at(e, v, last)?,
+        };
         last = s;
         samples.push((v, s));
     }
