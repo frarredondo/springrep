@@ -3709,7 +3709,10 @@ impl Roll<'_> {
 
     /// `s*(v)`: where the section's arc point at `v` meets end `e`'s plane, near `from`. Secant
     /// steps from `from`, each section's Newton started from the last centre; a search for a sign
-    /// change and a bracketed root ([`bracketed_root`]) where the secant strays.
+    /// change and a bracketed root ([`bracketed_root`]) where the secant strays. Both look back
+    /// towards the chain first: where the arc point only touches the end face at `v` = 0 or 1,
+    /// two roots part from the touch as `v` leaves it, and the one on the chain's side is the
+    /// trim.
     fn trim_at(&self, e: &End, v: f64, from: f64) -> Result<f64> {
         if let Some((k, touch)) = e.tangent {
             return self.trim_tangent(e, k, touch, v, from);
@@ -3725,7 +3728,7 @@ impl Roll<'_> {
             return Ok(from);
         }
         let (mut a, mut ga) = (from, g0);
-        let (mut b, mut gb) = (from + 1e-3 * self.radius, 0.0);
+        let (mut b, mut gb) = (from - e.onward * 1e-3 * self.radius, 0.0);
         gb = if b != a { g(b)? } else { gb };
         for _ in 0..40 {
             if gb == ga {
@@ -3744,7 +3747,7 @@ impl Roll<'_> {
         }
         let step = 0.25 * self.radius;
         for k in 1..=80 {
-            for dir in [1.0, -1.0] {
+            for dir in [-e.onward, e.onward] {
                 let (p, b) = (
                     from + dir * step * (k - 1) as f64,
                     from + dir * step * k as f64,
