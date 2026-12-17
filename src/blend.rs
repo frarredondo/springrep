@@ -7368,7 +7368,9 @@ fn piece(s: &Section, o: &Outline, ends: [End; 2], runs: [f64; 2], feature: &str
                         ..
                     },
                 ) if onward.dot(axis).abs() <= tol::ANGULAR => {
-                    Some((ats[k] - origin).dot(onward)).filter(|&b| b > 0.0 && b < reach)
+                    // The trim's box, square to the axis, reaches √2·reach behind the vertex at
+                    // its corners.
+                    Some((ats[k] - origin).dot(onward)).filter(|&b| b > 0.0 && b < 1.5 * reach)
                 }
                 _ => None,
             };
