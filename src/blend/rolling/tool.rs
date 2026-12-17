@@ -67,8 +67,13 @@ pub(in crate::blend) struct Spec {
     pub found: Option<Found>,
 }
 
-/// Where [`Spec::found`] puts what it finds.
-pub(in crate::blend) type Found = std::rc::Rc<std::cell::RefCell<Rolled>>;
+/// Which curves the caller needs from the roll and where to put them.
+#[derive(Clone, Debug)]
+pub(in crate::blend) struct Found {
+    /// Fit the end trims as well as the creases against the requested cylinders.
+    pub ends: bool,
+    pub curves: std::rc::Rc<std::cell::RefCell<Rolled>>,
+}
 
 /// Curves found from a piece's roll, each to [`super::FIT`] of the linear tolerance, for a caller
 /// that cuts the piece back by the faces they lie on.

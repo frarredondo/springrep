@@ -197,11 +197,18 @@ fn piece(
         // between the two starts where the round, the face it stands beside and the rolled
         // surface share one tangent plane, which no trace across the fitted surface comes to.
         against: rounds.clone(),
-        found: Some(Default::default()),
+        found: Some(rolling::tool::Found {
+            ends: true,
+            curves: Default::default(),
+        }),
     };
     ctx.poll()?;
     let tool = rolling::solid(ctx, body, &chain, radius, &names, &[], &spec, rim)?;
-    let rolled = spec.found.as_ref().map(|c| c.take()).unwrap_or_default();
+    let rolled = spec
+        .found
+        .as_ref()
+        .map(|c| c.curves.take())
+        .unwrap_or_default();
     let end_cuts = rolled.ends;
     let creases: Vec<Crease> = rolled.meets.into_iter().flatten().collect();
     let mut bb = Aabb::EMPTY;

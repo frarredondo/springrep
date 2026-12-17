@@ -6425,9 +6425,9 @@ fn rolled(
     // A piece made as a solid of its own runs on square past its ends; where asked, the curves a
     // sewn blend would end along there are found all the same, from the roll's own sections.
     if let Some((spec, span)) = square
-        && let Some(out) = &spec.found
+        && let Some(request) = &spec.found
     {
-        let found = if closed {
+        let found = if closed || !request.ends {
             Ok(Vec::new())
         } else {
             end_list().and_then(|mut es| {
@@ -6450,7 +6450,7 @@ fn rolled(
                 found => found.unwrap_or_default(),
             });
         }
-        *out.borrow_mut() = tool::Rolled { ends, meets };
+        *request.curves.borrow_mut() = tool::Rolled { ends, meets };
     }
 
     // Where each side's contact crosses a slide's edge between the blend's ends, and whether it

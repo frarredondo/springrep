@@ -749,7 +749,12 @@ pub(super) fn blend(
             })
             .collect();
         let (chain, names, spec) = &mut plans[r];
-        spec.found = (!against.is_empty()).then(Default::default);
+        // Only the cylinder creases are used below. The piece runs past its
+        // ends, so fitting the curves a sewn blend would end on is unnecessary.
+        spec.found = (!against.is_empty()).then(|| rolling::tool::Found {
+            ends: false,
+            curves: Default::default(),
+        });
         spec.against = against;
         made[r] = Some(rolling::solid(
             ctx,
@@ -762,7 +767,7 @@ pub(super) fn blend(
             rim,
         )?);
         if let Some(found) = &spec.found {
-            creases[r] = found.take().meets.into_iter().flatten().collect();
+            creases[r] = found.curves.take().meets.into_iter().flatten().collect();
         }
     }
     tools.extend(made.into_iter().map(|t| t.expect("every run is rolled")));
