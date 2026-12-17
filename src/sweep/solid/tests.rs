@@ -1007,6 +1007,32 @@ fn a_ring_turned_about_a_tilted_line_is_bounded_where_it_never_holds_a_point() {
     });
 }
 
+// A ball tumbled, turned about z and at once about a line along x: its center's velocity changes
+// over the motion, and the ball grazes along the great circle across it. A point is in the sweep
+// where, at some instant, it lies within the ball's radius of its center.
+#[test]
+fn a_tumbled_ball_is_bounded_where_it_never_holds_a_point() {
+    let (center, r) = (Point3::new(3.0, 0.0, 1.5), 0.6);
+    let frame = Frame::new(center, Vec3::Z, Vec3::X).unwrap();
+    let ball = crate::primitive::sphere(&frame, r, "ball").unwrap();
+    let motion = Motion::Then(
+        Box::new(Motion::Turn {
+            origin: Point3::ZERO,
+            axis: Vec3::Z,
+            from: 0.0,
+            to: 1.0,
+        }),
+        Box::new(Motion::Turn {
+            origin: Point3::new(0.0, 0.0, 1.0),
+            axis: Vec3::X,
+            from: 0.0,
+            to: 0.7,
+        }),
+    );
+    let b = solid(&ball, &motion, "sw").unwrap();
+    bounded_where_never_held(&b, &motion, &|p: Point3| r - p.dist(center));
+}
+
 // The tumbled cylinder below drawn with its seam along x, where the motion starts tangent to its
 // side all along the seam: the seam is turned off it, and the sweep is the union of what the
 // faces moving outward sweep. A point is in it where, at some instant, it lies within the

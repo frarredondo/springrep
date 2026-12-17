@@ -6,6 +6,13 @@
 //! along its whole length then, and the grazing curves of the sweep leave it at a point the cut of
 //! the body there has no vertex at. The band's seam is turned about its axis to where it grazes
 //! least at every such instant, as booleans turn a seam to meet another band's.
+//!
+//! A whole sphere's axis is free too. Its rate is `n·W` for `W` its center's velocity, so it grazes
+//! along the great circle across `W`; where `W` lies across the axis, that circle runs through both
+//! poles, along the seam and the meridian half a turn from it, and the curve's place along the
+//! meridians, `v = atan2(−e(u)·W, z·W)`, has no value there. A ball whose center moves across its
+//! axis where a span starts or ends is turned about its center to the way its center moves on the
+//! whole, which leaves it the same solid.
 
 use super::{Motion, held, stills};
 use crate::{
@@ -28,6 +35,9 @@ pub(super) fn turned_off(body: &Brep, motion: &Motion) -> Option<Brep> {
     stops.extend(stills(body, motion));
     stops.push(1.0);
     let size = measure::bbox(body).diagonal();
+    if let Some(ball) = ball_turned(body, motion, &stops, size) {
+        return Some(ball);
+    }
     let mut out: Option<Brep> = None;
     for f in body.face_ids() {
         let Some(frame) = band_frame(&body.face(f).surface) else {
@@ -114,4 +124,40 @@ fn along(body: &Brep, f: FaceId, e: EdgeId) -> Vec<(Point3, Vec3)> {
             (p, face.surface.normal(uv.x, uv.y) * out)
         })
         .collect()
+}
+
+/// Instants along the motion the way a ball's center moves on the whole is read at.
+const WAYS: usize = 64;
+
+/// `body`, where it is one whole sphere whose center moves across its axis at one of `stops`,
+/// turned about its center so its axis runs the way the center moves on the whole: the mean of the
+/// center's direction of motion over the motion. `None` where it is no such ball, or where the
+/// center moves no way on the whole.
+fn ball_turned(body: &Brep, motion: &Motion, stops: &[f64], size: f64) -> Option<Brep> {
+    let mut faces = body.face_ids();
+    let (Some(f), None) = (faces.next(), faces.next()) else {
+        return None;
+    };
+    let Surface::Sphere(sphere) = &body.face(f).surface else {
+        return None;
+    };
+    let (c, z) = (sphere.frame.origin, sphere.frame.z);
+    let across = stops.iter().any(|&tau| {
+        let tw = motion.body_twist(tau);
+        let speed = tw.omega.norm() * size + tw.v.norm();
+        z.dot(tw.at(c)).abs() <= 1e-12 * speed
+    });
+    if !across {
+        return None;
+    }
+    let way = (0..=WAYS)
+        .filter_map(|k| motion.body_twist(k as f64 / WAYS as f64).at(c).unit())
+        .fold(Vec3::ZERO, |sum, w| sum + w)
+        .unit()?;
+    let axis = z.cross(way);
+    let angle = axis.norm().atan2(z.dot(way));
+    let turn = Transform::rotation(c, axis.unit()?, angle);
+    let mut b = body.clone();
+    b.transform(&turn);
+    Some(b)
 }

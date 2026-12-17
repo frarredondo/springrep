@@ -305,6 +305,38 @@ fn tumbled_cylinder() -> (crate::topo::Brep, Motion) {
     (body, motion)
 }
 
+// Tumbled from where it stands, a ball's center (3, 0, 1.5) starts moving along y, across its axis
+// z: its grazing circle then runs through both poles. The ball is turned about its center so its
+// axis runs the way its center moves on the whole, where the center moves across it at no instant,
+// and is then the same ball, turned again by nothing.
+#[test]
+fn a_ball_whose_center_starts_moving_across_its_axis_is_turned_to_its_way() {
+    let (_, motion) = tumbled_cylinder();
+    let center = crate::math::Point3::new(3.0, 0.0, 1.5);
+    let frame = Frame::new(center, Vec3::Z, Vec3::X).unwrap();
+    let ball = crate::primitive::sphere(&frame, 0.6, "ball").unwrap();
+    let turned = super::seams::turned_off(&ball, &motion).expect("the ball starts across its axis");
+    assert!(crate::check::check(&turned).is_empty());
+    let (a, b) = (
+        crate::measure::volume(&ball),
+        crate::measure::volume(&turned),
+    );
+    assert!((a - b).abs() <= 1e-9 * a, "{a} {b}");
+    let f = turned.face_ids().next().unwrap();
+    let crate::geom::Surface::Sphere(s) = &turned.face(f).surface else {
+        panic!("a ball turned is a ball");
+    };
+    assert!(s.frame.origin.dist(center) <= 1e-12);
+    // The center's velocity at the start, (0, 3 − 0.7·0.5, 0), lies along the new axis's way.
+    let w = motion.body_twist(0.0).at(center);
+    assert!(
+        s.frame.z.dot(w).abs() > 0.5 * w.norm(),
+        "{:?} {w:?}",
+        s.frame.z
+    );
+    assert!(super::seams::turned_off(&turned, &motion).is_none());
+}
+
 // Tumbled, a cylinder drawn with its seam along x starts tangent to its side all along that seam:
 // the velocity at the start, (0, 3.5 − 0.7 (z − 1), 0), lies in the side's tangent plane there. The
 // seam is turned off that line, the body left as it is otherwise, and turned once it grazes nowhere

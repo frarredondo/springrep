@@ -122,6 +122,22 @@ impl Patch {
                     nv: zero,
                 }
             }
+            Surface::Sphere(s) => {
+                let f = &s.frame;
+                let (cv, sv) = (v.cos(), v.sin());
+                let (rad, drad) = (radial(f.x, f.y, cu, su), radial(f.x, f.y, su.neg(), cu));
+                let n = rad.scale(cv).add(along(f.z, sv));
+                let nu = drad.scale(cv);
+                let nv = rad.scale(sv.neg()).add(along(f.z, cv));
+                Patch {
+                    p: D3::constant(f.origin).add(n.scale(D::constant(s.radius))),
+                    pu: nu.scale(D::constant(s.radius)),
+                    pv: nv.scale(D::constant(s.radius)),
+                    n,
+                    nu,
+                    nv,
+                }
+            }
             Surface::Torus(s) => {
                 let f = &s.frame;
                 let (cv, sv) = (v.cos(), v.sin());

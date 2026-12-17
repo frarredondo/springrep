@@ -198,7 +198,9 @@ impl<'c, 'a> CharMap<'c, 'a> {
                 vec![Kind::Across { minus: false }, Kind::Across { minus: true }]
             }
             Surface::Cylinder(_) | Surface::Cone(_) | Surface::Extrusion(_) => vec![Kind::Linear],
-            Surface::Torus(_) => vec![
+            // A sphere's rate is `n·W` for `W` its center's velocity, `cos v (e(u)·W) + sin v (z·W)`:
+            // a torus's, which it is with no major radius.
+            Surface::Sphere(_) | Surface::Torus(_) => vec![
                 Kind::Harmonic { half: false },
                 Kind::Harmonic { half: true },
             ],

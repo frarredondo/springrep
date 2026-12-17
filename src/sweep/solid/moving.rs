@@ -429,7 +429,11 @@ fn graph_of(
 ) -> Result<Option<Graph>> {
     let bounded = funnel::bounded(motion, span);
     let first = match surface {
-        Surface::Plane(_) | Surface::Cylinder(_) | Surface::Cone(_) | Surface::Torus(_) => {
+        Surface::Plane(_)
+        | Surface::Cylinder(_)
+        | Surface::Cone(_)
+        | Surface::Sphere(_)
+        | Surface::Torus(_) => {
             return Ok(None);
         }
         // Under a motion whose velocity the funnel cannot bound, as one along a path, an
