@@ -816,6 +816,7 @@ pub(in crate::sweep::solid) fn crossed(
         );
         stretches.extend(traced?);
     }
+    stretches.extend(pinch_crossings(&faces, &doms, &pool, pinches, &stretches)?);
     // Step 3: where a crossing curve passes through a third face. The point is on the curves of
     // all three pairs of the faces: a pair with no curve through it, none of its own vertices
     // being clear of the body, is walked from there.
@@ -2588,6 +2589,289 @@ impl Image {
         }
         false
     }
+}
+
+/// The curves where a face on a sheet that pinches at a vertex crosses a face on another surface
+/// through that vertex, from the pinch. No piece of either face's boundary passes through the
+/// other there, so no seed of Step 1 finds them: the curve leaves the pinch, a corner of both,
+/// into both, and may next meet their boundaries only at another vertex they share.
+///
+/// In the sheet's parameters the curve is the zero set of `f(x) = n·(S(x) − S(w))`, for `w` the
+/// pinch and `n` the other surface's normal there. Where `n` lies across the line the sheet's
+/// derivative maps onto at the pinch, `f`'s gradient `n·S'(w)` vanishes with it, and where `f`'s
+/// Hessian `n·S''(w)` is indefinite `w` is a saddle of `f`: its zero set is two curves crossing
+/// there, leaving along the Hessian's null directions (Morse's lemma; Patrikalakis and Maekawa,
+/// "Shape Interrogation for Computer Aided Design and Manufacturing", 2002, §5.8.2, find an
+/// intersection curve's branches at a point where its gradient vanishes the same way). Elsewhere
+/// it leaves across the gradient. Each way that enters both faces is followed by its distance
+/// along that way, solved on both surfaces at once, to a vertex both faces share.
+fn pinch_crossings(
+    faces: &[OutFace],
+    doms: &[Domain],
+    pool: &[Point3],
+    pinches: &[usize],
+    found: &[Stretch],
+) -> Result<Vec<Stretch>> {
+    let mut out: Vec<Stretch> = Vec::new();
+    let corner = |f: usize, v: usize| faces[f].loops.iter().flatten().any(|t| t.v0 == v);
+    for &v in pinches {
+        for i in 0..faces.len() {
+            let Surface::Nurbs(n) = &faces[i].surface else {
+                continue;
+            };
+            if !corner(i, v) {
+                continue;
+            }
+            let Some(w) = pinch::solve(n, doms[i].own_uv(pool[v])) else {
+                continue;
+            };
+            if n.eval(w.x, w.y).dist(pool[v]) > tol::LINEAR {
+                continue;
+            }
+            let si = &faces[i].surface;
+            // The face's size in its parameters, which the first step from the pinch is a
+            // share of.
+            let span = (doms[i].hi - doms[i].lo).norm();
+            for j in 0..faces.len() {
+                if j == i || faces[j].surface == faces[i].surface || !corner(j, v) {
+                    continue;
+                }
+                // A curve already found through the vertex: by the steps before, or from the
+                // vertex at its other end.
+                if found.iter().chain(&out).any(|st| {
+                    (st.ends.0 == v || st.ends.1 == v) && (st.faces == (i, j) || st.faces == (j, i))
+                }) {
+                    continue;
+                }
+                let sj = &faces[j].surface;
+                let wj = doms[j].own_uv(pool[v]);
+                let nj = sj.normal(wj.x, wj.y);
+                let (_, su, sv) = si.d1(w.x, w.y);
+                let [_, _, _, suu, suv, svv] = n.d2(w.x, w.y);
+                let g = Vec2::new(nj.dot(su), nj.dot(sv));
+                let (a, b, c) = (nj.dot(suu), nj.dot(suv), nj.dot(svv));
+                let h0 = 1e-6 * span;
+                let hess = a.abs().max(b.abs()).max(c.abs());
+                let ways: Vec<Vec2> = if g.norm() <= hess * h0 {
+                    let disc = b * b - a * c;
+                    if disc <= 0.0 {
+                        continue;
+                    }
+                    let r = disc.sqrt();
+                    let raw = if a.abs() >= c.abs() {
+                        [Vec2::new(-b + r, a), Vec2::new(-b - r, a)]
+                    } else {
+                        [Vec2::new(c, -b + r), Vec2::new(c, -b - r)]
+                    };
+                    raw.iter()
+                        .filter_map(|d| {
+                            let l = d.norm();
+                            (l > 0.0).then(|| *d * (1.0 / l))
+                        })
+                        .flat_map(|d| [d, -d])
+                        .collect()
+                } else {
+                    let d = Vec2::new(-g.y, g.x) * (1.0 / g.norm());
+                    vec![d, -d]
+                };
+                for d in ways {
+                    if doms[i].winding(w + d * h0) == 0 || doms[i].winding(w + d * (10.0 * h0)) == 0
+                    {
+                        continue;
+                    }
+                    let Some(st) = follow(faces, doms, pool, (i, j), v, w, d, h0)? else {
+                        continue;
+                    };
+                    out.push(st);
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// The point where `si` at `x` meets `sj` at `y` with `(x − w)·d = s`, by Newton's method on both
+/// at once from `(x, y)`.
+fn meet_along(
+    si: &Surface,
+    sj: &Surface,
+    (w, d, s): (Vec2, Vec2, f64),
+    (mut x, mut y): (Vec2, Vec2),
+) -> Option<(Vec2, Vec2)> {
+    for _ in 0..50 {
+        let (pa, ua, va) = si.d1(x.x, x.y);
+        let (pb, ub, vb) = sj.d1(y.x, y.y);
+        let r = pa - pb;
+        let rows = [
+            [ua.x, va.x, -ub.x, -vb.x, -r.x],
+            [ua.y, va.y, -ub.y, -vb.y, -r.y],
+            [ua.z, va.z, -ub.z, -vb.z, -r.z],
+            [d.x, d.y, 0.0, 0.0, -((x - w).dot(d) - s)],
+        ];
+        let step = solve4(rows)?;
+        x = x + Vec2::new(step[0], step[1]);
+        y = y + Vec2::new(step[2], step[3]);
+        if step.iter().all(|z| z.abs() <= 1e-15) {
+            break;
+        }
+    }
+    let gap = si.eval(x.x, x.y).dist(sj.eval(y.x, y.y));
+    (gap <= 1e-3 * tol::LINEAR).then_some((x, y))
+}
+
+/// The curve where faces `i` (on a sheet pinched at vertex `v`, parameter `w`) and `j` cross,
+/// followed from the pinch the way `d` in `i`'s parameters, by its distance along `d`, to the
+/// first vertex both faces share: the stretch between, or `None` where the way leaves either face
+/// first, or turns back along `d` before a vertex.
+#[allow(clippy::too_many_arguments)]
+fn follow(
+    faces: &[OutFace],
+    doms: &[Domain],
+    pool: &[Point3],
+    (i, j): (usize, usize),
+    v: usize,
+    w: Vec2,
+    d: Vec2,
+    h0: f64,
+) -> Result<Option<Stretch>> {
+    let (si, sj) = (&faces[i].surface, &faces[j].surface);
+    let corner = |f: usize, x: usize| faces[f].loops.iter().flatten().any(|t| t.v0 == x);
+    let ends: Vec<usize> = faces[i]
+        .loops
+        .iter()
+        .flatten()
+        .map(|t| t.v0)
+        .filter(|&x| x != v && corner(j, x))
+        .collect();
+    let first = w + d * h0;
+    let Some(mut at) = meet_along(
+        si,
+        sj,
+        (w, d, h0),
+        (first, sj.project(si.eval(first.x, first.y))),
+    ) else {
+        return Ok(None);
+    };
+    // Continued in steps along `d`, each from the last two, halved where Newton's method does
+    // not settle near the step's guess.
+    let mut table: Vec<(f64, Vec2, Vec2)> =
+        vec![(0.0, w, doms[j].own_uv(pool[v])), (h0, at.0, at.1)];
+    let span = (doms[i].hi - doms[i].lo).norm();
+    let mut ds = h0;
+    let mut s = h0;
+    let end = loop {
+        if table.len() > 100_000 || ds <= 1e-3 * h0 {
+            return Ok(None);
+        }
+        let n = table.len();
+        let (s0, x0, y0) = table[n - 2];
+        let (s1, x1, y1) = table[n - 1];
+        let f = ds / (s1 - s0);
+        let guess = (x1 + (x1 - x0) * f, y1 + (y1 - y0) * f);
+        let Some(next) = meet_along(si, sj, (w, d, s + ds), guess) else {
+            ds *= 0.5;
+            continue;
+        };
+        let moved = (next.0 - guess.0).norm();
+        if moved > 0.1 * ds.max((x1 - x0).norm()) {
+            ds *= 0.5;
+            continue;
+        }
+        // Out of a face, off its boundary: leaving the pinch the curve runs within the tolerance
+        // of the faces' edges through it, which it leaves tangent to, and there is in both.
+        let p = si.eval(next.0.x, next.0.y);
+        let out = |f: usize, uv: Vec2| doms[f].winding(uv) == 0 && !doms[f].on_boundary(p);
+        if out(i, next.0) || out(j, next.1) {
+            // Out of a face: through its boundary at a vertex both share, or not this way.
+            let near = ends.iter().copied().find(|&x| {
+                let q = pool[x];
+                q.dist(p) <= 4.0 * si.eval(x1.x, x1.y).dist(p).max(tol::LINEAR)
+            });
+            match near {
+                Some(x) => break x,
+                None => return Ok(None),
+            }
+        }
+        s += ds;
+        at = next;
+        table.push((s, at.0, at.1));
+        ds = (1.5 * ds).min(1e-2 * span);
+    };
+    // The vertex's own parameters along `d`.
+    let wx = match si {
+        Surface::Nurbs(n) => {
+            pinch::solve(n, doms[i].own_uv(pool[end])).unwrap_or(doms[i].own_uv(pool[end]))
+        }
+        _ => doms[i].own_uv(pool[end]),
+    };
+    let s_end = (wx - w).dot(d);
+    if s_end <= s {
+        return Ok(None);
+    }
+    let near = |t: f64| {
+        let k = table.partition_point(|e| e.0 < t).clamp(1, table.len() - 1);
+        let (a, b) = (table[k - 1], table[k]);
+        let f = ((t - a.0) / (b.0 - a.0)).clamp(0.0, 1.0);
+        (a.1.lerp(b.1, f), a.2.lerp(b.2, f))
+    };
+    let point = |t: f64| -> Option<(Vec2, Vec2)> {
+        if t <= 0.0 {
+            return Some((w, doms[j].own_uv(pool[v])));
+        }
+        if t >= s_end {
+            return Some((wx, doms[j].own_uv(pool[end])));
+        }
+        meet_along(si, sj, (w, d, t), near(t))
+    };
+    // A curve along an edge of either face, as one both lie on, is that edge: no crossing.
+    let Some((mx, _)) = point(0.5 * s_end) else {
+        return Ok(None);
+    };
+    let mid = si.eval(mx.x, mx.y);
+    if doms[i].on_boundary(mid) || doms[j].on_boundary(mid) {
+        return Ok(None);
+    }
+    let failed = std::cell::Cell::new(false);
+    let at_f = |f: f64| match point(s_end * f) {
+        Some((x, _)) if f > 0.0 && f < 1.0 => si.eval(x.x, x.y),
+        Some(_) if f <= 0.0 => pool[v],
+        Some(_) => pool[end],
+        None => {
+            failed.set(true);
+            pool[v]
+        }
+    };
+    let size = pool[v].dist(pool[end]).max(tol::LINEAR);
+    let (curve, range) =
+        super::super::grazing::fit_exact(&at_f, (0.0, 1.0), (pool[v], pool[end]), size)?;
+    if failed.get() {
+        return Err(Error::Numerical(
+            "a crossing from a swept sheet's pinch could not be solved along its way".into(),
+        ));
+    }
+    let n = curve.breakpoints(range.0, range.1).len() + 2;
+    let mut fs: Vec<f64> = (0..=4 * n).map(|k| k as f64 / (4 * n) as f64).collect();
+    // Near the pinch the parameters move as the root of the distance: samples halve toward it.
+    let mut f = 1.0 / (4 * n) as f64;
+    while f * s_end > h0 {
+        f *= 0.5;
+        fs.push(f);
+    }
+    fs.sort_by(f64::total_cmp);
+    let samples: Vec<(Point3, Vec2, Vec2)> = fs
+        .into_iter()
+        .filter_map(|f| {
+            let (x, y) = point(s_end * f)?;
+            Some((si.eval(x.x, x.y), x, y))
+        })
+        .collect();
+    Ok(Some(Stretch {
+        faces: (i, j),
+        curve: Rc::new(curve),
+        range,
+        ends: (v, end),
+        sheets: Some(Rc::new(samples)),
+    }))
 }
 
 #[cfg(test)]

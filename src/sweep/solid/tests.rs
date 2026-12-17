@@ -1063,23 +1063,10 @@ fn a_cylinder_tumbled_from_along_its_seam_is_bounded_where_it_never_holds_a_poin
     });
 }
 
-// A cylinder tumbled, turned about z and at once about a line along x beside its ends: each end's
-// grazing line sweeps a face that lies inside the swept solid, where the end has just held each
-// point and holds it again, and that face is never one of the solid's. The sweep is refused while
-// the union of what the faces moving outward sweep is; any solid it gives is the swept one: a
-// point lies in it where, at some instant, it lies within the cylinder.
-#[test]
-fn a_tumbled_cylinder_is_never_bounded_by_what_its_ends_sweep_from_within() {
-    let (base, r, h) = (Point3::new(3.0, 0.0, 0.7), 0.5, 1.6);
-    let frame = Frame::new(base, Vec3::Z, Vec3::X).unwrap();
-    let mut body = cylinder(&frame, r, h, "cylinder").unwrap();
-    // Its seam turned off the x direction, along which the cylinder starts grazing.
-    body.transform(&crate::math::Transform::rotation(
-        Point3::new(3.0, 0.0, 1.5),
-        Vec3::Z,
-        37f64.to_radians(),
-    ));
-    let motion = Motion::Then(
+/// The tumble of the catalogue: turned about z through the origin a radian, and at once about the
+/// line along x through (0, 0, 1) by 0.7 of one.
+fn tumble_beside() -> Motion {
+    Motion::Then(
         Box::new(Motion::Turn {
             origin: Point3::ZERO,
             axis: Vec3::Z,
@@ -1092,14 +1079,73 @@ fn a_tumbled_cylinder_is_never_bounded_by_what_its_ends_sweep_from_within() {
             from: 0.0,
             to: 0.7,
         }),
-    );
-    match solid(&body, &motion, "sw") {
-        Ok(b) => bounded_where_never_held(&b, &motion, &|p: Point3| {
-            let q = p - base;
-            (r - q.x.hypot(q.y)).min(q.z).min(h - q.z)
-        }),
-        Err(e) => assert!(e != Error::Canceled),
-    }
+    )
+}
+
+/// `body` turned 37° about the vertical line through (3, 0, 1.5), which moves its seam off the
+/// line along x the tumble starts grazing along.
+fn turned_37(mut body: Brep) -> Brep {
+    body.transform(&crate::math::Transform::rotation(
+        Point3::new(3.0, 0.0, 1.5),
+        Vec3::Z,
+        37f64.to_radians(),
+    ));
+    body
+}
+
+// A cylinder tumbled: each end's grazing line sweeps a face that lies inside the swept solid,
+// where the end has just held each point and holds it again, and that face is never one of the
+// solid's. The sweep is trimmed: the rim's sweep and the end where the motion starts cross along a
+// curve from one pinch of the rim's sweep, where the rim moves along itself, to the other, which
+// meets no edge of either between. A point is in the sweep where, at some instant, it lies within
+// the cylinder.
+#[test]
+fn a_tumbled_cylinder_is_bounded_where_it_never_holds_a_point() {
+    let (base, r, h) = (Point3::new(3.0, 0.0, 0.7), 0.5, 1.6);
+    let frame = Frame::new(base, Vec3::Z, Vec3::X).unwrap();
+    let body = turned_37(cylinder(&frame, r, h, "cylinder").unwrap());
+    let motion = tumble_beside();
+    let b = solid(&body, &motion, "sw").unwrap();
+    bounded_where_never_held(&b, &motion, &|p: Point3| {
+        let q = p - base;
+        (r - q.x.hypot(q.y)).min(q.z).min(h - q.z)
+    });
+}
+
+// The cone below tumbled as the cylinder above is: its rim's sweep and its ends cross along
+// curves from pinch to pinch alike. A point is in the sweep where, at some instant, it lies within
+// the cone: under its side, which falls 0.4 over its height of 1.5, and between its ends.
+#[test]
+fn a_tumbled_cone_is_bounded_where_it_never_holds_a_point() {
+    let (base, r0, r1, h) = (Point3::new(3.0, 0.0, 0.75), 0.6, 0.2, 1.5);
+    let frame = Frame::new(base, Vec3::Z, Vec3::X).unwrap();
+    let body = turned_37(crate::primitive::cone(&frame, r0, r1, h, "cone").unwrap());
+    let motion = tumble_beside();
+    let b = solid(&body, &motion, "sw").unwrap();
+    let slope = (r0 - r1) / h;
+    bounded_where_never_held(&b, &motion, &|p: Point3| {
+        let q = p - base;
+        let side = (r0 - slope * q.z - q.x.hypot(q.y)) / slope.hypot(1.0);
+        side.min(q.z).min(h - q.z)
+    });
+}
+
+// The cone above as drawn, its seam along the line the tumble starts grazing along, which is
+// turned off it: the crossing of its lower rim's sweep with its lower end is walked from where a
+// piece passes through a face, and is found from the pinch too. It is cut along once.
+#[test]
+fn a_tumbled_cone_drawn_along_its_seam_is_bounded_where_it_never_holds_a_point() {
+    let (base, r0, r1, h) = (Point3::new(3.0, 0.0, 0.75), 0.6, 0.2, 1.5);
+    let frame = Frame::new(base, Vec3::Z, Vec3::X).unwrap();
+    let body = crate::primitive::cone(&frame, r0, r1, h, "cone").unwrap();
+    let motion = tumble_beside();
+    let b = solid(&body, &motion, "sw").unwrap();
+    let slope = (r0 - r1) / h;
+    bounded_where_never_held(&b, &motion, &|p: Point3| {
+        let q = p - base;
+        let side = (r0 - slope * q.z - q.x.hypot(q.y)) / slope.hypot(1.0);
+        side.min(q.z).min(h - q.z)
+    });
 }
 
 /// A thin ring turned about two skew lines at once, as the ring grazing along a whole meridian
