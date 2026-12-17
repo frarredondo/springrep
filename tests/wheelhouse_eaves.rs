@@ -12,7 +12,6 @@
 use std::f64::consts::{PI, TAU};
 
 use springrep::{
-    Error,
     blend::{fillet, fillet_edges},
     boolean::{half_space, intersection, union},
     check,
@@ -23,7 +22,7 @@ use springrep::{
     primitive::block,
     profile::{NamedSegment, Profile},
     sweep::extrude,
-    topo::{Brep, EdgeId, FaceId},
+    topo::{Brep, EdgeId, FaceId, PCurve},
 };
 
 /// A corner of an outline, and the centre of the short arc on to the next corner where there is
@@ -1310,23 +1309,81 @@ fn assert_creases_smooth_to_their_ends(eaves: &Brep, rim: f64) {
     }
 }
 
-/// Rolling the corner's ball up between `eaves` is refused, naming the back corner it dies out
-/// at or the local tolerances near it.
-fn assert_corner_round_up_refused(eaves: &Brep, rim: f64) {
+/// The corner's ball touches both supports at each section of the fitted strip.
+fn assert_corner_round_up(eaves: &Brep, rim: f64) {
     assert!(eaves.has_tolerances());
     let edges: Vec<EdgeId> = corner_edges(eaves).iter().map(|c| c.0).collect();
     assert_eq!(edges.len(), 4);
-    let err = fillet_edges(eaves, &edges, CORNER, "corner").unwrap_err();
-    let why = err.to_string();
-    assert!(matches!(err, Error::Unsupported(_)), "{rim}: {why}");
-    assert!(
-        why.contains("on a body with local tolerances") || why.contains("at (-8.203"),
-        "{rim}: {why}"
-    );
+    let b = fillet_edges(eaves, &edges, CORNER, "corner").unwrap_or_else(|e| panic!("{rim}: {e}"));
+    assert!(check::check(&b).is_empty());
+    assert!(watertight(&b));
+    assert!(corner_edges(&b).is_empty());
+    let mut corners = std::collections::BTreeSet::new();
+    for f in b.face_ids() {
+        let face = b.face(f);
+        if !face.names.iter().any(|n| n.feature == "corner") {
+            continue;
+        }
+        let Surface::Nurbs(s) = &face.surface else {
+            continue;
+        };
+        let ((a, z), (lo, hi)) = s.domain();
+        // The two contact edges run along u at the limits of v. Take the
+        // support across each edge, not just any surface near the contact.
+        let supports = [lo, hi].map(|v| {
+            let c = face
+                .loops
+                .iter()
+                .flat_map(|&lp| &b.lp(lp).coedges)
+                .copied()
+                .find(|&c| {
+                    matches!(b.coedge(c).pcurve, PCurve::Affine { origin, dir }
+                        if origin.y == v && dir.y == 0.0)
+                })
+                .expect("a contact edge along the strip");
+            let e = b.coedge(c).edge;
+            let other = b
+                .edge_uses(e)
+                .iter()
+                .copied()
+                .find(|&o| o != c)
+                .expect("a support across the contact edge");
+            (b.edge(e), b.face(b.coedge_face(other)))
+        });
+        for i in 1..16 {
+            let u = a + (z - a) * i as f64 / 16.0;
+            for (v, (edge, support)) in [lo, hi].into_iter().zip(supports) {
+                let q = s.eval(u, v);
+                assert!((edge.range.0..=edge.range.1).contains(&u));
+                assert!(edge.curve.as_ref().unwrap().eval(u).dist(q) < 1e-6);
+                let uv = support.surface.project(q);
+                let gap = support.surface.eval(uv.x, uv.y).dist(q);
+                assert!(gap < 1e-6, "{rim}: {q:?} is {gap} from its support");
+                let n = face.surface.normal(u, v) * if face.reversed { -1.0 } else { 1.0 };
+                let m =
+                    support.surface.normal(uv.x, uv.y) * if support.reversed { -1.0 } else { 1.0 };
+                let crease = n.cross(m).norm();
+                assert!(
+                    crease < 1e-6 && n.dot(m) > 0.0,
+                    "{rim}: crease of {crease} at {q:?}"
+                );
+            }
+            let p = s.eval(u, lo);
+            corners.insert((p.x > 0.0, p.y > 0.0));
+            let n = face.surface.normal(u, lo);
+            let centre = p + n * if face.reversed { CORNER } else { -CORNER };
+            for j in 1..=8 {
+                let q = s.eval(u, lo + (hi - lo) * j as f64 / 8.0);
+                let off = (centre.dist(q) - CORNER).abs();
+                assert!(off < 1e-6, "{rim}: {q:?} off by {off}");
+            }
+        }
+    }
+    assert_eq!(corners.len(), 4);
 }
 
 #[test]
-fn eaves_rolled_onto_the_rim_end_their_creases_smoothly_and_refuse_a_corner_round_between() {
+fn eaves_rolled_onto_the_rim_end_their_creases_smoothly_and_take_a_corner_round_between() {
     // With the rims rounded first the eaves roll onto the rim's rounds, fitted surfaces that
     // cross past each corner of the house. Where two of them cross past a back corner, their
     // surfaces close on tangency toward the vertex the crease ends at, and a point on both is
@@ -1336,21 +1393,12 @@ fn eaves_rolled_onto_the_rim_end_their_creases_smoothly_and_refuse_a_corner_roun
     // walks the crease to stall short of its vertex there. Each eaved body is built once and
     // checked both ways.
     //
-    // Rolling the corner's ball on up between the eaves, as it rolls between the eaves'
-    // cylinders, is three rounds of two sizes meeting where two are fitted, which is not built.
-    // A fitted round's contact edge on its wall leaves the corner's vertex along the two
-    // surfaces' own tangent, so the crease is taken as the corner's edge run on, as between the
-    // cylinders; but where the two fitted eaves cross, their crease meets the walls' edge at a
-    // vertex a few microns loose, and no ball is rolled along a chain on a body with local
-    // tolerances near it. Where the crossing at a back corner closes within the tolerance, the
-    // ball dies out there where its two contacts close on each other, microns off the crease's
-    // end, and the sections are fitted up to it; the contact then changes face inside a segment,
-    // which is not followed, so the refusal is that the round is not built, not that it is past
-    // a limit. Either way the round is refused, naming the back corner it dies out at.
+    // Where a contact runs past the limit of a fitted eave it continues on the
+    // next face. A projection clamped to that limit is no longer on the ball.
     for rim in [RIM, RIM + 1e-8] {
         let body = on_deck_rimmed(Some(rim));
         let eaves = fillet_edges(&body, &eave_edges(&body), R, "eave").unwrap();
         assert_creases_smooth_to_their_ends(&eaves, rim);
-        assert_corner_round_up_refused(&eaves, rim);
+        assert_corner_round_up(&eaves, rim);
     }
 }

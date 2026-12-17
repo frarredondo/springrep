@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+A rolling-ball fillet can now cross onto a tangent face and back
+between two scan points when fitting finds the short contact.
+
 `offset_faces` can move a planar end inward across a hole in a perpendicular
 wall, opening the hole into a notch. Both pieces of a split end keep its names.
 

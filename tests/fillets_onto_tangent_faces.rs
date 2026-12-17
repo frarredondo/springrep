@@ -15,7 +15,7 @@ use springrep::{
     math::{Frame, Transform, Vec2, Vec3},
     measure,
     mesh::{self, MeshOptions},
-    profile::Profile,
+    profile::{NamedSegment, Profile},
     sweep::extrude,
     topo::{Brep, FaceId},
 };
@@ -417,6 +417,46 @@ fn assert_rolled(b: &Brep, x0: f64, x1: f64) {
         }
     }
     assert_tangent_to_wall_and_roof(b, "a");
+}
+
+#[test]
+fn a_contact_crosses_onto_the_rim_and_back_between_two_steps() {
+    // The centre runs on a circle in plan, radius 3 + R. It passes just
+    // 0.0001 beyond the rim axis, halfway between two steps of the scan.
+    let reach = 3.0 + R;
+    let x = AXIS.0 + reach - 0.0001;
+    let p = |a: f64| Vec2::new(x - 3.0 * a.cos(), -3.0 * a.sin());
+    let (a, b) = (-0.80, 0.78);
+    let lo = Vec2::new(2.0, -3.0);
+    let hi = Vec2::new(2.0, 3.0);
+    let profile = Profile::outline(vec![
+        NamedSegment::arc(Vec2::new(x, 0.0), 3.0, PI + a, b - a, "bow"),
+        NamedSegment::line(p(b), lo, "b"),
+        NamedSegment::line(lo, hi, "c"),
+        NamedSegment::line(hi, p(a), "d"),
+    ]);
+    let house = extrude(&profile, &up(0.0), UNDER, "house").unwrap();
+    let roof = extrude(
+        &Profile::rect(Vec2::ZERO, 10.0, 10.0),
+        &up(UNDER),
+        3.0,
+        "roof",
+    )
+    .unwrap();
+    let roof = fillet(&roof, &[("roof.start", "roof.u_min")], RIM, "rim").unwrap();
+    let body = union(&house, &roof).unwrap();
+    let out = fillet(&body, &[("house.bow", "roof.start")], R, "eave").unwrap();
+    assert!(check::check(&out).is_empty());
+    assert!(watertight(&out));
+    assert_eq!(rounds(&out).len(), 3);
+    assert_tangent_to_wall_and_roof(&out, "bow");
+    // At each crossing the ball is directly under the axis, so its
+    // contact is on the tangent edge at the circle's own ordinate.
+    let y = (reach * reach - (x - AXIS.0).powi(2)).sqrt();
+    for at in [-y, y] {
+        let q = Vec3::new(AXIS.0, at, UNDER);
+        assert!(out.vertex_ids().any(|v| out.vertex(v).point.dist(q) < 1e-7));
+    }
 }
 
 #[test]
