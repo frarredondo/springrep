@@ -529,27 +529,6 @@ pub(super) fn beyond(
             return Err("a blend that runs on past a short edge into a concave corner".into());
         }
     }
-    // A concave piece fills out to the end face and the faces across the edges it takes. A face
-    // that meets them only at a vertex the piece takes rises where the piece runs on, and their
-    // surfaces, cut through it, would leave a notch against it.
-    if !s.convex {
-        for &w in &out.gone {
-            let at_w = |c: CoedgeId| body.coedge_start(c) == w || body.coedge_end(c) == w;
-            let mut bounding: BTreeSet<FaceId> = body
-                .coedge_ids()
-                .filter(|&c| at_w(c) && pk.faces.contains(&body.coedge_face(c)))
-                .filter_map(|c| across(body, c))
-                .collect();
-            bounding.extend(pk.faces);
-            bounding.insert(*end_face);
-            if !faces_at(body, w).is_subset(&bounding) {
-                return Err(
-                    "a concave blend that runs on past a short edge to where another face rises"
-                        .into(),
-                );
-            }
-        }
-    }
     let at = body.vertex(v).point;
     let q = inward_point(body, pk.edge, v, o.radius);
     for &f in &walls {
