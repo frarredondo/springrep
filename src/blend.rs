@@ -7353,13 +7353,10 @@ fn piece(s: &Section, o: &Outline, ends: [End; 2], runs: [f64; 2], feature: &str
                     .z
                     .cross(circle.radial(if k == 1 { t0 + span } else { t0 })),
             } * if k == 1 { 1.0 } else { -1.0 };
-            const SIDE_SAMPLES: usize = 16;
-            let enters = o.profile.loops.iter().flat_map(|l| &l.segments).any(|sg| {
-                (0..SIDE_SAMPLES).any(|i| {
-                    let q = sg.segment.at(i as f64 / SIDE_SAMPLES as f64);
-                    clip_takes(&clip, s.path.place(q, k == 1))
-                })
-            });
+            let enters = cap_points(o)
+                .into_iter()
+                .any(|q| clip_takes(&clip, s.path.place(q, k == 1)))
+                || side_enters(s, o, &clip, k);
             tool = if enters {
                 clipped(&tool, &clip, ats[k], reach, feature)?
             } else {
@@ -7391,6 +7388,33 @@ fn clip_takes(clip: &Clip, p: Point3) -> bool {
     } else {
         off < -tol::LINEAR
     }
+}
+
+/// Whether `clip` takes away a point inside a straight side of end `k`'s section, as a cylinder
+/// through both its ends takes the chord between them. How far a point of the side lies off the
+/// surface, squared against the radius shifted by the tolerance, is a quadratic along it, so its
+/// one turning point is the only place inside the side to ask; its ends are asked with the corners.
+fn side_enters(s: &Section, o: &Outline, clip: &Clip, k: usize) -> bool {
+    let Clip::About {
+        origin,
+        axis,
+        r0,
+        slope,
+        inside,
+    } = *clip
+    else {
+        return false;
+    };
+    let shift = if inside { tol::LINEAR } else { -tol::LINEAR };
+    o.profile.loops.iter().flat_map(|l| &l.segments).any(|sg| {
+        let Segment::Line { a, b } = sg.segment else {
+            return false;
+        };
+        let (p0, p1) = (s.path.place(a, k == 1), s.path.place(b, k == 1));
+        let [qa, qb, _, _] = off_round(p0 - origin, p1 - p0, axis, r0 + shift, slope);
+        let t = -qb / qa;
+        t > 0.0 && t < 1.0 && clip_takes(clip, p0 + (p1 - p0) * t)
+    })
 }
 
 /// `tool` less what lies on the wrong side of `clip` within `reach` of `at`.
