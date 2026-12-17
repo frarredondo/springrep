@@ -22,10 +22,16 @@ def binaries():
 
 
 def shards(name, path):
-    # These two harnesses alone can keep a worker busy for several minutes.
+    # Each of these harnesses can keep a worker busy for several minutes.
     # Interleave the sorted names to spread each module across batches. Exact
     # filters keep similarly named tests distinct; libtest still handles #[ignore].
-    count = {"springrep": 8, "crowned_bar_rounds": 4}.get(name, 1)
+    count = {
+        "springrep": 16,
+        "crowned_bar_rounds": 4,
+        "wheelhouse_eaves": 4,
+        "sweeps": 4,
+        "tumbling": 4,
+    }.get(name, 1)
     command = ["wasmtime", path]
     if count == 1:
         yield name, command
@@ -36,6 +42,14 @@ def shards(name, path):
     if not lines or len(lines) != len(set(lines)) or not all(line.endswith(": test") for line in lines):
         raise RuntimeError(f"Unexpected test list for {name}: {listing}")
     tests = sorted(line.removesuffix(": test") for line in lines)
+    if name == "springrep":
+        # Start the first two batches with the slow STEP tests. Alphabetical
+        # interleaving alone can put both on one worker as other tests change.
+        slow = (
+            "step::tests::a_face_round_more_than_a_turn_of_its_surface_is_written_as_two_within_one_each",
+            "step::tests::edges_along_a_curve_that_crosses_itself_are_written_over_their_own_ranges",
+        )
+        tests.sort(key=lambda test: test not in slow)
     count = min(count, len(tests))
     for i in range(count):
         yield f"{name} {i + 1}/{count}", command + ["--exact", *tests[i::count]]
@@ -51,8 +65,27 @@ def main():
     cpus = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count()
     workers = min(4, cpus or 1)
     # Start the longest suites first, then let each free worker take the next job.
-    first = ["crowned_bar_rounds", "wheelhouse_eaves", "sweeps", "tumbling", "springrep"]
-    jobs = sorted(binaries(), key=lambda job: first.index(job[0]) if job[0] in first else len(first))
+    # Tie-break alphabetically so parallel compile order cannot push a medium suite to the tail.
+    first = [
+        "crowned_bar_rounds",
+        "wheelhouse_eaves",
+        "sweeps",
+        "tumbling",
+        "springrep",
+        "crossed_rim_rounds",
+        "blends",
+        "offsets_past_curvature",
+        "grazing",
+        "drum_end_through_rod",
+        "rim_rounds",
+        "elliptic_offsets",
+        "rolling_blends",
+        "mirrors",
+    ]
+    jobs = sorted(
+        binaries(),
+        key=lambda job: (first.index(job[0]) if job[0] in first else len(first), job[0]),
+    )
     if not jobs:
         raise RuntimeError("Cargo produced no WASI tests")
     print(f"Running {len(jobs)} WASI binaries with {workers} workers", flush=True)
