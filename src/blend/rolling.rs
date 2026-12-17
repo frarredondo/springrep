@@ -140,7 +140,9 @@ const JOIN: f64 = 0.5;
 /// side's ([`Roll::trim_tangent`]). At no more, the side's contact crosses the end face's surface
 /// where the two all but touch, a crossing known only to the sections' own error over that sine,
 /// and the end face's surface lies within that sine squared over the two faces' curvatures'
-/// difference, below the tolerance, of the side's between that crossing and their edge.
+/// difference, below the tolerance, of the side's between that crossing and their edge. And at
+/// which the section's point at a contact's end may leave the end face's surface, at most, as the
+/// blend runs on, for it only to touch it there ([`Roll::touch_at`]).
 const NEARLY_TANGENT: f64 = 1e-3;
 /// Even steps along the chain at which an angled bevel's reach is measured.
 const REACH_STEPS: usize = 16;
@@ -3762,7 +3764,12 @@ impl Roll<'_> {
 
     /// `s*(v)`: where the section's arc point at `v` meets end `e`'s plane, near `from`. Secant
     /// steps from `from`, each section's Newton started from the last centre; a search for a sign
-    /// change and a bracketed root ([`bracketed_root`]) where the secant strays.
+    /// change and a bracketed root ([`bracketed_root`]) where the secant strays. Both look back
+    /// towards the chain first: where the arc point only touches the end face at `v` = 0 or 1,
+    /// two roots part from the touch as `v` leaves it, and the one on the chain's side is the
+    /// trim. Where the secant comes to rest short of the face, the point nearest it within the
+    /// rounding of its distance ([`Roll::rounding`]), the point only touches the face there, the
+    /// two roots one, and that is the trim.
     fn trim_at(&self, e: &End, v: f64, from: f64) -> Result<f64> {
         if let Some((k, touch)) = e.tangent {
             return self.trim_tangent(e, k, touch, v, from);
@@ -3778,8 +3785,10 @@ impl Roll<'_> {
             return Ok(from);
         }
         let (mut a, mut ga) = (from, g0);
-        let (mut b, mut gb) = (from + 1e-3 * self.radius, 0.0);
+        let (mut b, mut gb) = (from - e.onward * 1e-3 * self.radius, 0.0);
         gb = if b != a { g(b)? } else { gb };
+        let mut nearest = if gb.abs() < g0.abs() { b } else { from };
+        let mut least = gb.abs().min(g0.abs());
         for _ in 0..40 {
             if gb == ga {
                 break;
@@ -3794,10 +3803,16 @@ impl Roll<'_> {
             if gb == 0.0 || (b - a).abs() <= 1e-14 * (1.0 + b.abs()) {
                 return Ok(b);
             }
+            if gb.abs() < least {
+                (nearest, least) = (b, gb.abs());
+            }
+        }
+        if least <= self.rounding(self.section(nearest, None)?.at(v)?) {
+            return Ok(nearest);
         }
         let step = 0.25 * self.radius;
         for k in 1..=80 {
-            for dir in [1.0, -1.0] {
+            for dir in [-e.onward, e.onward] {
                 let (p, b) = (
                     from + dir * step * (k - 1) as f64,
                     from + dir * step * k as f64,
@@ -3937,6 +3952,46 @@ impl Roll<'_> {
             return unsupported("whose trim crosses a section that closes up");
         };
         Ok(e.side(q).abs().max((q - p).dot(n).abs()))
+    }
+
+    /// Where the section's point at `v` = `k` only touches end `e`'s face near `s`, its `s*`
+    /// there: `None` where, running on along the blend, the point leaves the face's surface by
+    /// more than [`NEARLY_TANGENT`] of the way it moves, unlike a contact a hole is tangent to.
+    ///
+    /// A root sought at a touch is known only to the square root of the distance's rounding. The
+    /// point comes nearest the surface at the vertex of the parabola through the sections where
+    /// it lies a ten thousandth of the ball's radius either way along its path, and through those
+    /// twice as far: each vertex lies off the least by the square of its step times the
+    /// distance's third derivative, and the two together cancel that (Richardson's
+    /// extrapolation). Where the least lies under the surface by more than the rounding of the
+    /// point's coordinates, or of the ball's radius near the origin, the point crosses the
+    /// surface twice, and `s` stays.
+    fn touch_at(&self, e: &End, k: usize, s: f64) -> Result<Option<f64>> {
+        let v = k as f64;
+        let sec = self.section(s, None)?;
+        let point = |t: f64| -> Result<Point3> { self.section(t, Some(sec.guess()))?.at(v) };
+        let side = |t: f64| -> Result<f64> { Ok(e.side(point(t)?)) };
+        let step = 1e-4 * self.radius;
+        let (a, b) = (point(s - step)?, point(s + step)?);
+        let (lo, hi) = (e.side(a), e.side(b));
+        if (hi - lo).abs() > NEARLY_TANGENT * b.dist(a) {
+            return Ok(None);
+        }
+        let at = sec.at(v)?;
+        let vertex =
+            |h: f64, lo: f64, hi: f64| s - 0.5 * h * (hi - lo) / (hi - 2.0 * e.side(at) + lo);
+        let h = step * (2.0 * step / b.dist(a)).min(1.0);
+        let near = vertex(h, side(s - h)?, side(s + h)?);
+        let far = vertex(2.0 * h, side(s - 2.0 * h)?, side(s + 2.0 * h)?);
+        let least = near + (near - far) / 3.0;
+        let touches = (least - s).abs() <= step && side(least)?.abs() <= self.rounding(at);
+        Ok(Some(if touches { least } else { s }))
+    }
+
+    /// The rounding of a distance from the point `at` to a surface: of the point's coordinates,
+    /// or of the ball's radius near the origin.
+    fn rounding(&self, at: Point3) -> f64 {
+        64.0 * f64::EPSILON * at.norm().max(self.radius)
     }
 }
 
@@ -4904,10 +4959,48 @@ fn joined_surface(surfaces: &[&NurbsSurface], near: f64) -> Option<NurbsSurface>
 struct Trim {
     /// `(v, s*)` samples, `v` increasing from 0 to 1.
     samples: Vec<(f64, f64)>,
+    /// The curve, whose parameter runs from 0 to 1 as `v` does, spaced as `grade` says.
     curve: BSpline,
+    grade: Grade,
+}
+
+/// How a trim curve's parameter `t` spaces the section's `v`, both from 0 to 1: evenly, or closing
+/// up towards each end where the section's point only touches the end face ([`Roll::touch_at`]).
+/// There `s*` goes as the square root of `v`'s distance from that end, which no polynomial in `v`
+/// follows; in `t`, that distance growing as the square of `t`'s, it is smooth, and so is the trim
+/// curve.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Grade([bool; 2]);
+
+impl Grade {
+    /// The section's `v` at the curve's parameter `t`.
+    fn v(self, t: f64) -> f64 {
+        match self.0 {
+            [false, false] => t,
+            [true, false] => t * t,
+            [false, true] => t * (2.0 - t),
+            [true, true] => t * t * (3.0 - 2.0 * t),
+        }
+    }
+
+    /// The curve's parameter at the section's `v`, the inverse of [`Grade::v`].
+    fn t(self, v: f64) -> f64 {
+        let v = v.clamp(0.0, 1.0);
+        match self.0 {
+            [false, false] => v,
+            [true, false] => v.sqrt(),
+            [false, true] => 1.0 - (1.0 - v).sqrt(),
+            [true, true] => 0.5 - ((1.0 - 2.0 * v).asin() / 3.0).sin(),
+        }
+    }
 }
 
 impl Trim {
+    /// The point of the trim at the section's `v`.
+    fn at(&self, v: f64) -> Point3 {
+        self.curve.eval(self.grade.t(v))
+    }
+
     /// `s*` at `v`, read off the samples.
     fn s_at(&self, v: f64) -> f64 {
         let k = self
@@ -5188,36 +5281,77 @@ fn fit_round_the_cylinder(
 }
 
 fn fit_trim(ctx: &Ctx, roll: &Roll, e: &End, from: f64) -> Result<Trim> {
-    for &n in &SAMPLES {
-        let vs: Vec<f64> = (0..=n).map(|i| i as f64 / n as f64).collect();
-        let mut samples = Vec::with_capacity(n + 1);
-        let mut pts = Vec::with_capacity(n + 1);
-        let mut last = from;
-        for &v in &vs {
-            ctx.poll()?;
-            let s = roll.trim_at(e, v, last)?;
-            last = s;
-            samples.push((v, s));
-            pts.push(roll.section(s, None)?.at(v)?);
+    let mut touch = [None; 2];
+    for (i, &n) in SAMPLES.iter().enumerate() {
+        let mut samples = trim_samples(ctx, roll, e, from, touch, n)?;
+        // The first count's ends tell where the section's point only touches the end face; a
+        // nearly tangent end face is trimmed through the side's crossing instead.
+        if i == 0 && e.tangent.is_none() {
+            let ends = (samples[0].1, samples[n].1);
+            touch = [roll.touch_at(e, 0, ends.0)?, roll.touch_at(e, 1, ends.1)?];
+            if touch != [None; 2] {
+                samples = trim_samples(ctx, roll, e, from, touch, n)?;
+            }
         }
-        let curve = BSpline::interpolate_at(&pts, &vs)?;
+        let grade = Grade(touch.map(|t| t.is_some()));
+        let pts = samples
+            .iter()
+            .map(|&(v, s)| roll.section(s, None)?.at(v))
+            .collect::<Result<Vec<_>>>()?;
+        let ts: Vec<f64> = (0..=n).map(|i| i as f64 / n as f64).collect();
+        let curve = BSpline::interpolate_at(&pts, &ts)?;
         let mut worst = 0.0f64;
         for (i, &(_, near)) in samples[..n].iter().enumerate() {
             ctx.poll()?;
-            let v = (i as f64 + 0.5) / n as f64;
+            let t = (i as f64 + 0.5) / n as f64;
+            let v = grade.v(t);
             let s = roll.trim_at(e, v, near)?;
-            let miss = if e.tangent.is_some() {
-                roll.trim_miss(e, v, s, curve.eval(v))?
+            let miss = if e.tangent.is_some() || grade != Grade::default() {
+                roll.trim_miss(e, v, s, curve.eval(t))?
             } else {
-                curve.eval(v).dist(roll.section(s, None)?.at(v)?)
+                curve.eval(t).dist(roll.section(s, None)?.at(v)?)
             };
             worst = worst.max(miss);
         }
         if worst <= FIT * tol::LINEAR {
-            return Ok(Trim { samples, curve });
+            return Ok(Trim {
+                samples,
+                curve,
+                grade,
+            });
         }
     }
     unsupported("whose trim by its end face does not fit within the tolerance")
+}
+
+/// `n + 1` samples `(v, s*)` of end `e`'s trim, each sought from the last, the first from
+/// `from`: spaced as [`Grade`] says for the ends where `touch` holds the touch's `s*`
+/// ([`Roll::touch_at`]). Where one end touches, it takes that `s*`. Where both do, as a ball
+/// about the corner the two contacts end at touches them, the ends stay on the roots sought
+/// there: on the touches, one lies on the ball's seam, where the face has no single next edge.
+fn trim_samples(
+    ctx: &Ctx,
+    roll: &Roll,
+    e: &End,
+    from: f64,
+    touch: [Option<f64>; 2],
+    n: usize,
+) -> Result<Vec<(f64, f64)>> {
+    let grade = Grade(touch.map(|t| t.is_some()));
+    let mut samples = Vec::with_capacity(n + 1);
+    let mut last = from;
+    for i in 0..=n {
+        ctx.poll()?;
+        let v = grade.v(i as f64 / n as f64);
+        let s = match (i, touch) {
+            (0, [Some(s), None]) => s,
+            (_, [None, Some(s)]) if i == n => s,
+            _ => roll.trim_at(e, v, last)?,
+        };
+        last = s;
+        samples.push((v, s));
+    }
+    Ok(samples)
 }
 
 /// The index among `ends` of the chain's start where `at_start`, else of its end: `None` where
@@ -7495,8 +7629,8 @@ fn rolled(
         // The trim's own ends first, so a crossing a hair from either merges into it.
         vs[2..].sort_by(f64::total_cmp);
         for v in vs {
-            let p = t.curve.eval(v);
-            let near = |x: &OrderedF64| t.curve.eval(x.0).dist(p) <= 10.0 * tol::LINEAR;
+            let p = t.at(v);
+            let near = |x: &OrderedF64| t.at(x.0).dist(p) <= 10.0 * tol::LINEAR;
             if !trim_splits[ti].iter().any(near) {
                 trim_splits[ti].insert(OrderedF64(v));
             }
@@ -7506,9 +7640,10 @@ fn rolled(
     for (ti, t) in trims.iter().enumerate() {
         let vs: Vec<f64> = trim_splits[ti].iter().map(|x| x.0).collect();
         for w in vs.windows(2) {
-            let a = vertex_at(&mut out, t.curve.eval(w[0]));
-            let b = vertex_at(&mut out, t.curve.eval(w[1]));
-            let e = out.add_edge(Curve::BSpline(t.curve.clone()), (w[0], w[1]), a, b);
+            let a = vertex_at(&mut out, t.at(w[0]));
+            let b = vertex_at(&mut out, t.at(w[1]));
+            let range = (t.grade.t(w[0]), t.grade.t(w[1]));
+            let e = out.add_edge(Curve::BSpline(t.curve.clone()), range, a, b);
             trim_edges[ti].insert(OrderedF64(w[0]), e);
         }
     }
@@ -8464,7 +8599,7 @@ fn rolled(
             if let Some(ti) = end_index(&ends, at_start) {
                 for (&OrderedF64(v0), &e) in &trim_edges[ti] {
                     let x = out.edge(e);
-                    let mid = 0.5 * (x.range.0 + x.range.1);
+                    let mid = trims[ti].grade.v(0.5 * (x.range.0 + x.range.1));
                     let s = trims[ti].s_at(mid);
                     if s > sg.a + 1e-9 && s < sg.b - 1e-9 {
                         parts.push((v0, on_face(e, !at_start, Vec2::new(s, mid), out)));

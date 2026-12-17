@@ -252,24 +252,14 @@ fn no_moving_candidate_face_holds_a_fold_inside_it() {
     );
     // Body, span and the body's face, and how many of its swept faces.
     let listed: std::collections::BTreeMap<(&str, usize, usize), usize> = [
-        (("bevel_tooth", 0, 0), 2),
-        (("bevel_tooth", 0, 1), 1),
-        (("bevel_tooth", 0, 2), 1),
-        (("bevel_tooth", 0, 3), 1),
         (("bevel_tooth", 0, 4), 2),
         (("bevel_tooth", 0, 5), 2),
-        (("bevel_tooth", 1, 0), 1),
-        (("bevel_tooth", 1, 1), 1),
-        (("bevel_tooth", 1, 2), 2),
-        (("bevel_tooth", 1, 3), 1),
         (("bevel_tooth", 1, 4), 2),
         (("bevel_tooth", 1, 5), 2),
         (("hypoid_tooth", 0, 0), 3),
         (("hypoid_tooth", 0, 1), 1),
         (("hypoid_tooth", 0, 2), 2),
         (("hypoid_tooth", 0, 3), 1),
-        (("tumbling_cube", 0, 0), 1),
-        (("tumbling_cube", 0, 1), 1),
     ]
     .into_iter()
     .collect();
@@ -705,5 +695,142 @@ fn a_crossing_with_the_face_at_a_span_end_reads_smoothly_from_its_end_line() {
             }
         }
         assert!(turn != 1.0 || planned >= 2, "{planned}");
+    }
+}
+
+/// The links of a unit-high strip two wide, counter-clockwise from (0, 0) through its corners 0 to
+/// 3, then `chords`, each as its ends and points.
+/// A chord's ends and points.
+type StripChord<'a> = (usize, usize, &'a [(f64, f64)]);
+
+fn strip_with(chords: &[StripChord]) -> Vec<super::graph::Link> {
+    use crate::math::Vec2;
+    let corners = [(0.0, 0.0), (2.0, 0.0), (2.0, 1.0), (0.0, 1.0)];
+    let mut links: Vec<super::graph::Link> = (0..4)
+        .map(|k| {
+            let (a, b): ((f64, f64), (f64, f64)) = (corners[k], corners[(k + 1) % 4]);
+            super::graph::Link {
+                a: k,
+                b: (k + 1) % 4,
+                pts: (0..=4)
+                    .map(|i| {
+                        let t = f64::from(i) / 4.0;
+                        Vec2::new(a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t)
+                    })
+                    .collect(),
+            }
+        })
+        .collect();
+    for &(a, b, pts) in chords {
+        links.push(super::graph::Link {
+            a,
+            b,
+            pts: pts.iter().map(|&(x, y)| Vec2::new(x, y)).collect(),
+        });
+    }
+    links
+}
+
+/// The links of each region, each region's sorted, and the regions in order.
+fn links_of(regions: &[super::graph::Region]) -> Vec<Vec<usize>> {
+    let mut out: Vec<Vec<usize>> = regions
+        .iter()
+        .map(|r| {
+            let mut v: Vec<usize> = r.loops.iter().flatten().map(|e| e.0).collect();
+            v.sort_unstable();
+            v
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+// A chord from corner 2 to corner 3 that leaves each tangentially to the side between them and
+// runs just outside it near both, as a crossing with the body leaves a cusp edge's ends on the
+// grazing curve, closer to that curve than its polyline: the chord's ends alone split the strip,
+// into the lens between it and that side and the rest.
+#[test]
+fn a_chord_tangent_to_a_face_side_at_its_ends_splits_the_face_by_its_ends() {
+    let chord: &[(f64, f64)] = &[
+        (2.0, 1.0),
+        (1.9, 1.001),
+        (1.0, 0.8),
+        (0.1, 1.001),
+        (0.0, 1.0),
+    ];
+    let links = strip_with(&[(2, 3, chord)]);
+    let regions = super::fins::split_by_ends(&links, 4, 4).expect("split by its ends");
+    assert_eq!(links_of(&regions), vec![vec![0, 1, 3, 4], vec![2, 4]]);
+}
+
+// Two chords joined at a node inside the strip run from corner 1 to corner 3 as one cut.
+#[test]
+fn chords_joined_inside_a_face_split_it_as_one_cut() {
+    let one: &[(f64, f64)] = &[(2.0, 0.0), (1.0, 0.5)];
+    let two: &[(f64, f64)] = &[(1.0, 0.5), (0.0, 1.0)];
+    let links = strip_with(&[(1, 4, one), (4, 3, two)]);
+    let regions = super::fins::split_by_ends(&links, 4, 4).expect("split by its ends");
+    assert_eq!(links_of(&regions), vec![vec![0, 3, 4, 5], vec![1, 2, 4, 5]]);
+}
+
+// Three chords meeting at a node inside the strip make no single cut from side to side: they are
+// left to the parameter graph.
+#[test]
+fn chords_meeting_three_at_a_node_inside_a_face_are_not_split_by_their_ends() {
+    let one: &[(f64, f64)] = &[(2.0, 0.0), (1.0, 0.5)];
+    let two: &[(f64, f64)] = &[(1.0, 0.5), (0.0, 1.0)];
+    let three: &[(f64, f64)] = &[(1.0, 0.5), (2.0, 1.0)];
+    let links = strip_with(&[(1, 4, one), (4, 3, two), (4, 2, three)]);
+    assert!(super::fins::split_by_ends(&links, 4, 4).is_none());
+}
+
+// A cube 1.2 on a side about (3, 0, 1.5), turned about z through (2, 0, 0) by ±70° and at once
+// about a line through (0, ½, ½) leaning 20° off x by ±100°. Its faces' sheets are planes' sweeps,
+// which run past each face's sides, where a cusp edge's end on an end line can lie off the face;
+// and its sheets' fits stray about their tolerance over long stretches. Every side over each span
+// is made.
+#[test]
+fn a_cube_turned_about_two_skew_lines_has_each_side_made() {
+    use crate::math::Point3;
+    use crate::sweep::solid::moving::{held, stills};
+    let d = 100f64.to_radians();
+    let (l, a, h) = (
+        45f64.to_radians(),
+        20f64.to_radians(),
+        std::f64::consts::FRAC_1_SQRT_2,
+    );
+    let motion = Motion::Then(
+        Box::new(Motion::Turn {
+            origin: Point3::new(2.0, 0.0, 0.0),
+            axis: Vec3::Z,
+            from: -0.7 * d,
+            to: 0.7 * d,
+        }),
+        Box::new(Motion::Turn {
+            origin: Point3::new(0.0, h * l.cos(), h * l.sin()),
+            axis: Vec3::new(a.cos(), a.sin() * l.cos(), a.sin() * l.sin()),
+            from: -d,
+            to: d,
+        }),
+    );
+    let cube = block(
+        &Frame::WORLD.translated(Vec3::new(2.4, -0.6, 0.9)),
+        Vec3::new(1.2, 1.2, 1.2),
+        "cube",
+    )
+    .unwrap();
+    let mut stops = vec![0.0];
+    stops.extend(stills(&cube, &motion));
+    stops.push(1.0);
+    let last = stops.len() - 2;
+    let held_at = |tau: f64| cube.face_ids().any(|f| held(&cube, &motion, f, tau));
+    let ends = (held_at(0.0), held_at(1.0));
+    for (i, w) in stops.windows(2).enumerate() {
+        let span = Span {
+            at: (w[0], w[1]),
+            held: (i > 0 || ends.0, i < last || ends.1),
+        };
+        let mut ctx = Ctx::new(&crate::ctx::Ctx::NONE, &cube, &motion, span, None).unwrap();
+        ctx.laterals("test").unwrap();
     }
 }

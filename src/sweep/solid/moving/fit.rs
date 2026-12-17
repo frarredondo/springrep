@@ -189,9 +189,15 @@ fn through(mut lines: Vec<f64>, sites: impl Iterator<Item = f64>) -> Vec<f64> {
 /// `sites` with each interval whose middle strays more than [`SHEET_FIT`] halved, and then each
 /// interval more than twice as long as a neighbour halved, so the spacing changes gradually.
 fn refine(sites: &[f64], bad: &[f64]) -> Vec<f64> {
+    // An interpolant's error over an interval moves with the lines of the intervals beside it as
+    // well: one halved alone can leave its neighbor, just within the fit, strayed past it, and
+    // the stray creep along one interval a pass. Its neighbors are halved with it.
+    let halve: Vec<bool> = (0..bad.len())
+        .map(|i| (i.saturating_sub(1)..=(i + 1).min(bad.len() - 1)).any(|j| bad[j] > SHEET_FIT))
+        .collect();
     let mut out = vec![sites[0]];
     for i in 0..bad.len() {
-        if bad[i] > SHEET_FIT {
+        if halve[i] {
             out.push(0.5 * (sites[i] + sites[i + 1]));
         }
         out.push(sites[i + 1]);

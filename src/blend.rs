@@ -2896,6 +2896,17 @@ fn blend_settled(
                 .into(),
         ));
     }
+    if bared(
+        body,
+        &out,
+        &overhung_ends(body, &picked, &sections, &ends, &beyonds),
+    ) {
+        return Err(Error::Unsupported(
+            "a concave blend whose end face, carried on past a short edge, stops it short of the \
+             body"
+                .into(),
+        ));
+    }
     Ok(out)
 }
 
@@ -6712,6 +6723,49 @@ fn left_on(body: &Brep, out: &Brep, faces: &[(Point3, Vec3)]) -> bool {
         b.face_ids().any(|f| {
             matches!(&b.face(f).surface, Surface::Plane(p)
                 if parallel(p.frame.z, n) && (p.frame.origin - o).dot(n).abs() <= tol::LINEAR)
+        })
+    };
+    faces.iter().any(|&f| on(out, f) && !on(body, f))
+}
+
+/// The planes that alone end a concave piece whose strip runs on past a short edge into the body
+/// under the face it rises off ([`run::Beyond::overhung`]): the body takes in what lies past
+/// each only where it reaches it.
+fn overhung_ends(
+    body: &Brep,
+    picked: &[Picked],
+    sections: &[Section],
+    ends: &[[End; 2]],
+    beyonds: &[[std::result::Result<run::Beyond, String>; 2]],
+) -> Vec<(Point3, Vec3)> {
+    let mut out = Vec::new();
+    for (i, pk) in picked.iter().enumerate() {
+        for k in 0..2 {
+            if sections[i].convex || !beyonds[i][k].as_ref().is_ok_and(|b| b.overhung) {
+                continue;
+            }
+            let edge = body.edge(pk.edge);
+            let v = if k == 0 { edge.start } else { edge.end };
+            match ends[i][k] {
+                End::Trim(Clip::Plane { origin, keep }) => out.push((origin, keep)),
+                End::Exact => {
+                    out.extend(leaving(body, pk.edge, v).map(|d| (body.vertex(v).point, d)))
+                }
+                _ => {}
+            }
+        }
+    }
+    out
+}
+
+/// Whether `out` has a face with no name on one of the planes `faces` that `body` has none on: a
+/// piece's trim on that plane, left bare where the body does not reach it.
+fn bared(body: &Brep, out: &Brep, faces: &[(Point3, Vec3)]) -> bool {
+    let on = |b: &Brep, (o, n): (Point3, Vec3)| {
+        b.face_ids().any(|f| {
+            b.face(f).names.is_empty()
+                && matches!(&b.face(f).surface, Surface::Plane(p)
+                    if parallel(p.frame.z, n) && (p.frame.origin - o).dot(n).abs() <= tol::LINEAR)
         })
     };
     faces.iter().any(|&f| on(out, f) && !on(body, f))
