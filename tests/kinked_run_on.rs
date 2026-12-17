@@ -531,44 +531,73 @@ fn a_straight_bevel_reaches_the_wall_after_a_short_hollow() {
     assert!((got - want).abs() < 1e-6, "removed {got}, want {want}");
 }
 
+/// A plate on `frame` whose straight rim, `len` long up to the origin, turns `kink` away from the
+/// plate into a hollow of radius `r`, and the hollow's centre.
+fn rim_into_a_hollow(frame: &Frame, kink: f64, r: f64, len: f64) -> (Brep, Vec2) {
+    let radial = |t: f64| Vec2::new(t.cos(), t.sin()) * r;
+    let start = PI / 2.0 - kink;
+    let c = -radial(start);
+    let end = c + radial(start - 0.6);
+    let (a, b) = (Vec2::new(-len, 0.0), Vec2::new(-len, 40.0));
+    let corner = Vec2::new(end.x + 1.0, 40.0);
+    let profile = Profile::outline(vec![
+        NamedSegment::line(a, Vec2::ZERO, "rim"),
+        NamedSegment::arc(c, r, start, -0.6, "wall"),
+        NamedSegment::line(end, corner, "right"),
+        NamedSegment::line(corner, b, "back"),
+        NamedSegment::line(b, a, "left"),
+    ]);
+    (extrude(&profile, frame, 10.0, "p").unwrap(), c)
+}
+
+/// What a bevel of setback `d` on that rim takes when it ends on the hollow's wall through the
+/// vertex. At y in from the rim the bevel is d − y deep and runs from x = −len to
+/// x = c.x + √(r² − (y − c.y)²). Integrated in u = y − c.y from −c.y to d − c.y.
+fn bevel_into_a_hollow(c: Vec2, r: f64, len: f64, d: f64) -> f64 {
+    let top = d - c.y;
+    let integral = |u: f64| {
+        let s = (r * r - u * u).sqrt();
+        (len + c.x) * (top * u - u * u / 2.0)
+            + top * (u * s + r * r * (u / r).asin()) / 2.0
+            + s.powi(3) / 3.0
+    };
+    integral(top) - integral(-c.y)
+}
+
+/// Bevels each `(kink, r, len, d)` rim on `frame` and checks what it takes.
+fn bevels_into_hollows(frame: &Frame, cases: &[(f64, f64, f64, f64)]) {
+    for &(kink, r, len, d) in cases {
+        let (plate, c) = rim_into_a_hollow(frame, kink.to_radians(), r, len);
+        let at = frame.to_world(Vec3::new(-len / 2.0, 0.0, 10.0));
+        let edge = measure::edge_at(&plate, at).unwrap().0;
+        let out = chamfer_edges(&plate, &[edge], d, "c").unwrap();
+        assert!(check::check(&out).is_empty(), "{:?}", check::check(&out));
+        let got = measure::volume(&plate) - measure::volume(&out);
+        let want = bevel_into_a_hollow(c, r, len, d);
+        assert!(
+            (got - want).abs() < 1e-6,
+            "{kink}° r {r} d {d}: removed {got}, want {want}"
+        );
+    }
+}
+
 #[test]
 fn a_straight_bevel_ending_on_a_hollow_stops_on_the_wall_through_its_vertex() {
     // The rim turns 30° away from the plate into a hollow of radius 15. The hollow's cylinder,
     // continued back over the rim, crosses each line along the strip twice, and the bevel ends on
     // the crossing on the vertex's side of its axis.
-    let radial = |t: f64| Vec2::new(t.cos(), t.sin()) * 15.0;
-    let c = -radial(PI / 3.0);
-    let end = c + radial(PI / 3.0 - 0.6);
-    let (a, b) = (Vec2::new(-20.0, 0.0), Vec2::new(-20.0, 40.0));
-    let r = Vec2::new(end.x + 1.0, 40.0);
-    let profile = Profile::outline(vec![
-        NamedSegment::line(a, Vec2::ZERO, "rim"),
-        NamedSegment::arc(c, 15.0, PI / 3.0, -0.6, "wall"),
-        NamedSegment::line(end, r, "right"),
-        NamedSegment::line(r, b, "back"),
-        NamedSegment::line(b, a, "left"),
-    ]);
-    let plate = extrude(&profile, &Frame::WORLD, 10.0, "p").unwrap();
-    let edge = measure::edge_at(&plate, Point3::new(-10.0, 0.0, 10.0))
-        .unwrap()
-        .0;
+    bevels_into_hollows(
+        &Frame::WORLD,
+        &[(30.0, 15.0, 20.0, 1.5), (30.0, 15.0, 20.0, 2.0)],
+    );
+}
 
-    // At y in from the rim the bevel is d − y deep and runs from x = −20 to
-    // x = c.x + √(225 − (y − c.y)²). Integrate in u = y − c.y from −c.y to d − c.y.
-    for d in [1.5, 2.0] {
-        let top = d - c.y;
-        let integral = |u: f64| {
-            let s = (225.0 - u * u).sqrt();
-            (20.0 + c.x) * (top * u - u * u / 2.0)
-                + top * (u * s + 225.0 * (u / 15.0).asin()) / 2.0
-                + s.powi(3) / 3.0
-        };
-        let want = integral(top) - integral(-c.y);
-        let out = chamfer_edges(&plate, &[edge], d, "c").unwrap();
-        let got = measure::volume(&plate) - measure::volume(&out);
-        assert!(
-            (got - want).abs() < 1e-6,
-            "d {d}: removed {got}, want {want}"
-        );
-    }
+#[test]
+fn a_straight_bevel_turned_across_the_trim_ends_on_the_hollow_alike() {
+    // The same plates turned 45° about the vertical, square to neither side of the box the end is
+    // trimmed within. The second hollow's axis lies just beyond the box's side behind the vertex,
+    // its far crossings within the box's corner.
+    let x = Vec3::new(1.0, 1.0, 0.0);
+    let frame = Frame::new(Point3::ZERO, Vec3::Z, x).unwrap();
+    bevels_into_hollows(&frame, &[(30.0, 15.0, 20.0, 2.0), (6.0, 100.0, 30.0, 0.51)]);
 }
