@@ -586,9 +586,8 @@ fn a_bevel_on_a_rational_quadratic_rim_ends_where_its_contact_touches_a_hole() {
     // about (0, R) instead, past the rim's end, and the bottom rim beside the hole about (R, 0),
     // take the same by symmetry; holes about both take what both take from the whole bevel
     // `π/2·∫ q·(q − R + d) dq`. The fit holds the bevel to a tenth of the tolerance, so the volume
-    // to that times the bevel's area. Read back from STEP, the disc of radius 100 is still
-    // refused.
-    for (r, d, both) in [(10.0, 1.0, true), (50.0, 5.0, true), (100.0, 1.0, false)] {
+    // to that times the bevel's area.
+    for (r, d) in [(10.0, 1.0), (50.0, 5.0), (100.0, 1.0)] {
         let h = 5.0 * d;
         let hole = |c: Vec2, id: &str| {
             let frame = Frame::WORLD.translated(-Vec3::Z);
@@ -618,7 +617,7 @@ fn a_bevel_on_a_rational_quadratic_rim_ends_where_its_contact_touches_a_hole() {
                 ("holes at both ends", &at_both, top, 2.0 * one - whole),
             ] {
                 let what = format!("R {r} spline {spline} {scene}");
-                for got in bevelled(body, edge, d, both, &what) {
+                for got in bevelled(body, edge, d, true, &what) {
                     assert!(
                         (got - want).abs() < allowed,
                         "{what}: removed {got}, want {want}"
@@ -659,6 +658,38 @@ fn a_bevel_ends_where_its_contact_touches_a_hole_a_few_millionths_from_the_origi
     let at = Point3::new(mid, mid, h) + shift;
     for got in bevelled(&body, at, d, false, "moved") {
         assert!((got - want).abs() < allowed, "removed {got}, want {want}");
+    }
+}
+
+#[test]
+fn a_bevel_ends_where_its_contact_touches_a_hole_moved_by_less_than_its_rounding() {
+    // The rational quadratic disc of radius R = 10 less its hole of radius d = 1 about (R, 0), as
+    // above, the hole moved along x by a few hundredths of a femtometre, under the rounding of the
+    // touch's coordinates. Moved out, the top contact passes the hole that far off; moved in, it
+    // crosses it twice that close. Either way it touches the hole as far as the arithmetic can
+    // tell, and the bevel takes what it takes where the two touch.
+    let (r, d) = (10.0, 1.0);
+    let h = 5.0 * d;
+    let removed = |t: f64| {
+        let q = r - d + d * t * t;
+        let cos = ((q * q + r * r - d * d) / (2.0 * r * q)).min(1.0);
+        q * (PI / 2.0 - cos.acos()) * (q - (r - d)) * 2.0 * d * t
+    };
+    let want = adaptive_simpson(&removed, 0.0, 1.0, 1e-13);
+    let allowed = 0.1 * tol::LINEAR * 2f64.sqrt() * d * PI / 2.0 * (r - d / 2.0);
+    let mid = FRAC_1_SQRT_2 * r;
+    for moved in [-4e-14, 1e-14, 4e-14] {
+        let frame = Frame::WORLD.translated(-Vec3::Z);
+        let circle = Profile::circle(Vec2::new(r + moved, 0.0), 2.0 * d);
+        let hole = extrude(&circle, &frame, h + 2.0, "h").unwrap();
+        let body = boolean::difference(&quarter_disc(r, h, true), &hole).unwrap();
+        let what = format!("hole moved {moved}");
+        for got in bevelled(&body, Point3::new(mid, mid, h), d, true, &what) {
+            assert!(
+                (got - want).abs() < allowed,
+                "{what}: removed {got}, want {want}"
+            );
+        }
     }
 }
 
