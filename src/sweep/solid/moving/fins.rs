@@ -464,7 +464,13 @@ pub(super) fn plan(ctx: &Ctx, map: &CharMap, f: usize) -> Result<Option<Plan>> {
         let Some(pts) = pts else {
             return unsupported("along a cusp edge that cannot be followed across the span");
         };
-        let mut prev: Option<(f64, Vec2)> = None;
+        // The last place along the edge where the rate along the kernel is clear of how far its
+        // reading may stand off, its sign, and whether places not clear have come since. A
+        // swallowtail lies between two clear places of opposite sign; clear places of one sign
+        // with places not clear between them may hold two or none, and the edge is refused; an
+        // edge clear nowhere has a rate that vanishes along it, which is no sign change.
+        let mut prev: Option<(f64, Vec2, bool)> = None;
+        let mut clear = 0usize;
         chains.push(pts.iter().map(|z| sheet.at(*z)).collect());
         // A cusp edge that comes back over its end line within [`ALONG`] holds no place off it.
         let inward = |z: &[f64; 2]| if r.end == 0 { z[0] } else { 1.0 - z[0] };
@@ -475,21 +481,35 @@ pub(super) fn plan(ctx: &Ctx, map: &CharMap, f: usize) -> Result<Option<Plan>> {
             if !along {
                 folds.push(Vec2::new(q.x, wrap(q.y)));
             }
-            let Some((v, _)) = sheet.tail(q) else {
+            let Some((k, off)) = sheet.tail_read(q) else {
                 continue;
             };
-            if let Some((pk, pq)) = prev
-                && (pk >= 0.0) != (v[1] >= 0.0)
-            {
-                let Some(s) = tails::swallowtail(&sheet, pq.lerp(q, 0.5)) else {
-                    return unsupported("at a swallowtail point that cannot be found");
-                };
-                let s = Vec2::new(s.x, wrap(s.y));
-                if !tails_at.iter().any(|t| t.dist(s) <= 1e-9 * len.norm()) {
-                    tails_at.push(s);
+            if k.abs() <= off {
+                if let Some(p) = prev.as_mut() {
+                    p.2 = true;
+                }
+                continue;
+            }
+            clear += 1;
+            if let Some((pk, pq, gap)) = prev {
+                if (pk > 0.0) != (k > 0.0) {
+                    let Some(s) = tails::swallowtail(&sheet, pq.lerp(q, 0.5)) else {
+                        return unsupported("at a swallowtail point that cannot be found");
+                    };
+                    let s = Vec2::new(s.x, wrap(s.y));
+                    if !tails_at.iter().any(|t| t.dist(s) <= 1e-9 * len.norm()) {
+                        tails_at.push(s);
+                    }
+                } else if gap {
+                    return unsupported(
+                        "along a cusp edge whose rate along its kernel cannot be told from its rounding",
+                    );
                 }
             }
-            prev = Some((v[1], q));
+            prev = Some((k, q, false));
+        }
+        if clear == 0 && pts.len() > 2 && !along {
+            return unsupported("along a cusp edge whose rate along its kernel vanishes along it");
         }
     }
     let mut plan = Plan {

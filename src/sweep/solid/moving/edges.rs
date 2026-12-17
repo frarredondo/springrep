@@ -474,6 +474,7 @@ pub(super) fn faces(ctx: &mut Ctx, feature: &str) -> Result<()> {
                     owner: f,
                     whole: fronts.len() == 1,
                     folds,
+                    doubt: None,
                     edge: Some(e),
                 });
             }

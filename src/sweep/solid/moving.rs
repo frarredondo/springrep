@@ -522,6 +522,11 @@ struct Side {
     whole: bool,
     /// Whether it folds back on itself, past a cusp of the envelope.
     folds: bool,
+    /// Why it is taken to fold where that is not known: the reason its sheet's fin plan was
+    /// refused. Such a side is marked [`Side::folds`], so the sweep is never assembled from it
+    /// directly but united and trimmed, where the trim judges each face by whether the body
+    /// reaches it.
+    doubt: Option<String>,
     /// The edge whose plane of (τ, edge parameter) its surface is fitted at, for an edge's face.
     edge: Option<usize>,
 }

@@ -34,13 +34,21 @@ pub(super) fn faces(ctx: &mut Ctx, feature: &str) -> Result<()> {
                 let maps = CharMap::of(ctx, f)?;
                 fins::plan(ctx, &maps[k], f)
             };
+            // A plan refused leaves it unknown whether the sheet folds: its faces are marked as
+            // folding, so the sweep is not assembled from them directly but united and trimmed,
+            // where each face is judged by whether the body reaches it.
+            let mut refused: Option<String> = None;
             let applied = match plan {
                 Ok(Some(plan)) => {
                     let app = fins::apply(ctx, f, plan)?;
                     pasts.extend(app.pasts.iter().copied());
                     Some(app)
                 }
-                Ok(None) | Err(Error::Unsupported(_) | Error::Numerical(_)) => None,
+                Ok(None) => None,
+                Err(Error::Unsupported(why) | Error::Numerical(why)) => {
+                    refused = Some(why);
+                    None
+                }
                 Err(e) => return Err(e),
             };
             let built = {
@@ -87,7 +95,13 @@ pub(super) fn faces(ctx: &mut Ctx, feature: &str) -> Result<()> {
                 applied.is_some(),
                 cusp_split,
             )?;
-            made.extend(sides);
+            made.extend(sides.into_iter().map(|mut s| {
+                if refused.is_some() {
+                    s.folds = true;
+                    s.doubt.clone_from(&refused);
+                }
+                s
+            }));
             ctx.dropped.extend(dropped);
         }
         match fins::close_ends(ctx, f, &pasts) {
@@ -587,6 +601,7 @@ fn make_sides(
             owner: f,
             whole: true,
             folds,
+            doubt: None,
             edge: None,
         });
     }

@@ -138,6 +138,10 @@ pub(super) fn tangent<const N: usize>(
     (n > 0.0).then(|| t.map(|v| v / n))
 }
 
+/// The rounding the sheet's jets carry in their second derivatives, as a multiple of machine
+/// rounding: some six hundred times, measured where the places are near unit size.
+pub(super) const JETS: f64 = 1e3;
+
 /// Whether a curve followed by [`follow`] goes on past a point.
 pub(super) enum Step {
     On,
@@ -261,6 +265,27 @@ impl<'m, 'c, 'a> Sheet<'m, 'c, 'a> {
             [c.value(), kk.value()],
             [[gc[0] * sx, gc[1] * sy], [gk[0] * sx, gk[1] * sy]],
         ))
+    }
+
+    /// The rate along the kernel at `q`, as [`Sheet::tail`] gives it, and how far that reading may
+    /// stand off its true value: the rounding of the two terms it is the sum of, at [`JETS`] times
+    /// machine rounding each, and its change over the distance `q` stands off the fold, the cusp
+    /// function's value over its gradient.
+    pub(super) fn tail_read(&self, q: Vec2) -> Option<(f64, f64)> {
+        let (c, (k0, k1)) = self.fold(q)?;
+        let (cs, ct) = (c.diff(0) * self.len.x, c.diff(1) * self.len.y);
+        let kk = cs * k0 + ct * k1;
+        let terms = (cs.value() * k0.value()).abs() + (ct.value() * k1.value()).abs();
+        let (gc, gk) = (c.grad(), kk.grad());
+        let (sx, sy) = (self.len.x, self.len.y);
+        let gc = (gc[0] * sx).hypot(gc[1] * sy);
+        let gk = (gk[0] * sx).hypot(gk[1] * sy);
+        let off = if gc > 0.0 {
+            c.value().abs() / gc
+        } else {
+            f64::INFINITY
+        };
+        Some((kk.value(), JETS * f64::EPSILON * terms + gk * off))
     }
 
     /// The kernel direction at `q`, in the scaled coordinates, unit.
