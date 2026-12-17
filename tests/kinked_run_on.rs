@@ -11,7 +11,7 @@
 //! small arc's disc, and the section there is `w(u) = r − √(2ru − u²)` high, so it takes
 //! `∫ w(u)·(φ(ρ) − turn)·ρ du` more, integrated here in `u = t²` where `w` turns fast at the wall.
 
-use std::f64::consts::PI;
+use std::f64::consts::{FRAC_1_SQRT_2, PI};
 
 use springrep::{
     Error,
@@ -20,7 +20,9 @@ use springrep::{
     math::{Frame, Point3, Vec2, Vec3},
     measure, primitive,
     profile::{NamedSegment, Profile, Segment},
+    step,
     sweep::extrude,
+    tol,
     topo::Brep,
 };
 
@@ -529,4 +531,182 @@ fn a_straight_bevel_reaches_the_wall_after_a_short_hollow() {
     let want = 27.0 * d * d / 2.0 - (24.0 + d) * area + 7.0_f64.powi(3) / 3.0;
     let got = measure::volume(&body) - measure::volume(&out);
     assert!((got - want).abs() < 1e-6, "removed {got}, want {want}");
+}
+
+/// A quarter disc of radius `r` about the origin, `h` high, its rim the circle's arc or the
+/// rational quadratic Bézier with middle weight cos 45°, the same arc.
+fn quarter_disc(r: f64, h: f64, spline: bool) -> Brep {
+    let (x, y) = (Vec2::new(r, 0.0), Vec2::new(0.0, r));
+    let rim = if spline {
+        let arc = Segment::Bezier {
+            ctrl: vec![x, x + y, y],
+            weights: vec![1.0, FRAC_1_SQRT_2, 1.0],
+        };
+        NamedSegment::new(arc, "rim")
+    } else {
+        NamedSegment::arc(Vec2::ZERO, r, 0.0, PI / 2.0, "rim")
+    };
+    let outline = vec![
+        NamedSegment::line(Vec2::ZERO, x, "x"),
+        rim,
+        NamedSegment::line(y, Vec2::ZERO, "y"),
+    ];
+    extrude(&Profile::outline(outline), &Frame::WORLD, h, "p").unwrap()
+}
+
+/// What a bevel of `d` takes off `body` along the edge through `at`, as built and read back from
+/// STEP where `both`, each result checked; `what` names it in a failure.
+fn bevelled(body: &Brep, at: Point3, d: f64, both: bool, what: &str) -> Vec<f64> {
+    let text = step::write(body, "disc").unwrap();
+    let back = step::read(text.as_bytes(), "disc").unwrap().brep;
+    let inputs = if both { vec![body, &back] } else { vec![body] };
+    inputs
+        .into_iter()
+        .map(|b| {
+            let edge = measure::edge_at(b, at).unwrap().0;
+            let out = chamfer_edges(b, &[edge], d, "c").unwrap_or_else(|e| panic!("{what}: {e}"));
+            assert!(
+                check::check(&out).is_empty(),
+                "{what}: {:?}",
+                check::check(&out)
+            );
+            measure::volume(b) - measure::volume(&out)
+        })
+        .collect()
+}
+
+#[test]
+fn a_bevel_on_a_rational_quadratic_rim_ends_where_its_contact_touches_a_hole() {
+    // A quarter disc of radius R, 5·d high, less an upright hole of radius d about (R, 0), read
+    // back from STEP too. Bevelled by d along its top rim, the top contact, the circle of radius R − d,
+    // touches the hole at (R − d, 0), where the hole's top edge meets the flat side, past the
+    // rim's start. At radius q the bevel is q − (R − d) deep, and it runs from where the circle
+    // of q leaves the hole, at the angle θ with cos θ = (q² + R² − d²)/(2Rq), to π/2. The
+    // integral is taken in q = R − d + d·t², which eases the square root at the touch. A hole
+    // about (0, R) instead, past the rim's end, and the bottom rim beside the hole about (R, 0),
+    // take the same by symmetry; holes about both take what both take from the whole bevel
+    // `π/2·∫ q·(q − R + d) dq`. The fit holds the bevel to a tenth of the tolerance, so the volume
+    // to that times the bevel's area. Read back from STEP, the disc of radius 100 is still
+    // refused.
+    for (r, d, both) in [(10.0, 1.0, true), (50.0, 5.0, true), (100.0, 1.0, false)] {
+        let h = 5.0 * d;
+        let hole = |c: Vec2, id: &str| {
+            let frame = Frame::WORLD.translated(-Vec3::Z);
+            extrude(&Profile::circle(c, 2.0 * d), &frame, h + 2.0, id).unwrap()
+        };
+        let (x, y) = (Vec2::new(r, 0.0), Vec2::new(0.0, r));
+        let removed = |t: f64| {
+            let q = r - d + d * t * t;
+            let cos = ((q * q + r * r - d * d) / (2.0 * r * q)).min(1.0);
+            q * (PI / 2.0 - cos.acos()) * (q - (r - d)) * 2.0 * d * t
+        };
+        let one = adaptive_simpson(&removed, 0.0, 1.0, 1e-13);
+        let lo = r - d;
+        let whole = PI / 2.0 * ((r.powi(3) - lo.powi(3)) / 3.0 - lo * (r * r - lo * lo) / 2.0);
+        let allowed = 0.1 * tol::LINEAR * 2f64.sqrt() * d * PI / 2.0 * (r - d / 2.0);
+        let mid = FRAC_1_SQRT_2 * r;
+        let (top, bottom) = (Point3::new(mid, mid, h), Point3::new(mid, mid, 0.0));
+        for spline in [false, true] {
+            let disc = quarter_disc(r, h, spline);
+            let at_x = boolean::difference(&disc, &hole(x, "h")).unwrap();
+            let at_y = boolean::difference(&disc, &hole(y, "h")).unwrap();
+            let at_both = boolean::difference(&at_x, &hole(y, "g")).unwrap();
+            for (scene, body, edge, want) in [
+                ("hole at the start", &at_x, top, one),
+                ("hole at the end", &at_y, top, one),
+                ("bottom rim", &at_x, bottom, one),
+                ("holes at both ends", &at_both, top, 2.0 * one - whole),
+            ] {
+                let what = format!("R {r} spline {spline} {scene}");
+                for got in bevelled(body, edge, d, both, &what) {
+                    assert!(
+                        (got - want).abs() < allowed,
+                        "{what}: removed {got}, want {want}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_bevel_on_a_rational_quadratic_rim_ends_where_its_side_contact_touches_a_cross_bore() {
+    // The quarter disc of radius R = 10, 5 high, less a bore of radius d = 1 along x about the
+    // line y = 0 at the top, or along y about x = 0, read back from STEP too. Bevelled by d along
+    // the top rim, the contact on the side, the circle of radius R at height 5 − d, touches the
+    // bore at the rim's start, or its end. At radius q and angle φ from the bore the bevel is
+    // q − (R − d) deep, and the bore has taken `√(d² − q² sin² φ)` of that off the top where
+    // q sin φ < d. So the bevel takes `∫ q·((q − R + d)·π/2 − ∫ min(q − R + d, √(d² − q² sin² φ))
+    // dφ) dq`: the inner integral is q − R + d out to φ₂, where the root falls to it, and the root
+    // from there to φ₁ = asin(d/q), taken in φ = φ₁ − (φ₁ − φ₂)·w², which eases it at φ₁; the
+    // outer one in q = R − d + d·t².
+    let (r, d, h) = (10.0, 1.0, 5.0);
+    let removed = |t: f64| {
+        let q = r - d + d * t * t;
+        let deep = q - (r - d);
+        let (far, near) = ((d / q).asin(), ((d * d - deep * deep).sqrt() / q).asin());
+        let root = |w: f64| {
+            let phi = far - (far - near) * w * w;
+            (d * d - (q * phi.sin()).powi(2)).max(0.0).sqrt() * 2.0 * (far - near) * w
+        };
+        let taken = deep * near + adaptive_simpson(&root, 0.0, 1.0, 1e-14);
+        q * (deep * PI / 2.0 - taken) * 2.0 * d * t
+    };
+    let want = adaptive_simpson(&removed, 0.0, 1.0, 1e-12);
+    let allowed = 0.1 * tol::LINEAR * 2f64.sqrt() * d * PI / 2.0 * (r - d / 2.0);
+    let mid = FRAC_1_SQRT_2 * r;
+    for spline in [false, true] {
+        let disc = quarter_disc(r, h, spline);
+        for (end, origin, axis) in [
+            ("start", Point3::new(r - 3.0, 0.0, h), Vec3::X),
+            ("end", Point3::new(0.0, r - 3.0, h), Vec3::Y),
+        ] {
+            let frame = Frame::from_axis(origin, axis).unwrap();
+            let bore = primitive::cylinder(&frame, d, 6.0, "b").unwrap();
+            let body = boolean::difference(&disc, &bore).unwrap();
+            let what = format!("spline {spline} bore at the {end}");
+            for got in bevelled(&body, Point3::new(mid, mid, h), d, true, &what) {
+                assert!(
+                    (got - want).abs() < allowed,
+                    "{what}: removed {got}, want {want}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_bevel_on_a_rational_quadratic_rim_ends_where_its_contact_crosses_a_hole_twice_close_by() {
+    // The discs above, the hole's radius ρ = d + 1e-9: the top contact crosses the hole twice,
+    // about 1e-4 apart either side of (R − d, 0), and the bevel ends on the crossing in the disc.
+    // It takes the same integral, with cos θ = (q² + R² − ρ²)/(2Rq).
+    for (r, d) in [(10.0, 1.0), (50.0, 5.0)] {
+        let (h, rho) = (5.0 * d, d + 1e-9);
+        let frame = Frame::WORLD.translated(-Vec3::Z);
+        let hole = extrude(
+            &Profile::circle(Vec2::new(r, 0.0), 2.0 * rho),
+            &frame,
+            h + 2.0,
+            "h",
+        )
+        .unwrap();
+        let removed = |t: f64| {
+            let q = r - d + d * t * t;
+            let cos = (q * q + r * r - rho * rho) / (2.0 * r * q);
+            q * (PI / 2.0 - cos.acos()) * (q - (r - d)) * 2.0 * d * t
+        };
+        let want = adaptive_simpson(&removed, 0.0, 1.0, 1e-13);
+        let allowed = 0.1 * tol::LINEAR * 2f64.sqrt() * d * PI / 2.0 * (r - d / 2.0);
+        let mid = FRAC_1_SQRT_2 * r;
+        for spline in [false, true] {
+            let body = boolean::difference(&quarter_disc(r, h, spline), &hole).unwrap();
+            let what = format!("R {r} spline {spline}");
+            for got in bevelled(&body, Point3::new(mid, mid, h), d, true, &what) {
+                assert!(
+                    (got - want).abs() < allowed,
+                    "{what}: removed {got}, want {want}"
+                );
+            }
+        }
+    }
 }
