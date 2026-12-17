@@ -17,8 +17,8 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  # The check the main branch requires by this name.
-  linux-x86_64:
+  linux-x86_64-lint:
+    name: linux-x86_64 (lint)
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -26,16 +26,61 @@ jobs:
       - run: rustup show active-toolchain || rustup toolchain install
       - run: cargo fmt --check
       - run: cargo clippy --all-targets --locked -- -D warnings
-      - run: cargo test --release --locked
+
+  linux-x86_64-tests:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux-x86_64 (lib)
+            suite: lib
+          - name: linux-x86_64 (tests 1/2)
+            suite: tests-1
+          - name: linux-x86_64 (tests 2/2)
+            suite: tests-2
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup show active-toolchain || rustup toolchain install
+      - if: matrix.suite == 'lib'
+        run: cargo test --release --locked --lib
+      - if: matrix.suite == 'tests-1'
+        run: python3 .github/linux-tests.py 1/2
+      - if: matrix.suite == 'tests-2'
+        run: |
+          python3 .github/linux-tests.py 2/2
+          cargo build --release --locked --examples
+          cargo test --release --locked --doc
+
+  # The check the main branch requires by this name.
+  linux-x86_64:
+    needs: [linux-x86_64-lint, linux-x86_64-tests]
+    if: always()
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Require all linux-x86_64 jobs to succeed
+        env:
+          LINT_RESULT: ${{ needs.linux-x86_64-lint.result }}
+          TESTS_RESULT: ${{ needs.linux-x86_64-tests.result }}
+        run: |
+          echo "lint=${LINT_RESULT} tests=${TESTS_RESULT}"
+          test "$LINT_RESULT" = "success" && test "$TESTS_RESULT" = "success"
 
   platforms:
     strategy:
       fail-fast: false
       matrix:
         include:
-          - name: linux-aarch64
+          - name: linux-aarch64 (lib)
             runner: ubuntu-24.04-arm
-            suite: all
+            suite: lib
+          - name: linux-aarch64 (tests 1/2)
+            runner: ubuntu-24.04-arm
+            suite: tests-1
+          - name: linux-aarch64 (tests 2/2)
+            runner: ubuntu-24.04-arm
+            suite: tests-2
           - name: macos-aarch64 (lib)
             runner: macos-latest
             suite: lib
@@ -58,10 +103,15 @@ jobs:
       - run: git config --global core.autocrlf false
       - uses: actions/checkout@v4
       - run: rustup show active-toolchain || rustup toolchain install
-      - if: matrix.suite == 'all'
-        run: cargo test --release --locked
       - if: matrix.suite == 'lib'
         run: cargo test --release --locked --lib
+      - if: matrix.suite == 'tests-1'
+        run: python3 .github/linux-tests.py 1/2
+      - if: matrix.suite == 'tests-2'
+        run: |
+          python3 .github/linux-tests.py 2/2
+          cargo build --release --locked --examples
+          cargo test --release --locked --doc
       # --tests would also run the library tests. Keep the example builds and
       # doctests that Cargo includes by default when no target is selected.
       - if: matrix.suite == 'tests'
