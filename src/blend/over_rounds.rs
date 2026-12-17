@@ -187,6 +187,7 @@ fn piece(
         .collect();
     let spec = rolling::tool::Spec {
         run: 4.0 * radius,
+        run_at: Vec::new(),
         keep,
         lift,
         // Cut at each tangent vertex of the chain: run on through them as one face, its contacts

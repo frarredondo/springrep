@@ -30,9 +30,10 @@
 //!   found from its own sections ([`rolling::tool::Rolled::meets`]); the booleans that make the
 //!   corner and join the pieces take it whole. Where the two rounds and the face they share have
 //!   one tangent plane, a trace across the fitted round comes to that point only to its fit.
-//! - **Cut at a free end**, where the chain ends on one other face, a plane, across which the
-//!   chain's other edges bend both ways: the run is cut by that plane, keeping the side its edge
-//!   lies on, as a free end's trim is.
+//! - **Cut at a free end**, where the chain ends on one other face, a plane or a cylinder, across
+//!   which the chain's other edges bend both ways: the run is cut by that surface, keeping the side
+//!   its edge lies on, as a free end's trim is. A boss's cylinder ends so a rim round that runs up
+//!   the round at the boss's foot, where the cylinder runs on tangentially from that round.
 //!
 //! Each piece is checked, as those modules check theirs, to lie behind its contacts on the side of
 //! the body's faces the boolean takes in, and, past an end run on into walls that close round the
@@ -367,7 +368,7 @@ enum End {
     /// (a plane, a cylinder or a spline's surface), meeting at a convex
     /// edge, under the face the two runs share: the next run's picked edge.
     Cross(usize),
-    /// Cut by the plane of the one other face at a free end.
+    /// Cut by the plane or cylinder of the one other face at a free end.
     Cut(FaceId),
 }
 
@@ -502,13 +503,13 @@ pub(super) fn blend(
                     .filter(|f| !picked[i].faces.contains(f))
                     .collect();
                 match others[..] {
-                    [f] if plane(f) => {
+                    [f] if plane(f) || matches!(body.face(f).surface, Surface::Cylinder(_)) => {
                         ends.insert((i, v), End::Cut(f));
                     }
                     _ => {
                         return unsupported(&format!(
                             "ending at {} where the other edges bend both ways, on more than \
-                             one other face or a face that is no plane",
+                             one other face or a face that is neither a plane nor a cylinder",
                             at(point(v))
                         ));
                     }
@@ -631,6 +632,11 @@ pub(super) fn blend(
             _ => None,
         };
         let mut far = 0.0f64;
+        // A cylinder at a free end may run on tangentially from a side's face, as a boss rises
+        // from the round at its foot: past there the ball rolls over that round only as far as
+        // the two radii reach. That end runs on just as far as its own cut needs, the ball
+        // rolling on the run's own faces continued rather than onto the cylinder.
+        let mut run_at: Vec<(VertexId, f64)> = Vec::new();
         for (i, v, end) in ends_of(members) {
             let along = leaving(body, picked[i].edge, v).expect("checked above");
             let p = point(v);
@@ -680,10 +686,19 @@ pub(super) fn blend(
                     let sine = along.dot(n).abs().max(0.05);
                     far = far.max((width(j, p) + 2.0 * lift) / sine);
                 }
-                End::Cut(_) => far = far.max(2.0 * (width(i, p) + 2.0 * lift)),
+                End::Cut(f) => {
+                    let cut = 2.0 * (width(i, p) + 2.0 * lift);
+                    if plane(f) {
+                        far = far.max(cut);
+                    } else {
+                        run_at.push((v, cut + 0.25 * radius));
+                    }
+                }
             }
         }
-        runs_on = runs_on.max(far + 0.25 * radius);
+        runs_on = run_at
+            .iter()
+            .fold(runs_on.max(far + 0.25 * radius), |m, &(_, r)| m.max(r));
         let spec = rolling::tool::Spec {
             run: far + 0.25 * radius,
             keep,
@@ -691,8 +706,10 @@ pub(super) fn blend(
             join: true,
             // Past a corner the runs pass the ball rolls on the run's own two faces continued,
             // only as far as the plane halving the corner: the faces beyond are the next run's,
-            // whose ball cuts deeper there.
-            own_past: ends_of(members).iter().any(|&(_, _, e)| e == End::Past),
+            // whose ball cuts deeper there. So it does past a cut at a cylinder, as above.
+            own_past: !run_at.is_empty()
+                || ends_of(members).iter().any(|&(_, _, e)| e == End::Past),
+            run_at,
             against: Vec::new(),
             found: None,
         };
@@ -834,8 +851,8 @@ pub(super) fn blend(
             at(point(v))
         ))
     };
-    // Each run's piece: cut at a free end by the plane there, and, adding material, at each crease
-    // by the plane of the other run's wall.
+    // Each run's piece: cut at a free end by the plane or cylinder there, and, adding material, at
+    // each crease by the plane of the other run's wall.
     // Taking material away is the same turned inside out: the walls' outward sides swap.
     let side = if concave { 1.0 } else { -1.0 };
     let mut pieces: Vec<Brep> = Vec::with_capacity(runs.len());
@@ -850,10 +867,33 @@ pub(super) fn blend(
             match end {
                 End::Into | End::Past => {}
                 End::Cut(f) => {
-                    let n = outward(body, f, p);
-                    let back = leaving(body, picked[i].edge, v).expect("checked above");
-                    let keep = if back.dot(n) > 0.0 { n } else { -n };
-                    piece = clip(&piece, p, keep).map_err(|e| refused("its cut end", v, e))?;
+                    let cut = match &body.face(f).surface {
+                        // The side its edge's middle lies on: the edge may leave the end along
+                        // the cylinder, up a round the cylinder runs on from.
+                        Surface::Cylinder(c) => {
+                            let (o, axis) = (c.frame.origin, c.frame.z);
+                            let x = body.edge(picked[i].edge);
+                            let inside = x.curve.as_ref().is_some_and(|curve| {
+                                let d = curve.eval(0.5 * (x.range.0 + x.range.1)) - o;
+                                (d - axis * d.dot(axis)).norm() < c.radius
+                            });
+                            let about = Clip::About {
+                                origin: o,
+                                axis,
+                                r0: c.radius,
+                                slope: 0.0,
+                                inside,
+                            };
+                            clipped(&piece, &about, p, reach, feature)
+                        }
+                        _ => {
+                            let n = outward(body, f, p);
+                            let back = leaving(body, picked[i].edge, v).expect("checked above");
+                            let keep = if back.dot(n) > 0.0 { n } else { -n };
+                            clip(&piece, p, keep)
+                        }
+                    };
+                    piece = cut.map_err(|e| refused("its cut end", v, e))?;
                 }
                 End::Cross(j) => {
                     let f = wall(j, i).expect("checked above");
@@ -1219,7 +1259,12 @@ pub(super) fn blend(
         };
         face.names.is_empty() && !body.face_ids().any(holds)
     };
-    if beside_spline && out.face_ids().any(left_over) {
+    // So can a run's past a cylinder at a free end, where the ball's section dips into the
+    // cylinder and comes out again before it meets the round beside it.
+    let cut_at_cylinder = ends
+        .values()
+        .any(|&e| matches!(e, End::Cut(f) if !plane(f)));
+    if (beside_spline || cut_at_cylinder) && out.face_ids().any(left_over) {
         return unsupported("whose round shows the end of a run");
     }
     Ok(Some(out))

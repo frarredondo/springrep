@@ -222,6 +222,7 @@ pub(super) fn blend(
         }
         let spec = rolling::tool::Spec {
             run: far + 0.25 * radius,
+            run_at: Vec::new(),
             keep,
             lift,
             join: true,
