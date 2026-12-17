@@ -12,6 +12,7 @@ use super::{Ctx, Side};
 use crate::{
     Error, Result,
     boolean::domain::Where,
+    geom::Surface,
     hash::{HashMap, HashSet},
     math::{Point3, Vec2},
 };
@@ -491,10 +492,12 @@ fn make_sides(
         None => x >= lo - m && x <= hi + m,
     };
     let care = |q: Vec2| {
-        map.uv_at(q).is_some_and(|uv| {
-            within(uv.x, dlo.x, dhi.x, margin.x, periods.0)
-                && within(uv.y, dlo.y, dhi.y, margin.y, periods.1)
-        })
+        map.uv_at(q)
+            .map(|uv| own_turn(&ctx.faces[f].surface, uv))
+            .is_some_and(|uv| {
+                within(uv.x, dlo.x, dhi.x, margin.x, periods.0)
+                    && within(uv.y, dlo.y, dhi.y, margin.y, periods.1)
+            })
     };
     // One surface for the whole plane where the curve's map holds over all of it; else one for
     // each region.
@@ -616,4 +619,22 @@ fn make_sides(
         Vec::new()
     };
     Ok((made, dropped))
+}
+
+/// The parameters `uv` of a point of `surface` in its own range: a sphere's curve, read as an
+/// angle about its axis's meridian, gives `v` over a whole turn, and the point at `(u, v)` past a
+/// pole is the one at `(u + π, π − v)`, its latitude between −π/2 and π/2.
+fn own_turn(surface: &Surface, uv: Vec2) -> Vec2 {
+    if !matches!(surface, Surface::Sphere(_)) {
+        return uv;
+    }
+    use std::f64::consts::{FRAC_PI_2, PI, TAU};
+    let v = (uv.y + PI).rem_euclid(TAU) - PI;
+    if v > FRAC_PI_2 {
+        Vec2::new(uv.x + PI, PI - v)
+    } else if v < -FRAC_PI_2 {
+        Vec2::new(uv.x + PI, -PI - v)
+    } else {
+        Vec2::new(uv.x, v)
+    }
 }

@@ -28,6 +28,7 @@ use super::cut::{self, Cut};
 use super::funnel::{self, Funnel};
 use super::motion::{Motion, Twist};
 use super::trim;
+use crate::numeric::jet::{Jet, Jet3};
 use crate::{
     Error, Result, boolean,
     boolean::{
@@ -331,7 +332,19 @@ fn within(
     depth: usize,
 ) -> Result<Brep> {
     let mut ctx = Ctx::new(run, body, motion, whole, None)?;
-    ctx.laterals(feature)?;
+    if let Err(e) = ctx.laterals(feature) {
+        // A ball's sheet folding where its center turns tight, its faces may not be made: that
+        // is the cause.
+        let tight = e != Error::Canceled && (0..ctx.faces.len()).any(|f| turns_tight(&ctx, f));
+        return Err(if tight {
+            Error::Unsupported(format!(
+                "a sweep along a motion whose velocity changes on the body, whose swept face \
+                 folds where a ball's center turns tighter than its radius ({e})"
+            ))
+        } else {
+            e
+        });
+    }
     // A face that folds back on itself, or bounds its face's sweep from within, cannot bound the
     // whole: what the faces moving outward sweep is united instead.
     if !ctx.sides.iter().any(|s| s.whole && (s.folds || s.inner)) {
@@ -339,6 +352,9 @@ fn within(
             Err(Error::InvalidResult(_)) => {}
             other => return other,
         }
+    }
+    if let Some(e) = tight_ball(&ctx) {
+        return Err(e);
     }
     match united(run, &ctx, feature, depth) {
         Err(e) if e != Error::Canceled => {
@@ -355,6 +371,51 @@ fn within(
         }
         other => other,
     }
+}
+
+/// Where a whole side swept by a sphere may fold and the sphere's center turns tighter than its
+/// radius somewhere over the span, the refusal its fold plan gives, raised before the union and the
+/// trim, which take long over such a face and refuse it as well.
+///
+/// The sweep of a ball is a tube about its center's path, which folds on the inside of a bend
+/// where the path's curvature times the radius exceeds one: `|c' × c''|·R > |c'|³`, which keeps no
+/// division where the center comes to rest. The test reads that at instants across the span, so
+/// it may miss a bend tight over less than one of their steps: it only saves time, and a ball it
+/// misses goes on to the union and the trim as before.
+fn tight_ball(ctx: &Ctx) -> Option<Error> {
+    for side in ctx.sides.iter().filter(|s| s.whole && s.folds) {
+        if turns_tight(ctx, side.owner) {
+            let why = side.doubt.clone().unwrap_or_else(|| {
+                "a sweep along a motion whose velocity changes on the body, whose swept face \
+                 folds"
+                    .into()
+            });
+            return Some(Error::Unsupported(format!(
+                "{why}, where a ball's center turns tighter than its radius"
+            )));
+        }
+    }
+    None
+}
+
+/// Whether face `f` is a sphere's whose center turns tighter than its radius at one of the instants
+/// [`tight_ball`] reads across the span.
+fn turns_tight(ctx: &Ctx, f: usize) -> bool {
+    const INSTANTS: usize = 64;
+    let Surface::Sphere(ball) = &ctx.faces[f].surface else {
+        return false;
+    };
+    let (t0, t1) = ctx.span;
+    let center = Jet3::constant(ball.frame.origin - Point3::ZERO);
+    (0..=INSTANTS).any(|k| {
+        let tau = t0 + (t1 - t0) * k as f64 / INSTANTS as f64;
+        let Some(pose) = ctx.motion.pose_jet(Jet::var(0, tau)) else {
+            return false;
+        };
+        let c = pose.point(center);
+        let (v, a) = (c.d1(0), c.diff(0).d1(0));
+        v.cross(a).norm() * ball.radius > v.norm().powi(3)
+    })
 }
 
 /// The body at the start of `ctx`'s span united with what each face sweeps where the motion carries

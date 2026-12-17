@@ -143,6 +143,11 @@ fn search(
     let mut count = 0;
     let initial = stack.len();
     while let Some((p, q, same, depth)) = stack.pop() {
+        // Asked for every crossing, a pair left unsettled makes the answer undecided whatever the
+        // rest hold: nothing further can change it.
+        if all && open.is_some() {
+            break;
+        }
         count += 1;
         // The pairs the search starts from are the surface's own patches: the budget is for
         // what it splits them into.

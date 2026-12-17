@@ -1033,6 +1033,100 @@ fn a_tumbled_ball_is_bounded_where_it_never_holds_a_point() {
     bounded_where_never_held(&b, &motion, &|p: Point3| r - p.dist(center));
 }
 
+/// A ball of radius 0.6 about (3, 0, 1.5) turned about two skew lines at once: about z through
+/// (2, 0, 0) by `first` (radians) and about a line through (0, ½, ½) leaning 20° off x by
+/// `second`. Its center's velocity changes over the motion.
+fn ball_crossed(first: (f64, f64), second: (f64, f64)) -> (Brep, Motion, Point3, f64) {
+    let (center, r) = (Point3::new(3.0, 0.0, 1.5), 0.6);
+    let frame = Frame::new(center, Vec3::Z, Vec3::X).unwrap();
+    let ball = crate::primitive::sphere(&frame, r, "ball").unwrap();
+    let (l, a, h) = (
+        45f64.to_radians(),
+        20f64.to_radians(),
+        std::f64::consts::FRAC_1_SQRT_2,
+    );
+    let motion = Motion::Then(
+        Box::new(Motion::Turn {
+            origin: Point3::new(2.0, 0.0, 0.0),
+            axis: Vec3::Z,
+            from: first.0,
+            to: first.1,
+        }),
+        Box::new(Motion::Turn {
+            origin: Point3::new(0.0, h * l.cos(), h * l.sin()),
+            axis: Vec3::new(a.cos(), a.sin() * l.cos(), a.sin() * l.sin()),
+            from: second.0,
+            to: second.1,
+        }),
+    );
+    (ball, motion, center, r)
+}
+
+// The ball above over the first half of its motion, its center's path bending less tightly than
+// its radius throughout, so the tube it sweeps does not fold. A point is in the sweep where, at
+// some instant, it lies within the ball's radius of its center.
+#[test]
+fn a_ball_turned_about_two_skew_lines_is_bounded_where_it_never_holds_a_point() {
+    let d = 100f64.to_radians();
+    let (ball, motion, center, r) = ball_crossed((-0.7 * d, 0.0), (-d, 0.0));
+    let b = solid(&ball, &motion, "sw").unwrap();
+    bounded_where_never_held(&b, &motion, &|p: Point3| r - p.dist(center));
+}
+
+// The same ball with its second turn at half the speed over the whole motion: past about two
+// thirds of it the center's path bends more tightly than the radius, and the tube the ball sweeps
+// folds on the inside of the bend. Its fold plan is refused, and so is the sweep, at once, with
+// that plan's reason.
+#[test]
+fn a_ball_whose_center_turns_tighter_than_its_radius_is_refused_with_its_fold() {
+    let d = 100f64.to_radians();
+    let (ball, motion, _, _) = ball_crossed((-0.7 * d, 0.7 * d), (-0.5 * d, 0.5 * d));
+    let e = solid(&ball, &motion, "sw").unwrap_err().to_string();
+    assert!(e.contains("turns tighter than its radius"), "{e}");
+}
+
+/// A ball of radius 0.6 about (`d`, 0, 1.5), spun a little about the line along x through its
+/// center and at once turned a radian about z: the spin holds its center, which runs round a
+/// circle of radius `d`, its curvature times the radius 0.6 / `d`.
+fn ball_round(d: f64) -> (Brep, Motion, Point3, f64) {
+    let (center, r) = (Point3::new(d, 0.0, 1.5), 0.6);
+    let frame = Frame::new(center, Vec3::Z, Vec3::X).unwrap();
+    let ball = crate::primitive::sphere(&frame, r, "ball").unwrap();
+    let motion = Motion::Then(
+        Box::new(Motion::Turn {
+            origin: center,
+            axis: Vec3::X,
+            from: 0.0,
+            to: 0.6,
+        }),
+        Box::new(Motion::Turn {
+            origin: Point3::ZERO,
+            axis: Vec3::Z,
+            from: 0.0,
+            to: 1.0,
+        }),
+    );
+    (ball, motion, center, r)
+}
+
+// Turned round a circle wider than its radius, the ball sweeps a tube that never folds: built,
+// and a point is in it where, at some instant, it lies within the radius of the center.
+#[test]
+fn a_ball_turned_round_a_circle_wider_than_itself_is_bounded_where_it_never_holds_a_point() {
+    let (ball, motion, center, r) = ball_round(0.7);
+    let b = solid(&ball, &motion, "sw").unwrap();
+    bounded_where_never_held(&b, &motion, &|p: Point3| r - p.dist(center));
+}
+
+// Turned round a circle narrower than its radius, the axis passes through the ball, and the tube
+// folds on the inside of the bend: refused, with the reason.
+#[test]
+fn a_ball_turned_round_a_circle_narrower_than_itself_is_refused_with_its_fold() {
+    let (ball, motion, _, _) = ball_round(0.5);
+    let e = solid(&ball, &motion, "sw").unwrap_err().to_string();
+    assert!(e.contains("turns tighter than its radius"), "{e}");
+}
+
 // The tumbled cylinder below drawn with its seam along x, where the motion starts tangent to its
 // side all along the seam: the seam is turned off it, and the sweep is the union of what the
 // faces moving outward sweep. A point is in it where, at some instant, it lies within the

@@ -177,6 +177,36 @@ impl<'c, 'a> CharMap<'c, 'a> {
                 ends,
             })
             .collect();
+        // A sphere's two branches trace one great circle, each whole: the other's point at `u` is
+        // its antipode, this one's at `u + π`, as `atan2(−y, x) = −atan2(y, x)`. The branch to
+        // sweep is the one whose `v` stays a latitude, between −π/2 and π/2: the first where the
+        // rate's coefficient along the axis, `z·W`, is positive, the other where negative. Where it
+        // changes sign over the span, the circle runs over a pole, where the curve's `u` has no
+        // value, and the sweep is refused.
+        let maps = match (&face.surface, maps.first()) {
+            (Surface::Sphere(_), Some(m)) => {
+                let n = 32;
+                let signs: Vec<bool> = (0..=n)
+                    .map(|k| m.coefficients(span.0 + len * k as f64 / n as f64, 0.0).y)
+                    .filter(|b| *b != 0.0)
+                    .map(|b| b > 0.0)
+                    .collect();
+                match signs.first() {
+                    Some(&up) if signs.iter().all(|&s| s == up) => maps
+                        .into_iter()
+                        .filter(|m| matches!(m.kind, Kind::Harmonic { half } if half != up))
+                        .collect(),
+                    _ => {
+                        return Err(Error::Unsupported(
+                            "a sweep along a motion whose velocity changes on the body, of a \
+                             sphere whose grazing circle runs over a pole within a span"
+                                .into(),
+                        ));
+                    }
+                }
+            }
+            _ => maps,
+        };
         if let Some(m) = maps.first()
             && matches!(m.kind, Kind::Harmonic { .. })
             && m.meridian()?
