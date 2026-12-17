@@ -10,6 +10,7 @@ use springrep::{
     math::{Frame, Transform, Vec2, Vec3},
     measure::{self, MassProperties},
     profile::{NamedSegment, Profile, ProfileLoop, Segment},
+    step,
     sweep::{extrude, revolve},
     topo::{Brep, PCurve, SolidId},
 };
@@ -362,4 +363,58 @@ fn a_hair_thin_lens_of_two_balls_has_the_caps_formulas() {
         let product = m.inertia[r][k];
         assert!(product.abs() <= 1e-8 * iyy, "I{r}{k} {product}");
     }
+}
+
+#[test]
+fn a_half_ring_whose_inner_arc_is_split_has_its_top_face_centroid_on_its_axis() {
+    // The top face is the half of the annulus between radii s and r above y = 0, at z = 1. Its
+    // reflection in x = 0 maps it to itself, so its centroid has x = 0, and by polar coordinates
+    //   A = π (r² − s²)/2,   A·ȳ = ∫∫ ρ sin θ · ρ dρ dθ = 2 (r³ − s³)/3,
+    // over θ from 0 to π and ρ from s to r. The ring is far thinner than it is across, and its
+    // inner arc is split unevenly in two.
+    let (r, s) = (100.0, 99.945);
+    let edges = vec![
+        NamedSegment::arc(Vec2::ZERO, r, 0.0, PI, "outer"),
+        NamedSegment::line(Vec2::new(-r, 0.0), Vec2::new(-s, 0.0), "left"),
+        NamedSegment::arc(Vec2::ZERO, s, PI, -2.0 * PI / 3.0, "a"),
+        NamedSegment::arc(Vec2::ZERO, s, PI / 3.0, -PI / 3.0, "b"),
+        NamedSegment::line(Vec2::new(s, 0.0), Vec2::new(r, 0.0), "right"),
+    ];
+    let ring = extrude(&Profile::outline(edges), &Frame::WORLD, 1.0, "p").unwrap();
+    let back = step::read(step::write(&ring, "ring").unwrap().as_bytes(), "ring")
+        .unwrap()
+        .brep;
+    let area = PI * (r * r - s * s) / 2.0;
+    let want = Vec3::new(0.0, 2.0 * (r.powi(3) - s.powi(3)) / (3.0 * area), 1.0);
+    for b in [&ring, &back] {
+        let (f, _) = measure::face_at(b, Vec3::new(0.0, (r + s) / 2.0, 1.0)).unwrap();
+        let a = measure::face_area(b, f);
+        assert!((a - area).abs() <= 1e-12 * area, "area {a} vs {area}");
+        let c = measure::face_centroid(b, f);
+        assert!(
+            (c - want).max_abs() <= 1e-9 * r,
+            "centroid {c:?} vs {want:?}"
+        );
+    }
+}
+
+#[test]
+fn a_half_disc_a_ten_thousandth_across_far_off_the_origin_has_its_centroid_to_its_own_size() {
+    // A half disc of radius r has its centroid 4r/3π from its straight side. This one is 1e-4
+    // across and 1e5 along x, and its centroid is wanted to a millionth of its own size, not of
+    // a millimetre.
+    let (r, o) = (5e-5, Vec3::new(1e5, 0.0, 0.0));
+    let half = Profile::outline(vec![
+        NamedSegment::arc(Vec2::ZERO, r, 0.0, PI, "arc"),
+        NamedSegment::line(Vec2::new(-r, 0.0), Vec2::new(r, 0.0), "flat"),
+    ]);
+    let frame = Frame::new(o, Vec3::Z, Vec3::X).unwrap();
+    let b = extrude(&half, &frame, r, "p").unwrap();
+    let (f, _) = measure::face_at(&b, o + Vec3::new(0.0, r / 2.0, r)).unwrap();
+    let want = o + Vec3::new(0.0, 4.0 * r / (3.0 * PI), r);
+    let c = measure::face_centroid(&b, f);
+    assert!(
+        (c - want).max_abs() <= 1e-6 * r,
+        "centroid {c:?} vs {want:?}"
+    );
 }

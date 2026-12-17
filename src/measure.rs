@@ -2100,11 +2100,7 @@ fn face_reference(b: &Brep, f: FaceId) -> (Point3, f64) {
             }
         }
     }
-    if bb.is_empty() {
-        (Vec3::ZERO, 1.0)
-    } else {
-        (bb.center(), bb.diagonal().max(1.0))
-    }
+    sized(&bb)
 }
 
 /// `∬ n dA` over the face, as `½∮ (p − a) × dp` round its loops (Stokes), to the rough tolerance.
@@ -3295,51 +3291,69 @@ fn tight_or_loose_bbox(b: &Brep, tight: bool) -> Aabb {
     bb
 }
 
-/// The face's area centroid, by Green's theorem over its parameter-plane loops, each edge taken as
-/// 32 points: close, not exact, and the same for the same face.
+/// The face's area centroid, `∬ p dA / ∬ dA`, by the boundary integrals over its exact
+/// parameter-plane loops that its area takes, about the face's own box.
 pub fn face_centroid(b: &Brep, f: FaceId) -> Point3 {
-    let face = b.face(f);
-    let s = &face.surface;
-    let mut polys: Vec<Vec<Vec2>> = Vec::new();
-    for &lp in &face.loops {
-        let mut pts = Vec::new();
-        for &c in &b.lp(lp).coedges {
-            let uv = b.coedge_uvs(c, &coedge_params(b, c, 32));
-            pts.extend_from_slice(&uv[..uv.len() - 1]);
-        }
-        polys.push(pts);
-    }
-    let Some(u_ref) = polys.iter().flatten().next().map(|p| p.x) else {
+    let s = &b.face(f).surface;
+    let Some((inner_v, lo, v_span)) = inner_start(b, f) else {
         return Vec3::ZERO;
     };
-    // ∬ g du dv = ∮ G dv, with G(u, v) = ∫ g from u_ref to u.
-    let (mut area, mut moment) = (0.0, Vec3::ZERO);
-    for poly in &polys {
-        for i in 0..poly.len() {
-            let (p, q) = (poly[i], poly[(i + 1) % poly.len()]);
-            let dv = q.y - p.y;
-            if dv == 0.0 {
-                continue;
-            }
-            for &(x, w) in gauss(8) {
-                let t = 0.5 * (x + 1.0);
-                let (u, v) = (p.x + (q.x - p.x) * t, p.y + dv * t);
-                let h = 0.5 * (u - u_ref);
-                for &(y, wy) in gauss(8) {
-                    let su = u_ref + h * (y + 1.0);
-                    let (pt, du, dvv) = s.d1(su, v);
-                    let jac = du.cross(dvv).norm();
-                    let k = 0.5 * w * dv * h * wy * jac;
-                    area += k;
-                    moment += pt * k;
-                }
-            }
+    let (c, scale) = face_reference(b, f);
+    let rel = EXACT.max(noise_floor(c, scale));
+    let (s2, s3) = (scale * scale, scale * scale * scale);
+    let tol = [s2, s3, s3, s3].map(|x| rel * x);
+    let density = |p: Point3, n: Vec3| {
+        let a = n.norm();
+        let x = (p - c) * a;
+        [a, x.x, x.y, x.z]
+    };
+    let tail = tail_weights(24);
+    let settle = |outer: f64| Settle {
+        area: 0,
+        tol: tol[0] / outer,
+        tail: &tail,
+    };
+    let along = unsettled_area(s).then(|| settle(v_span.1 - v_span.0));
+    let inner = |at: f64, to: f64| {
+        // Along a plane's u and an extrusion's generators the area element is constant and the
+        // point linear.
+        if let (Surface::Plane(_), false) | (Surface::Extrusion(_), true) = (s, inner_v) {
+            let (p, su, sv) = if inner_v { s.d1(at, lo) } else { s.d1(lo, at) };
+            let d = if inner_v { sv } else { su };
+            let h = to - lo;
+            let a = su.cross(sv).norm() * h;
+            let x = (p - c + d * (0.5 * h)) * a;
+            return [a, x.x, x.y, x.z];
         }
-    }
+        let line = match s {
+            Surface::Nurbs(n) => Some(n.iso(inner_v, at)),
+            _ => None,
+        };
+        inner_rule(s, line.as_ref(), inner_v, 24, (lo, at, to), &density, along)
+    };
+    // As [`face_integrals_anew`] takes a turned surface from a pole.
+    let turned = matches!(s, Surface::Revolution(_)).then(|| settle(TAU));
+    let across = |pole, u, v| inner_rule(s, None, true, 24, (pole, u, v), &density, turned);
+    let corner = |pole, u, v| turn_rule(lo, u, 24, &|x| across(pole, x, v));
+    let polar = Polar {
+        poles: near_poles(s, v_span),
+        across: &across,
+        corner: &corner,
+    };
+    let [area, x, y, z] = face_sum(b, f, inner_v, &inner, Some(&polar), tol, rel, &|| false);
     if area == 0.0 {
-        return polys[0].first().map_or(Vec3::ZERO, |uv| s.eval(uv.x, uv.y));
+        // A face of no area is its outline, any point of which serves.
+        let first = b
+            .face(f)
+            .loops
+            .first()
+            .and_then(|&lp| b.lp(lp).coedges.first());
+        return first.map_or(c, |&co| {
+            let uv = b.coedge_uvs(co, &coedge_params(b, co, 1))[0];
+            s.eval(uv.x, uv.y)
+        });
     }
-    moment * (1.0 / area)
+    c + Vec3::new(x, y, z) / area
 }
 
 #[cfg(test)]
