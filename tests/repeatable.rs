@@ -150,18 +150,16 @@ fn each_case_writes_the_same_file_twice_in_one_process() {
     }
 }
 
-/// Where a child process puts what it wrote, between these lines.
-const BEGIN: &str = "<<< springrep repeatable: begin >>>";
-const END: &str = "<<< springrep repeatable: end >>>";
-
-/// Set in a child process: the test then prints what it built and stops.
-const CHILD: &str = "SPRINGREP_REPEATABLE_CHILD";
-
 // A WebAssembly host runs no other process.
 #[cfg(not(target_family = "wasm"))]
 #[test]
 fn each_case_writes_the_same_file_in_every_process() {
     const TEST: &str = "each_case_writes_the_same_file_in_every_process";
+    // The child prints its output between these markers.
+    const BEGIN: &str = "<<< springrep repeatable: begin >>>";
+    const END: &str = "<<< springrep repeatable: end >>>";
+    const CHILD: &str = "SPRINGREP_REPEATABLE_CHILD";
+
     let written = |cases: &[(&str, String)]| {
         cases
             .iter()
