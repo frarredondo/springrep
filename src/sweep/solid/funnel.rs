@@ -989,16 +989,90 @@ pub(crate) fn meridians(
         } else {
             p[0]
         };
-        let inside = (us.0..=us.1).contains(&u) && (span.0..=span.1).contains(&p[1]);
+        // Whether the zero lies on the face and in the span is read from a box that holds it, not
+        // from where Newton's last step put it: a zero at an end of the span, as where a motion
+        // starts with both its axes in a meridian's plane, lands either side of the end as
+        // rounding has it. `K` of a box that holds one zero holds that zero and is narrower, so
+        // taken again until it stops narrowing it is the zero to rounding. (It narrows by the
+        // square of the box each time, and stops of itself in a few: eight is no tuned count.)
+        let mut tight = k;
+        for _ in 0..8 {
+            let Krawczyk::One(next) = krawczyk(torus, motion, tight) else {
+                break;
+            };
+            let narrower = (0..2).any(|i| next[i].hi - next[i].lo < tight[i].hi - tight[i].lo);
+            tight = next;
+            if !narrower {
+                break;
+            }
+        }
+        // A box that never narrowed may reach an end with its zero past it: where the box alone
+        // does not say, the part of it past the end is tested for a zero, and the part short
+        // of it.
+        let within = |i: usize, range: (f64, f64)| -> Result<bool> {
+            if let Some(known) = placed(tight[i], range, 1e-12 * full[i]) {
+                return Ok(known);
+            }
+            let part = |lo: f64, hi: f64| {
+                let mut b = tight;
+                b[i] = Iv::new(lo.max(tight[i].lo), hi.min(tight[i].hi));
+                b
+            };
+            let empty = |b: [Iv; 2]| {
+                b[i].lo > b[i].hi || matches!(krawczyk(torus, motion, b), Krawczyk::None)
+            };
+            let none_past =
+                empty(part(f64::NEG_INFINITY, range.0)) && empty(part(range.1, f64::INFINITY));
+            if none_past {
+                return Ok(true);
+            }
+            if empty(part(range.0, range.1)) {
+                return Ok(false);
+            }
+            Err(Error::Unsupported(
+                "a sweep along a motion whose velocity changes on the body, of a torus that \
+                 grazes along a whole meridian too near an end of its face or of the motion to \
+                 tell which side of it"
+                    .into(),
+            ))
+        };
+        let inside = (whole || within(0, us)?) && within(1, span)?;
+        let (u, tau) = (
+            if whole { u } else { u.clamp(us.0, us.1) },
+            p[1].clamp(span.0, span.1),
+        );
+        // Round a whole turn `u` and `u + 2π` are one meridian.
+        let apart = |a: f64, b: f64| {
+            let d = (a - b).abs();
+            if whole {
+                d.min(std::f64::consts::TAU - d)
+            } else {
+                d
+            }
+        };
         let again = out
             .iter()
-            .any(|q| (q[1] - p[1]).abs() <= 1e-12 * full[1] && (q[0] - u).abs() <= 1e-12 * full[0]);
+            .any(|q| (q[1] - tau).abs() <= 1e-12 * full[1] && apart(q[0], u) <= 1e-12 * full[0]);
         if inside && !again {
-            out.push([u, p[1]]);
+            out.push([u, tau]);
         }
     }
     out.sort_by(|p, q| p[1].total_cmp(&q[1]));
     Ok(out)
+}
+
+/// Whether a zero held in the interval `x` lies in `range`: it does where all of `x` does, does
+/// not where none of `x` does, and where `x` reaches an end it does only if `x` is no wider than
+/// `narrow`, the zero then being at that end to rounding. None where `x` is wider and reaches an
+/// end: the zero may lie either side of it.
+fn placed(x: Iv, (lo, hi): (f64, f64), narrow: f64) -> Option<bool> {
+    if x.hi < lo || x.lo > hi {
+        Some(false)
+    } else if (lo <= x.lo && x.hi <= hi) || x.hi - x.lo <= narrow {
+        Some(true)
+    } else {
+        None
+    }
 }
 
 /// What Krawczyk's test tells of a box `X` of `(u, τ)` for a torus's two rate coefficients.

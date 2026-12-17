@@ -588,3 +588,68 @@ fn a_ring_s_whole_meridian_instants_are_proved() {
         Err(Error::Unsupported(_))
     ));
 }
+
+// A ring whose motion starts with the axes of both its turns in the plane of two of its meridians:
+// every point of that plane starts out moving square to it, so both meridians graze whole at the
+// first instant, an end of the span. Each is found once, whichever side of the end rounding puts
+// its zero on, from a span that starts or ends there and from one that runs through it; a span
+// that starts just after holds neither.
+#[test]
+fn a_ring_s_whole_meridian_instants_at_an_end_of_the_span_are_found() {
+    let frame = Frame::new(Point3::new(3.0, 0.0, 1.5), Vec3::Z, Vec3::X).unwrap();
+    let t = crate::geom::Torus {
+        frame,
+        major: 1.0,
+        minor: 0.22,
+    };
+    for (about_z, about_x) in [(1.0, 0.7), (0.5, 0.35), (1.0, 0.35)] {
+        let m = then(
+            turn(Point3::ZERO, Vec3::Z, 0.0, about_z),
+            turn(Point3::new(0.0, 0.0, 1.0), Vec3::X, 0.0, about_x),
+        );
+        for u in [0.0, PI] {
+            let w = m.body_twist(0.0).at(t.frame.origin + t.frame.radial(u));
+            let (a, b) = (w.dot(t.frame.radial(u)), w.dot(t.frame.z));
+            assert!(a.hypot(b) < 1e-12 * w.norm(), "{u}: {a} {b}");
+        }
+        for span in [(0.0, 1.0), (-0.25, 0.0), (-0.05, 1.0)] {
+            let found = meridians(&Run::NONE, &t, (0.0, TAU), &m, span).unwrap();
+            let mut us: Vec<f64> = found
+                .iter()
+                .filter(|p| p[1].abs() < 1e-12)
+                .map(|p| p[0].rem_euclid(TAU))
+                .collect();
+            us.sort_by(f64::total_cmp);
+            assert_eq!(us.len(), 2, "{span:?}: {found:?}");
+            assert!(us[0].min(TAU - us[0]) < 1e-12, "{span:?}: {found:?}");
+            assert!((us[1] - PI).abs() < 1e-12, "{span:?}: {found:?}");
+            for p in &found {
+                assert!(span.0 <= p[1] && p[1] <= span.1, "{span:?}: {found:?}");
+            }
+        }
+        let after = meridians(&Run::NONE, &t, (0.0, TAU), &m, (1e-9, 0.25)).unwrap();
+        assert!(after.iter().all(|p| p[1] > 1e-6), "{after:?}");
+        let before = meridians(&Run::NONE, &t, (0.0, TAU), &m, (-0.25, -1e-9)).unwrap();
+        assert!(before.iter().all(|p| p[1] < -1e-6), "{before:?}");
+    }
+}
+
+// A zero is placed by the box that holds it: in a range that holds the box, out of one the box
+// misses, and at an end the box reaches only where the box is the zero to rounding. A wider box
+// across an end says nothing, and is not taken for a zero at that end.
+#[test]
+fn a_zero_s_box_across_an_end_of_its_range_places_it_only_when_narrow() {
+    let range = (0.0, 1.0);
+    let narrow = 1e-12;
+    assert_eq!(placed(Iv::new(0.2, 0.3), range, narrow), Some(true));
+    assert_eq!(placed(Iv::new(0.0, 1.0), range, narrow), Some(true));
+    assert_eq!(placed(Iv::new(-0.3, -0.2), range, narrow), Some(false));
+    assert_eq!(placed(Iv::new(1.0 + 1e-9, 1.1), range, narrow), Some(false));
+    assert_eq!(placed(Iv::new(-1e-17, 1e-17), range, narrow), Some(true));
+    assert_eq!(
+        placed(Iv::new(1.0 - 4e-13, 1.0 + 4e-13), range, narrow),
+        Some(true)
+    );
+    assert_eq!(placed(Iv::new(-0.02, 0.01), range, narrow), None);
+    assert_eq!(placed(Iv::new(0.99, 1.0 + 1e-9), range, narrow), None);
+}
