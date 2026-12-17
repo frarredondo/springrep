@@ -252,24 +252,14 @@ fn no_moving_candidate_face_holds_a_fold_inside_it() {
     );
     // Body, span and the body's face, and how many of its swept faces.
     let listed: std::collections::BTreeMap<(&str, usize, usize), usize> = [
-        (("bevel_tooth", 0, 0), 2),
-        (("bevel_tooth", 0, 1), 1),
-        (("bevel_tooth", 0, 2), 1),
-        (("bevel_tooth", 0, 3), 1),
         (("bevel_tooth", 0, 4), 2),
         (("bevel_tooth", 0, 5), 2),
-        (("bevel_tooth", 1, 0), 1),
-        (("bevel_tooth", 1, 1), 1),
-        (("bevel_tooth", 1, 2), 2),
-        (("bevel_tooth", 1, 3), 1),
         (("bevel_tooth", 1, 4), 2),
         (("bevel_tooth", 1, 5), 2),
         (("hypoid_tooth", 0, 0), 3),
         (("hypoid_tooth", 0, 1), 1),
         (("hypoid_tooth", 0, 2), 2),
         (("hypoid_tooth", 0, 3), 1),
-        (("tumbling_cube", 0, 0), 1),
-        (("tumbling_cube", 0, 1), 1),
     ]
     .into_iter()
     .collect();
@@ -792,4 +782,55 @@ fn chords_meeting_three_at_a_node_inside_a_face_are_not_split_by_their_ends() {
     let three: &[(f64, f64)] = &[(1.0, 0.5), (2.0, 1.0)];
     let links = strip_with(&[(1, 4, one), (4, 3, two), (4, 2, three)]);
     assert!(super::fins::split_by_ends(&links, 4, 4).is_none());
+}
+
+// A cube 1.2 on a side about (3, 0, 1.5), turned about z through (2, 0, 0) by ±70° and at once
+// about a line through (0, ½, ½) leaning 20° off x by ±100°. Its faces' sheets are planes' sweeps,
+// which run past each face's sides, where a cusp edge's end on an end line can lie off the face;
+// and its sheets' fits stray about their tolerance over long stretches. Every side over each span
+// is made.
+#[test]
+fn a_cube_turned_about_two_skew_lines_has_each_side_made() {
+    use crate::math::Point3;
+    use crate::sweep::solid::moving::{held, stills};
+    let d = 100f64.to_radians();
+    let (l, a, h) = (
+        45f64.to_radians(),
+        20f64.to_radians(),
+        std::f64::consts::FRAC_1_SQRT_2,
+    );
+    let motion = Motion::Then(
+        Box::new(Motion::Turn {
+            origin: Point3::new(2.0, 0.0, 0.0),
+            axis: Vec3::Z,
+            from: -0.7 * d,
+            to: 0.7 * d,
+        }),
+        Box::new(Motion::Turn {
+            origin: Point3::new(0.0, h * l.cos(), h * l.sin()),
+            axis: Vec3::new(a.cos(), a.sin() * l.cos(), a.sin() * l.sin()),
+            from: -d,
+            to: d,
+        }),
+    );
+    let cube = block(
+        &Frame::WORLD.translated(Vec3::new(2.4, -0.6, 0.9)),
+        Vec3::new(1.2, 1.2, 1.2),
+        "cube",
+    )
+    .unwrap();
+    let mut stops = vec![0.0];
+    stops.extend(stills(&cube, &motion));
+    stops.push(1.0);
+    let last = stops.len() - 2;
+    let held_at = |tau: f64| cube.face_ids().any(|f| held(&cube, &motion, f, tau));
+    let ends = (held_at(0.0), held_at(1.0));
+    for (i, w) in stops.windows(2).enumerate() {
+        let span = Span {
+            at: (w[0], w[1]),
+            held: (i > 0 || ends.0, i < last || ends.1),
+        };
+        let mut ctx = Ctx::new(&crate::ctx::Ctx::NONE, &cube, &motion, span, None).unwrap();
+        ctx.laterals("test").unwrap();
+    }
 }

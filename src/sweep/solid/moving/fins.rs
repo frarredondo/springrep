@@ -448,6 +448,40 @@ pub(super) fn plan(ctx: &Ctx, map: &CharMap, f: usize) -> Result<Option<Plan>> {
     let limit = 50_000;
     // The cusp edges, from their ends: where each runs, and the swallowtail points on them.
     let edge = tails::edge(&sheet);
+    // An end on an end line off the face, where the plane runs past the face's sides, is no part
+    // of the face's sweep, nor is its cusp edge where that never comes onto the face: dropped. One
+    // that does would come onto the face across a side of it, which the plan does not follow.
+    let on_face = |q: Vec2| {
+        map.uv(q.x, q.y)
+            .is_some_and(|uv| !matches!(dom.locate(surface.eval(uv.x, uv.y)), Where::Outside))
+    };
+    let mut kept = Vec::with_capacity(roots.len());
+    for r in roots {
+        let tau = if r.end == 0 { span.0 } else { span.1 };
+        if on_face(Vec2::new(tau, r.x)) {
+            kept.push(r);
+            continue;
+        }
+        let z0 = sheet.scaled(Vec2::new(tau, r.x));
+        let into = if r.end == 0 { [1.0, 0.0] } else { [-1.0, 0.0] };
+        let pts = tails::follow(&edge, z0, into, h, limit, &mut |z| {
+            if z[0] < 0.0 || z[0] > 1.0 {
+                Step::Stop
+            } else {
+                Step::On
+            }
+        });
+        let Some(pts) = pts else {
+            return unsupported("along a cusp edge that cannot be followed across the span");
+        };
+        if pts.iter().any(|z| on_face(sheet.at(*z))) {
+            return unsupported("along a cusp edge that comes onto the face across a side of it");
+        }
+    }
+    let roots = kept;
+    if roots.is_empty() {
+        return Ok(None);
+    }
     let mut folds = Vec::new();
     let mut chains: Vec<Vec<Vec2>> = Vec::new();
     let mut tails_at: Vec<Vec2> = Vec::new();
@@ -464,6 +498,12 @@ pub(super) fn plan(ctx: &Ctx, map: &CharMap, f: usize) -> Result<Option<Plan>> {
         let Some(pts) = pts else {
             return unsupported("along a cusp edge that cannot be followed across the span");
         };
+        if pts
+            .iter()
+            .any(|z| (0.0..=1.0).contains(&z[0]) && !on_face(sheet.at(*z)))
+        {
+            return unsupported("along a cusp edge that leaves the face across a side of it");
+        }
         // The last place along the edge where the rate along the kernel is clear of how far its
         // reading may stand off, its sign, and whether places not clear have come since. A
         // swallowtail lies between two clear places of opposite sign; clear places of one sign
@@ -572,12 +612,17 @@ pub(super) fn plan(ctx: &Ctx, map: &CharMap, f: usize) -> Result<Option<Plan>> {
         // once it is set: its points, that sign, and whether it stopped where the rate changes
         // sign (meeting the grazing curve) or past the span's other end.
         let run = |z0: [f64; 2], into: [f64; 2], mut sign: Option<f64>| {
-            let (mut met, mut past, mut back) = (false, false, false);
+            let (mut met, mut past, mut back, mut off) = (false, false, false, false);
             let mut n = 0usize;
             let pts = tails::follow(&cross, z0, into, h, limit, &mut |z| {
                 n += 1;
                 if inward(z) < 0.0 {
                     back = true;
+                    return Step::Stop;
+                }
+                // Off the face between the end lines: across a side of it.
+                if inward(z) > ALONG && inward(z) < 1.0 && !on_face(sheet.at(*z)) {
+                    off = true;
                     return Step::Stop;
                 }
                 // Past the span's other end, where the grazing curve there lies on the face, the
@@ -607,9 +652,14 @@ pub(super) fn plan(ctx: &Ctx, map: &CharMap, f: usize) -> Result<Option<Plan>> {
                     _ => Step::On,
                 }
             });
-            (pts, sign, met, past, back)
+            (pts, sign, met, past, back, off)
         };
-        let (pts, sign, mut met, mut past, returned) = run(z0, into, None);
+        let (pts, sign, mut met, mut past, returned, off) = run(z0, into, None);
+        if off {
+            return unsupported(
+                "where its crossing with the body leaves the face across a side of it",
+            );
+        }
         // Back over the end line within [`ALONG`]: the crossing cuts nothing.
         if pts.is_some() && sign.is_none() && returned {
             continue;
@@ -657,7 +707,13 @@ pub(super) fn plan(ctx: &Ctx, map: &CharMap, f: usize) -> Result<Option<Plan>> {
             }
             sign = -sign;
             let again;
-            (again, _, met, past, _) = run(q, [d[0] / l, d[1] / l], Some(sign));
+            let off;
+            (again, _, met, past, _, off) = run(q, [d[0] / l, d[1] / l], Some(sign));
+            if off {
+                return unsupported(
+                    "where its crossing with the body leaves the face across a side of it",
+                );
+            }
             let Some(again) = again else {
                 return unsupported("where its crossing with the body cannot be followed");
             };
