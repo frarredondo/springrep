@@ -25,7 +25,9 @@
 //! corner each leaves through the other's wall into air run on through it, and their crease is
 //! where the two cuts meet; two pieces across a sharp edge between plane walls, which no plane
 //! mirrors, cross on a curve of their own, from where their contacts on the shared face meet to
-//! where the lower piece's contact on its wall meets the other's surface ([`strip`]); a piece
+//! where the lower piece's contact on its wall meets the other's surface ([`strip`]); two convex
+//! pieces across a concave edge between walls that are not both planes (a block's side against
+//! a cylinder's wall) cross the same way where both come to that edge at one point; a piece
 //! whose edge runs into one other face is extended past it and
 //! trimmed by that face's surface, and by the faces past any short edge its contact runs beyond
 //! (`run`); on a curved
@@ -2357,6 +2359,30 @@ fn blend_settled(
                     ends[*j][ej] = free_end(body, &picked[*j], &outlines[*j], v)?;
                     closes[*i][ei] = cross(0, None);
                     closes[*j][ej] = cross(1, None);
+                    crossings.push([(*i, ei), (*j, ej)]);
+                    let at = body.vertex(v).point;
+                    crossed.get_or_insert(format!(
+                        "{} that cross past the corner at ({:.3}, {:.3}, {:.3})",
+                        plural(kind),
+                        at.x,
+                        at.y,
+                        at.z
+                    ));
+                    continue;
+                }
+                // Across a sharp edge between walls that are not both planes, bent the other way
+                // from the pieces, the two blend surfaces cross on a curve of their own too, from
+                // the point both come to that edge at.
+                if let Some(upright) = meets_over_hollow(body, &picked, &sections, (*i, *j), v) {
+                    ends[*i][ei] = free_end(body, &picked[*i], &outlines[*i], v)?;
+                    ends[*j][ej] = free_end(body, &picked[*j], &outlines[*j], v)?;
+                    for (k, end, other, theirs) in [(*i, ei, *j, ej), (*j, ej, *i, ei)] {
+                        closes[k][end] = Some(strip::Close::Hollow {
+                            other,
+                            end: theirs,
+                            upright,
+                        });
+                    }
                     crossings.push([(*i, ei), (*j, ej)]);
                     let at = body.vertex(v).point;
                     crossed.get_or_insert(format!(
@@ -6162,6 +6188,32 @@ fn crosses_past(
     };
     let plane = |f: FaceId| matches!(body.face(f).surface, Surface::Plane(_));
     plane(wa) && plane(wb) && bend_between(body, picked, (i, j), v).is_some()
+}
+
+/// The edge between the walls of convex blends `i` and `j`, which share one face at a vertex of
+/// exactly three faces, where that edge is concave and so bends the other way from them: a
+/// block's side against a cylinder's wall, under chamfers of the face on top of both, or a
+/// tapered block's against a cone's, under rounds. Their surfaces cross at the corner
+/// ([`strip`]), whatever surfaces the walls lie on.
+fn meets_over_hollow(
+    body: &Brep,
+    picked: &[Picked],
+    sections: &[Section],
+    (i, j): (usize, usize),
+    v: VertexId,
+) -> Option<EdgeId> {
+    let shared = picked[i]
+        .faces
+        .iter()
+        .filter(|f| picked[j].faces.contains(f))
+        .count();
+    if !(sections[i].convex && sections[j].convex && faces_at(body, v).len() == 3 && shared == 1) {
+        return None;
+    }
+    match kink_between(body, picked, (i, j), v, None) {
+        Some((false, upright)) => Some(upright),
+        _ => None,
+    }
 }
 
 /// Whether the edge at `v` between the walls of pieces `i` and `j`, the faces they do not share,

@@ -1341,6 +1341,16 @@ Each piece ends where its edge does, in one of ten ways:
   each is tangent to its wall; other blends do so only within the tolerance. On a post 5 by 3
   off the middle of a ball, rounded at 0.5 to 12, the solid holds the volume and area worked by
   hand to 8e-12, each corner's volume being worked two ways that agree to 1e-10.
+  Two convex pieces across a concave edge between walls that are not both planes (chamfers of
+  the face on top of a cylinder and a block on its side, the rim's cone against the plane along
+  the block's side) cross the same way where both come to that edge at one point, found on the
+  edge itself; the crease runs from there, and the edge is shortened to it. Pieces that come to
+  the edge at different points are refused. On a cylinder of radius 10 with a block 12 wide,
+  chamfered by 0.05 to 3, the solid holds the volume its sections give to 1e-6.
+  Rounds cross there too, where no ball swings round the edge: on a cone frustum with a tapered
+  block on its side, the wall and the block's sides leaning out by one angle, the rim's torus
+  and each side's cylinder come to the curved edge between the walls at one point, and rounded
+  at 0.5 to 2 the solid holds the volume its sections give to 1e-6.
 
 Where every piece ends square on its own section, on one plane (another face's, or a miter's
 mirror) or at such a corner, no tool is made and nothing is cut: each piece's section is swept a

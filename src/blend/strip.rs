@@ -12,7 +12,8 @@
 //! plane, starts there. Otherwise one strip, the lower, comes to the edge nearer the corner. Its
 //! contact curve runs on past the edge, over the plane of its own wall, until it meets the other
 //! strip's surface, and the crease starts there; the other strip ends on that plane from the
-//! edge to that point. Between its ends the crease is followed section by section along the
+//! edge to that point. Walls that are not both planes are crossed only where both strips come
+//! to the edge between them at one point. Between its ends the crease is followed section by section along the
 //! lower strip: each section crosses the other surface once, between its two contacts, and that
 //! crossing is solved on the section itself, so no step along the crease is taken and its
 //! touching end is given, never searched for.
@@ -59,6 +60,16 @@ pub(super) enum Close {
     /// crease from where both wall contacts come to `upright` to where their contacts on the face
     /// they share meet.
     Kink {
+        other: usize,
+        end: usize,
+        upright: EdgeId,
+    },
+    /// At a corner with end `end` of piece `other`, across the edge `upright` between their two
+    /// walls, which are not both planes and bend the other way from the blends: a block's side
+    /// against a cylinder's wall, under two chamfers of the face on top of both. Both wall
+    /// contacts come to `upright` at one point, and the two blend surfaces cross on a curve from
+    /// there to where their contacts on the face they share meet.
+    Hollow {
         other: usize,
         end: usize,
         upright: EdgeId,
@@ -178,7 +189,7 @@ impl Lane {
                     let plane = match closes[k] {
                         Close::Plane { origin, normal } => Some((origin, normal, 0.0)),
                         Close::Miter { origin, normal, .. } if wide => Some((origin, normal, 0.0)),
-                        Close::Cross { .. } if wide => walls[k],
+                        Close::Cross { .. } | Close::Hollow { .. } if wide => walls[k],
                         _ => None,
                     };
                     let Some((origin, normal, past)) = plane else {
@@ -887,6 +898,9 @@ fn corner(
 /// two blend surfaces part there by no more than the kink turns them through, so where they cross
 /// is held to both by each point solved on a line across the one strip, never by a step along
 /// the two.
+///
+/// Where the kink is not `slight` but a sharp edge bent the other way from the blends
+/// ([`Close::Hollow`]), the corner is the same, and the two surfaces cross outright.
 fn kink_corner(
     body: &Brep,
     picked: &[Picked],
@@ -894,6 +908,7 @@ fn kink_corner(
     (i, j): (usize, usize),
     upright: EdgeId,
     at: Point3,
+    slight: bool,
 ) -> Result<[Trim; 2], String> {
     let shared = |a: usize, b: usize| {
         (0..2)
@@ -932,9 +947,15 @@ fn kink_corner(
         .contact_at_edge(wj, body, picked[j].faces[wj], upright, at)
         .ok_or(missed)?;
     if edge_i.dist(edge_j) > tol::LINEAR {
-        return Err("blends of different sizes across a kink".into());
+        return Err(if slight {
+            "blends of different sizes across a kink".into()
+        } else {
+            "blends that come to the edge between their walls, which are not both planes, at \
+             different points"
+                .into()
+        });
     }
-    let crease = crossing(lanes[i], lanes[j].surface(), edge_i, far, true)?;
+    let crease = crossing(lanes[i], lanes[j].surface(), edge_i, far, slight)?;
     let trim = |w: usize| Trim {
         stops: if w == 0 { [edge_i, far] } else { [far, edge_i] },
         first: w,
@@ -1002,7 +1023,15 @@ pub(super) fn kink_tool(
         )
     };
     let lanes = [lane(0)?, lane(1)?];
-    let trims = kink_corner(body, picked, &[&lanes[0], &lanes[1]], (0, 1), upright, at)?;
+    let trims = kink_corner(
+        body,
+        picked,
+        &[&lanes[0], &lanes[1]],
+        (0, 1),
+        upright,
+        at,
+        true,
+    )?;
     let crease = &trims[0].runs[0];
     let mut tool = Brep::new();
     let top = tool.add_vertex(at);
@@ -1159,21 +1188,47 @@ fn circles_crossing(
 /// The direction piece `i`'s edge runs on in past its end `k`.
 /// The wall a piece's end `k` crosses past at a corner: the other piece's, as a point and a
 /// normal toward the side the piece's edge lies on, and how far past it the strip runs, the
-/// piece's reach there seen square to the wall. None for an end that crosses nothing.
+/// piece's reach there seen square to the wall. None for an end that crosses nothing, or crosses
+/// a wall that is no plane.
+#[allow(clippy::too_many_arguments)]
 fn cross_wall(
     body: &Brep,
     picked: &[Picked],
     sections: &[Section],
+    outlines: &[Outline],
     closes: &[[Close; 2]],
     i: usize,
     k: usize,
     reach: f64,
 ) -> Option<(Point3, Vec3, f64)> {
-    let Close::Cross { other, end, .. } = closes[i][k] else {
-        return None;
-    };
-    let Close::Cross { wall, .. } = closes[other][end] else {
-        return None;
+    let wall = match closes[i][k] {
+        Close::Cross { other, end, .. } => {
+            let Close::Cross { wall, .. } = closes[other][end] else {
+                return None;
+            };
+            wall
+        }
+        Close::Hollow { other, .. } => {
+            // The edge comes to the wall from the side it leaves the vertex on: a ring's middle,
+            // most of a turn away, may lie on the other.
+            let edge = body.edge(picked[i].edge);
+            let v = if k == 0 { edge.start } else { edge.end };
+            let (origin, normal) =
+                super::wall_plane(body, &picked[other], &picked[i], body.vertex(v).point)?;
+            let along = onward(body, picked, i, k).ok()?;
+            let normal = if normal.dot(along) <= 0.0 {
+                normal
+            } else {
+                -normal
+            };
+            // The crease ends on the other strip's contact with the face both lie on, no
+            // farther past that strip's wall than the strip is wide there.
+            let shared = (0..2).find(|&c| picked[i].faces.contains(&picked[other].faces[c]))?;
+            let width = outlines[other].reach[shared].1;
+            let past = (1.25 * width).min(reach * normal.dot(along).abs());
+            return Some((origin, normal, past));
+        }
+        _ => return None,
     };
     let middle = sections[i].path.place_along(sections[i].p, 0.5);
     let normal = if (middle - wall.0).dot(wall.1) >= 0.0 {
@@ -1222,6 +1277,26 @@ fn reaches(
                 let b = onward(body, picked, other, end)?;
                 let r = outlines[i].radius.max(outlines[other].radius);
                 r * ((1. + a.dot(b)) / a.cross(b).norm().max(super::GLANCING)).max(1.)
+            }
+            Close::Hollow { other, .. } => {
+                // Past the other piece's wall by all of both sections, at the angle the edge
+                // meets that wall where it ends.
+                let along = onward(body, picked, i, k)?;
+                let edge = body.edge(picked[i].edge);
+                let v = if k == 0 { edge.start } else { edge.end };
+                let wall = picked[other]
+                    .faces
+                    .into_iter()
+                    .find(|f| !picked[i].faces.contains(f))
+                    .ok_or("blends at a corner that share both faces")?;
+                let c = super::outward(body, wall, body.vertex(v).point)
+                    .dot(along)
+                    .abs();
+                if c < super::GLANCING {
+                    return Err("blends that meet at a corner at a glancing angle".into());
+                }
+                let size = outlines[i].radius.max(outlines[other].radius);
+                1.25 * size * (1.0 + (1.0 - c * c).max(0.0).sqrt()) / c + 0.25 * size
             }
             Close::Cross { other, end, .. } => {
                 // Past the other piece's wall by all of both sections, at the angle the edge
@@ -1391,7 +1466,7 @@ pub(super) fn strips(
             reaches(body, picked, sections, outlines, closes, b)?[1],
         ];
         let walls = [(a, 0), (b, 1)]
-            .map(|(i, k)| cross_wall(body, picked, sections, closes, i, k, reach[k]));
+            .map(|(i, k)| cross_wall(body, picked, sections, outlines, closes, i, k, reach[k]));
         lanes.push(Lane::swept(
             &run.section,
             &outlines[a],
@@ -1466,7 +1541,17 @@ pub(super) fn strips(
                     upright,
                 } => {
                     let [mine, yours] =
-                        kink_corner(body, picked, &by_piece, (i, other), upright, at)?;
+                        kink_corner(body, picked, &by_piece, (i, other), upright, at, true)?;
+                    trims[i][k] = Some(mine);
+                    trims[other][end] = Some(yours);
+                }
+                Close::Hollow {
+                    other,
+                    end,
+                    upright,
+                } => {
+                    let [mine, yours] =
+                        kink_corner(body, picked, &by_piece, (i, other), upright, at, false)?;
                     trims[i][k] = Some(mine);
                     trims[other][end] = Some(yours);
                 }
