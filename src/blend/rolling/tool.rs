@@ -47,6 +47,8 @@ pub(in crate::blend) const MARK: &str = "#rolled";
 pub(in crate::blend) struct Spec {
     /// How far past each end of its chain the piece runs on, along the chain continued.
     pub run: f64,
+    /// How far it runs on past the chain's end at each of these vertices, in place of `run`.
+    pub run_at: Vec<(VertexId, f64)>,
     /// The side whose face, one plane all along, the piece's side lies on; none where neither
     /// side's face is, and the piece is closed off both its faces ([`lifted`]).
     pub keep: Option<usize>,
@@ -1431,6 +1433,7 @@ mod tests {
             .unwrap();
         let spec = Spec {
             run,
+            run_at: Vec::new(),
             keep: Some(keep),
             lift: 0.1 * ball,
             join: true,
@@ -1493,6 +1496,7 @@ mod tests {
             .unwrap();
         let spec = Spec {
             run,
+            run_at: Vec::new(),
             keep: Some(keep),
             lift: 0.1 * ball,
             join: true,
@@ -1622,6 +1626,7 @@ mod tests {
         assert!(!chain.is_empty());
         let spec = Spec {
             run: 1.0,
+            run_at: Vec::new(),
             keep: None,
             lift: 0.1 * ball,
             join: true,

@@ -143,7 +143,7 @@ const JOIN: f64 = 0.5;
 /// difference, below the tolerance, of the side's between that crossing and their edge. And at
 /// which the section's point at a contact's end may leave the end face's surface, at most, as the
 /// blend runs on, for it only to touch it there ([`Roll::touch_at`]).
-const NEARLY_TANGENT: f64 = 1e-3;
+pub(super) const NEARLY_TANGENT: f64 = 1e-3;
 /// Even steps along the chain at which an angled bevel's reach is measured.
 const REACH_STEPS: usize = 16;
 /// How far a settled section may miss any of its conditions, each a distance: a tenth of what the
@@ -6197,7 +6197,8 @@ fn tolerant_near(
         .iter()
         .map(|(a, b)| a.dist(*b))
         .fold(0.0f64, f64::max);
-    let reach = 4.0 * shape.reach() + square.map_or(0.0, |s| s.run) + 0.25 * longest;
+    let run = square.map_or(0.0, |s| s.run_at.iter().fold(s.run, |m, &(_, r)| m.max(r)));
+    let reach = 4.0 * shape.reach() + run + 0.25 * longest;
     let near = |p: Point3| {
         segments.iter().any(|&(a, b)| {
             let d = b - a;
@@ -6625,6 +6626,17 @@ fn rolled(
             // its speed there: round an arc, by the angle it subtends.
             let run = |li: usize, at_end: bool| -> f64 {
                 let link = &roll.links[li];
+                let c = picked[link.pk].coedges[0];
+                let v = if at_end {
+                    body.coedge_end(c)
+                } else {
+                    body.coedge_start(c)
+                };
+                let run = spec
+                    .run_at
+                    .iter()
+                    .find(|&&(w, _)| w == v)
+                    .map_or(spec.run, |&(_, r)| r);
                 let e = body.edge(link.edge);
                 let t = if link.forward == at_end {
                     e.range.1
@@ -6633,9 +6645,9 @@ fn rolled(
                 };
                 let speed = e.curve.as_ref().map_or(1.0, |c| c.d1(t).1.norm());
                 if past == Past::Straight || speed <= 0.0 {
-                    spec.run
+                    run
                 } else {
-                    spec.run / speed
+                    run / speed
                 }
             };
             let last = roll.links.len() - 1;

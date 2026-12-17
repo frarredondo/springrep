@@ -30,9 +30,10 @@
 //!   found from its own sections ([`rolling::tool::Rolled::meets`]); the booleans that make the
 //!   corner and join the pieces take it whole. Where the two rounds and the face they share have
 //!   one tangent plane, a trace across the fitted round comes to that point only to its fit.
-//! - **Cut at a free end**, where the chain ends on one other face, a plane, across which the
-//!   chain's other edges bend both ways: the run is cut by that plane, keeping the side its edge
-//!   lies on, as a free end's trim is.
+//! - **Cut at a free end**, where the chain ends on one other face, across which the chain's other
+//!   edges bend both ways: a plane, or a boss's cylinder where a rim round has run up the round at
+//!   the boss's foot and the cylinder runs on tangentially from that round. The run is cut by that
+//!   surface, keeping the side its edge lies on, as a free end's trim is.
 //!
 //! Each piece is checked, as those modules check theirs, to lie behind its contacts on the side of
 //! the body's faces the boolean takes in, and, past an end run on into walls that close round the
@@ -367,7 +368,7 @@ enum End {
     /// (a plane, a cylinder or a spline's surface), meeting at a convex
     /// edge, under the face the two runs share: the next run's picked edge.
     Cross(usize),
-    /// Cut by the plane of the one other face at a free end.
+    /// Cut by the plane, or the boss's cylinder, of the one other face at a free end.
     Cut(FaceId),
 }
 
@@ -458,6 +459,32 @@ pub(super) fn blend(
         })
     };
     let plane = |f: FaceId| matches!(body.face(f).surface, Surface::Plane(_));
+    // A boss's cylinder at the free end of picked edge `i` at `p`, where the edge's round has run
+    // up the round at the boss's foot: the cylinder runs on tangentially from that round, and the
+    // edge's other face is a plane no nearer the boss's axis than the ball's radius. Nearer, the
+    // balls' centres pass behind the axis, and near the end each section dips into the cylinder
+    // and comes out again beside the round.
+    let boss = |i: usize, f: FaceId, p: Point3| {
+        let Surface::Cylinder(c) = &body.face(f).surface else {
+            return false;
+        };
+        let n = outward(body, f, p);
+        let [a, b] = picked[i].faces;
+        [(a, b), (b, a)].into_iter().any(|(round, other)| {
+            let side = outward(body, round, p);
+            let Surface::Plane(wall) = &body.face(other).surface else {
+                return false;
+            };
+            let apart = if wall.frame.z.dot(c.frame.z).abs() <= tol::ANGULAR {
+                (c.frame.origin - wall.frame.origin).dot(wall.frame.z).abs()
+            } else {
+                0.0
+            };
+            side.dot(n) > 0.0
+                && side.cross(n).norm() <= rolling::NEARLY_TANGENT
+                && apart >= radius - tol::LINEAR
+        })
+    };
     // A wall a crease's runs can be cut at, by its own surface: a plane, a cylinder, or a spline
     // surface or a spline stood along a line, which a solid can be made beside ([`beside`]).
     let cuttable = |f: FaceId| {
@@ -502,13 +529,14 @@ pub(super) fn blend(
                     .filter(|f| !picked[i].faces.contains(f))
                     .collect();
                 match others[..] {
-                    [f] if plane(f) => {
+                    [f] if plane(f) || boss(i, f, point(v)) => {
                         ends.insert((i, v), End::Cut(f));
                     }
                     _ => {
                         return unsupported(&format!(
                             "ending at {} where the other edges bend both ways, on more than \
-                             one other face or a face that is no plane",
+                             one other face or a face that is neither a plane nor a boss's \
+                             cylinder rising from the round beside it",
                             at(point(v))
                         ));
                     }
@@ -631,6 +659,11 @@ pub(super) fn blend(
             _ => None,
         };
         let mut far = 0.0f64;
+        // A boss's cylinder at a free end runs on tangentially from the round at its foot: past
+        // there the ball rolls over that round only as far as the two radii reach. That end runs
+        // on just as far as its own cut needs, the ball rolling on the run's own faces continued
+        // rather than onto the cylinder.
+        let mut run_at: Vec<(VertexId, f64)> = Vec::new();
         for (i, v, end) in ends_of(members) {
             let along = leaving(body, picked[i].edge, v).expect("checked above");
             let p = point(v);
@@ -680,10 +713,19 @@ pub(super) fn blend(
                     let sine = along.dot(n).abs().max(0.05);
                     far = far.max((width(j, p) + 2.0 * lift) / sine);
                 }
-                End::Cut(_) => far = far.max(2.0 * (width(i, p) + 2.0 * lift)),
+                End::Cut(f) => {
+                    let cut = 2.0 * (width(i, p) + 2.0 * lift);
+                    if plane(f) {
+                        far = far.max(cut);
+                    } else {
+                        run_at.push((v, cut + 0.25 * radius));
+                    }
+                }
             }
         }
-        runs_on = runs_on.max(far + 0.25 * radius);
+        runs_on = run_at
+            .iter()
+            .fold(runs_on.max(far + 0.25 * radius), |m, &(_, r)| m.max(r));
         let spec = rolling::tool::Spec {
             run: far + 0.25 * radius,
             keep,
@@ -691,8 +733,10 @@ pub(super) fn blend(
             join: true,
             // Past a corner the runs pass the ball rolls on the run's own two faces continued,
             // only as far as the plane halving the corner: the faces beyond are the next run's,
-            // whose ball cuts deeper there.
-            own_past: ends_of(members).iter().any(|&(_, _, e)| e == End::Past),
+            // whose ball cuts deeper there. So it does past a cut at a cylinder, as above.
+            own_past: !run_at.is_empty()
+                || ends_of(members).iter().any(|&(_, _, e)| e == End::Past),
+            run_at,
             against: Vec::new(),
             found: None,
         };
@@ -834,8 +878,8 @@ pub(super) fn blend(
             at(point(v))
         ))
     };
-    // Each run's piece: cut at a free end by the plane there, and, adding material, at each crease
-    // by the plane of the other run's wall.
+    // Each run's piece: cut at a free end by the plane or cylinder there, and, adding material, at
+    // each crease by the plane of the other run's wall.
     // Taking material away is the same turned inside out: the walls' outward sides swap.
     let side = if concave { 1.0 } else { -1.0 };
     let mut pieces: Vec<Brep> = Vec::with_capacity(runs.len());
@@ -850,10 +894,39 @@ pub(super) fn blend(
             match end {
                 End::Into | End::Past => {}
                 End::Cut(f) => {
-                    let n = outward(body, f, p);
-                    let back = leaving(body, picked[i].edge, v).expect("checked above");
-                    let keep = if back.dot(n) > 0.0 { n } else { -n };
-                    piece = clip(&piece, p, keep).map_err(|e| refused("its cut end", v, e))?;
+                    let cut = match &body.face(f).surface {
+                        // The side its edge lies on a little way from the end: the edge leaves
+                        // the end along the cylinder, up the round the cylinder runs on from.
+                        Surface::Cylinder(c) => {
+                            let (o, axis) = (c.frame.origin, c.frame.z);
+                            let x = body.edge(picked[i].edge);
+                            let step = (x.range.1 - x.range.0) / 16.0;
+                            let near = if x.start == v {
+                                x.range.0 + step
+                            } else {
+                                x.range.1 - step
+                            };
+                            let inside = x.curve.as_ref().is_some_and(|curve| {
+                                let d = curve.eval(near) - o;
+                                (d - axis * d.dot(axis)).norm() < c.radius
+                            });
+                            let about = Clip::About {
+                                origin: o,
+                                axis,
+                                r0: c.radius,
+                                slope: 0.0,
+                                inside,
+                            };
+                            clipped(&piece, &about, p, reach, feature)
+                        }
+                        _ => {
+                            let n = outward(body, f, p);
+                            let back = leaving(body, picked[i].edge, v).expect("checked above");
+                            let keep = if back.dot(n) > 0.0 { n } else { -n };
+                            clip(&piece, p, keep)
+                        }
+                    };
+                    piece = cut.map_err(|e| refused("its cut end", v, e))?;
                 }
                 End::Cross(j) => {
                     let f = wall(j, i).expect("checked above");
@@ -1689,5 +1762,52 @@ mod tests {
         let expected = area() * perimeter - 5.0 * shared() + shared();
         let taken = measure::volume(&body) - measure::volume(&out);
         assert!((taken - expected).abs() < 1e-6, "{taken} {expected}");
+    }
+
+    #[test]
+    fn a_rim_round_up_a_boss_foot_is_refused_where_its_balls_pass_behind_the_boss_axis() {
+        // A boss of radius 3.75 whose axis stands 1.75 behind the block's front, its foot rounded
+        // 2 first; the front rim's round of 2 then runs up the foot's round to the boss. The
+        // balls' centres run 2 behind the front, behind the boss's axis, and near the boss each
+        // section dips into its cylinder and comes out again beside the foot's round.
+        let r = 2.0;
+        let base = block(&Frame::WORLD, Vec3::new(37.0, 17.0, 17.0), "base").unwrap();
+        let at = Frame::WORLD.translated(Vec3::new(17.0, 1.75, 16.0));
+        let boss = crate::primitive::cylinder(&at, 3.75, 5.0, "boss").unwrap();
+        let body = boolean::union(&base, &boss).unwrap();
+        let foot = measure::edge_at(&body, Vec3::new(17.0, 5.5, 17.0))
+            .unwrap()
+            .0;
+        let body = crate::blend::fillet_edges(&body, &[foot], r, "foot").unwrap();
+        let front = measure::edge_at(&body, Vec3::new(28.0, 0.0, 17.0))
+            .unwrap()
+            .0;
+        let edges = [front];
+        let (apart, names, skip) = super::super::apart_names(&body, &edges).unwrap();
+        let names: Vec<super::super::EdgeName> = names
+            .iter()
+            .map(|(a, b)| super::super::EdgeName { a, b, exact: true })
+            .collect();
+        let rim = super::super::Rims::RIDE;
+        let pairs = super::super::Pairs(
+            &names,
+            super::super::CHAIN_ANGLE,
+            rim,
+            super::super::Corner::Either,
+        );
+        let picked = super::super::pick(&apart, pairs, &skip, false).unwrap();
+        assert_eq!(picked.len(), 2, "the rim runs on up the foot's round");
+        let kind = super::super::Kind::Fillet { radius: r };
+        let out = super::blend(
+            &crate::ctx::Ctx::NONE,
+            &apart,
+            &picked,
+            &[0, 1],
+            r,
+            kind,
+            rim,
+            "f",
+        );
+        assert!(matches!(out, Err(crate::Error::Unsupported(_))), "{out:?}");
     }
 }
