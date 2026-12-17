@@ -1031,6 +1031,7 @@ pub(super) fn blend(
         let known = |x: &Brep, y: &Brep| boolean::Known {
             facts: shared_edges(x, y),
             cuts: cuts_along(x, y, &crease),
+            ..Default::default()
         };
         let inter = |x: &Brep, y: &Brep| {
             boolean::boolean_known(ctx, x, y, boolean::Op::Intersection, &known(x, y))
@@ -1258,6 +1259,7 @@ pub(super) fn blend(
         let known = boolean::Known {
             cuts: cuts_along(&out, &tool, &every_crease),
             facts,
+            ..Default::default()
         };
         match boolean::boolean_known(ctx, &out, &tool, op, &known) {
             Ok(joined) => out = joined,

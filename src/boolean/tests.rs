@@ -1776,6 +1776,99 @@ fn balls_touching_at_a_point_share_a_vertex_of_two_fans() {
     assert_eq!(crate::check::vertex_fans(&u).get(&at), Some(&2));
 }
 
+/// The face of `b` whose vertices all lie where `at` says.
+fn face_where(b: &Brep, at: impl Fn(Point3) -> bool) -> FaceId {
+    b.face_ids()
+        .find(|&f| {
+            b.face(f).loops.iter().all(|&lp| {
+                b.lp(lp).coedges.iter().all(|&c| {
+                    let e = b.edge(b.coedge(c).edge);
+                    at(b.vertex(e.start).point) && at(b.vertex(e.end).point)
+                })
+            })
+        })
+        .expect("a face there")
+}
+
+/// The box's floor holds a rod from inside along the line y = 5, z = -3.75, as in
+/// `a_union_whose_floor_touches_a_rod_along_its_middle_is_decided_by_the_contact`. Given as where
+/// the floor and the rod's side touch, the line stands for their meeting and the union is the one
+/// the boolean finds unaided, 17.5 · 7.5 · 17.5 + π · 1.25² · 2.5; the line a hair above lies on
+/// neither and is refused.
+#[test]
+fn a_contact_along_a_line_is_taken_where_it_lies_on_both_faces_and_refused_where_not() {
+    let a = block([5.0, 1.25, -3.75], [22.5, 8.75, 13.75]);
+    let r = rod([5.0, 5.0, -2.5], [1.0, 0.0, 0.0], 1.25, 20.0);
+    let floor = face_where(&a, |p| (p.z + 3.75).abs() <= 1e-12);
+    let side = r
+        .face_ids()
+        .find(|&f| matches!(r.face(f).surface, Surface::Cylinder(_)))
+        .unwrap();
+    let along = |z: f64| Known {
+        contacts: vec![Touching {
+            faces: [floor, side],
+            at: Touched::Along(
+                Curve::Line(Line {
+                    origin: Point3::new(5.0, 5.0, z),
+                    dir: Vec3::X,
+                }),
+                (0.0, 17.5),
+            ),
+        }],
+        ..Default::default()
+    };
+    let out = boolean_known(&Ctx::NONE, &a, &r, Op::Union, &along(-3.75)).unwrap();
+    assert!(crate::check::check(&out).is_empty());
+    let want = 17.5 * 7.5 * 17.5 + PI * 1.25 * 1.25 * 2.5;
+    let v = measure::volume(&out);
+    assert!((v - want).abs() <= 1e-9 * want, "{v} vs {want}");
+    let plain = union(&a, &r).unwrap();
+    assert_eq!(out.face_ids().count(), plain.face_ids().count());
+    assert_eq!(out.edge_ids().count(), plain.edge_ids().count());
+    let off = boolean_known(&Ctx::NONE, &a, &r, Op::Union, &along(-3.7));
+    assert!(matches!(off, Err(Error::InvalidInput(_))), "{off:?}");
+}
+
+/// Two balls touching at (5, 0, 0): given as where their faces touch, the point is the vertex two
+/// fans meet at, as when the boolean finds it; a point a hair off it lies on neither and is
+/// refused.
+#[test]
+fn a_contact_at_a_point_is_taken_where_the_faces_touch_there_and_refused_where_not() {
+    let a = ball(5.0);
+    let mut b = ball(5.0);
+    b.transform(&Transform::translation(Vec3::new(10.0, 0.0, 0.0)));
+    let (fa, fb) = (a.face_ids().next().unwrap(), b.face_ids().next().unwrap());
+    let at = |p: Point3| Known {
+        contacts: vec![Touching {
+            faces: [fa, fb],
+            at: Touched::At(p),
+        }],
+        ..Default::default()
+    };
+    let u = boolean_known(
+        &Ctx::NONE,
+        &a,
+        &b,
+        Op::Union,
+        &at(Point3::new(5.0, 0.0, 0.0)),
+    )
+    .unwrap();
+    assert!(crate::check::check(&u).is_empty());
+    let v = u
+        .vertex_ids()
+        .find(|&v| u.vertex(v).point.dist(Point3::new(5.0, 0.0, 0.0)) < 1e-9)
+        .expect("a vertex at the contact");
+    assert_eq!(crate::check::vertex_fans(&u).get(&v), Some(&2));
+    let off = boolean_known(
+        &Ctx::NONE,
+        &a,
+        &b,
+        Op::Union,
+        &at(Point3::new(5.0, 0.0, 1e-3)),
+    );
+    assert!(matches!(off, Err(Error::InvalidInput(_))), "{off:?}");
+}
+
 /// A vertex loop survives the codec: the point is still a vertex both balls' faces share.
 #[test]
 fn a_point_contact_round_trips_through_the_codec() {

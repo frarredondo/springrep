@@ -94,6 +94,7 @@ pub(super) fn blend(
         let known = boolean::Known {
             facts: shared_edges(&out, &p),
             cuts: cuts_along(&out, &p, &creases),
+            ..Default::default()
         };
         out = boolean::boolean_known(ctx, &out, &p, boolean::Op::Union, &known)
             .map_err(|x| failed("the piece joined to the body", x))?;
@@ -284,6 +285,7 @@ fn piece(
         let known = boolean::Known {
             facts: shared_edges(&piece, &walls),
             cuts: cuts_along(&piece, &walls, &creases),
+            ..Default::default()
         };
         piece = boolean::boolean_known(ctx, &piece, &walls, boolean::Op::Intersection, &known)
             .map_err(|x| failed("what it keeps of its piece", x))?;
@@ -326,8 +328,8 @@ fn cut_back(
         .filter(|c| c.faces[1] == lid)
         .collect();
     let known = boolean::Known {
-        facts: Default::default(),
         cuts,
+        ..Default::default()
     };
     boolean::boolean_known(ctx, piece, &wrong, boolean::Op::Difference, &known)
 }
