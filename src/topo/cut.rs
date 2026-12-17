@@ -5,10 +5,49 @@ use std::{collections::BTreeSet, sync::Arc};
 use super::{Brep, Coedge, CoedgeId, EdgeId, FaceId, Loop, LoopId, PCurve, VertexId};
 use crate::{
     geom::Curve,
-    math::{Transform, Vec2},
+    hash::HashSet,
+    math::{Frame, Transform, Vec2},
+    tol,
 };
 
 impl Brep {
+    /// Whether face `f`, a band about the axis of `frame`, may have its seam turned by
+    /// [`Brep::turn_seam`]: it has one loop, every edge of it another face uses is a whole circle
+    /// about the axis that is a loop by itself on that face, and no other edge holds a vertex of
+    /// the loop. An inclined circle, a hole or a vertex held by another edge fixes its angle.
+    pub(crate) fn band_turns_freely(&self, f: FaceId, frame: &Frame) -> bool {
+        let [lp] = self.face(f).loops[..] else {
+            return false;
+        };
+        let mut edges = HashSet::default();
+        let mut vertices = HashSet::default();
+        for &c in &self.lp(lp).coedges {
+            let e = self.coedge(c).edge;
+            let edge = self.edge(e);
+            edges.insert(e);
+            vertices.extend([edge.start, edge.end]);
+            for &d in self.edge_uses(e) {
+                if self.coedge_face(d) == f {
+                    continue;
+                }
+                let Some(Curve::Circle(circle)) = &edge.curve else {
+                    return false;
+                };
+                let z = frame.z;
+                if self.lp(self.coedge(d).lp).coedges.len() != 1
+                    || z.cross(circle.frame.z).norm() > tol::ANGULAR
+                    || z.cross(circle.frame.origin - frame.origin).norm() > tol::LINEAR
+                {
+                    return false;
+                }
+            }
+        }
+        !self.edge_ids().any(|e| {
+            let x = self.edge(e);
+            !edges.contains(&e) && (vertices.contains(&x.start) || vertices.contains(&x.end))
+        })
+    }
+
     /// Turn the seam of a full band about its axis, leaving the surface in its own frame.
     /// Each end is a pole or a whole circle that is a loop by itself on the adjoining face.
     /// The caller checks that no other edge holds any vertex of the loop.

@@ -305,6 +305,28 @@ fn tumbled_cylinder() -> (crate::topo::Brep, Motion) {
     (body, motion)
 }
 
+// Tumbled, a cylinder drawn with its seam along x starts tangent to its side all along that seam:
+// the velocity at the start, (0, 3.5 − 0.7 (z − 1), 0), lies in the side's tangent plane there. The
+// seam is turned off that line, the body left as it is otherwise, and turned once it grazes nowhere
+// along its length as the motion starts or stops, so it is not turned again.
+#[test]
+fn a_seam_the_motion_starts_grazing_along_is_turned_off_it() {
+    let (_, motion) = tumbled_cylinder();
+    let frame = Frame::new(Vec3::new(3.0, 0.0, 0.7), Vec3::Z, Vec3::X).unwrap();
+    let body = crate::primitive::cylinder(&frame, 0.5, 1.6, "cylinder").unwrap();
+    let turned = super::seams::turned_off(&body, &motion).expect("the seam grazes as it starts");
+    assert!(crate::check::check(&turned).is_empty());
+    let (a, b) = (
+        crate::measure::volume(&body),
+        crate::measure::volume(&turned),
+    );
+    assert!((a - b).abs() <= 1e-9 * a, "{a} {b}");
+    assert!(super::seams::turned_off(&turned, &motion).is_none());
+    // Turned already, as `tumbled_cylinder` draws it, its seam is left where it is.
+    let (drawn, _) = tumbled_cylinder();
+    assert!(super::seams::turned_off(&drawn, &motion).is_none());
+}
+
 // The turn about z carries each of the tumbled cylinder's ends within its own plane, so the planes
 // an end passes through are those of the turn about the line along x through (0, 0, 1): the planes
 // that touch a cylinder about that line, 0.3 in radius for the end at z = 0.7 and 1.3 for the one

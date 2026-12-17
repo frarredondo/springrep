@@ -15,6 +15,7 @@ mod fit;
 pub(super) mod graph;
 mod region;
 mod roots;
+mod seams;
 mod tails;
 #[cfg(test)]
 mod tests;
@@ -47,6 +48,14 @@ const DEPTH: usize = 2;
 /// The solid `body` passes through as `motion` carries it, its booleans run under `run`. The
 /// sweep's own context, [`Ctx`], is what it builds the faces with.
 pub(super) fn sweep(run: &Run, body: &Brep, motion: &Motion, feature: &str) -> Result<Brep> {
+    let turned;
+    let body = match seams::turned_off(body, motion) {
+        Some(b) => {
+            turned = b;
+            &turned
+        }
+        None => body,
+    };
     // Where a face moves within its own surface for an instant the motion has spans either side,
     // and their faces are trimmed together; where that fails, the spans' sweeps are united.
     if !stills(body, motion).is_empty() {

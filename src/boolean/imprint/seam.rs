@@ -6,8 +6,8 @@ use std::f64::consts::TAU;
 use super::Work;
 use crate::{
     Error, Result,
-    geom::{Curve, Surface},
-    hash::{HashMap, HashSet},
+    geom::Surface,
+    hash::HashMap,
     math::{Frame, Transform, Vec3},
     tol,
     topo::{Brep, FaceId},
@@ -55,39 +55,9 @@ impl Seam<'_> {
             .atan2(self.radial.dot(target))
     }
 
-    /// Only a whole circle about the axis can move with the seam. An inclined
-    /// circle, a hole or a vertex held by another edge fixes its angle.
+    /// Only a whole circle about the axis can move with the seam: [`Brep::band_turns_freely`].
     fn free(&self, b: &Brep, f: FaceId) -> bool {
-        let [lp] = b.face(f).loops[..] else {
-            return false;
-        };
-        let mut edges = HashSet::default();
-        let mut vertices = HashSet::default();
-        for &c in &b.lp(lp).coedges {
-            let e = b.coedge(c).edge;
-            let edge = b.edge(e);
-            edges.insert(e);
-            vertices.extend([edge.start, edge.end]);
-            for &d in b.edge_uses(e) {
-                if b.coedge_face(d) == f {
-                    continue;
-                }
-                let Some(Curve::Circle(circle)) = &edge.curve else {
-                    return false;
-                };
-                let z = self.frame.z;
-                if b.lp(b.coedge(d).lp).coedges.len() != 1
-                    || z.cross(circle.frame.z).norm() > tol::ANGULAR
-                    || z.cross(circle.frame.origin - self.frame.origin).norm() > tol::LINEAR
-                {
-                    return false;
-                }
-            }
-        }
-        !b.edge_ids().any(|e| {
-            let x = b.edge(e);
-            !edges.contains(&e) && (vertices.contains(&x.start) || vertices.contains(&x.end))
-        })
+        b.band_turns_freely(f, &self.frame)
     }
 }
 

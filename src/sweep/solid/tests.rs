@@ -1007,6 +1007,36 @@ fn a_ring_turned_about_a_tilted_line_is_bounded_where_it_never_holds_a_point() {
     });
 }
 
+// The tumbled cylinder below drawn with its seam along x, where the motion starts tangent to its
+// side all along the seam: the seam is turned off it, and the sweep is the union of what the
+// faces moving outward sweep. A point is in it where, at some instant, it lies within the
+// cylinder.
+#[test]
+fn a_cylinder_tumbled_from_along_its_seam_is_bounded_where_it_never_holds_a_point() {
+    let (base, r, h) = (Point3::new(3.0, 0.0, 0.7), 0.5, 1.6);
+    let frame = Frame::new(base, Vec3::Z, Vec3::X).unwrap();
+    let body = cylinder(&frame, r, h, "cylinder").unwrap();
+    let motion = Motion::Then(
+        Box::new(Motion::Turn {
+            origin: Point3::ZERO,
+            axis: Vec3::Z,
+            from: 0.0,
+            to: 1.0,
+        }),
+        Box::new(Motion::Turn {
+            origin: Point3::new(0.0, 0.0, 1.0),
+            axis: Vec3::X,
+            from: 0.0,
+            to: 0.7,
+        }),
+    );
+    let b = solid(&body, &motion, "sw").unwrap();
+    bounded_where_never_held(&b, &motion, &|p: Point3| {
+        let q = p - base;
+        (r - q.x.hypot(q.y)).min(q.z).min(h - q.z)
+    });
+}
+
 // A cylinder tumbled, turned about z and at once about a line along x beside its ends: each end's
 // grazing line sweeps a face that lies inside the swept solid, where the end has just held each
 // point and holds it again, and that face is never one of the solid's. The sweep is refused while
