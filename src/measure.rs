@@ -2100,11 +2100,7 @@ fn face_reference(b: &Brep, f: FaceId) -> (Point3, f64) {
             }
         }
     }
-    if bb.is_empty() {
-        (Vec3::ZERO, 1.0)
-    } else {
-        (bb.center(), bb.diagonal().max(1.0))
-    }
+    sized(&bb)
 }
 
 /// `∬ n dA` over the face, as `½∮ (p − a) × dp` round its loops (Stokes), to the rough tolerance.
