@@ -7340,10 +7340,11 @@ fn piece(s: &Section, o: &Outline, ends: [End; 2], runs: [f64; 2], feature: &str
             // vertex. The other end, or a ring's far side, may lie on the wrong side of this end's
             // surface, so only that neighbourhood is trimmed.
             let reach = 1.25 * (ext[k].max(back[k]) + o.radius);
-            // A curved face the end section lies wholly on the kept side of enters the piece
-            // only past the vertex: where it comes back across the piece behind the vertex, as a
-            // smaller circle's wall continued round does across a ring that kinks into it, that
-            // is the surface's far side, and the edge's own run up to the vertex keeps it.
+            // A curved face the end section lies wholly on the kept side of, along its sides and
+            // not only at its corners, enters the piece only past the vertex: where it comes back
+            // across the piece behind the vertex, as a smaller circle's wall continued round does
+            // across a ring that kinks into it, that is the surface's far side, and the edge's own
+            // run up to the vertex keeps it.
             let onward = match s.path {
                 Path::Prism { frame, .. } => frame.z,
                 Path::Ring {
@@ -7352,9 +7353,13 @@ fn piece(s: &Section, o: &Outline, ends: [End; 2], runs: [f64; 2], feature: &str
                     .z
                     .cross(circle.radial(if k == 1 { t0 + span } else { t0 })),
             } * if k == 1 { 1.0 } else { -1.0 };
-            let enters = cap_points(o)
-                .into_iter()
-                .any(|q| clip_takes(&clip, s.path.place(q, k == 1)));
+            const SIDE_SAMPLES: usize = 16;
+            let enters = o.profile.loops.iter().flat_map(|l| &l.segments).any(|sg| {
+                (0..SIDE_SAMPLES).any(|i| {
+                    let q = sg.segment.at(i as f64 / SIDE_SAMPLES as f64);
+                    clip_takes(&clip, s.path.place(q, k == 1))
+                })
+            });
             tool = if enters {
                 clipped(&tool, &clip, ats[k], reach, feature)?
             } else {
