@@ -1735,4 +1735,51 @@ mod tests {
         let taken = measure::volume(&body) - measure::volume(&out);
         assert!((taken - expected).abs() < 1e-6, "{taken} {expected}");
     }
+
+    #[test]
+    fn a_rim_round_up_a_boss_foot_is_refused_where_its_balls_pass_behind_the_boss_axis() {
+        // A boss of radius 3.75 whose axis stands 1.75 behind the block's front, its foot rounded
+        // 2 first; the front rim's round of 2 then runs up the foot's round to the boss. The
+        // balls' centres run 2 behind the front, behind the boss's axis, and near the boss each
+        // section dips into its cylinder and comes out again beside the foot's round.
+        let r = 2.0;
+        let base = block(&Frame::WORLD, Vec3::new(37.0, 17.0, 17.0), "base").unwrap();
+        let at = Frame::WORLD.translated(Vec3::new(17.0, 1.75, 16.0));
+        let boss = crate::primitive::cylinder(&at, 3.75, 5.0, "boss").unwrap();
+        let body = boolean::union(&base, &boss).unwrap();
+        let foot = measure::edge_at(&body, Vec3::new(17.0, 5.5, 17.0))
+            .unwrap()
+            .0;
+        let body = crate::blend::fillet_edges(&body, &[foot], r, "foot").unwrap();
+        let front = measure::edge_at(&body, Vec3::new(28.0, 0.0, 17.0))
+            .unwrap()
+            .0;
+        let edges = [front];
+        let (apart, names, skip) = super::super::apart_names(&body, &edges).unwrap();
+        let names: Vec<super::super::EdgeName> = names
+            .iter()
+            .map(|(a, b)| super::super::EdgeName { a, b, exact: true })
+            .collect();
+        let rim = super::super::Rims::RIDE;
+        let pairs = super::super::Pairs(
+            &names,
+            super::super::CHAIN_ANGLE,
+            rim,
+            super::super::Corner::Either,
+        );
+        let picked = super::super::pick(&apart, pairs, &skip, false).unwrap();
+        assert_eq!(picked.len(), 2, "the rim runs on up the foot's round");
+        let kind = super::super::Kind::Fillet { radius: r };
+        let out = super::blend(
+            &crate::ctx::Ctx::NONE,
+            &apart,
+            &picked,
+            &[0, 1],
+            r,
+            kind,
+            rim,
+            "f",
+        );
+        assert!(matches!(out, Err(crate::Error::Unsupported(_))), "{out:?}");
+    }
 }

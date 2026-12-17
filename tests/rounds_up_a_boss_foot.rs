@@ -15,16 +15,21 @@
 //! ball, of radius `a = √(R² − (R − y)²)`. The tops of those discs are the centres' path in the xz
 //! plane offset upward by `a`. Between that offset and the body's top lies what is taken, across
 //! the slice from the boss, or from the contact on the foot's round, out along the rim.
+//!
+//! A rim that ends on a bore it does not run up to, as main refused it, is refused still.
 
 use std::f64::consts::{FRAC_PI_2, FRAC_PI_4, PI};
 
 use springrep::{
+    Error,
     blend::fillet_edges,
-    boolean::union,
+    boolean::{difference, union},
     check,
-    math::{Frame, Vec3},
+    math::{Frame, Vec2, Vec3},
     measure::{edge_at, volume},
     primitive::{block, cylinder},
+    profile::{NamedSegment, Profile, Segment},
+    sweep::extrude,
     topo::{Brep, EdgeId},
 };
 
@@ -179,6 +184,39 @@ fn a_boss_foot_round_alone_fills_the_ring_on_the_block() {
 #[test]
 fn a_rim_round_picked_with_a_boss_foot_runs_up_its_round_to_the_boss() {
     let b = body();
-    let out = fillet_edges(&b, &edges(&b), R, "f").unwrap();
-    assert_volume(&out, volume(&b) + foot_adds() - rim_takes());
+    let [front, foot] = edges(&b);
+    for picks in [[front, foot], [foot, front]] {
+        let out = fillet_edges(&b, &picks, R, "f").unwrap();
+        assert_volume(&out, volume(&b) + foot_adds() - rim_takes());
+    }
+}
+
+#[test]
+fn a_pocket_rim_that_ends_on_a_bore_it_does_not_run_up_to_is_refused() {
+    // A pocket 3 deep in a block's top, its east wall the bore of radius 2.5 below it carried
+    // up, its west wall a spline. The north rim ends on the bore, which no face of the rim's
+    // runs on from: its round's strip runs out of the bore's cylinder far from that end.
+    let q = Vec2::new;
+    let at = Frame::WORLD.translated(Vec3::new(-6.0, -6.0, 0.0));
+    let b = block(&at, Vec3::new(12.0, 12.0, 10.0), "b").unwrap();
+    let bore = Frame::WORLD.translated(Vec3::new(0.0, 0.0, 5.0));
+    let bore = cylinder(&bore, 2.5, 2.0, "bore").unwrap();
+    let half = 0.6_f64.asin();
+    let west = Segment::Bezier {
+        ctrl: vec![q(-1.9, -1.5), q(-2.1, -0.5), q(-2.1, 0.5), q(-1.9, 1.5)],
+        weights: vec![1.0; 4],
+    };
+    let plan = Profile::outline(vec![
+        NamedSegment::line(q(-1.9, 1.5), q(2.0, 1.5), "north"),
+        NamedSegment::arc(q(0.0, 0.0), 2.5, half, -2.0 * half, "east"),
+        NamedSegment::line(q(2.0, -1.5), q(-1.9, -1.5), "south"),
+        NamedSegment::new(west, "west"),
+    ]);
+    let sunk = Frame::WORLD.translated(Vec3::new(0.0, 0.0, 7.0));
+    let pocket = extrude(&plan, &sunk, 3.5, "p").unwrap();
+    let b = difference(&difference(&b, &bore).unwrap(), &pocket).unwrap();
+    let rims = [Vec3::new(-2.05, 0.0, 10.0), Vec3::new(0.05, 1.5, 10.0)]
+        .map(|p| edge_at(&b, p).unwrap().0);
+    let out = fillet_edges(&b, &rims, 0.3, "f");
+    assert!(matches!(out, Err(Error::Unsupported(_))), "{out:?}");
 }
