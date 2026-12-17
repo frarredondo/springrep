@@ -530,3 +530,45 @@ fn a_straight_bevel_reaches_the_wall_after_a_short_hollow() {
     let got = measure::volume(&body) - measure::volume(&out);
     assert!((got - want).abs() < 1e-6, "removed {got}, want {want}");
 }
+
+#[test]
+fn a_straight_bevel_ending_on_a_hollow_stops_on_the_wall_through_its_vertex() {
+    // The rim turns 30° away from the plate into a hollow of radius 15. The hollow's cylinder,
+    // continued back over the rim, crosses each line along the strip twice, and the bevel ends on
+    // the crossing on the vertex's side of its axis.
+    let radial = |t: f64| Vec2::new(t.cos(), t.sin()) * 15.0;
+    let c = -radial(PI / 3.0);
+    let end = c + radial(PI / 3.0 - 0.6);
+    let (a, b) = (Vec2::new(-20.0, 0.0), Vec2::new(-20.0, 40.0));
+    let r = Vec2::new(end.x + 1.0, 40.0);
+    let profile = Profile::outline(vec![
+        NamedSegment::line(a, Vec2::ZERO, "rim"),
+        NamedSegment::arc(c, 15.0, PI / 3.0, -0.6, "wall"),
+        NamedSegment::line(end, r, "right"),
+        NamedSegment::line(r, b, "back"),
+        NamedSegment::line(b, a, "left"),
+    ]);
+    let plate = extrude(&profile, &Frame::WORLD, 10.0, "p").unwrap();
+    let edge = measure::edge_at(&plate, Point3::new(-10.0, 0.0, 10.0))
+        .unwrap()
+        .0;
+
+    // At y in from the rim the bevel is d − y deep and runs from x = −20 to
+    // x = c.x + √(225 − (y − c.y)²). Integrate in u = y − c.y from −c.y to d − c.y.
+    for d in [1.5, 2.0] {
+        let top = d - c.y;
+        let integral = |u: f64| {
+            let s = (225.0 - u * u).sqrt();
+            (20.0 + c.x) * (top * u - u * u / 2.0)
+                + top * (u * s + 225.0 * (u / 15.0).asin()) / 2.0
+                + s.powi(3) / 3.0
+        };
+        let want = integral(top) - integral(-c.y);
+        let out = chamfer_edges(&plate, &[edge], d, "c").unwrap();
+        let got = measure::volume(&plate) - measure::volume(&out);
+        assert!(
+            (got - want).abs() < 1e-6,
+            "d {d}: removed {got}, want {want}"
+        );
+    }
+}
