@@ -278,6 +278,69 @@ fn no_moving_candidate_face_holds_a_fold_inside_it() {
         "the faces taken to fold where a fin plan was refused"
     );
 }
+/// A cylinder about z, its middle at (3, 0, 1.5) and its seam turned off the x direction, tumbled:
+/// turned about z, and at once about the line along x through (0, 0, 1).
+fn tumbled_cylinder() -> (crate::topo::Brep, Motion) {
+    let frame = Frame::new(Vec3::new(3.0, 0.0, 0.7), Vec3::Z, Vec3::X).unwrap();
+    let mut body = crate::primitive::cylinder(&frame, 0.5, 1.6, "cylinder").unwrap();
+    body.transform(&crate::math::Transform::rotation(
+        Vec3::new(3.0, 0.0, 1.5),
+        Vec3::Z,
+        37f64.to_radians(),
+    ));
+    let motion = Motion::Then(
+        Box::new(Motion::Turn {
+            origin: Vec3::ZERO,
+            axis: Vec3::Z,
+            from: 0.0,
+            to: 1.0,
+        }),
+        Box::new(Motion::Turn {
+            origin: Vec3::new(0.0, 0.0, 1.0),
+            axis: Vec3::X,
+            from: 0.0,
+            to: 0.7,
+        }),
+    );
+    (body, motion)
+}
+
+// The turn about z carries each of the tumbled cylinder's ends within its own plane, so the planes
+// an end passes through are those of the turn about the line along x through (0, 0, 1): the planes
+// that touch a cylinder about that line, 0.3 in radius for the end at z = 0.7 and 1.3 for the one
+// at z = 2.3. That line lies on the body's side of both ends, so each half-space the body fills at
+// an instant holds all of that cylinder: where an end grazes a point of it, the end has just held
+// it and holds it again. The face each end's grazing line sweeps bounds only what the end's
+// outward-moving part sweeps, from within, and lies inside the whole sweep.
+#[test]
+fn the_ends_of_a_tumbled_cylinder_bound_their_own_sweeps_from_within() {
+    let (body, motion) = tumbled_cylinder();
+    let span = Span {
+        at: (0.0, 1.0),
+        held: (false, false),
+    };
+    let mut ctx = Ctx::new(&crate::ctx::Ctx::NONE, &body, &motion, span, None).unwrap();
+    ctx.laterals("test").unwrap();
+    let mut ends = std::collections::BTreeSet::new();
+    for side in ctx.sides.iter().filter(|s| s.whole && s.edge.is_none()) {
+        if matches!(
+            ctx.faces[side.owner].surface,
+            crate::geom::Surface::Plane(_)
+        ) {
+            assert!(
+                side.inner,
+                "an end's swept face is taken to bound the whole"
+            );
+            ends.insert(side.owner);
+        }
+    }
+    assert_eq!(
+        ends.len(),
+        2,
+        "each end sweeps a face along its grazing line"
+    );
+}
+
 fn crossed(turn: f64) -> (crate::topo::Brep, Motion) {
     let deg = |x: f64| x.to_radians();
     let frame = Frame::new(crate::math::Point3::new(3.0, 0.0, 2.0), Vec3::Z, Vec3::X).unwrap();

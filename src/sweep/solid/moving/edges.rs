@@ -475,6 +475,8 @@ pub(super) fn faces(ctx: &mut Ctx, feature: &str) -> Result<()> {
                     whole: fronts.len() == 1,
                     folds,
                     doubt: None,
+                    // An edge sweeps its face across the way it moves, not along an envelope.
+                    inner: false,
                     edge: Some(e),
                 });
             }

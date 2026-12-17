@@ -5,6 +5,11 @@
 //! cargo test --release --lib -- --ignored sweep_catalogue --nocapture
 //! ```
 //!
+//! Each body and motion is also swept in variants, which a fixed setup can hide wrong answers from:
+//! the body turned about the vertical line through its middle (for a body of revolution, its seam
+//! moved off the line a motion may start grazing along), the first and the second half of the
+//! motion, and, where the motion is two turns at once, the second at half its speed.
+//!
 //! Each case is one outcome: a solid that passes, a refusal and its reason, a wrong solid and
 //! which check it failed, an invalid one, a timeout, or a panic. A solid is checked four ways:
 //! `check::check`; at points on each face, the motion covers a point just inside and none just
@@ -20,7 +25,7 @@ use std::sync::Mutex;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use crate::math::{Frame, Point3, Vec3};
+use crate::math::{Frame, Point3, Transform, Vec3};
 use crate::rays::{Rays, Side};
 use crate::sweep::{Helix, Motion};
 use crate::topo::Brep;
@@ -37,7 +42,47 @@ enum Depth {
 struct Case {
     body: &'static str,
     motion: &'static str,
+    variant: Variant,
 }
+
+/// How a body and motion are changed from as they are drawn.
+#[derive(Clone, Copy, PartialEq)]
+enum Variant {
+    Drawn,
+    /// The body turned about the vertical line through its middle.
+    Turned,
+    /// The motion over the first half of its span.
+    FirstHalf,
+    /// The motion over the second half of its span.
+    SecondHalf,
+    /// Of two turns at once, the second at half its speed.
+    SecondSlower,
+}
+
+impl Variant {
+    fn all() -> [Variant; 5] {
+        [
+            Variant::Drawn,
+            Variant::Turned,
+            Variant::FirstHalf,
+            Variant::SecondHalf,
+            Variant::SecondSlower,
+        ]
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Variant::Drawn => "as drawn",
+            Variant::Turned => "turned 37°",
+            Variant::FirstHalf => "first half",
+            Variant::SecondHalf => "second half",
+            Variant::SecondSlower => "second slower",
+        }
+    }
+}
+
+/// Where the body's middle is drawn.
+const MIDDLE: Point3 = Point3::new(3.0, 0.0, 1.5);
 
 fn bodies() -> Vec<&'static str> {
     vec![
@@ -63,7 +108,7 @@ fn motions() -> Vec<&'static str> {
 }
 
 fn body(name: &str) -> (Brep, Depth) {
-    let at = Point3::new(3.0, 0.0, 1.5);
+    let at = MIDDLE;
     match name {
         "block" => {
             let (lo, s) = (at - Vec3::new(0.6, 0.6, 0.6), 1.2);
@@ -137,56 +182,102 @@ fn body(name: &str) -> (Brep, Depth) {
 }
 
 fn motion(name: &str) -> Motion {
+    motion_as(name, Variant::Drawn)
+        .expect("every motion is drawn")
+        .0
+}
+
+/// The motion of `name` as `variant` changes it, and where the body is placed before it moves;
+/// `None` where the variant does not apply.
+fn motion_as(name: &str, variant: Variant) -> Option<(Motion, Transform)> {
     let deg = |x: f64| x.to_radians();
-    let turn = |origin: Point3, axis: Vec3, from: f64, to: f64| Motion::Turn {
+    let (span, slow) = match variant {
+        Variant::Drawn | Variant::Turned => ((0.0, 1.0), 1.0),
+        Variant::FirstHalf => ((0.0, 0.5), 1.0),
+        Variant::SecondHalf => ((0.5, 1.0), 1.0),
+        Variant::SecondSlower => ((0.0, 1.0), 0.5),
+    };
+    // A stretch `from..to` read over the span, and over the span at the second turn's speed.
+    let part = |from: f64, to: f64| (from + (to - from) * span.0, from + (to - from) * span.1);
+    let turn = |origin: Point3, axis: Vec3, (from, to): (f64, f64)| Motion::Turn {
         origin,
         axis,
         from,
         to,
     };
+    let then = |first: Motion, second: Motion| Motion::Then(Box::new(first), Box::new(second));
+    let placed = match variant {
+        Variant::Turned => Transform::rotation(MIDDLE, Vec3::Z, deg(37.0)),
+        _ => Transform::IDENTITY,
+    };
+    let one = |m: Motion| (variant != Variant::SecondSlower).then_some((m, placed));
     match name {
-        "slide" => Motion::Slide(Vec3::new(1.5, 1.0, 0.5)),
-        "turn 90" => turn(Point3::ZERO, Vec3::Z, 0.0, deg(90.0)),
-        "turn 300" => turn(Point3::ZERO, Vec3::Z, 0.0, deg(300.0)),
-        "tilted turn 120" => turn(
+        "slide" => {
+            let v = Vec3::new(1.5, 1.0, 0.5);
+            let start = Transform::translation(v * span.0);
+            (variant != Variant::SecondSlower)
+                .then(|| (Motion::Slide(v * (span.1 - span.0)), placed.then(&start)))
+        }
+        "turn 90" => one(turn(Point3::ZERO, Vec3::Z, part(0.0, deg(90.0)))),
+        "turn 300" => one(turn(Point3::ZERO, Vec3::Z, part(0.0, deg(300.0)))),
+        "tilted turn 120" => one(turn(
             Point3::new(1.0, 0.0, 0.0),
             Vec3::new(0.3, 0.2, 1.0),
-            0.0,
-            deg(120.0),
-        ),
-        "tumble" => Motion::Then(
-            Box::new(turn(Point3::ZERO, Vec3::Z, 0.0, 1.0)),
-            Box::new(turn(Point3::new(0.0, 0.0, 1.0), Vec3::X, 0.0, 0.7)),
-        ),
+            part(0.0, deg(120.0)),
+        )),
+        "tumble" => Some((
+            then(
+                turn(Point3::ZERO, Vec3::Z, part(0.0, 1.0)),
+                turn(Point3::new(0.0, 0.0, 1.0), Vec3::X, part(0.0, 0.7 * slow)),
+            ),
+            placed,
+        )),
         "crossed" => {
             let (l, a, h) = (deg(45.0), deg(20.0), std::f64::consts::FRAC_1_SQRT_2);
-            Motion::Then(
-                Box::new(turn(
-                    Point3::new(2.0, 0.0, 0.0),
-                    Vec3::Z,
-                    0.7 * deg(-100.0),
-                    0.7 * deg(100.0),
-                )),
-                Box::new(turn(
-                    Point3::new(0.0, h * l.cos(), h * l.sin()),
-                    Vec3::new(a.cos(), a.sin() * l.cos(), a.sin() * l.sin()),
-                    deg(-100.0),
-                    deg(100.0),
-                )),
-            )
+            let second = (deg(-100.0) * slow, deg(100.0) * slow);
+            Some((
+                then(
+                    turn(
+                        Point3::new(2.0, 0.0, 0.0),
+                        Vec3::Z,
+                        part(0.7 * deg(-100.0), 0.7 * deg(100.0)),
+                    ),
+                    turn(
+                        Point3::new(0.0, h * l.cos(), h * l.sin()),
+                        Vec3::new(a.cos(), a.sin() * l.cos(), a.sin() * l.sin()),
+                        part(second.0, second.1),
+                    ),
+                ),
+                placed,
+            ))
         }
-        "screw" => Motion::Screw {
-            screw: Helix {
-                origin: Point3::ZERO,
-                axis: Vec3::Z,
-                rise: 0.15,
-                sign: 1.0,
-            },
-            from: 0.0,
-            to: 4.0,
-        },
+        "screw" => {
+            let (from, to) = part(0.0, 4.0);
+            one(Motion::Screw {
+                screw: Helix {
+                    origin: Point3::ZERO,
+                    axis: Vec3::Z,
+                    rise: 0.15,
+                    sign: 1.0,
+                },
+                from,
+                to,
+            })
+        }
         _ => unreachable!("no motion {name}"),
     }
+}
+
+/// The body of `name` placed by `placed`, and its depth read back through the placement.
+fn placed_body(name: &str, placed: &Transform) -> (Brep, Depth) {
+    let (mut b, depth) = body(name);
+    b.transform(placed);
+    let back = placed.inverse();
+    let depth = match depth {
+        Depth::Exact(d) => Depth::Exact(Box::new(move |p: Point3| d(back.point(p)))),
+        Depth::Classified => Depth::Classified,
+    };
+    (b, depth)
 }
 
 /// A fixed sequence of numbers in [0, 1): the same points every run.
@@ -312,8 +403,8 @@ fn sweep(body: &Brep, motion: &Motion) -> Result<crate::Result<Brep>, String> {
 }
 
 fn judge(case: &Case) -> (Outcome, Duration) {
-    let (b, depth) = body(case.body);
-    let m = motion(case.motion);
+    let (m, placed) = motion_as(case.motion, case.variant).expect("a case's variant applies");
+    let (b, depth) = placed_body(case.body, &placed);
     let start = Instant::now();
     let swept = sweep(&b, &m);
     let took = start.elapsed();
@@ -460,9 +551,16 @@ fn sweep_catalogue() {
     let cases: Vec<Case> = bodies()
         .into_iter()
         .flat_map(|b| {
-            motions()
-                .into_iter()
-                .map(move |m| Case { body: b, motion: m })
+            motions().into_iter().flat_map(move |m| {
+                Variant::all()
+                    .into_iter()
+                    .filter(move |&v| motion_as(m, v).is_some())
+                    .map(move |v| Case {
+                        body: b,
+                        motion: m,
+                        variant: v,
+                    })
+            })
         })
         .collect();
     let next = Mutex::new(0usize);
@@ -490,8 +588,8 @@ fn sweep_catalogue() {
     let mut counts = std::collections::BTreeMap::<&str, usize>::new();
     let mut reasons = std::collections::BTreeMap::<String, Vec<String>>::new();
     eprintln!(
-        "\n{:<14} {:<16} {:>7}  outcome",
-        "body", "motion", "seconds"
+        "\n{:<14} {:<16} {:<14} {:>7}  outcome",
+        "body", "motion", "variant", "seconds"
     );
     for (k, outcome, took) in &results {
         let case = &cases[*k];
@@ -505,15 +603,18 @@ fn sweep_catalogue() {
         };
         *counts.entry(word).or_default() += 1;
         if let Outcome::Refused(r) = outcome {
-            reasons
-                .entry(r.clone())
-                .or_default()
-                .push(format!("{} / {}", case.body, case.motion));
+            reasons.entry(r.clone()).or_default().push(format!(
+                "{} / {} / {}",
+                case.body,
+                case.motion,
+                case.variant.name()
+            ));
         }
         eprintln!(
-            "{:<14} {:<16} {:>7.1}  {word} {detail}",
+            "{:<14} {:<16} {:<14} {:>7.1}  {word} {detail}",
             case.body,
             case.motion,
+            case.variant.name(),
             took.as_secs_f64()
         );
     }

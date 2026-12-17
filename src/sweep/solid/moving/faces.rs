@@ -558,7 +558,8 @@ fn make_sides(
         // side the face moves outward on, it folds back over that side and faces the other way:
         // on the outer side of a turn the curve bounds what that side sweeps from within.
         let tau = map.tau(at);
-        let side = if map.rise(tau, uv) >= 0.0 { 1.0 } else { -1.0 };
+        let inner = map.rise(tau, uv) < 0.0;
+        let side = if inner { -1.0 } else { 1.0 };
         let mut outward = ctx.pose(tau).vector(map.normal(uv) * side);
         if let Some(want_flip) = base_flip {
             let h = plane.scale() * 1e-6;
@@ -602,6 +603,7 @@ fn make_sides(
             whole: true,
             folds,
             doubt: None,
+            inner,
             edge: None,
         });
     }

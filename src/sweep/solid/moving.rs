@@ -323,9 +323,9 @@ fn within(
 ) -> Result<Brep> {
     let mut ctx = Ctx::new(run, body, motion, whole, None)?;
     ctx.laterals(feature)?;
-    // A face that folds back on itself cannot bound the whole: what the faces moving outward
-    // sweep is united instead.
-    if !ctx.sides.iter().any(|s| s.whole && s.folds) {
+    // A face that folds back on itself, or bounds its face's sweep from within, cannot bound the
+    // whole: what the faces moving outward sweep is united instead.
+    if !ctx.sides.iter().any(|s| s.whole && (s.folds || s.inner)) {
         match ctx.assemble(None) {
             Err(Error::InvalidResult(_)) => {}
             other => return other,
@@ -527,6 +527,12 @@ struct Side {
     /// directly but united and trimmed, where the trim judges each face by whether the body
     /// reaches it.
     doubt: Option<String>,
+    /// Whether it bounds what its face sweeps from within, on the inner side of a turn: the face's
+    /// grazing curve, where the rate's change along the way a point of space moves over the body
+    /// ([`charmap::CharMap::rise`]) is negative. Each point of it is held by the body just before
+    /// and just after the instant the body grazes it there, its depth then least, so it lies inside
+    /// the whole sweep and bounds only the sweep of the face's outward-moving part.
+    inner: bool,
     /// The edge whose plane of (τ, edge parameter) its surface is fitted at, for an edge's face.
     edge: Option<usize>,
 }
