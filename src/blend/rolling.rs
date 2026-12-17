@@ -140,7 +140,9 @@ const JOIN: f64 = 0.5;
 /// side's ([`Roll::trim_tangent`]). At no more, the side's contact crosses the end face's surface
 /// where the two all but touch, a crossing known only to the sections' own error over that sine,
 /// and the end face's surface lies within that sine squared over the two faces' curvatures'
-/// difference, below the tolerance, of the side's between that crossing and their edge.
+/// difference, below the tolerance, of the side's between that crossing and their edge. And at
+/// which the section's point at a contact's end may leave the end face's surface, at most, as the
+/// blend runs on, for it only to touch it there ([`Roll::touches`]).
 const NEARLY_TANGENT: f64 = 1e-3;
 /// Even steps along the chain at which an angled bevel's reach is measured.
 const REACH_STEPS: usize = 16;
@@ -3883,6 +3885,18 @@ impl Roll<'_> {
         };
         Ok(e.side(q).abs().max((q - p).dot(n).abs()))
     }
+
+    /// Whether the section's point at `v` = `k` only touches end `e`'s face at `s`, its `s*`
+    /// there: running on along the blend, the point leaves the face's surface by no more than
+    /// [`NEARLY_TANGENT`] of the way it moves, as a contact does a hole it is tangent to.
+    fn touches(&self, e: &End, k: usize, s: f64) -> Result<bool> {
+        let v = k as f64;
+        let sec = self.section(s, None)?;
+        let step = 1e-4 * self.radius;
+        let a = self.section(s - step, Some(sec.guess()))?.at(v)?;
+        let b = self.section(s + step, Some(sec.guess()))?.at(v)?;
+        Ok((e.side(b) - e.side(a)).abs() <= NEARLY_TANGENT * b.dist(a))
+    }
 }
 
 /// The root of `g` nearest `from` going `way` (±1), the first change of its sign from `g(from)`
@@ -4758,10 +4772,47 @@ fn joined_surface(surfaces: &[&NurbsSurface], near: f64) -> Option<NurbsSurface>
 struct Trim {
     /// `(v, s*)` samples, `v` increasing from 0 to 1.
     samples: Vec<(f64, f64)>,
+    /// The curve, whose parameter runs from 0 to 1 as `v` does, spaced as `grade` says.
     curve: BSpline,
+    grade: Grade,
+}
+
+/// How a trim curve's parameter `t` spaces the section's `v`, both from 0 to 1: evenly, or closing
+/// up towards each end where the section's point only touches the end face ([`Roll::touches`]).
+/// There `s*` goes as the square root of `v`'s distance from that end, which no polynomial in `v`
+/// follows; in `t`, that distance growing as the square of `t`'s, it is smooth, and so is the trim
+/// curve.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Grade([bool; 2]);
+
+impl Grade {
+    /// The section's `v` at the curve's parameter `t`.
+    fn v(self, t: f64) -> f64 {
+        match self.0 {
+            [false, false] => t,
+            [true, false] => t * t,
+            [false, true] => t * (2.0 - t),
+            [true, true] => t * t * (3.0 - 2.0 * t),
+        }
+    }
+
+    /// The curve's parameter at the section's `v`, the inverse of [`Grade::v`].
+    fn t(self, v: f64) -> f64 {
+        match self.0 {
+            [false, false] => v,
+            [true, false] => v.sqrt(),
+            [false, true] => 1.0 - (1.0 - v).sqrt(),
+            [true, true] => 0.5 - ((1.0 - 2.0 * v).asin() / 3.0).sin(),
+        }
+    }
 }
 
 impl Trim {
+    /// The point of the trim at the section's `v`.
+    fn at(&self, v: f64) -> Point3 {
+        self.curve.eval(self.grade.t(v))
+    }
+
     /// `s*` at `v`, read off the samples.
     fn s_at(&self, v: f64) -> f64 {
         let k = self
@@ -5042,36 +5093,68 @@ fn fit_round_the_cylinder(
 }
 
 fn fit_trim(ctx: &Ctx, roll: &Roll, e: &End, from: f64) -> Result<Trim> {
-    for &n in &SAMPLES {
-        let vs: Vec<f64> = (0..=n).map(|i| i as f64 / n as f64).collect();
-        let mut samples = Vec::with_capacity(n + 1);
-        let mut pts = Vec::with_capacity(n + 1);
-        let mut last = from;
-        for &v in &vs {
-            ctx.poll()?;
-            let s = roll.trim_at(e, v, last)?;
-            last = s;
-            samples.push((v, s));
-            pts.push(roll.section(s, None)?.at(v)?);
+    let mut grade = Grade::default();
+    for (i, &n) in SAMPLES.iter().enumerate() {
+        let mut samples = trim_samples(ctx, roll, e, from, grade, n)?;
+        // The first count's ends tell where the section's point only touches the end face; a
+        // nearly tangent end face is trimmed through the side's crossing instead.
+        if i == 0 && e.tangent.is_none() {
+            let ends = (samples[0].1, samples[n].1);
+            grade = Grade([roll.touches(e, 0, ends.0)?, roll.touches(e, 1, ends.1)?]);
+            if grade != Grade::default() {
+                samples = trim_samples(ctx, roll, e, from, grade, n)?;
+            }
         }
-        let curve = BSpline::interpolate_at(&pts, &vs)?;
+        let pts = samples
+            .iter()
+            .map(|&(v, s)| roll.section(s, None)?.at(v))
+            .collect::<Result<Vec<_>>>()?;
+        let ts: Vec<f64> = (0..=n).map(|i| i as f64 / n as f64).collect();
+        let curve = BSpline::interpolate_at(&pts, &ts)?;
         let mut worst = 0.0f64;
         for (i, &(_, near)) in samples[..n].iter().enumerate() {
             ctx.poll()?;
-            let v = (i as f64 + 0.5) / n as f64;
+            let t = (i as f64 + 0.5) / n as f64;
+            let v = grade.v(t);
             let s = roll.trim_at(e, v, near)?;
-            let miss = if e.tangent.is_some() {
-                roll.trim_miss(e, v, s, curve.eval(v))?
+            let miss = if e.tangent.is_some() || grade != Grade::default() {
+                roll.trim_miss(e, v, s, curve.eval(t))?
             } else {
-                curve.eval(v).dist(roll.section(s, None)?.at(v)?)
+                curve.eval(t).dist(roll.section(s, None)?.at(v)?)
             };
             worst = worst.max(miss);
         }
         if worst <= FIT * tol::LINEAR {
-            return Ok(Trim { samples, curve });
+            return Ok(Trim {
+                samples,
+                curve,
+                grade,
+            });
         }
     }
     unsupported("whose trim by its end face does not fit within the tolerance")
+}
+
+/// `n + 1` samples `(v, s*)` of end `e`'s trim spaced as `grade` says, each sought from the
+/// last, the first from `from`.
+fn trim_samples(
+    ctx: &Ctx,
+    roll: &Roll,
+    e: &End,
+    from: f64,
+    grade: Grade,
+    n: usize,
+) -> Result<Vec<(f64, f64)>> {
+    let mut samples = Vec::with_capacity(n + 1);
+    let mut last = from;
+    for i in 0..=n {
+        ctx.poll()?;
+        let v = grade.v(i as f64 / n as f64);
+        let s = roll.trim_at(e, v, last)?;
+        last = s;
+        samples.push((v, s));
+    }
+    Ok(samples)
 }
 
 /// The index among `ends` of the chain's start where `at_start`, else of its end: `None` where
@@ -7322,8 +7405,8 @@ fn rolled(
         // The trim's own ends first, so a crossing a hair from either merges into it.
         vs[2..].sort_by(f64::total_cmp);
         for v in vs {
-            let p = t.curve.eval(v);
-            let near = |x: &OrderedF64| t.curve.eval(x.0).dist(p) <= 10.0 * tol::LINEAR;
+            let p = t.at(v);
+            let near = |x: &OrderedF64| t.at(x.0).dist(p) <= 10.0 * tol::LINEAR;
             if !trim_splits[ti].iter().any(near) {
                 trim_splits[ti].insert(OrderedF64(v));
             }
@@ -7333,9 +7416,10 @@ fn rolled(
     for (ti, t) in trims.iter().enumerate() {
         let vs: Vec<f64> = trim_splits[ti].iter().map(|x| x.0).collect();
         for w in vs.windows(2) {
-            let a = vertex_at(&mut out, t.curve.eval(w[0]));
-            let b = vertex_at(&mut out, t.curve.eval(w[1]));
-            let e = out.add_edge(Curve::BSpline(t.curve.clone()), (w[0], w[1]), a, b);
+            let a = vertex_at(&mut out, t.at(w[0]));
+            let b = vertex_at(&mut out, t.at(w[1]));
+            let range = (t.grade.t(w[0]), t.grade.t(w[1]));
+            let e = out.add_edge(Curve::BSpline(t.curve.clone()), range, a, b);
             trim_edges[ti].insert(OrderedF64(w[0]), e);
         }
     }
@@ -8291,7 +8375,7 @@ fn rolled(
             if let Some(ti) = end_index(&ends, at_start) {
                 for (&OrderedF64(v0), &e) in &trim_edges[ti] {
                     let x = out.edge(e);
-                    let mid = 0.5 * (x.range.0 + x.range.1);
+                    let mid = trims[ti].grade.v(0.5 * (x.range.0 + x.range.1));
                     let s = trims[ti].s_at(mid);
                     if s > sg.a + 1e-9 && s < sg.b - 1e-9 {
                         parts.push((v0, on_face(e, !at_start, Vec2::new(s, mid), out)));
