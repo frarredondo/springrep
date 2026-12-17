@@ -35,10 +35,19 @@ jobs:
         include:
           - name: linux-aarch64
             runner: ubuntu-24.04-arm
-          - name: macos-aarch64
+            suite: all
+          - name: macos-aarch64 (lib)
             runner: macos-latest
-          - name: windows-x86_64
+            suite: lib
+          - name: macos-aarch64 (tests)
+            runner: macos-latest
+            suite: tests
+          - name: windows-x86_64 (lib)
             runner: windows-latest
+            suite: lib
+          - name: windows-x86_64 (tests)
+            runner: windows-latest
+            suite: tests
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.runner }}
     defaults:
@@ -49,10 +58,25 @@ jobs:
       - run: git config --global core.autocrlf false
       - uses: actions/checkout@v4
       - run: rustup show active-toolchain || rustup toolchain install
-      - run: cargo test --release --locked
+      - if: matrix.suite == 'all'
+        run: cargo test --release --locked
+      - if: matrix.suite == 'lib'
+        run: cargo test --release --locked --lib
+      # --tests would also run the library tests. Keep the example builds and
+      # doctests that Cargo includes by default when no target is selected.
+      - if: matrix.suite == 'tests'
+        run: |
+          cargo test --release --locked --test '*'
+          cargo build --release --locked --examples
+          cargo test --release --locked --doc
 
   # Where threads cannot be spawned and a panic aborts the whole test binary.
   wasm32-wasip1:
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [lib, tests]
+    name: wasm32-wasip1 (${{ matrix.suite }})
     runs-on: ubuntu-24.04
     env:
       WASMTIME: "50.0.3"
@@ -66,5 +90,8 @@ jobs:
           curl -sSfL "https://github.com/bytecodealliance/wasmtime/releases/download/v${WASMTIME}/wasmtime-v${WASMTIME}-x86_64-linux.tar.xz" | tar -xJ -C "$RUNNER_TEMP"
           echo "$RUNNER_TEMP/wasmtime-v${WASMTIME}-x86_64-linux" >> "$GITHUB_PATH"
       - name: Run WASI test binaries in parallel
-        run: python3 .github/wasm-tests.py
-      - run: cargo test --release --locked --target wasm32-wasip1 --doc
+        run: python3 .github/wasm-tests.py --${{ matrix.suite }}
+      - if: matrix.suite == 'tests'
+        run: cargo build --release --locked --target wasm32-wasip1 --examples
+      - if: matrix.suite == 'tests'
+        run: cargo test --release --locked --target wasm32-wasip1 --doc
