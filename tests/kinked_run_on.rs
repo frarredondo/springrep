@@ -20,6 +20,7 @@ use springrep::{
     math::{Frame, Point3, Transform, Vec2, Vec3},
     measure, primitive,
     profile::{NamedSegment, Profile, Segment},
+    rays::Rays,
     step,
     sweep::extrude,
     tol,
@@ -274,6 +275,44 @@ fn a_bevel_stops_on_a_tapered_hole() {
     );
     let got = measure::volume(&plate) - measure::volume(&out);
     assert!((got - want).abs() < 1e-6, "removed {got}, want {want}");
+}
+
+#[test]
+fn a_bevel_ends_on_a_boss_that_bulges_back_across_its_end() {
+    // A boss of radius 2.25 about x = c overhangs the block's side, its foot level with the bevel's
+    // bottom or below it. Where c ≤ 0.5 its wall meets the rim at x = 0 and still bulges back
+    // over the bevel, on 0 < x < 2c and most at x = c, where it stands at y = 18.75.
+    let r: f64 = 2.25;
+    let base = primitive::block(&Frame::WORLD, Vec3::new(39.0, 26.0, 18.0), "base").unwrap();
+    for (c, foot) in [(0.5, 17.0), (0.5, 16.5), (0.3, 17.0), (0.03, 17.0)] {
+        let at = Frame::WORLD.translated(Vec3::new(c, 16.5, foot));
+        let boss = primitive::cylinder(&at, r, 5.0, "boss").unwrap();
+        let body = boolean::union(&base, &boss).unwrap();
+        let edge = measure::edge_at(&body, Point3::new(0.0, 22.0, 18.0))
+            .unwrap()
+            .0;
+        let out = chamfer_edges(&body, &[edge], 1.0, "c").unwrap();
+
+        // At x the bevel is 1 − x deep and runs from y = 26 back to the wall at
+        // 16.5 + √(r² − (x − c)²). With u = x − c, the wall takes ∫(1 − c − u)√(r² − u²) du
+        // over [−c, 1 − c] off the 9.5 mm run.
+        let s = |u: f64| (u * (r * r - u * u).sqrt() + r * r * (u / r).asin()) / 2.0;
+        let m = |u: f64| (r * r - u * u).powf(1.5) / 3.0;
+        let want = 9.5 / 2.0 - (1.0 - c) * (s(1.0 - c) - s(-c)) - (m(1.0 - c) - m(-c));
+        let got = measure::volume(&body) - measure::volume(&out);
+        assert!(
+            (got - want).abs() < 1e-6,
+            "c {c}, foot {foot}: removed {got}, want {want}"
+        );
+        // Halfway between the vertex and the wall at x = c.
+        let under = Point3::new(c, 16.5 + (r + (r * r - c * c).sqrt()) / 2.0, 17.8);
+        assert_eq!(
+            Rays::new(&out).unwrap().holds(under),
+            Some(true),
+            "c {c}, foot {foot}"
+        );
+        assert!(check::check(&out).is_empty(), "{:?}", check::check(&out));
+    }
 }
 
 #[test]

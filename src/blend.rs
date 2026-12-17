@@ -7398,10 +7398,11 @@ fn piece(s: &Section, o: &Outline, ends: [End; 2], runs: [f64; 2], feature: &str
             // vertex. The other end, or a ring's far side, may lie on the wrong side of this end's
             // surface, so only that neighbourhood is trimmed.
             let reach = 1.25 * (ext[k].max(back[k]) + o.radius);
-            // A curved face the end section lies wholly on the kept side of enters the piece
-            // only past the vertex: where it comes back across the piece behind the vertex, as a
-            // smaller circle's wall continued round does across a ring that kinks into it, that
-            // is the surface's far side, and the edge's own run up to the vertex keeps it.
+            // A curved face the end section lies wholly on the kept side of, along its sides and
+            // not only at its corners, enters the piece only past the vertex: where it comes back
+            // across the piece behind the vertex, as a smaller circle's wall continued round does
+            // across a ring that kinks into it, that is the surface's far side, and the edge's own
+            // run up to the vertex keeps it.
             let onward = match s.path {
                 Path::Prism { frame, .. } => frame.z,
                 Path::Ring {
@@ -7415,7 +7416,8 @@ fn piece(s: &Section, o: &Outline, ends: [End; 2], runs: [f64; 2], feature: &str
             } else {
                 let enters = cap_points(o)
                     .into_iter()
-                    .any(|q| clip_takes(&clip, s.path.place(q, k == 1)));
+                    .any(|q| clip_takes(&clip, s.path.place(q, k == 1)))
+                    || side_enters(s, o, &clip, k);
                 // A line square to the axis of a cylinder or cone kept on the inside crosses it
                 // either side of the plane through the axis at the same distance. The near
                 // crossings are the surface's far side, which the edge's run up to the vertex
@@ -7517,6 +7519,33 @@ fn clip_takes(clip: &Clip, p: Point3) -> bool {
     } else {
         off < -tol::LINEAR
     }
+}
+
+/// Whether `clip` takes away a point inside a straight side of end `k`'s section, as a cylinder
+/// through both its ends takes the chord between them. How far a point of the side lies off the
+/// surface, squared against the radius shifted by the tolerance, is a quadratic along it, so its
+/// one turning point is the only place inside the side to ask; its ends are asked with the corners.
+fn side_enters(s: &Section, o: &Outline, clip: &Clip, k: usize) -> bool {
+    let Clip::About {
+        origin,
+        axis,
+        r0,
+        slope,
+        inside,
+    } = *clip
+    else {
+        return false;
+    };
+    let shift = if inside { tol::LINEAR } else { -tol::LINEAR };
+    o.profile.loops.iter().flat_map(|l| &l.segments).any(|sg| {
+        let Segment::Line { a, b } = sg.segment else {
+            return false;
+        };
+        let (p0, p1) = (s.path.place(a, k == 1), s.path.place(b, k == 1));
+        let [qa, qb, _, _] = off_round(p0 - origin, p1 - p0, axis, r0 + shift, slope);
+        let t = -qb / qa;
+        t > 0.0 && t < 1.0 && clip_takes(clip, p0 + (p1 - p0) * t)
+    })
 }
 
 /// `tool` less what lies on the wrong side of `clip` within `reach` of `at`.
