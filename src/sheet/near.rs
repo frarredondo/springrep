@@ -137,6 +137,9 @@ fn assembled(
             cuts,
         )?);
     }
+    for (plane, normal) in apexes(sheet, d)? {
+        parts.push(apex(&plane, normal, d, feature)?);
+    }
     let union =
         |cells: &[Brep]| boolean::twins::union_all_in(ctx, &cells.iter().collect::<Vec<_>>());
     let joined = || match join_caps(&parts) {
@@ -1035,4 +1038,72 @@ fn corner(
         }
     }
     Ok(piece)
+}
+
+/// The apexes of the cone faces of `sheet` that its front turns convex at, where the faces close
+/// round the apex and the faces moved `d` end off the axis: every face there lies on the one nappe
+/// of the one cone, no edge there is free, and the front leans out from the axis. Each comes with
+/// the frame of a plane through the axis, its origin at the apex, its x axis out from the axis and
+/// its y axis along the way the front leans, and the front normal in that plane.
+pub(super) fn apexes(sheet: &Brep, d: f64) -> Result<Vec<(Frame, Vec2)>> {
+    let mut seen = Vec::new();
+    let mut out = Vec::new();
+    for c in sheet.coedge_ids() {
+        let f = sheet.coedge_face(c);
+        let x = sheet.edge(sheet.coedge(c).edge);
+        let v = x.start;
+        let face = sheet.face(f);
+        let Surface::Cone(cone) = &face.surface else {
+            continue;
+        };
+        if x.curve.is_some() || sheet.is_vertex_loop(sheet.coedge(c).lp) || seen.contains(&v) {
+            continue;
+        }
+        seen.push(v);
+        let p = sheet.vertex(v).point;
+        let side = |g: FaceId| {
+            let uv = boolean::face_domain(sheet, g).interior_point()?;
+            Some((sheet.face(g).surface.eval(uv.x, uv.y) - p).dot(cone.frame.z))
+        };
+        let Some(uv) = boolean::face_domain(sheet, f).interior_point() else {
+            return unsupported("a cone face with no interior point");
+        };
+        let own = (face.surface.eval(uv.x, uv.y) - p).dot(cone.frame.z);
+        let closed = sheet.edge_ids().all(|e| {
+            let y = sheet.edge(e);
+            let uses = sheet.edge_uses(e);
+            (y.start != v && y.end != v)
+                || ((y.curve.is_none() || uses.len() == 2)
+                    && uses.iter().all(|&u| {
+                        let g = sheet.coedge_face(u);
+                        boolean::same_domain(&sheet.face(g).surface, &face.surface)
+                            && side(g).is_some_and(|s| s * own > 0.0)
+                    }))
+        });
+        if !closed {
+            continue;
+        }
+        let n = face.surface.normal(uv.x, uv.y);
+        let n = if face.reversed { -n } else { n };
+        let axis = cone.frame.z;
+        let off = face.surface.eval(uv.x, uv.y) - cone.frame.origin;
+        let Some(away) = (off - axis * off.dot(axis)).unit() else {
+            return unsupported("a cone face on its axis");
+        };
+        if d * n.dot(away) <= tol::LINEAR {
+            continue;
+        }
+        let axis = if n.dot(axis) > 0.0 { axis } else { -axis };
+        let plane = Frame::new(p, -axis.cross(cone.frame.x), cone.frame.x)?;
+        out.push((plane, Vec2::new(n.dot(away), n.dot(axis))));
+    }
+    Ok(out)
+}
+
+/// The part of the ball of radius `d` about an apex that the front normals there sweep: the sector
+/// from `normal` to the y axis of `plane`, turned about that axis.
+fn apex(plane: &Frame, normal: Vec2, d: f64, feature: &str) -> Result<Brep> {
+    let profile = sector_profile(Vec2::ZERO, normal, Vec2::new(0.0, 1.0), d, feature);
+    let turned = revolve(&profile, plane, plane.origin, plane.y, TAU, feature)?;
+    Ok(rounded(turned, feature))
 }

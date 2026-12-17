@@ -334,6 +334,131 @@ fn offset_across_a_crease_and_a_corner() {
 }
 
 #[test]
+fn an_outward_offset_of_a_closed_cone_caps_its_apex() {
+    // The side's normal rises at s = R/L. The parallel side ends at z = H + ds, and a spherical
+    // cap of height d(1 − s) closes the tip. The base round turns from -z to the side's normal.
+    let (r, h, d) = (5.5_f64, 6.0, 0.4);
+    let l = r.hypot(h);
+    let s = r / l;
+    let c = crate::primitive::cone(&Frame::WORLD, r, 0.0, h, "c").unwrap();
+    let closed = from_faces(&c, &c.face_ids().collect::<Vec<_>>()).unwrap();
+    let out = offset(&closed, d, "o").unwrap();
+    assert!(check::check_sheet(&out).is_empty());
+    assert_eq!(boundary(&out), 0);
+    close(measure::bbox(&out).max.z, h + d);
+    let base = PI * r * r;
+    let side = PI * (r * l + 2.0 * d * h);
+    let round = TAU * d * (r * (-s).acos() + d * (1.0 + s));
+    let cap = TAU * d * d * (1.0 - s);
+    close(measure::area(&out), base + side + round + cap);
+}
+
+#[test]
+fn an_outward_offset_of_a_cone_joined_from_halves_caps_its_apex() {
+    // Each half turned from its own side of the axis, so their frames differ.
+    let half = |x: Vec3| {
+        let profile = Profile::polygon(
+            &[Vec2::ZERO, Vec2::new(5.5, 0.0), Vec2::new(0.0, 6.0)],
+            &["bottom", "side", "axis"],
+        );
+        let plane = Frame::new(Vec3::ZERO, x.cross(Vec3::Z), x).unwrap();
+        revolve(&profile, &plane, Vec3::ZERO, Vec3::Z, PI, "c").unwrap()
+    };
+    let (a, b) = (half(Vec3::X), half(-Vec3::X));
+    let faces: Vec<_> = [&a, &b]
+        .into_iter()
+        .flat_map(|h| named(h, &["c.side"]).into_iter().map(move |f| (h, f)))
+        .collect();
+    let sheet = from_faces_of(&faces, None).unwrap();
+    let out = offset(&sheet, 0.4, "o").unwrap();
+    assert!(check::check_sheet(&out).is_empty());
+    close(measure::bbox(&out).max.z, 6.4);
+}
+
+#[test]
+fn an_hourglass_meeting_at_one_apex_is_offset_without_a_cap() {
+    // Two nappes of one double cone, each from radius 2 to the apex over 3. Moved d out along
+    // (3, 2)/L, each runs from radius 2 + 3d/L at its rim to 13d/3L where the two meet.
+    let p = Vec2::new;
+    let run = [
+        NamedSegment::line(p(2.0, 0.0), p(0.0, 3.0), "bottom"),
+        NamedSegment::line(p(0.0, 3.0), p(2.0, 6.0), "top"),
+    ];
+    let plane = Frame::new(Vec3::ZERO, -Vec3::Y, Vec3::X).unwrap();
+    let hourglass = sheet::revolve(&run, &plane, Vec3::ZERO, Vec3::Z, TAU, "h").unwrap();
+    let (d, l) = (0.4, 13f64.sqrt());
+    let (outer, inner) = (2.0 + 3.0 * d / l, 13.0 * d / (3.0 * l));
+    let out = offset(&hourglass, d, "o").unwrap();
+    assert_eq!(boundary(&out), 2);
+    let slant = (outer - inner) * l / 2.0;
+    close(measure::area(&out), 2.0 * PI * (outer + inner) * slant);
+    assert!(thicken(&hourglass, d, 0.0, Corners::Sharp, "t").is_ok());
+}
+
+#[test]
+fn a_cone_too_flat_to_open_at_its_apex_still_offsets() {
+    // The moved side ends 5e-8 from the axis, within the tolerance: no cap is needed.
+    let c = crate::primitive::cone(&Frame::WORLD, 10.0, 0.0, 1e-3, "c").unwrap();
+    let side = from_faces(&c, &named(&c, &["c.side"])).unwrap();
+    let out = offset(&side, 5e-4, "o").unwrap();
+    assert!(check::check_sheet(&out).is_empty());
+    let out = thicken(&side, 5e-4, 0.0, Corners::Rounded, "t").unwrap();
+    assert!(check::check(&out).is_empty());
+}
+
+#[test]
+fn a_sharp_thicken_over_a_cones_apex_is_refused() {
+    // Sharp, the moved side would run on past the apex to a point of its own.
+    let c = crate::primitive::cone(&Frame::WORLD, 5.5, 0.0, 6.0, "c").unwrap();
+    let side = from_faces(&c, &named(&c, &["c.side"])).unwrap();
+    assert!(matches!(
+        thicken(&side, 0.4, 0.0, Corners::Sharp, "t"),
+        Err(Error::Unsupported(_))
+    ));
+}
+
+#[test]
+fn a_sharp_thicken_into_a_closed_cone_shrinks_it_about_its_inscribed_sphere() {
+    // The base and side both touch the inscribed sphere, so moving them in by d scales the cone
+    // about its centre by (ρ − d)/ρ.
+    let (r, h, d) = (5.5_f64, 6.0, 0.4);
+    let rho = r * h / (r + r.hypot(h));
+    let c = crate::primitive::cone(&Frame::WORLD, r, 0.0, h, "c").unwrap();
+    let closed = from_faces(&c, &c.face_ids().collect::<Vec<_>>()).unwrap();
+    let out = thicken(&closed, 0.0, d, Corners::Sharp, "t").unwrap();
+    assert!(check::check(&out).is_empty());
+    let (volume, k) = (PI * r * r * h / 3.0, (rho - d) / rho);
+    close(measure::volume(&out), volume * (1.0 - k.powi(3)));
+}
+
+#[test]
+fn an_open_pencil_offset_out_closes_over_its_tip() {
+    let p = Vec2::new;
+    let plane = Frame::new(Vec3::ZERO, -Vec3::Y, Vec3::X).unwrap();
+    let run = [
+        NamedSegment::line(p(2.0, 0.0), p(2.0, 4.0), "side"),
+        NamedSegment::line(p(2.0, 4.0), p(0.0, 7.0), "tip"),
+    ];
+    let pencil = sheet::revolve(&run, &plane, Vec3::ZERO, Vec3::Z, TAU, "p").unwrap();
+    let d = 0.4;
+    let out = offset(&pencil, d, "o").unwrap();
+    assert_eq!(boundary(&out), 1);
+    assert!(check::check_sheet(&out).is_empty());
+    close(measure::bbox(&out).max.z, 7.0 + d);
+    // The cylinder, the arc of the shoulder turned, the cone moved out along its normal, and the
+    // ball's cap above that cone's top circle.
+    let a = (2.0f64 / 3.0).atan();
+    let r = d * a.cos();
+    close(
+        measure::area(&out),
+        TAU * (2.0 + d) * 4.0
+            + TAU * d * (2.0 * a + d * a.sin())
+            + PI * (r + 2.0 + r) * 13.0f64.sqrt()
+            + TAU * d * d * (1.0 - a.sin()),
+    );
+}
+
+#[test]
 fn offset_joins_moved_faces_on_one_surface() {
     let (a, b) = (5.0, 3.0);
     let arc = |start, sweep, name| {
