@@ -1633,7 +1633,9 @@ pub(crate) fn curve_curve_near(
 }
 
 /// The point near `p` on all three surfaces, by Newton steps on their tangent planes; `None` where
-/// two of them run together there, so the point is not fixed by them.
+/// two of them run together there, so the point is not fixed by them. Where the three meet at a
+/// small angle the steps can wander about the point within the surfaces' rounding, never
+/// settling: the nearest to all three of the points they pass is the one taken.
 pub(crate) fn on_three(surfs: [&Surface; 3], p: Point3) -> Option<Point3> {
     let planes = |p: Point3| {
         surfs.map(|s| {
@@ -1642,12 +1644,24 @@ pub(crate) fn on_three(surfs: [&Surface; 3], p: Point3) -> Option<Point3> {
             (n, (p - s.eval(uv.x, uv.y)).dot(n))
         })
     };
+    let off = |pl: &[(Vec3, f64); 3]| pl.iter().map(|&(_, d)| d.abs()).fold(0.0, f64::max);
     let mut p = p;
-    for _ in 0..30 {
-        let [(n0, d0), (n1, d1), (n2, d2)] = planes(p);
+    let mut best: Option<(f64, Point3)> = None;
+    for k in 0..30 {
+        let pl = planes(p);
+        let here = off(&pl);
+        if best.is_none_or(|b| here < b.0) {
+            best = Some((here, p));
+        }
+        let [(n0, d0), (n1, d1), (n2, d2)] = pl;
         let det = n0.dot(n1.cross(n2));
         if det.abs() <= tol::TANGENT {
-            return None;
+            // Tangent planes that run together where the steps start do not fix the point; met
+            // on the way, the point is already within the surfaces' rounding of where they meet.
+            if k == 0 {
+                return None;
+            }
+            break;
         }
         let step = (n1.cross(n2) * -d0 + n2.cross(n0) * -d1 + n0.cross(n1) * -d2) * (1.0 / det);
         p += step;
@@ -1655,10 +1669,11 @@ pub(crate) fn on_three(surfs: [&Surface; 3], p: Point3) -> Option<Point3> {
             break;
         }
     }
-    planes(p)
-        .iter()
-        .all(|&(_, d)| d.abs() <= 1e-3 * tol::LINEAR)
-        .then_some(p)
+    let here = off(&planes(p));
+    if best.is_none_or(|b| here < b.0) {
+        best = Some((here, p));
+    }
+    best.and_then(|(d, p)| (d <= 1e-3 * tol::LINEAR).then_some(p))
 }
 
 /// Where curve `c` crosses surface `surf` near parameter `s0`, by Newton steps along it; `None`
@@ -2014,6 +2029,29 @@ mod tests {
         geom::{Circle, Line, Plane},
         math::Frame,
     };
+
+    // A ball of radius 1 on the plane z = 0 touches it at the origin, where the plane x = 0
+    // passes too: the three meet there alone, and their tangent planes run together there. From
+    // near it, Newton's steps close on the origin while the planes they read come together.
+    #[test]
+    fn three_surfaces_meeting_where_their_tangent_planes_run_together_meet_there() {
+        let floor = Surface::Plane(Plane {
+            frame: Frame::WORLD,
+        });
+        let ball = Surface::Sphere(crate::geom::Sphere {
+            frame: Frame::WORLD.translated(Vec3::new(0.0, 0.0, 1.0)),
+            radius: 1.0,
+        });
+        let wall = Surface::Plane(Plane {
+            frame: Frame::new(Point3::ZERO, Vec3::X, Vec3::Y).unwrap(),
+        });
+        let q = on_three([&floor, &ball, &wall], Point3::new(0.01, 0.002, 5e-5))
+            .expect("the three meet at the origin");
+        assert!(q.norm() <= 1e-4, "{q:?}");
+        for s in [&floor, &ball, &wall] {
+            assert!(signed_distance(s, q).abs() <= 1e-3 * tol::LINEAR);
+        }
+    }
 
     fn line(o: [f64; 3], d: [f64; 3]) -> Curve {
         Curve::Line(Line {
