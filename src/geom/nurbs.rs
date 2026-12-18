@@ -1324,11 +1324,12 @@ const SEED_RUN: usize = 8;
 /// them costs about as much.
 const SCANS_BEFORE_BLOCKS: u32 = 16;
 
-/// A box round each row of the seeds and round each run of [`SEED_RUN`] seeds of a row, which
-/// say where no seed can be among the nearest, and the seeds that have another within the
-/// distance global projection takes as one point.
+/// A box round each group of [`SEED_RUN`] rows, each row of the seeds, and each run of
+/// [`SEED_RUN`] seeds of a row, which say where no seed can be among the nearest, and the seeds
+/// that have another within the distance global projection takes as one point.
 #[derive(Clone, Debug)]
 struct SeedBlocks {
+    groups: Vec<Aabb>,
     rows: Vec<Aabb>,
     runs: Vec<Aabb>,
     runs_per_row: usize,
@@ -2476,7 +2477,15 @@ impl NurbsSurface {
                 pts.iter().for_each(|&(_, q)| bb.add(q));
                 bb
             };
-            let rows = grid.seeds.chunks(grid.row).map(hull).collect();
+            let rows: Vec<Aabb> = grid.seeds.chunks(grid.row).map(hull).collect();
+            let groups = rows
+                .chunks(SEED_RUN)
+                .map(|chunk| {
+                    let mut bb = Aabb::EMPTY;
+                    chunk.iter().for_each(|b| bb.union(b));
+                    bb
+                })
+                .collect();
             let runs = grid
                 .seeds
                 .chunks(grid.row)
@@ -2508,6 +2517,7 @@ impl NurbsSurface {
                 }
             }
             SeedBlocks {
+                groups,
                 rows,
                 runs,
                 runs_per_row: grid.row.div_ceil(SEED_RUN),
@@ -2581,13 +2591,36 @@ impl NurbsSurface {
                 }
             }
         };
-        // The row whose box is nearest first, so the rest are measured against a near fourth.
-        let gaps: Vec<f64> = blocks.rows.iter().map(|b| box_gap2(b, p)).collect();
-        let first = (0..gaps.len()).min_by(|&a, &b| gaps[a].total_cmp(&gaps[b]))?;
+        // Start in the row whose group and row boxes are nearest, so the rest are pruned against
+        // a near fourth without scanning every row on long narrow surfaces.
+        let (first_group, _) = blocks
+            .groups
+            .iter()
+            .enumerate()
+            .map(|(g, b)| (g, box_gap2(b, p)))
+            .min_by(|a, b| a.1.total_cmp(&b.1))?;
+        let g_start = first_group * SEED_RUN;
+        let g_end = (g_start + SEED_RUN).min(blocks.rows.len());
+        let (first, _) = (g_start..g_end)
+            .map(|r| (r, box_gap2(&blocks.rows[r], p)))
+            .min_by(|a, b| a.1.total_cmp(&b.1))?;
         row(first, &mut near);
-        for (r, &gap) in gaps.iter().enumerate() {
-            if r != first && gap <= near[3].0 {
+        for (i, rb) in blocks.rows[g_start..g_end].iter().enumerate() {
+            let r = g_start + i;
+            if r != first && box_gap2(rb, p) <= near[3].0 {
                 row(r, &mut near);
+            }
+        }
+        for (g, gb) in blocks.groups.iter().enumerate() {
+            if g == first_group || box_gap2(gb, p) > near[3].0 {
+                continue;
+            }
+            let start = g * SEED_RUN;
+            let end = (start + SEED_RUN).min(blocks.rows.len());
+            for (i, rb) in blocks.rows[start..end].iter().enumerate() {
+                if box_gap2(rb, p) <= near[3].0 {
+                    row(start + i, &mut near);
+                }
             }
         }
         if crowded <= near[3].0 {
