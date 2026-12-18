@@ -56,8 +56,9 @@ fn assert_cut(out: &Brep, want: f64, h: f64) {
 }
 
 /// The edge at y = 0 bevelled 1 on the top and √1.01/0.9 down its wall, the edge at y = `h` 1
-/// down its wall and √1.01/0.9 on the top: each removes a triangle of area 1/1.8, half its reach
-/// across of 1/0.9 times its drop of 1, along 12 and 10.
+/// down its wall and √1.01/0.9 on the top. Each corner's angle has the sine 1/√1.01, so each
+/// removes a triangle of area 1/1.8, half the product of its setbacks times that sine, along 12
+/// and 10.
 #[test]
 fn bevels_on_the_arms_of_a_narrow_slot_stay_apart() {
     for h in [1.55, 1.75] {
