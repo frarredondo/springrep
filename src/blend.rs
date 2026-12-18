@@ -5683,7 +5683,7 @@ fn overlap(
                     _ => Vec2::ZERO,
                 };
                 let straight = matches!(
-                    (sections[i].trace[k], sections[j].trace[l]),
+                    (sections[i].touched(k).0, sections[j].touched(l).0),
                     (Trace::Line, Trace::Line)
                 );
                 let away = straight && dir_b.dot(dir) > 0.0;
