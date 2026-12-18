@@ -343,6 +343,7 @@ pub(super) fn blend(
     // body's faces whole, before the other pieces cut them: those go first.
     let mut order: Vec<(usize, Brep)> = pieces.into_iter().enumerate().collect();
     order.sort_by_key(|(r, _)| keeps[*r].is_some());
+    let round = FaceName::new(rolling::tool::MARK, "round");
     for (r, mut piece) in order {
         ctx.poll()?;
         for f in piece.face_ids().collect::<Vec<FaceId>>() {
@@ -357,7 +358,7 @@ pub(super) fn blend(
             } else if let (true, Some(k)) = (kept, keeps[r]) {
                 BTreeSet::from([FaceName::new(SIDE_MARK, format!("{}_{}", first_of[r], k))])
             } else if blend {
-                names.clone()
+                names.iter().cloned().chain([round.clone()]).collect()
             } else {
                 BTreeSet::new()
             };
@@ -384,6 +385,12 @@ pub(super) fn blend(
                  join the body: {e}"
             )),
         })?;
+        // A curved end wall can bend back into the piece's run on past a gap its whole section
+        // clears, and the piece would round the body again there, away from the run.
+        if patches(&out, &round) > 1 {
+            return unsupported("whose piece rounds the body again past a gap beyond its end");
+        }
+        out.rename_faces(|n| (*n != round).then(|| n.clone()));
     }
     let problems = check::check(&out);
     if !problems.is_empty() {
@@ -476,6 +483,30 @@ pub(super) fn contacts_on_body(
         }
     }
     on
+}
+
+/// How many patches the faces of `body` named `name` make, faces that share an edge being in one.
+fn patches(body: &Brep, name: &FaceName) -> usize {
+    let mut left: BTreeSet<FaceId> = body
+        .face_ids()
+        .filter(|&f| body.face(f).names.contains(name))
+        .collect();
+    let mut count = 0;
+    while let Some(first) = left.pop_first() {
+        count += 1;
+        let mut next = vec![first];
+        while let Some(f) = next.pop() {
+            for c in body.coedge_ids().filter(|&c| body.coedge_face(c) == f) {
+                for &d in body.edge_uses(body.coedge(c).edge) {
+                    let g = body.coedge_face(d);
+                    if left.remove(&g) {
+                        next.push(g);
+                    }
+                }
+            }
+        }
+    }
+    count
 }
 
 /// The centre of the circle through `a`, `b` and `c`, or none where they lie on a line.
