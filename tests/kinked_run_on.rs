@@ -218,6 +218,29 @@ fn a_chamfer_filling_under_a_boss_cap_is_trimmed_back_to_the_plane_through_the_a
 }
 
 #[test]
+fn a_blend_on_the_cap_of_a_steep_cone_still_ends_on_it_short_of_the_apex() {
+    // A cone of radius 10 along y from y = 5, narrowing at 45° to radius 1 at y = 14, its axis at
+    // x = 15 and z = 10. Its cap crosses the block's side x = 20 along a chord whose ends lie
+    // √75 either side of the plane through the axis, and blends of either kind on that chord,
+    // filled at the union or cut at the intersection, reach the cone well short of its apex.
+    let base = primitive::block(&Frame::WORLD, Vec3::new(20.0, 20.0, 20.0), "b").unwrap();
+    let at = Frame::new(Point3::new(15.0, 5.0, 10.0), Vec3::Y, -Vec3::X).unwrap();
+    let boss = primitive::cone(&at, 10.0, 1.0, 9.0, "t").unwrap();
+    for body in [
+        boolean::union(&base, &boss).unwrap(),
+        boolean::intersection(&base, &boss).unwrap(),
+    ] {
+        let edge = measure::edge_at(&body, Point3::new(20.0, 5.0, 10.0))
+            .unwrap()
+            .0;
+        for blend in [chamfer_edges, fillet_edges] {
+            let out = blend(&body, &[edge], 0.5, "c").unwrap();
+            assert!(check::check(&out).is_empty(), "{:?}", check::check(&out));
+        }
+    }
+}
+
+#[test]
 fn a_straight_blend_refuses_to_run_across_a_notch_centred_on_its_rim() {
     let plate = primitive::block(&Frame::WORLD, Vec3::new(60.0, 40.0, 10.0), "p").unwrap();
 
