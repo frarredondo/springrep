@@ -500,24 +500,28 @@ pub(super) fn beyond(
                 out.sunk = true;
                 break;
             }
+            let crosses = (0..=SAMPLES)
+                .map(|i| f(near + (far - near) * i as f64 / SAMPLES as f64))
+                .any(|x| x > tol::LINEAR);
             if step > 1 && rises_off(body, *end_face, v, curve, (near, far), SAMPLES) {
                 // A concave piece fills, and is joined to the body: where its strip runs off its
                 // face over a concave edge, it runs into the body under the face across, which
                 // takes in what lies there, as an end wall past a narrow corner chamfer does.
                 let into_body = !s.convex && convex(body, c) == Some(false);
-                if !into_body && !runs_on(body, *walked.last().expect("a step past the first"), c) {
+                if into_body || runs_on(body, *walked.last().expect("a step past the first"), c) {
+                    out.overhung = true;
+                    break;
+                }
+                // Over a convex edge it covers whole, as the rim of a relief drilled through its
+                // face, it spills onto the face across, which trims it.
+                if crosses || !spills_over(body, s, c, step) {
                     return Err(
                         "a blend whose strip runs off the face it rolls on, past the \
                                 edges beyond its end"
                             .into(),
                     );
                 }
-                out.overhung = true;
-                break;
             }
-            let crosses = (0..=SAMPLES)
-                .map(|i| f(near + (far - near) * i as f64 / SAMPLES as f64))
-                .any(|x| x > tol::LINEAR);
             walked.push(c);
             // A contact that ends on the edge's far vertex leaves that vertex where it is, on the
             // contact; the trims are the same, but sewing has no point to cut the edge back to.
