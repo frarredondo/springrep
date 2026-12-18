@@ -3625,10 +3625,10 @@ fn by_tools(
         boolean::boolean_in(ctx, &out, &tool, boolean::Op::Difference, &facts)
     };
     // Pieces cut alone commute. Where a straight piece cut after the arcs of its rim fails to
-    // split the faces their rounds left, the straight pieces are cut first.
+    // split the faces their rounds left, or to close the solid, the straight pieces are cut first.
     if alone && rings.contains(&true) && rings.contains(&false) {
         return match cuts.iter().cloned().try_fold(out.clone(), cut) {
-            Err(Error::Numerical(_)) => {
+            Err(Error::Numerical(_) | Error::InvalidResult(_)) => {
                 let (straight, round): (Vec<_>, Vec<_>) =
                     cuts.into_iter().zip(rings).partition(|&(_, ring)| !ring);
                 straight
