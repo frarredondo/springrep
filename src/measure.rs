@@ -2880,18 +2880,59 @@ impl<'a> Outlines<'a> {
 /// The face nearest `p` among those whose own region, not just their surface, holds the point of
 /// their surface nearest `p`; with that distance.
 pub fn face_at(b: &Brep, p: Point3) -> Option<(FaceId, f64)> {
+    use std::sync::OnceLock;
+
     use crate::boolean::{domain::Where, face_domain};
-    b.face_ids()
-        .filter_map(|f| {
-            let s = &b.face(f).surface;
-            let uv = s.project(p);
-            let foot = s.eval(uv.x, uv.y);
-            // By the face's exact domain: a polygon of its outline cuts inside a curved edge, and
-            // takes a point of a hole's opening for the face round it.
-            let on = !matches!(face_domain(b, f).locate(foot), Where::Outside);
-            on.then(|| (f, foot.dist(p)))
-        })
-        .min_by(|x, y| x.1.total_cmp(&y.1))
+
+    let point_box_gap = |bb: Aabb| {
+        Vec3::new(
+            (bb.min.x - p.x).max(p.x - bb.max.x).max(0.0),
+            (bb.min.y - p.y).max(p.y - bb.max.y).max(0.0),
+            (bb.min.z - p.z).max(p.z - bb.max.z).max(0.0),
+        )
+        .norm()
+    };
+    let domains = b
+        .arena()
+        .domains
+        .get_or_init(|| b.face_ids().map(|_| OnceLock::new()).collect());
+    // Search faces whose box is nearer `p` first so farther ones skip projection and domain checks.
+    let mut order: Vec<(f64, FaceId)> = b
+        .face_ids()
+        .map(|f| (point_box_gap(face_box(b, f)), f))
+        .collect();
+    order.sort_by(|x, y| x.0.total_cmp(&y.0).then_with(|| x.1.cmp(&y.1)));
+    let mut best: Option<(FaceId, f64)> = None;
+    for (_, f) in order {
+        let s = &b.face(f).surface;
+        // Every point of a spline surface lies in the convex hull of its control points, so a
+        // surface whose whole control box stands strictly farther than `best` cannot improve it.
+        if let (Some((_, bd)), Surface::Nurbs(n)) = (best, s) {
+            let mut hull = Aabb::EMPTY;
+            for &q in n.control_points() {
+                hull.add(q);
+            }
+            let lb = point_box_gap(hull);
+            if lb > bd + 1e-9 * (1.0 + lb + bd) {
+                continue;
+            }
+        }
+        let uv = s.project(p);
+        let foot = s.eval(uv.x, uv.y);
+        let d = foot.dist(p);
+        if let Some((bf, bd)) = best
+            && d.total_cmp(&bd).then_with(|| f.cmp(&bf)).is_ge()
+        {
+            continue;
+        }
+        // By the face's exact domain: a polygon of its outline cuts inside a curved edge, and
+        // takes a point of a hole's opening for the face round it.
+        let dom = domains[f.index()].get_or_init(|| face_domain(b, f).frozen());
+        if !matches!(dom.locate(foot), Where::Outside) {
+            best = Some((f, d));
+        }
+    }
+    best
 }
 
 /// The principal curvatures `[k1, k2]`, `k1 ≥ k2`, 1/mm, of the boundary at its point nearest
@@ -4409,5 +4450,46 @@ mod tests {
             want += chord(last, s.project_near(b.vertex(v1).point, last));
         }
         assert!((area - want).abs() <= 1e-9, "{area} against {want}");
+    }
+
+    #[test]
+    fn face_at_matches_unpruned_scan_to_the_bit() {
+        use crate::boolean::{domain::Where, face_domain};
+        let b = crate::primitive::block(&Frame::WORLD, Vec3::new(10.0, 8.0, 6.0), "b").unwrap();
+        let tilt = Frame::new(
+            Vec3::new(5.0, 4.0, -1.0),
+            Vec3::new(0.25, 0.0, 1.0),
+            Vec3::Y,
+        )
+        .unwrap();
+        let hole = crate::primitive::cylinder(&tilt, 1.5, 9.0, "h").unwrap();
+        let part = crate::boolean::difference(&b, &hole).unwrap();
+        let part = crate::blend::fillet(&part, &[("b.end", "h.side")], 0.4, "f").unwrap();
+        assert!(
+            part.face_ids()
+                .any(|f| matches!(part.face(f).surface, Surface::Nurbs(_)))
+        );
+        let naive = |p: Point3| {
+            part.face_ids()
+                .filter_map(|f| {
+                    let s = &part.face(f).surface;
+                    let uv = s.project(p);
+                    let foot = s.eval(uv.x, uv.y);
+                    let on = !matches!(face_domain(&part, f).locate(foot), Where::Outside);
+                    on.then(|| (f, foot.dist(p)))
+                })
+                .min_by(|x, y| x.1.total_cmp(&y.1))
+        };
+        for k in 0..80 {
+            let x = k as f64 * 0.618;
+            let p = Point3::new(
+                (x * 1.3).sin() * 8.0 + 5.0,
+                (x * 0.9).cos() * 7.0 + 4.0,
+                (x * 1.7).sin() * 5.0 + 3.0,
+            );
+            let got = face_at(&part, p).map(|(f, d)| (f, d.to_bits()));
+            let want = naive(p).map(|(f, d)| (f, d.to_bits()));
+            assert_eq!(got, want, "case {k}: {p:?}");
+        }
     }
 }
