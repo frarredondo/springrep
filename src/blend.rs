@@ -2174,6 +2174,12 @@ fn blend_settled(
                     let off = (at - origin).dot(keep).max(0.0) / keep.dot(along);
                     b.run = off + overrun(o, &clip, at, along)?;
                 }
+                if let Ok(b) = &mut beyonds[*i][end]
+                    && let Some(run) =
+                        ring_past_short_edge(body, &picked[*i], s, o, ends[*i][end], end, b)
+                {
+                    b.run = run;
+                }
                 closes[*i][end] = match ends[*i][end] {
                     End::Exact if plain => Some(strip::Close::Square),
                     End::Trim(Clip::Plane { origin, keep }) if plain => Some(strip::Close::Plane {
@@ -6637,6 +6643,84 @@ fn ring_run(s: &Section, o: &Outline, clip: &Clip, k: usize, ext: f64) -> Option
     Some((turn * nearest_axis(&o.profile.loops[0].segments), reach))
 }
 
+/// The run past end `k` of a convex ring that ends on a plane parallel to its axis, as a rim
+/// blend deeper than a short bevel at its vertex: its contact there runs on past one straight edge
+/// to one wall, in `beyond`, a plane parallel to the axis, and the section wholly clears that wall
+/// sooner than the end plane, or never clears the end plane at all, so the wall ends it instead.
+/// Measured at the edge as [`piece`] turns it, as far as the section needs to clear the wall. None
+/// where the end is not of that kind; where the end plane comes nearest the axis on the side the
+/// wall keeps, so that circles about the axis would meet the end face twice; or where the wall's
+/// edge on a face of `pk` ends within the circle of the section's point nearest the axis, so that
+/// other faces end the strip too.
+fn ring_past_short_edge(
+    body: &Brep,
+    pk: &Picked,
+    s: &Section,
+    o: &Outline,
+    end: End,
+    k: usize,
+    beyond: &run::Beyond,
+) -> Option<f64> {
+    let (
+        Path::Ring {
+            circle,
+            t0,
+            span,
+            full: false,
+        },
+        End::Trim(clip @ Clip::Plane { origin, keep }),
+        [edge],
+        [
+            wall @ Clip::Plane {
+                origin: at,
+                keep: across,
+            },
+        ],
+    ) = (s.path, end, &beyond.dropped[..], &beyond.extra[..])
+    else {
+        return None;
+    };
+    let along_axis = |n: Vec3| n.dot(circle.z).abs() <= tol::ANGULAR;
+    let nearest = circle.origin + keep * (origin - circle.origin).dot(keep);
+    if !s.convex
+        || !along_axis(keep)
+        || !along_axis(*across)
+        || !matches!(body.edge(*edge).curve, Some(Curve::Line(_)))
+        || (nearest - *at).dot(*across) >= -tol::LINEAR
+    {
+        return None;
+    }
+    let inner = nearest_axis(&o.profile.loops[0].segments);
+    let on_wall = |f: FaceId| {
+        matches!(&body.face(f).surface, Surface::Plane(p)
+            if parallel(p.frame.z, *across) && (p.frame.origin - *at).dot(*across).abs() <= tol::LINEAR)
+    };
+    let outside = |v: VertexId| {
+        (body.vertex(v).point - circle.origin)
+            .cross(circle.z)
+            .norm()
+            > inner
+    };
+    let sides: Vec<CoedgeId> = pk
+        .faces
+        .iter()
+        .flat_map(|&f| &body.face(f).loops)
+        .flat_map(|&l| body.lp(l).coedges.iter().copied())
+        .filter(|&c| {
+            let uses = body.edge_uses(body.coedge(c).edge);
+            uses.iter().any(|&x| on_wall(body.coedge_face(x)))
+        })
+        .collect();
+    let across_strip = |&c: &CoedgeId| outside(body.coedge_start(c)) && outside(body.coedge_end(c));
+    if sides.is_empty() || !sides.iter().all(across_strip) {
+        return None;
+    }
+    let turn = |c: &Clip| ring_turn(&circle, (t0, span), k, &o.profile, c, 0.0);
+    let [need, on, _] = turn(wall)?;
+    let end_need = turn(&clip).map_or(f64::INFINITY, |[need, ..]| need);
+    (need < end_need).then_some(on * s.p.x)
+}
+
 /// Where the section point `q` of a ring lies turned on `turn` past its end `k`.
 fn ring_point(s: &Section, k: usize, turn: f64, q: Vec2) -> Point3 {
     let Path::Ring {
@@ -7354,12 +7438,21 @@ fn piece(s: &Section, o: &Outline, ends: [End; 2], runs: [f64; 2], feature: &str
                 // would go most of the way round, or stops short of the wall or comes back out
                 // through it, or the wall crosses the ring again, it turns only as far as that end
                 // needs. Where some point never reaches a plane, the blend would run on round under
-                // the face it ends on, and cutting the tool there leaves no blend.
+                // the face it ends on, and cutting the tool there leaves no blend. A run on to the
+                // plane past a short edge turns as far as that plane needs.
+                for k in 0..2 {
+                    if runs[k] > 0.0 {
+                        turn[k] = runs[k] / s.p.x;
+                    }
+                }
                 let wide = span + turn[0] + turn[1] >= TAU - 1e-3;
                 for k in 0..2 {
                     let (End::Trim(clip), None) = (ends[k], meridians[k]) else {
                         continue;
                     };
+                    if runs[k] > 0.0 {
+                        continue;
+                    }
                     let clear = match clip {
                         Clip::Plane { origin, keep } => (ats[k] - origin).dot(keep) > tol::LINEAR,
                         Clip::About { axis, .. } if !wide && parallel(circle.z, axis) => false,
