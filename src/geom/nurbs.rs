@@ -2737,9 +2737,8 @@ impl NurbsSurface {
         let ((s, eu), (t, ev)) = (local((u - ku[iu]) / hu), local((v - kv[iv]) / hv));
         let c = self.cell(iu, iv, eu, ev);
         let add = |a: [f64; 4], b: [f64; 4], k: f64| std::array::from_fn(|i| a[i] * k + b[i]);
-        // Each row along u evaluated in t with its first two t derivatives (the second halved).
-        let mut r = [[[0.0; 4]; 3]; MAX_POLY_DEGREE + 1];
-        for k in 0..=pu {
+        // Evaluate rows from pu down to 0 and fold them in s directly, avoiding a zeroed scratch array.
+        let eval_row = |k: usize| {
             let row = &c[k * (pv + 1)..(k + 1) * (pv + 1)];
             let (mut p0, mut p1, mut p2) = (row[pv], [0.0; 4], [0.0; 4]);
             for l in (0..pv).rev() {
@@ -2751,37 +2750,35 @@ impl NurbsSurface {
                 }
                 p0 = add(p0, row[l], t);
             }
-            r[k] = [p0, p1, std::array::from_fn(|i| 2.0 * p2[i])];
-        }
-        // The rows' values, t derivatives and second t derivatives, each in s.
-        let horner = |j: usize, want: usize| {
-            let (mut q0, mut q1, mut q2) = (r[pu][j], [0.0; 4], [0.0; 4]);
-            for k in (0..pu).rev() {
-                if want >= 2 {
-                    q2 = add(q2, q1, s);
-                }
-                if want >= 1 {
-                    q1 = add(q1, q0, s);
-                }
-                q0 = add(q0, r[k][j], s);
-            }
-            (q0, q1, std::array::from_fn(|i| 2.0 * q2[i]))
+            (p0, p1, std::array::from_fn(|i| 2.0 * p2[i]))
         };
-        let scale = |a: [f64; 4], k: f64| std::array::from_fn(|i| a[i] * k);
+        let (mut a, mut a_t, mut a_tt) = eval_row(pu);
+        let (mut a_s, mut a_ss, mut a_st) = ([0.0; 4], [0.0; 4], [0.0; 4]);
+        for k in (0..pu).rev() {
+            let (p0, p1, p2) = eval_row(k);
+            if order >= 2 {
+                a_ss = add(a_ss, a_s, s);
+                a_st = add(a_st, a_t, s);
+                a_tt = add(a_tt, p2, s);
+            }
+            if order >= 1 {
+                a_s = add(a_s, a, s);
+                a_t = add(a_t, p1, s);
+            }
+            a = add(a, p0, s);
+        }
+        let scale = |x: [f64; 4], k: f64| std::array::from_fn(|i| x[i] * k);
         let mut out = [[0.0; 4]; 6];
-        let (a, a_s, a_ss) = horner(0, order);
         out[0] = a;
         if order == 0 {
             return (out, 1);
         }
-        let (a_t, a_st, _) = horner(1, order - 1);
         out[1] = scale(a_s, 1.0 / hu);
         out[2] = scale(a_t, 1.0 / hv);
         if order == 1 {
             return (out, 3);
         }
-        let (a_tt, _, _) = horner(2, 0);
-        out[3] = scale(a_ss, 1.0 / (hu * hu));
+        out[3] = scale(std::array::from_fn(|i| 2.0 * a_ss[i]), 1.0 / (hu * hu));
         out[4] = scale(a_st, 1.0 / (hu * hv));
         out[5] = scale(a_tt, 1.0 / (hv * hv));
         (out, 6)
