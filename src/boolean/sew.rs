@@ -888,6 +888,10 @@ fn assemble_checked(
             .solid_ids()
             .zip(&volumes)
             .map(|(s, v)| {
+                // No sheet of a model's size this thin holds more; most are ruled out unmeasured.
+                if v.abs() > THIN * tol::MODEL_SIZE * tol::MODEL_SIZE {
+                    return false;
+                }
                 let faces = trial.solid_faces(s);
                 let area = |&f: &FaceId| measure::face_area(&trial, f);
                 let narrow = |f: &FaceId| {
@@ -898,13 +902,11 @@ fn assemble_checked(
                         .flat_map(|&lp| &trial.lp(lp).coedges)
                         .map(|&c| measure::edge_length(&trial, trial.coedge(c).edge))
                         .sum();
-                    2.0 * area(f) <= THIN * rim
+                    2.0 * area(f).abs() <= THIN * rim
                 };
-                // No sheet of a model's size this thin holds more; most are ruled out unmeasured.
-                v.abs() <= THIN * tol::MODEL_SIZE * tol::MODEL_SIZE
-                    && (2.0 * measure::solid_volume(&trial, s).abs()
-                        <= THIN * faces.iter().map(area).sum::<f64>()
-                        || faces.iter().all(narrow))
+                2.0 * measure::solid_volume(&trial, s).abs()
+                    <= THIN * faces.iter().map(area).sum::<f64>()
+                    || faces.iter().all(narrow)
             })
             .collect();
         if flat.iter().any(|&x| x) && !flat.iter().all(|&x| x) {
