@@ -244,7 +244,7 @@ fn a_shoulder_past_a_flat_beside_a_wall_on_its_plane_is_refused() {
 
 // One flat takes 0.5 off a shaft of radius 5, and a blend of the one arc left reaches nearer the
 // axis than the flat. Its two ends make one ring, which runs round under the flat to meet itself.
-// Today the arc is refused, since part of its section never reaches the flat it ends on.
+// The arc was refused, since part of its section never reaches the flat it ends on.
 #[test]
 fn one_arc_meets_itself_across_a_d_shafts_flat() {
     let h = [4.5, 5.0];
@@ -270,4 +270,23 @@ fn one_arc_past_a_shoulder_under_its_flat_is_refused() {
     let body = difference(&shaft, &cut).unwrap();
     let arc = edge_at(&body, Vec3::new(-5.0, 0.0, TOP)).unwrap().0;
     under_its_end(chamfer_edges(&body, &[arc], 1.5, "c"));
+}
+
+// A blend 5 wide reaches the axis, where its ring has no hole to close round, and is not built.
+#[test]
+fn one_arc_reaching_the_axis_is_unsupported() {
+    let body = d_shaft(5.0, 4.5);
+    let arc = edge_at(&body, Vec3::new(-5.0, 0.0, TOP)).unwrap().0;
+    for out in [
+        chamfer_edges(&body, &[arc], 5.0, "c"),
+        fillet_edges(&body, &[arc], 5.0, "f"),
+    ] {
+        let Err(Error::Unsupported(why)) = out else {
+            panic!("{:?}", out.map(|b| volume(&b)));
+        };
+        assert_eq!(
+            why,
+            "a blend reaching its circular edge's axis that ends on another face"
+        );
+    }
 }
