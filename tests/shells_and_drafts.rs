@@ -647,6 +647,37 @@ fn a_shell_opens_at_a_curved_face_its_walls_run_into_through_rounds() {
 }
 
 #[test]
+fn a_shell_either_way_opens_at_the_flat_top_of_a_box_rounded_all_round() {
+    // A 30 × 20 × 10 box with every edge rounded R2: a 26 × 16 × 6 core grown by a ball of radius
+    // 2. Moved by a distance, it is the same core grown by the radius moved, whose volume is the
+    // core, six slabs, twelve quarter cylinders and eight eighths of a ball. The top stays 26 × 16
+    // however far it moves, and the opening takes that much of the wall's thickness out.
+    let (a, b, c) = (26.0, 16.0, 6.0);
+    let grown = |r: f64| {
+        a * b * c
+            + 2.0 * r * (a * b + b * c + c * a)
+            + PI * r * r * (a + b + c)
+            + 4.0 * PI * r.powi(3) / 3.0
+    };
+    let size = Vec3::new(30.0, 20.0, 10.0);
+    let part = springrep::primitive::block(&Frame::WORLD, size, "box").unwrap();
+    let edges: Vec<_> = part.edge_ids().collect();
+    let part = springrep::blend::fillet_edges(&part, &edges, 2.0, "round").unwrap();
+    let open: Vec<_> = picked(&part, &["box.end"]).into_iter().collect();
+    let t = 0.6;
+    for (wall, inside, outside) in [(Wall::Inward, 2.0 - t, 2.0), (Wall::Outward, 2.0, 2.0 + t)] {
+        let shell = edit::shell(&part, &open, t, wall, "wall").unwrap();
+        assert!(check::check(&shell).is_empty(), "{wall:?}");
+        let want = grown(outside) - grown(inside) - a * b * t;
+        assert!(
+            (measure::volume(&shell) - want).abs() < 1e-6,
+            "{wall:?}: {} vs {want}",
+            measure::volume(&shell)
+        );
+    }
+}
+
+#[test]
 fn a_shell_open_where_a_leaning_wall_meets_the_opening_sharp_is_not_cut_square() {
     // A bar whose right side runs into the top through a round, and whose left side leans in to
     // meet the top at a sharp edge. A wall cut straight out from the moved top would not follow the
