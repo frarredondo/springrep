@@ -7099,10 +7099,10 @@ fn ring_past_short_edge(
 /// leaves the floor where it first meets the floor's edge on from `v`, up to where the section's
 /// nearest circle meets that edge, so the ring turns on just past the farthest of those points.
 /// Measured at the edge as [`piece`] turns it. None unless that stretch of the floor's edge is
-/// straight, between walls parallel to the axis that rise past the section, and comes nearer the
-/// axis all the way, so that each circle meets it once; and None where another edge of the floor
-/// lies outside the nearest circle within that turn, as past a rib or at a keyway, where the fill
-/// would come out again.
+/// straight, between plane walls parallel to the axis that stand on the floor to above the
+/// section, and comes nearer the axis all the way, so that each circle meets it once; and None
+/// where another edge of the floor lies outside the nearest circle within that turn, as past a rib
+/// or at a keyway, where the fill would come out again.
 fn fill_past_short_edge(
     body: &Brep,
     pk: &Picked,
@@ -7132,14 +7132,19 @@ fn fill_past_short_edge(
     })?;
     let segments = &o.profile.loops[0].segments;
     let inner = nearest_axis(segments);
-    let top = segments
+    // How far the section stands off the floor, and which way along the axis.
+    let off = segments
         .iter()
-        .map(|sg| (sg.segment.start().y - s.p.y).abs())
-        .fold(0.0, f64::max);
+        .map(|sg| sg.segment.start().y - s.p.y)
+        .max_by(|a, b| a.abs().total_cmp(&b.abs()))?;
+    let (top, up) = (off.abs(), off.signum());
+    let height = |w: VertexId| ((body.vertex(w).point - circle.origin).dot(circle.z) - s.p.y) * up;
     let flat = |p: Point3| {
         let d = p - circle.origin;
         Vec2::new(d.dot(circle.x), d.dot(circle.y))
     };
+    // Whether the face across `c` is a plane wall that stands on the floor along it to above the
+    // section: each of its edges straight, and on the floor, above the section, or up the axis.
     let upright = |c: CoedgeId| {
         let Some(f) = run::across(body, c) else {
             return false;
@@ -7147,18 +7152,24 @@ fn fill_past_short_edge(
         let Surface::Plane(p) = &body.face(f).surface else {
             return false;
         };
-        let rises = |x: &CoedgeId| {
-            let h = ((body.vertex(body.coedge_start(*x)).point - circle.origin).dot(circle.z)
-                - s.p.y)
-                .abs();
-            h <= tol::LINEAR || h >= top - tol::LINEAR
+        let stands = |x: &CoedgeId| {
+            let edge = body.edge(body.coedge(*x).edge);
+            let Some(Curve::Line(line)) = &edge.curve else {
+                return false;
+            };
+            let [a, b] = [edge.start, edge.end].map(height);
+            a >= -tol::LINEAR
+                && b >= -tol::LINEAR
+                && (parallel(line.dir, circle.z)
+                    || a.max(b) <= tol::LINEAR
+                    || a.min(b) >= top - tol::LINEAR)
         };
         p.frame.z.dot(circle.z).abs() <= tol::ANGULAR
             && body
                 .face(f)
                 .loops
                 .iter()
-                .all(|&l| body.lp(l).coedges.iter().all(rises))
+                .all(|&l| body.lp(l).coedges.iter().all(stands))
     };
     let way = if k == 0 { -1.0 } else { 1.0 };
     let c0 = pk.coedges[floor];
