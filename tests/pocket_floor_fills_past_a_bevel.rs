@@ -219,7 +219,7 @@ fn a_pocket_floor_fill_meets_the_flat_short_of_a_keyway() {
 }
 
 #[test]
-fn a_pocket_floor_fill_is_refused_past_a_keyway_mouth_or_over_a_low_rib() {
+fn a_pocket_floor_fill_is_refused_past_a_keyway_mouth_or_over_a_low_wall() {
     // The fill's contact passes the mouth of a keyway before it meets the flat, so the fill would
     // dam the keyway.
     let corners = [
@@ -233,10 +233,31 @@ fn a_pocket_floor_fill_is_refused_past_a_keyway_mouth_or_over_a_low_rib() {
     let dam = pocket(10.0, 0.94, &corners);
     // The rib of the first test stands only 0.3 high, under the fill's top.
     let a = 0.652_f64;
-    let at = Frame::WORLD.translated(Vec3::new(3.54, 1.9, -1.0));
-    let rib = block(&at, Vec3::new(0.6, 0.79, 1.3), "rib").unwrap();
-    let low = union(&pocket(5.0, a, &[(4.04, -2.69), (4.04, 2.69)]), &rib).unwrap();
-    for (body, r, sizes) in [(dam, 10.0, &[2.46, 2.7][..]), (low, 5.0, &[0.6])] {
+    let bevels = || pocket(5.0, a, &[(4.04, -2.69), (4.04, 2.69)]);
+    let at = |x, y, z| Frame::WORLD.translated(Vec3::new(x, y, z));
+    let rib = block(&at(3.54, 1.9, -1.0), Vec3::new(0.6, 0.79, 1.3), "rib").unwrap();
+    let low = union(&bevels(), &rib).unwrap();
+    // A well 1.5 deep, or through the plate, beside the flat from y = −2 to 2: past the lower
+    // bevel the floor's edge drops into it, and the fill would hang over it.
+    let wells = [1.5, 4.0].map(|deep| {
+        let well = block(&at(3.54, -2.0, -deep), Vec3::new(0.5, 4.0, 12.0), "well").unwrap();
+        difference(&bevels(), &well).unwrap()
+    });
+    // A wedge on the flat from y = −2 to 2 whose top falls from 1 high at x = 3.54 to the floor at
+    // the flat: its wall stands on the floor's edge, but lower than the fill where the fill meets it.
+    let side = Frame::new(Vec3::new(0.0, -2.0, 0.0), Vec3::Y, Vec3::X).unwrap();
+    let points =
+        [(3.54, -1.0), (4.3, -1.0), (4.3, -0.52), (3.54, 1.0)].map(|(x, z)| Vec2::new(x, -z));
+    let wedge = extrude(&Profile::polygon(&points, &["wedge"]), &side, 4.0, "wedge").unwrap();
+    let sloped = union(&bevels(), &wedge).unwrap();
+    let [deep, through] = wells;
+    for (body, r, sizes) in [
+        (dam, 10.0, &[2.46, 2.7][..]),
+        (low, 5.0, &[0.6]),
+        (deep, 5.0, &[0.6]),
+        (through, 5.0, &[0.6]),
+        (sloped, 5.0, &[0.6]),
+    ] {
         for (b, arc) in placed(body, r) {
             for &d in sizes {
                 assert!(chamfer_edges(&b, &[arc], d, "fill").is_err(), "chamfer {d}");
