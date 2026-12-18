@@ -1187,7 +1187,10 @@ impl Roll<'_> {
             e.range.1 - d
         };
         let curve = e.curve.as_ref().expect("a picked edge has a curve");
-        let (p, dt) = curve.d1(t);
+        let (p, dt) = match curve {
+            Curve::Nurbs(n) => n.run_on(t),
+            c => c.d1(t),
+        };
         if let Curve::Nurbs(n) = curve
             && let Some(period) = n.period().filter(|_| n.closes_at_a_corner())
         {
@@ -1663,8 +1666,17 @@ impl Roll<'_> {
     /// began.
     fn foot_there(&self, f: FaceId, n: &NurbsSurface, q: Point3, uv: Vec2) -> (Point3, Vec3, Vec2) {
         let uv = polished_foot(n, q, uv);
-        let nrm = self.surface(f).normal(uv.x, uv.y);
-        let p = n.eval(uv.x, uv.y);
+        let (p, nrm) = if within_domain(n, uv) {
+            (n.eval(uv.x, uv.y), self.surface(f).normal(uv.x, uv.y))
+        } else {
+            let (p, du, dv) = n.d1_by_polys(uv.x, uv.y);
+            (
+                p,
+                du.cross(dv)
+                    .unit()
+                    .unwrap_or_else(|| self.surface(f).normal(uv.x, uv.y)),
+            )
+        };
         (
             p,
             if self.body.face(f).reversed {
@@ -4178,7 +4190,14 @@ fn extended_foot(n: &NurbsSurface, q: Point3, uv: Vec2) -> Option<Vec2> {
 /// step, or move the point further than the search could have left it short, `uv` stands.
 fn polished_foot(n: &NurbsSurface, q: Point3, uv: Vec2) -> Vec2 {
     let inside = within_domain(n, uv) && !on_domain_edge(n, uv);
-    let start = n.eval(uv.x, uv.y);
+    let point = |at: Vec2| {
+        if within_domain(n, at) {
+            n.eval(at.x, at.y)
+        } else {
+            n.d1_by_polys(at.x, at.y).0
+        }
+    };
+    let start = point(uv);
     let mut at = uv;
     for _ in 0..4 {
         let [p, su, sv, suu, suv, svv] = n.d2(at.x, at.y);
@@ -4204,7 +4223,7 @@ fn polished_foot(n: &NurbsSurface, q: Point3, uv: Vec2) -> Vec2 {
             break;
         }
     }
-    if n.eval(at.x, at.y).dist(start) > tol::LINEAR {
+    if point(at).dist(start) > tol::LINEAR {
         return uv;
     }
     at
@@ -4231,7 +4250,11 @@ fn within_domain(n: &NurbsSurface, uv: Vec2) -> bool {
 fn extended_foot_from(n: &NurbsSurface, q: Point3, uv: Vec2) -> Option<Vec2> {
     let mut uv = uv;
     for _ in 0..40 {
-        let (p, su, sv) = n.d1(uv.x, uv.y);
+        let (p, su, sv) = if within_domain(n, uv) {
+            n.d1(uv.x, uv.y)
+        } else {
+            n.d1_by_polys(uv.x, uv.y)
+        };
         let r = q - p;
         let (a, b, c) = (su.dot(su), su.dot(sv), sv.dot(sv));
         let det = a * c - b * b;
@@ -9787,6 +9810,34 @@ mod tests {
     fn slab_of(knots: &[f64], rows: &[Vec<f64>]) -> Brep {
         let bezier = [0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
         slab(&Frame::WORLD, [20.0, 20.0], (knots, &bezier), rows, "s").unwrap()
+    }
+
+    #[test]
+    fn a_bevel_and_round_run_past_short_end_spans() {
+        // The same height curve across the slab at either end, with its
+        // first two columns level so the end section lies in the side.
+        let knots = [0., 0., 0., 0., 0.0001, 0.5, 0.9999, 1., 1., 1., 1.];
+        let rows = [0., 0., 0.0001, 0.99980002, 0.0001, 0., 0.]
+            .map(|h| vec![5. + h, 6.5 + h, 7. + h, 6.5 + h]);
+        let body = slab_of(&knots, &rows);
+        let bevel = crate::blend::chamfer(&body, &[("s.top", "s.front")], 1., "r").unwrap();
+        let round = rounded(&body, 1., None).unwrap();
+        for (b, is_bevel) in [(&bevel, true), (&round, false)] {
+            assert!(check::check(b).is_empty());
+            for x in [0., 20.] {
+                let contacts: Vec<_> = b
+                    .vertex_ids()
+                    .map(|v| b.vertex(v).point)
+                    .filter(|p| (p.x - x).abs() < tol::LINEAR && p.y < 2. && p.z > 0.)
+                    .collect();
+                assert_eq!(contacts.len(), 2);
+                if is_bevel {
+                    for p in contacts {
+                        assert!((p.dist(Vec3::new(x, 0., 5.)) - 1.).abs() < tol::LINEAR);
+                    }
+                }
+            }
+        }
     }
 
     #[test]
