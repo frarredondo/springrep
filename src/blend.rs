@@ -3583,6 +3583,16 @@ fn by_tools(
         let facts = shared_edges(&pieces[pi].1, corner);
         pieces[pi].1 = boolean::boolean_in(ctx, &pieces[pi].1, corner, boolean::Op::Union, &facts)?;
     }
+    let rings: Vec<bool> = cut_pieces
+        .iter()
+        .map(|(i, _)| matches!(sections[*i].path, Path::Ring { .. }))
+        .collect();
+    let alone = joints.is_empty()
+        && corners.is_empty()
+        && crossed.is_empty()
+        && ridges.is_empty()
+        && balls.is_empty()
+        && add_pieces.is_empty();
     let mut cuts = joined(joints, cut_pieces)?;
     let mut adds = joined(joints, add_pieces)?;
     // First: on the body as it is, the patch's point lies on the concave edge alone, where once
@@ -3610,11 +3620,27 @@ fn by_tools(
         let (tool, facts) = sides_on_body(tool, body, picked, &out);
         out = boolean::boolean_in(ctx, &out, &tool, boolean::Op::Union, &facts)?;
     }
-    for tool in cuts {
+    let cut = |out: Brep, tool: Brep| {
         let (tool, facts) = sides_on_body(tool, body, picked, &out);
-        out = boolean::boolean_in(ctx, &out, &tool, boolean::Op::Difference, &facts)?;
+        boolean::boolean_in(ctx, &out, &tool, boolean::Op::Difference, &facts)
+    };
+    // Pieces cut alone commute. Where a straight piece cut after the arcs of its rim fails to
+    // split the faces their rounds left, the straight pieces are cut first.
+    if alone && rings.contains(&true) && rings.contains(&false) {
+        return match cuts.iter().cloned().try_fold(out.clone(), cut) {
+            Err(Error::Numerical(_)) => {
+                let (straight, round): (Vec<_>, Vec<_>) =
+                    cuts.into_iter().zip(rings).partition(|&(_, ring)| !ring);
+                straight
+                    .into_iter()
+                    .chain(round)
+                    .map(|(tool, _)| tool)
+                    .try_fold(out, cut)
+            }
+            result => result,
+        };
     }
-    Ok(out)
+    cuts.into_iter().try_fold(out, cut)
 }
 
 /// The face cuts ([`boolean::FaceCut`]) for every pair of a face of `a` and one of `b` whose
