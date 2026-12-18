@@ -148,6 +148,177 @@ fn a_spline_walled_prism_offset_inward_holds_steiners_area() {
     assert!((got - want).abs() < 1e-8 * want, "{got} for {want}");
 }
 
+/// A closed spline through `n` points of the ellipse 12 × 8, as the prism above has.
+fn spline_outline(n: usize) -> Profile {
+    let pts: Vec<Vec2> = (0..n)
+        .map(|k| {
+            let a = std::f64::consts::TAU * k as f64 / n as f64;
+            Vec2::new(12.0 * a.cos(), 8.0 * a.sin())
+        })
+        .collect();
+    Profile::points(&pts, crate::profile::PointsInterp::PeriodicSpline, "wall").unwrap()
+}
+
+/// The ellipse 12 × 8 itself.
+fn ellipse_outline() -> Profile {
+    let wall = crate::profile::Segment::Ellipse {
+        center: Vec2::ZERO,
+        rotation: 0.0,
+        major: 12.0,
+        minor: 8.0,
+        start: 0.0,
+        sweep: std::f64::consts::TAU,
+    };
+    Profile::outline(vec![crate::profile::NamedSegment::new(wall, "wall")])
+}
+
+/// `p` extruded 10 with the rims at each of `ends` (`start`, `end`) filleted `r`, and its
+/// outline's area and perimeter read from the prism before the fillet.
+fn rounded_can(p: &Profile, ends: &[&str], r: f64) -> (Brep, f64, f64) {
+    let can = sweep::extrude(p, &Frame::WORLD, 10.0, "can").unwrap();
+    let area = measure::volume(&can) / 10.0;
+    let perimeter = (measure::area(&can) - 2.0 * area) / 10.0;
+    let ends: Vec<String> = ends.iter().map(|e| format!("can.{e}")).collect();
+    let pairs: Vec<(&str, &str)> = ends.iter().map(|e| (e.as_str(), "can.wall")).collect();
+    let b = crate::blend::fillet(&can, &pairs, r, "round").unwrap();
+    (b, area, perimeter)
+}
+
+/// The volume of a can of [`rounded_can`] with `rims` of its rims rounded, shrunk by `d` below
+/// `r`. A round meets its end and the wall tangentially, and both joins move `d` along their
+/// shared normal. Away from the rounds each section is the outline's inward offset by `d`; over
+/// a round, which keeps its centre while its radius becomes ρ = r − d, the offset is
+/// δ = r − √(ρ² − s²) at s from where it meets the wall. By Steiner's formula a section holds
+/// A − P·δ + π·δ², and over a round ∫δ = rρ − πρ²/4 and ∫δ² = r²ρ − πrρ²/2 + 2ρ³/3.
+fn rounded_can_shrunk(area: f64, perimeter: f64, rims: f64, r: f64, d: f64) -> f64 {
+    let (pi, rho) = (std::f64::consts::PI, r - d);
+    let round = area * rho - perimeter * (r * rho - pi * rho * rho / 4.0)
+        + pi * (r * r * rho - pi * r * rho * rho / 2.0 + 2.0 * rho.powi(3) / 3.0);
+    (area - perimeter * d + pi * d * d) * (10.0 - rims * r - (2.0 - rims) * d) + rims * round
+}
+
+/// The volume of a can of [`rounded_can`] with `rims` of its rims rounded, grown by `d`. Each
+/// section is the outline's offset by a signed e out, which holds A + P·e + π·e². A sharp rim is
+/// rounded at d, e = √(d² − z²) over the d past its end, which adds A·d + P·πd²/4 + π·2d³/3. The
+/// wall moves d out, and a round keeps its centre with its radius R = r + d, e = √(R² − s²) − r
+/// at s past where it met the wall: ∫e = πR²/4 − rR and ∫e² = 2R³/3 − πrR²/2 + r²R.
+fn rounded_can_grown(area: f64, perimeter: f64, rims: f64, r: f64, d: f64) -> f64 {
+    let (pi, big_r) = (std::f64::consts::PI, r + d);
+    let sharp = area * d + perimeter * pi * d * d / 4.0 + pi * 2.0 * d.powi(3) / 3.0;
+    let round = area * big_r
+        + perimeter * (pi * big_r * big_r / 4.0 - r * big_r)
+        + pi * (2.0 * big_r.powi(3) / 3.0 - pi * r * big_r * big_r / 2.0 + r * r * big_r);
+    (2.0 - rims) * sharp + (area + perimeter * d + pi * d * d) * (10.0 - rims * r) + rims * round
+}
+
+#[test]
+fn a_spline_walled_can_with_a_rounded_rim_offset_inward_holds_steiners_area() {
+    let spline = spline_outline(24);
+    let cases = [
+        (spline.clone(), &["end"][..], 1.0, 0.3),
+        (spline.clone(), &["end"], 2.0, 1.2),
+        (spline.clone(), &["end"], 1.0, 0.1),
+        (spline.clone(), &["start"], 1.0, 0.3),
+        (spline.clone(), &["start", "end"], 1.0, 0.3),
+        (spline_outline(12), &["end"], 1.0, 0.3),
+        (ellipse_outline(), &["end"], 1.0, 0.3),
+    ];
+    for (p, ends, r, d) in cases {
+        let (b, area, perimeter) = rounded_can(&p, ends, r);
+        // The can read back from its own encoding, as a saved part is.
+        let read =
+            crate::codec::from_bytes(&crate::codec::to_bytes(std::slice::from_ref(&b))).unwrap();
+        let rims = ends.len() as f64;
+        let want = rounded_can_shrunk(area, perimeter, rims, r, d);
+        let by: HashMap<FaceId, f64> = b.face_ids().map(|f| (f, -d)).collect();
+        for moved in [
+            crate::edit::offset(&b, -d, "o").unwrap(),
+            offset_faces(&b, &by).unwrap(),
+            crate::edit::offset(&read[0], -d, "o").unwrap(),
+        ] {
+            assert_eq!(moved.face_count(), 3 + ends.len());
+            assert!(check::check(&moved).is_empty());
+            let bbox = measure::bbox(&moved);
+            assert!((bbox.min.z - d).abs() < 1e-9 && (bbox.max.z - 10.0 + d).abs() < 1e-9);
+            let got = measure::volume(&moved);
+            assert!((got - want).abs() < 1e-8 * want, "{got} for {want}");
+        }
+    }
+}
+
+#[test]
+fn a_spline_walled_can_with_a_rounded_rim_grows_and_shells_by_steiners_area() {
+    let spline = spline_outline(24);
+    let cases = [
+        (spline.clone(), &["end"][..], 1.0, 0.3),
+        (spline.clone(), &["end"], 1.0, 0.1),
+        (spline.clone(), &["start"], 1.0, 0.3),
+        (spline.clone(), &["start", "end"], 1.0, 0.3),
+        (ellipse_outline(), &["end"], 1.0, 0.3),
+    ];
+    for (p, ends, r, d) in cases {
+        let (b, area, perimeter) = rounded_can(&p, ends, r);
+        let want = rounded_can_grown(area, perimeter, ends.len() as f64, r, d);
+        let moved = crate::edit::offset(&b, d, "o").unwrap();
+        assert_eq!(moved.face_count(), 5);
+        assert!(check::check(&moved).is_empty());
+        let got = measure::volume(&moved);
+        assert!((got - want).abs() < 1e-8 * want, "{got} for {want}");
+    }
+    // A shell open at the bottom has that face stay where it is: inward, the cavity runs down to
+    // it; outward, the bottom rim is not rounded.
+    let (pi, r, d) = (std::f64::consts::PI, 1.0, 0.3);
+    let (b, area, perimeter) = rounded_can(&spline, &["end"], r);
+    let solid = rounded_can_shrunk(area, perimeter, 1.0, r, 0.0);
+    let cavity =
+        rounded_can_shrunk(area, perimeter, 1.0, r, d) + (area - perimeter * d + pi * d * d) * d;
+    let sharp = area * d + perimeter * pi * d * d / 4.0 + pi * 2.0 * d.powi(3) / 3.0;
+    let outer = rounded_can_grown(area, perimeter, 1.0, r, d) - sharp;
+    let open: Vec<FaceId> = crate::pick::faces_named(&b, "can.start")
+        .into_iter()
+        .collect();
+    for (wall, want) in [
+        (crate::edit::Wall::Inward, solid - cavity),
+        (crate::edit::Wall::Outward, outer - solid),
+    ] {
+        let moved = crate::edit::shell(&b, &open, d, wall, "s").unwrap();
+        assert_eq!(moved.face_count(), 7);
+        assert!(check::check(&moved).is_empty());
+        let got = measure::volume(&moved);
+        assert!((got - want).abs() < 1e-8 * want, "{got} for {want}");
+    }
+}
+
+#[test]
+fn an_intersection_edge_carried_on_a_plane_drops_the_surfaces_it_was_cut_from() {
+    // The plane z = 0 cut by the R5 sphere about the origin along a half circle, carried with the
+    // plane up 0.5: the sphere did not move with it, so the carried curve keeps only its points.
+    let plane = Surface::Plane(Plane {
+        frame: Frame::WORLD,
+    });
+    let moved = offset_surface(&plane, 0.5).unwrap();
+    let sphere = Surface::Sphere(Sphere {
+        frame: Frame::WORLD,
+        radius: 5.0,
+    });
+    let pts: Vec<Point3> = (0..=16)
+        .map(|k| {
+            let a = std::f64::consts::PI * k as f64 / 16.0;
+            Point3::new(5.0 * a.cos(), 5.0 * a.sin(), 0.0)
+        })
+        .collect();
+    let ic = crate::geom::IntersectionCurve::fit(&pts, plane.clone(), sphere, false).unwrap();
+    let old = Curve::Intersection(Box::new(ic));
+    let range = old.domain();
+    let (c, run, along) = carried_line(&plane, &moved, &old, range).unwrap();
+    assert!(matches!(c, Curve::BSpline(_)));
+    assert!(along && run == range);
+    for k in 0..=8 {
+        let t = range.0 + (range.1 - range.0) * k as f64 / 8.0;
+        assert!(c.eval(t).dist(old.eval(t) + Vec3::new(0.0, 0.0, 0.5)) < 1e-12);
+    }
+}
+
 #[test]
 fn a_spline_sphere_octant_offset_is_the_octant_of_the_grown_sphere() {
     // The octant of the R5 sphere as a rational B-spline, offset 0.5 along its normal: the fitted
