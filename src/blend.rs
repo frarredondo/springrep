@@ -6365,8 +6365,9 @@ fn closes_under_cut(
 /// floor and the shaft below it. The walls stand on floors square to the axis that face the way
 /// the ring's plane face does, above the section's deepest point. Walls and floors are bounded by
 /// each other and the ring's two faces alone, so the shaft runs on under the floors.
-/// And no other face's box comes within the tolerance of the box round what the ring sweeps from
-/// `near` to `far`, so nothing stands in the cut or cuts into the shaft there.
+/// And every other face lies clear of the box round what the ring sweeps from `near` to `far`, by
+/// more than the tolerance along one of that box's three axes ([`span_along`]), so nothing stands
+/// in the cut or cuts into the shaft there.
 fn sweeps_shaft(
     body: &Brep,
     pk: &Picked,
@@ -6437,12 +6438,42 @@ fn sweeps_shaft(
     body.face_ids()
         .filter(|&f| f != face && f != side && !walls.contains(&f) && !floors.contains(&f))
         .all(|f| {
-            let bb = crate::measure::face_box(body, f);
-            let (c, h) = (bb.center() - circle.origin, (bb.max - bb.min) * 0.5);
             swept.iter().any(|&(d, lo, hi)| {
-                let reach = h.x * d.x.abs() + h.y * d.y.abs() + h.z * d.z.abs();
-                c.dot(d) + reach < lo - tol::LINEAR || c.dot(d) - reach > hi + tol::LINEAR
+                let (least, most) = span_along(body, f, circle.origin, d);
+                most < lo - tol::LINEAR || least > hi + tol::LINEAR
             })
+        })
+}
+
+/// How far along `d` from `origin` face `f` begins and ends, or no nearer and no farther than it
+/// does: a plane, cylinder, cone or extrusion reaches no farther along a line than its edges do,
+/// and any other face is taken by its box.
+fn span_along(body: &Brep, f: FaceId, origin: Point3, d: Vec3) -> (f64, f64) {
+    let edged = matches!(
+        body.face(f).surface,
+        Surface::Plane(_) | Surface::Cylinder(_) | Surface::Cone(_) | Surface::Extrusion(_)
+    );
+    if !edged {
+        let bb = crate::measure::face_box(body, f);
+        let (c, h) = ((bb.center() - origin).dot(d), (bb.max - bb.min) * 0.5);
+        let reach = h.x * d.x.abs() + h.y * d.y.abs() + h.z * d.z.abs();
+        return (c - reach, c + reach);
+    }
+    let coedges = body.face(f).loops.iter().flat_map(|&l| &body.lp(l).coedges);
+    coedges
+        .flat_map(|&c| {
+            let e = body.edge(body.coedge(c).edge);
+            let turns = e.curve.iter().flat_map(move |c| {
+                let ts = c.extremes(d, e.range.0, e.range.1);
+                ts.into_iter().map(move |t| c.eval(t))
+            });
+            [body.vertex(e.start).point, body.vertex(e.end).point]
+                .into_iter()
+                .chain(turns)
+        })
+        .map(|p| (p - origin).dot(d))
+        .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), x| {
+            (lo.min(x), hi.max(x))
         })
 }
 
