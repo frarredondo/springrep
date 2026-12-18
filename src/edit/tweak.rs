@@ -1671,7 +1671,8 @@ pub fn move_faces(b: &Brep, moved: &std::collections::HashMap<FaceId, Surface>) 
 }
 
 /// `b` with each face of `faces` carried by the rigid motion `motion`, as [`move_faces`] puts
-/// each on its moved surface.
+/// each on its moved surface. As for [`offset_faces`], an end translated
+/// inward between perpendicular walls can split across a hole.
 pub fn move_faces_by(b: &Brep, faces: &[FaceId], motion: &Transform) -> Result<Brep> {
     let r = motion.r;
     let dot = |i: usize, j: usize| (0..3).map(|k| r[k][i] * r[k][j]).sum::<f64>();
@@ -1687,7 +1688,26 @@ pub fn move_faces_by(b: &Brep, faces: &[FaceId], motion: &Transform) -> Result<B
         .iter()
         .map(|&f| (f, b.face(f).surface.transformed(motion)))
         .collect();
-    move_faces_carried(b, &moved, &HashMap::default(), Some(motion))
+    move_faces_carried(b, &moved, &HashMap::default(), Some(motion)).or_else(|err| {
+        // Translating one plane moves its supporting surface by the normal
+        // component alone. A cut through a hole needs a change of topology;
+        // use the same wall and travel checks as for an inward offset.
+        if let [f] = *faces
+            && motion.r == Transform::IDENTITY.r
+            && let Surface::Plane(plane) = &b.face(f).surface
+        {
+            let normal = if b.face(f).reversed {
+                -plane.frame.z
+            } else {
+                plane.frame.z
+            };
+            let d = motion.t.dot(normal);
+            if d < 0.0 && matches!(err, Error::InvalidResult(_)) {
+                return slabbed(&Ctx::NONE, b, &HashMap::from_iter([(f, d)])).map_err(|_| err);
+            }
+        }
+        Err(err)
+    })
 }
 
 /// [`move_faces`], with each vertex of `pins` put at its point where that lies on every new surface
