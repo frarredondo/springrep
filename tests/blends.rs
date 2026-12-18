@@ -2936,6 +2936,37 @@ fn rim_rounds_of_a_hole_whose_contact_crosses_the_seam_of_its_ball_take_its_end_
 }
 
 #[test]
+fn wall_and_round_post_feet_miter_inside_the_groove() {
+    let slab = |y, z, depth, h, name| {
+        let frame = Frame::new(Vec3::new(-10., y, z), Vec3::Z, Vec3::X).unwrap();
+        primitive::block(&frame, Vec3::new(20., depth, h), name).unwrap()
+    };
+    let plate = slab(-10., -3., 16., 3., "plate");
+    let wall = slab(0., -1., 3., 11., "wall");
+    let frame = Frame::new(Vec3::new(0., -1., -1.), Vec3::Z, Vec3::X).unwrap();
+    let post = primitive::cylinder(&frame, 2., 11., "post").unwrap();
+    let body = union(&union(&plate, &wall).unwrap(), &post).unwrap();
+    let edges =
+        [Vec3::X * 5., -Vec3::X * 5., -Vec3::Y * 3.].map(|p| measure::edge_at(&body, p).unwrap().0);
+    let r = 0.8;
+    let out = fillet_edges(&body, &edges, r, "foot").unwrap();
+    assert!(check::check(&out).is_empty());
+    // Horizontal section: wall widened by d and the segment of the
+    // enlarged disc below y=-d. The quarter circle gives d at height z.
+    let area = |d: f64| {
+        let radius = 2. + d;
+        let h = 1. - d;
+        20. * (3. + d)
+            + radius * radius * (-h / radius).acos()
+            + h * (radius * radius - h * h).sqrt()
+    };
+    let volume = 20. * 16. * 3.
+        + (10. - r) * area(0.)
+        + gauss(0., FRAC_PI_2, |t| r * t.sin() * area(r * (1. - t.sin())));
+    assert!((measure::volume(&out) - volume).abs() < 1e-9 * volume);
+}
+
+#[test]
 fn fillets_at_the_foot_of_a_leaning_wall_and_an_upright_one_cross_past_their_corner() {
     // A post on a plate, 20 square at its foot, whose wall `lean` leans in by 0.1 for each 1 up
     // while its other walls stand upright, with the feet of `lean` and of the upright wall
