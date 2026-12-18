@@ -163,6 +163,26 @@ fn a_blend_of_both_arcs_closes_below_two_short_keyways() {
     took(&body, &out, fillet_takes(d, h, |q| 2.0 * key(q)));
 }
 
+// A disc 3 thick, tilted in space, with the keyway: its base lies 1.8 below the rim, just under the
+// blend, and the ring closes below the keyway as it does upright.
+#[test]
+fn a_blend_closes_below_a_short_keyway_in_a_tilted_disc() {
+    let (d, h, thick) = (1.2, 0.8, 3.0);
+    let axis = Vec3::new(1.0, 1.0, 1.0);
+    let tilt = Frame::new(Vec3::new(1.0, 2.0, 3.0), axis, Vec3::new(1.0, -1.0, 0.0)).unwrap();
+    let disc = cylinder(&tilt, R, thick, "disc").unwrap();
+    let at = tilt.translated(tilt.x * 5.0 - tilt.y * 2.0 + tilt.z * (thick - h));
+    let slot = block(&at, Vec3::new(7.0, 4.0, 2.0), "cut").unwrap();
+    let body = difference(&disc, &slot).unwrap();
+    let rim = [edge_at(&body, tilt.origin - tilt.x * R + tilt.z * thick)
+        .unwrap()
+        .0];
+    let out = chamfer_edges(&body, &rim, d, "c").unwrap();
+    took(&body, &out, chamfer_takes(d, h, KEY, 1.0));
+    let out = fillet_edges(&body, &rim, d, "f").unwrap();
+    took(&body, &out, fillet_takes(d, h, key));
+}
+
 /// A block from (`x`, `y`, `z`) of the given `size`.
 fn slab(x: f64, y: f64, z: f64, size: Vec3) -> Brep {
     block(&Frame::WORLD.translated(Vec3::new(x, y, z)), size, "slab").unwrap()
