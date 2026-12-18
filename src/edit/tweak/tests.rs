@@ -148,6 +148,99 @@ fn a_spline_walled_prism_offset_inward_holds_steiners_area() {
     assert!((got - want).abs() < 1e-8 * want, "{got} for {want}");
 }
 
+/// The prism above, its top rim filleted `r`, and its outline's area and perimeter read from the
+/// prism before the fillet.
+fn rounded_spline_can(r: f64) -> (Brep, f64, f64) {
+    let pts: Vec<Vec2> = (0..24)
+        .map(|k| {
+            let a = std::f64::consts::TAU * k as f64 / 24.0;
+            Vec2::new(12.0 * a.cos(), 8.0 * a.sin())
+        })
+        .collect();
+    let p = Profile::points(&pts, crate::profile::PointsInterp::PeriodicSpline, "wall").unwrap();
+    let can = sweep::extrude(&p, &Frame::WORLD, 10.0, "can").unwrap();
+    let area = measure::volume(&can) / 10.0;
+    let perimeter = (measure::area(&can) - 2.0 * area) / 10.0;
+    let b = crate::blend::fillet(&can, &[("can.end", "can.wall")], r, "round").unwrap();
+    (b, area, perimeter)
+}
+
+/// The volume of the can of [`rounded_spline_can`] shrunk by `d` below `r`. The round meets the
+/// top and the wall tangentially, and both joins move `d` along their shared normal. Below
+/// z = 10 − r each section is the outline's inward offset by `d`; above, the round keeps its centre
+/// and its radius becomes ρ = r − d, so at z = 10 − r + s the offset is δ = r − √(ρ² − s²). By
+/// Steiner's formula a section holds A − P·δ + π·δ², and over the round ∫δ = rρ − πρ²/4 and
+/// ∫δ² = r²ρ − πrρ²/2 + 2ρ³/3.
+fn rounded_can_shrunk(area: f64, perimeter: f64, r: f64, d: f64) -> f64 {
+    let (pi, rho) = (std::f64::consts::PI, r - d);
+    (area - perimeter * d + pi * d * d) * (10.0 - r - d) + area * rho
+        - perimeter * (r * rho - pi * rho * rho / 4.0)
+        + pi * (r * r * rho - pi * r * rho * rho / 2.0 + 2.0 * rho.powi(3) / 3.0)
+}
+
+#[test]
+fn a_spline_walled_can_with_a_rounded_rim_offset_inward_holds_steiners_area() {
+    for (r, d) in [(1.0, 0.3), (2.0, 1.2)] {
+        let (b, area, perimeter) = rounded_spline_can(r);
+        let want = rounded_can_shrunk(area, perimeter, r, d);
+        let by: HashMap<FaceId, f64> = b.face_ids().map(|f| (f, -d)).collect();
+        for moved in [
+            crate::edit::offset(&b, -d, "o").unwrap(),
+            offset_faces(&b, &by).unwrap(),
+        ] {
+            assert_eq!(moved.face_count(), 4);
+            assert!(check::check(&moved).is_empty());
+            let bbox = measure::bbox(&moved);
+            assert!((bbox.min.z - d).abs() < 1e-9 && (bbox.max.z - 10.0 + d).abs() < 1e-9);
+            let got = measure::volume(&moved);
+            assert!((got - want).abs() < 1e-8 * want, "{got} for {want}");
+        }
+    }
+}
+
+#[test]
+fn a_spline_walled_can_with_a_rounded_rim_grows_and_shells_by_steiners_area() {
+    // Grown by d, each section is the outline's offset by a signed e out, which holds
+    // A + P·e + π·e². The bottom rim is rounded at d, e = √(d² − z²) for z in [−d, 0], which adds
+    // A·d + P·πd²/4 + π·2d³/3. The wall moves d out up to z = 10 − r, and the top's round keeps its
+    // centre with its radius R = r + d, e = √(R² − s²) − r at z = 10 − r + s: ∫e = πR²/4 − rR and
+    // ∫e² = 2R³/3 − πrR²/2 + r²R. A shell open at the bottom has that face stay where it is.
+    let (pi, r, d) = (std::f64::consts::PI, 1.0, 0.3);
+    let (b, area, perimeter) = rounded_spline_can(r);
+    let big_r = r + d;
+    let bottom = area * d + perimeter * pi * d * d / 4.0 + pi * 2.0 * d.powi(3) / 3.0;
+    let grown = bottom
+        + area * (10.0 - r + big_r)
+        + perimeter * (d * (10.0 - r) + pi * big_r * big_r / 4.0 - r * big_r)
+        + pi * (d * d * (10.0 - r) + 2.0 * big_r.powi(3) / 3.0 - pi * r * big_r * big_r / 2.0
+            + r * r * big_r);
+    let solid = rounded_can_shrunk(area, perimeter, r, 0.0);
+    let cavity =
+        rounded_can_shrunk(area, perimeter, r, d) + (area - perimeter * d + pi * d * d) * d;
+    let open: Vec<FaceId> = crate::pick::faces_named(&b, "can.start")
+        .into_iter()
+        .collect();
+    for (moved, faces, want) in [
+        (crate::edit::offset(&b, d, "o"), 5, grown),
+        (
+            crate::edit::shell(&b, &open, d, crate::edit::Wall::Inward, "s"),
+            7,
+            solid - cavity,
+        ),
+        (
+            crate::edit::shell(&b, &open, d, crate::edit::Wall::Outward, "s"),
+            7,
+            grown - bottom - solid,
+        ),
+    ] {
+        let moved = moved.unwrap();
+        assert_eq!(moved.face_count(), faces);
+        assert!(check::check(&moved).is_empty());
+        let got = measure::volume(&moved);
+        assert!((got - want).abs() < 1e-8 * want, "{got} for {want}");
+    }
+}
+
 #[test]
 fn a_spline_sphere_octant_offset_is_the_octant_of_the_grown_sphere() {
     // The octant of the R5 sphere as a rational B-spline, offset 0.5 along its normal: the fitted
