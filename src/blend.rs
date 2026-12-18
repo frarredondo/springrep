@@ -7526,9 +7526,7 @@ fn piece(s: &Section, o: &Outline, ends: [End; 2], runs: [f64; 2], feature: &str
                             ..
                         },
                     ) if onward.dot(axis).abs() <= tol::ANGULAR => {
-                        // The trim's box, square to the axis, reaches √2·reach behind the vertex
-                        // at its corners.
-                        Some((ats[k] - origin).dot(onward)).filter(|&b| b > 0.0 && b < 1.5 * reach)
+                        Some((ats[k] - origin).dot(onward)).filter(|&b| b > 0.0)
                     }
                     _ => None,
                 };
@@ -7536,6 +7534,14 @@ fn piece(s: &Section, o: &Outline, ends: [End; 2], runs: [f64; 2], feature: &str
                     axial.map(|b| (onward, b))
                 } else {
                     Some((onward, 0.0))
+                };
+                // The trim's box reaches that plane, or the piece's far end short of it, from
+                // every point of the section.
+                let reach = match (past, s.path) {
+                    (Some((_, b)), Path::Prism { length, .. }) => {
+                        reach.max(b.min(length + ext[1 - k]) + o.radius)
+                    }
+                    _ => reach,
                 };
                 clipped_past(&tool, &clip, ats[k], past, reach, feature)?
             };
