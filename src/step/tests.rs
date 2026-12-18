@@ -6065,6 +6065,85 @@ fn a_face_round_more_than_a_turn_of_its_surface_is_written_as_two_within_one_eac
     round_trip(&b);
 }
 
+#[test]
+fn a_solid_cut_for_writing_then_renamed_writes_its_new_names() {
+    use crate::sweep::{Motion, solid};
+    use crate::topo::FaceName;
+
+    let build = || {
+        let roll = 75f64.to_radians();
+        let motion = Motion::Then(
+            Box::new(Motion::Turn {
+                origin: Vec3::new(2.0, 0.0, 0.0),
+                axis: Vec3::Z,
+                from: -0.25 * roll,
+                to: 0.25 * roll,
+            }),
+            Box::new(Motion::Turn {
+                origin: Vec3::new(0.0, 0.5, 0.5),
+                axis: Vec3::X,
+                from: roll,
+                to: -roll,
+            }),
+        );
+        let ring = crate::primitive::torus(
+            &Frame::WORLD.translated(Vec3::new(3.0, 0.0, 2.0)),
+            1.0,
+            0.5,
+            "ring",
+        )
+        .unwrap();
+        solid(&ring, &motion, "tumble").unwrap()
+    };
+
+    let rename = |b: &mut Brep| {
+        b.rename_faces(|n| [FaceName::new(format!("renamed_{}", n.feature), &n.face)]);
+    };
+
+    // Write once so the arena memo is populated, then rename both a clone (which shares the memo)
+    // and the original solid in place.
+    let mut b = build();
+    let opts = WriteOptions::default().pcurves(false);
+    let _first = write_with(&b, "part", &opts).unwrap();
+
+    let mut cloned = b.clone();
+    rename(&mut cloned);
+    let after_clone_rename = write_with(&cloned, "part", &opts).unwrap();
+
+    rename(&mut b);
+    let after_inplace_rename = write_with(&b, "part", &opts).unwrap();
+
+    let mut fresh = build();
+    rename(&mut fresh);
+    let fresh_renamed = write_with(&fresh, "part", &opts).unwrap();
+
+    let want = fresh_renamed.matches("renamed_").count();
+    assert!(want > 0, "expected renamed faces in STEP output");
+    assert_eq!(after_clone_rename.matches("renamed_").count(), want);
+    assert_eq!(after_inplace_rename.matches("renamed_").count(), want);
+    assert!(
+        after_clone_rename == fresh_renamed,
+        "a write after clone + rename_faces differs from a write of a freshly renamed solid"
+    );
+    assert!(
+        after_inplace_rename == fresh_renamed,
+        "a write after rename_faces differs from a write of a freshly renamed solid"
+    );
+
+    // Direct set_face_names must also be reflected by within_turns.
+    let f0 = b.face_ids().next().unwrap();
+    let custom: std::collections::BTreeSet<_> = [FaceName::new("custom", "face")].into();
+    b.set_face_names(f0, custom.clone());
+    let (pieces, of) = super::turns::within_turns(&b).expect("a face cut");
+    for (g, &src) in pieces.face_ids().zip(&of) {
+        if src == f0 {
+            assert_eq!(pieces.face(g).names, custom);
+        } else {
+            assert_eq!(pieces.face(g).names, b.face(src).names);
+        }
+    }
+}
+
 /// `text`, written without pcurves, with each edge's line and each face's plane given in a form
 /// whose kind implies its knots, the kinds taken in turn: a line as the degree-1 spline between its
 /// edge's ends, a plane as the bilinear patch over a square of side 200 about its origin.

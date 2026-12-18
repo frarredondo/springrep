@@ -13,6 +13,8 @@
 //! direction at a place where both pieces lie within one turn, the aslant seam becomes an edge
 //! between the two pieces, and each is written over its own turn.
 
+use std::sync::Arc;
+
 use super::write::ended;
 use crate::{
     check,
@@ -42,6 +44,19 @@ struct Cut {
 /// spanning less than two turns, whose loop the line crosses at two points inside two edges, is
 /// cut.
 pub(super) fn within_turns(b: &Brep) -> Option<(Brep, Vec<FaceId>)> {
+    let cached = b
+        .arena()
+        .within_turns
+        .get_or_init(|| within_turns_anew(b).map(Arc::new))
+        .as_ref()?;
+    let (mut pieces, origin) = (**cached).clone();
+    for (g, &src) in pieces.face_ids().zip(&origin) {
+        pieces.set_face_names(g, b.face(src).names.clone());
+    }
+    Some((pieces, origin))
+}
+
+fn within_turns_anew(b: &Brep) -> Option<(Brep, Vec<FaceId>)> {
     let mut out: Option<Brep> = None;
     let mut from: Vec<(FaceId, FaceId)> = Vec::new();
     for f in b.face_ids() {
@@ -53,7 +68,7 @@ pub(super) fn within_turns(b: &Brep) -> Option<(Brep, Vec<FaceId>)> {
             out = Some(next);
         }
     }
-    let out = out?;
+    let mut out = out?;
     if !check::check(&out).is_empty() {
         return None;
     }
@@ -65,6 +80,8 @@ pub(super) fn within_turns(b: &Brep) -> Option<(Brep, Vec<FaceId>)> {
                 .map_or(g, |&(_, f)| f)
         })
         .collect();
+    // ArenaMemo is keyed by geometry and topology alone; callers apply `b`'s current face names.
+    out.rename_faces(|_| std::iter::empty());
     Some((out, origin))
 }
 
