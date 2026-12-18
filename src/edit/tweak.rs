@@ -1328,12 +1328,14 @@ fn carried_line(
 ) -> Option<(Curve, (f64, f64), bool)> {
     match (from, to) {
         (Surface::Plane(p), Surface::Plane(q)) => {
-            let shift = p.frame.z * p.frame.z.dot(q.frame.origin - p.frame.origin);
-            Some((
-                old.transformed(&Transform::translation(shift)),
-                (t0, t1),
-                true,
-            ))
+            let shift =
+                Transform::translation(p.frame.z * p.frame.z.dot(q.frame.origin - p.frame.origin));
+            let c = match old {
+                // The other surface it was cut from did not move with the plane.
+                Curve::Intersection(ic) => Curve::BSpline(ic.approx.transformed(&shift)),
+                _ => old.transformed(&shift),
+            };
+            Some((c, (t0, t1), true))
         }
         (Surface::Extrusion(e), Surface::Extrusion(m)) if e.dir == m.dir => {
             let at = |k: usize| old.eval(t0 + (t1 - t0) * k as f64 / 8.0);
