@@ -1525,6 +1525,53 @@ fn blend_selected(
     };
     let out = made.or_else(|e| {
         if matches!(e, Error::Unsupported(_))
+            && let Kind::Fillet { radius } = kind
+            && spines.is_empty()
+            && pairs.2 == Rims::RIDE
+            && convex.iter().all(|&c| c == Some(true))
+            && let Some(round) = crossed_tube(body, &picked, radius)
+        {
+            let rebuild = || -> Result<Brep> {
+                let bare = crate::edit::twins::delete_faces(ctx, body, &[round.face])?;
+                let edge = round.edge(&bare)?;
+                let mut again = pick(&bare, pairs, skip, false)?;
+                let ends = picked_at_vertices(&bare, &again);
+                if ![bare.edge(edge).start, bare.edge(edge).end]
+                    .iter()
+                    .all(|v| ends.get(v).is_some_and(|at| at.len() == 2))
+                {
+                    return Err(Error::Unsupported(
+                        "fillets that do not meet at both ends of the restored edge".into(),
+                    ));
+                }
+                // As for simultaneous convex rounds of different radii,
+                // intersect the two cuts. At equality all three edges
+                // meet one corner ball; keep the old tube's names.
+                if radius > round.radius {
+                    return boolean::twins::intersection_in(ctx, body, &make(&bare, again)?);
+                }
+                let index = pairs.0.len();
+                let mut extra = Edges::Ids(&[edge]).selected(&bare)?;
+                extra[0].pairs = BTreeSet::from([index]);
+                again.extend(extra);
+                let mut out = make(&bare, again)?;
+                let mark = kind.face_name(feature, index);
+                out.rename_faces(|n| {
+                    if n == &mark {
+                        body.face(round.face).names.iter().cloned().collect()
+                    } else {
+                        vec![n.clone()]
+                    }
+                });
+                Ok(out)
+            };
+            match rebuild() {
+                Ok(out) if check::check(&out).is_empty() => return Ok(out),
+                Err(Error::Canceled) => return Err(Error::Canceled),
+                _ => {}
+            }
+        }
+        if matches!(e, Error::Unsupported(_))
             && matches!(kind, Kind::Fillet { .. })
             && spines.is_empty()
             && pairs.2.other == RimOther::Ride
@@ -4179,6 +4226,43 @@ struct Redo {
     between: [BTreeSet<FaceName>; 2],
 }
 
+/// A convex toroidal round crossed at both ends by the selected chains.
+/// At or beyond its tube radius the ball cannot trace the old round.
+fn crossed_tube(body: &Brep, picked: &[Picked], radius: f64) -> Option<Redo> {
+    let mut tubes:BTreeSet<_>=picked.iter().flat_map(|pk|pk.faces).filter(|&f|{
+        matches!(&body.face(f).surface,Surface::Torus(t) if radius>=t.minor && !body.face(f).reversed)
+    }).collect();
+    if tubes.len() != 1 {
+        return None;
+    }
+    let f = tubes.pop_first()?;
+    let ends = picked.iter().filter(|pk| pk.faces.contains(&f)).count();
+    if ends != 2 {
+        return None;
+    }
+    round_of(body, f)
+}
+
+impl Redo {
+    /// The unique edge where the two supports meet after removing this round.
+    fn edge(&self, body: &Brep) -> Result<EdgeId> {
+        let mut edges = body.edge_ids().filter(|&edge| {
+            let &[c, d] = body.edge_uses(edge) else {
+                return false;
+            };
+            let names = |c| &body.face(body.coedge_face(c)).names;
+            (names(c) == &self.between[0] && names(d) == &self.between[1])
+                || (names(c) == &self.between[1] && names(d) == &self.between[0])
+        });
+        if let Some(edge) = edges.next()
+            && edges.next().is_none()
+        {
+            return Ok(edge);
+        }
+        Err(Error::Unsupported("an earlier round run on round a later one, whose faces do not meet again along one edge".into()))
+    }
+}
+
 /// The earlier rounds a fillet of `radius` must be made before, where its chain `picked` runs on
 /// at an end, straight on, into an edge both of whose faces are rounds no larger than the ball
 /// ([`edge_too_tight`]): the crease where two earlier rounds meet. No ball that large rolls down
@@ -4258,30 +4342,9 @@ fn redo(ctx: &Ctx, out: &Brep, body: &Brep, earlier: &[Redo]) -> Result<Brep> {
             .iter()
             .filter(|r| (r.radius - radius).abs() <= tol::LINEAR)
             .collect();
-        let named = |f: FaceId, names: &BTreeSet<FaceName>| &out.face(f).names == names;
         let mut edges = Vec::with_capacity(group.len());
         for r in &group {
-            let between: Vec<EdgeId> = out
-                .edge_ids()
-                .filter(|&e| {
-                    let fs: Vec<FaceId> = out
-                        .edge_uses(e)
-                        .iter()
-                        .map(|&c| out.coedge_face(c))
-                        .collect();
-                    let [a, b] = fs[..] else { return false };
-                    (named(a, &r.between[0]) && named(b, &r.between[1]))
-                        || (named(a, &r.between[1]) && named(b, &r.between[0]))
-                })
-                .collect();
-            let [e] = between[..] else {
-                return Err(Error::Unsupported(
-                    "an earlier round run on round a later one, whose faces do not meet again \
-                     along one edge"
-                        .into(),
-                ));
-            };
-            edges.push(e);
+            edges.push(r.edge(&out)?);
         }
         let made = fillet_edges_in(ctx, &out, &edges, radius, AGAIN)?;
         let mut named_again = made.clone();
