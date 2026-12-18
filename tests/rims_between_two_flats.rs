@@ -1,5 +1,6 @@
 //! Blends of the top rim of a double-D shaft (issue #675). Two flats x = h₀ and x = −h₁ cut a shaft
-//! of radius `R`, leaving two arcs of the rim, each ending on both flats.
+//! of radius `R`, leaving two arcs of the rim, each ending on both flats. With one flat (issue
+//! #676), one arc is left, ending on it at both ends, and h₁ = `R` takes nothing.
 //!
 //! Where `q > h` a flat takes the angle `2·acos(h/q)` from the circle of radius `q`, and where
 //! `q ≤ h` it takes nothing. A blend of both arcs that cuts `t(q)` deep at radius `q` takes the
@@ -33,6 +34,17 @@ fn double_d(r: f64, h: [f64; 2]) -> Brep {
         NamedSegment::line(p(PI - t[1]), p(PI + t[1]), "left"),
         NamedSegment::arc(Vec2::ZERO, r, PI + t[1], PI - t[0] - t[1], "south"),
         NamedSegment::line(p(-t[0]), p(t[0]), "right"),
+    ]);
+    extrude(&outline, &Frame::WORLD, TOP, "d").unwrap()
+}
+
+/// A shaft of radius `r` and height [`TOP`] with one flat at x = `h`.
+fn d_shaft(r: f64, h: f64) -> Brep {
+    let t = (h / r).acos();
+    let y = r * t.sin();
+    let outline = Profile::outline(vec![
+        NamedSegment::arc(Vec2::ZERO, r, t, 2.0 * (PI - t), "arc"),
+        NamedSegment::line(Vec2::new(h, -y), Vec2::new(h, y), "flat"),
     ]);
     extrude(&outline, &Frame::WORLD, TOP, "d").unwrap()
 }
@@ -228,4 +240,34 @@ fn a_shoulder_past_a_flat_beside_a_wall_on_its_plane_is_refused() {
         body = difference(&body, &cut).unwrap();
     }
     under_its_end(chamfer_edges(&body, &arcs(&body, 10.0), 1.5, "c"));
+}
+
+// One flat takes 0.5 off a shaft of radius 5, and a blend of the one arc left reaches nearer the
+// axis than the flat. Its two ends make one ring, which runs round under the flat to meet itself.
+// Today the arc is refused, since part of its section never reaches the flat it ends on.
+#[test]
+fn one_arc_meets_itself_across_a_d_shafts_flat() {
+    let h = [4.5, 5.0];
+    assert!((chamfer_takes(5.0, h, 1.0) - 13.483199).abs() <= 1e-6);
+    assert!((fillet_takes(5.0, h, 1.0) - 5.776570).abs() <= 1e-6);
+    let body = d_shaft(5.0, 4.5);
+    let arc = edge_at(&body, Vec3::new(-5.0, 0.0, TOP)).unwrap().0;
+    for d in [1.0, 2.5] {
+        let out = chamfer_edges(&body, &[arc], d, "c").unwrap();
+        took(&body, &out, chamfer_takes(5.0, h, d));
+    }
+    let out = fillet_edges(&body, &[arc], 1.0, "f").unwrap();
+    took(&body, &out, fillet_takes(5.0, h, 1.0));
+}
+
+// A flat milled 1 down leaves a shoulder under it within the chamfer's 1.5, which the ring would
+// cut.
+#[test]
+fn one_arc_past_a_shoulder_under_its_flat_is_refused() {
+    let shaft = cylinder(&Frame::WORLD, 5.0, TOP, "s").unwrap();
+    let at = Frame::WORLD.translated(Vec3::new(4.5, -10.0, TOP - 1.0));
+    let cut = block(&at, Vec3::new(10.0, 20.0, 2.0), "flat").unwrap();
+    let body = difference(&shaft, &cut).unwrap();
+    let arc = edge_at(&body, Vec3::new(-5.0, 0.0, TOP)).unwrap().0;
+    under_its_end(chamfer_edges(&body, &[arc], 1.5, "c"));
 }
