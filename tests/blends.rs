@@ -2775,6 +2775,25 @@ fn a_foot_round_whose_contact_passes_through_the_pole_of_its_ball_is_built() {
 }
 
 #[test]
+fn a_hole_rim_round_must_reach_the_upright_on_both_walls() {
+    let ball = sphere(&at_z(0.0), BALL, "ball").unwrap();
+    let foot = Profile::rect(Vec2::new(12., -2.), POST.x, POST.y);
+    let post = extrude(&foot, &at_z(0.), TOP, "post").unwrap();
+    let body = difference(&ball, &post).unwrap();
+    let pairs = [("post.u_max", "ball.skin"), ("post.v_min", "ball.skin")];
+    // At the upright the centre on the x wall would have to lie
+    // at (26.25+r, -16.25, z), outside the offset sphere for every z.
+    for r in [5.92, 6.5] {
+        assert!((26.25_f64 + r).hypot(16.25) > BALL - r);
+        assert!(
+            matches!(fillet(&body,&pairs,r,"rim"),Err(Error::InvalidInput(m)) if m.contains("cannot reach"))
+        );
+    }
+    let small = fillet(&body, &pairs, 1., "rim").unwrap();
+    assert!(check::check(&small).is_empty());
+}
+
+#[test]
 fn rim_rounds_whose_crease_leaves_no_room_between_its_ends_are_built_or_refused() {
     // A hole 28.5 square at (−6, −2) through the ball, its rim rounded at 5.92: at one corner a
     // line across the lower round's strip leaves the box between the crease's two ends at the
@@ -3299,12 +3318,12 @@ fn rim_rounds_whose_crease_leaves_its_end_along_the_strip_are_fitted_through_the
 
 #[test]
 fn rim_rounds_whose_contacts_pass_without_meeting_are_refused_so_however_far_one_runs_on() {
-    // A hole 28.5 square at (12, −2), the rims of `v_min` and `u_max` rounded at 5.92: past their
-    // corner the round of `u_max` runs on most of a half turn round its circle, and its far end
-    // came round to the side of its near one. Each end is read off the turn swept, and the corner
-    // is refused for what it is: the contacts lie on the planes x = 37.6 and y = −25.9, which
-    // meet outside the ball.
-    let (c, r) = (Vec2::new(12.0, -2.0), 5.92);
+    // Both balls can reach the upright, unlike the 5.92 case above.
+    // Their contacts run past one another: the two contact planes meet
+    // outside the ball, so crossing the two pieces cannot close the corner.
+    let (c, r) = (Vec2::new(12.0, -2.0), 5.3);
+    assert!((26.25_f64 + r).hypot(16.25) < BALL - r);
+    assert!(26.25_f64.hypot(16.25 + r) < BALL - r);
     let plane = |w: usize| (wall_place(c, POST, w).0 + r) * BALL / (BALL - r);
     assert!(plane(0).hypot(plane(1)) > BALL);
     let ball = sphere(&at_z(0.0), BALL, "ball").unwrap();

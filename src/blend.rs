@@ -2387,6 +2387,15 @@ fn blend_settled(
                 // Across a sharp edge between two plane walls, no plane mirroring one piece onto
                 // the other, the two blend surfaces cross on a curve of their own.
                 if crosses_past(body, &picked, &sections, (*i, *j), v) {
+                    if let Kind::Fillet { radius } = kind
+                        && sections[*i].convex
+                        && bend_between(body, &picked, (*i, *j), v) == Some(false)
+                        && rim_cannot_reach(body, &picked[*i], &picked[*j], v, radius)
+                    {
+                        return Err(Error::InvalidInput(format!(
+                            "a fillet of radius {radius} whose ball cannot reach the corner of the hole"
+                        )));
+                    }
                     if check_room && straight_crossing {
                         let trims = corner_spills(body, &picked, &sections, &outlines, [*i, *j]);
                         check_miter_footprint(
@@ -6395,6 +6404,41 @@ fn meets_over_hollow(
         Some((false, upright)) => Some(upright),
         _ => None,
     }
+}
+
+/// At a concave wall junction the ball rounding the convex rim has to
+/// reach the upright on each wall before turning about it. Its centre
+/// then lies on the upright shifted one radius into the material, and on
+/// the inward offset of the sphere. Even the infinite line must reach it.
+fn rim_cannot_reach(body: &Brep, a: &Picked, b: &Picked, v: VertexId, radius: f64) -> bool {
+    let Some(common) = a.faces.into_iter().find(|f| b.faces.contains(f)) else {
+        return false;
+    };
+    let face = body.face(common);
+    let Surface::Sphere(s) = &face.surface else {
+        return false;
+    };
+    if face.reversed {
+        return false;
+    }
+    let p = body.vertex(v).point;
+    let [u, w] = [a, b].map(|pk| {
+        outward(
+            body,
+            if pk.faces[0] == common {
+                pk.faces[1]
+            } else {
+                pk.faces[0]
+            },
+            p,
+        )
+    });
+    let Some(axis) = u.cross(w).unit() else {
+        return false;
+    };
+    [u, w].into_iter().any(|normal| {
+        (p - s.frame.origin - normal * radius).cross(axis).norm() > s.radius - radius + tol::LINEAR
+    })
 }
 
 /// Whether the edge at `v` between the walls of pieces `i` and `j`, the faces they do not share,
