@@ -1206,13 +1206,13 @@ impl Roll<'_> {
         };
         // A bevel stands square to the junction. Differentiating the
         // fitted intersection magnifies its error at short knot spans;
-        // the two cylinder normals give the tangent directly. Keep the
+        // the two surface normals give the tangent directly. Keep the
         // curve's sense, and its tangent where the faces only graze.
         if matches!(self.shape, Shape::Bevel { .. } | Shape::Angled { .. })
             && matches!(e.curve, Some(Curve::Intersection(_)))
             && l.faces
                 .iter()
-                .all(|&f| matches!(self.surface(f), Surface::Cylinder(_)))
+                .all(|&f| matches!(self.surface(f), Surface::Cylinder(_) | Surface::Cone(_)))
         {
             let [u, v] = l.faces.map(|f| self.foot_on(f, p).1);
             let t = u.cross(v);
