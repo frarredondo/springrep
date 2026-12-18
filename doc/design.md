@@ -643,6 +643,21 @@ its original solids and shells without merging the cuts. `Imprinted::sources` gi
 input face, whose names it keeps. Each `Contact` pairs the faces and their edges in the returned
 arenas, counting a seam once even though its loop uses it twice.
 
+`Glue::Partial` and `Glue::Full` are the caller's promise that the parts share no material.
+They skip the regularized intersection, the one step that traces where faces of different parts
+cross, so every pair of parts whose boxes meet goes straight to its faces on one surface.
+`Glue::Partial` then gives what `Glue::Off` gives. `Glue::Full` keeps only faces that are one
+point set: a pair goes on only if each face's vertices lie on the other's outline, and it is a
+contact only if, once split, each outline is the other's reversed. No face is cut, but an edge of
+a contact is split where its mate's outline has a vertex, so both faces use the same edges.
+
+A false promise is not detected, since the intersection is skipped, but the outlines of a
+contact are checked the same way under every glue. Parts that share material and have no face on
+another's come back as they were. Where faces of two parts that share material lie on the same
+stretch of a third's outline, that stretch has two mates, which is `Error::Numerical`. The
+checks stay strict so that a real numerical failure under a true promise is still an error,
+rather than valid-looking parts with a contact missing.
+
 ### Solids that are each other
 
 Before any of this, a solid of one input that is a solid of the other, every vertex, edge and face
