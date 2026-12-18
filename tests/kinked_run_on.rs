@@ -690,6 +690,76 @@ fn a_rim_blend_between_two_flats_runs_on_past_small_bevels() {
     rim_blends_past_bevels(true, &[(0.1, false, 0.95), (0.02, true, 0.9)]);
 }
 
+#[test]
+fn a_rim_blend_past_a_bevel_is_refused_where_no_one_flat_ends_it() {
+    let refused = |r: springrep::Result<Brep>, what: &str| {
+        assert!(
+            matches!(r, Err(Error::InvalidInput(_))),
+            "{what}: {:?}",
+            r.map(|b| measure::volume(&b))
+        );
+    };
+
+    // The concave rim of a hole of radius 3.5 that breaks out of a plate's side and its end. A
+    // blend of 1.5 on its floor runs on under the side it ends on.
+    let plate = primitive::block(&Frame::WORLD, Vec3::new(19.0, 19.0, 11.0), "p").unwrap();
+    let at = Frame::WORLD.translated(Vec3::new(1.0, 16.0, 5.5));
+    let hole = primitive::cylinder(&at, 3.5, 11.0, "h").unwrap();
+    let body = boolean::difference(&plate, &hole).unwrap();
+    let edge = measure::edge_at(&body, Point3::new(4.5, 16.0, 5.5))
+        .unwrap()
+        .0;
+    refused(chamfer_edges(&body, &[edge], 1.5, "c"), "cove chamfer");
+    refused(fillet_edges(&body, &[edge], 1.5, "f"), "cove fillet");
+
+    // A shaft of radius 5 with a shallow flat at x = 4.5, one of its uprights bevelled, and a
+    // deeper flat at x = −3. The top contact of a blend of 0.75 on the top arc passes under the
+    // whole shallow flat and the bottom arc's rim, which it is not to take.
+    let (a1, a2) = ((4.5_f64 / 5.0).acos(), (3.0_f64 / 5.0).acos());
+    let (y1, y2) = (5.0 * a1.sin(), 5.0 * a2.sin());
+    let outline = vec![
+        NamedSegment::arc(Vec2::ZERO, 5.0, a1, PI - a2 - a1, "top"),
+        NamedSegment::line(Vec2::new(-3.0, y2), Vec2::new(-3.0, -y2), "left"),
+        NamedSegment::arc(Vec2::ZERO, 5.0, PI + a2, PI - a2 - a1, "bottom"),
+        NamedSegment::line(Vec2::new(4.5, -y1), Vec2::new(4.5, y1), "right"),
+    ];
+    let shaft = extrude(&Profile::outline(outline), &Frame::WORLD, 12.0, "d").unwrap();
+    let upright = measure::edge_at(&shaft, Point3::new(4.5, y1, 6.0))
+        .unwrap()
+        .0;
+    let body = chamfer_edges(&shaft, &[upright], 0.3, "u").unwrap();
+    let top = measure::edge_at(&body, Point3::new(0.0, 5.0, 12.0))
+        .unwrap()
+        .0;
+    refused(
+        chamfer_edges(&body, &[top], 0.75, "c"),
+        "under a shallow flat",
+    );
+
+    // Long bevels from the rim's ends at (−3, ±4) to a flat at x = 2. The bevel's plane comes
+    // nearest the axis on the bevel itself, so the circles of the top contact of a blend of 1.7 or
+    // more meet it twice, and the flat is not the one face past it that ends the section.
+    let (p, q) = (Vec2::new(-3.0, 4.0), Vec2::new(2.0, 3.0));
+    let flip = |v: Vec2| Vec2::new(v.x, -v.y);
+    let start = p.y.atan2(p.x);
+    let outline = vec![
+        NamedSegment::arc(Vec2::ZERO, 5.0, start, 2.0 * (PI - start), "arc"),
+        NamedSegment::line(flip(p), flip(q), "lower"),
+        NamedSegment::line(flip(q), q, "flat"),
+        NamedSegment::line(q, p, "upper"),
+    ];
+    let shaft = extrude(&Profile::outline(outline), &Frame::WORLD, 12.0, "s").unwrap();
+    let rim = measure::edge_at(&shaft, Point3::new(-5.0, 0.0, 12.0))
+        .unwrap()
+        .0;
+    for d in [1.7, 2.5] {
+        refused(
+            chamfer_edges(&shaft, &[rim], d, "c"),
+            &format!("long bevels, {d}"),
+        );
+    }
+}
+
 /// A quarter disc of radius `r` about the origin, `h` high, its rim the circle's arc or the
 /// rational quadratic Bézier with middle weight cos 45°, the same arc.
 fn quarter_disc(r: f64, h: f64, spline: bool) -> Brep {
