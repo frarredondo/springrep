@@ -218,4 +218,26 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn a_small_sheet_with_faces_against_their_loops_is_refused() {
+        use crate::{Error, math::Vec3, primitive};
+        let cube = |x: f64, size: f64| {
+            let at = Frame::WORLD.translated(Vec3::new(x, 0.0, 0.0));
+            primitive::block(&at, Vec3::new(size, size, size), "b").unwrap()
+        };
+        let mut both = cube(0.0, 10.0);
+        both.append(&cube(20.0, 0.5));
+        let (mut faces, pool, vtol, pieces) = sewing_parts(&both);
+        // The small cube's faces each turned against their loops: every face's area is negative,
+        // though it is far wider than the tolerance and its edges still pair.
+        for f in &mut faces[6..] {
+            f.reversed = !f.reversed;
+            f.memo = None;
+        }
+        assert!(matches!(
+            sew::assemble(faces, &pool, &vtol, &pieces),
+            Err(Error::InvalidResult(_))
+        ));
+    }
 }
