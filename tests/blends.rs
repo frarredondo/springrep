@@ -3761,6 +3761,22 @@ fn a_variable_fillet_that_would_run_on_under_a_round_slot_is_refused() {
 }
 
 #[test]
+fn a_variable_fillet_that_would_run_on_under_a_round_slot_to_a_lower_rim_is_refused() {
+    // As above, but the rim beyond the slot is 0.2 lower: the wedge still joins it below the slot.
+    let cube = block("b", 10.0, 10.0, 10.0);
+    let across = Frame::from_axis(Vec3::new(5.0, -1.0, 10.0), Vec3::Y).unwrap();
+    let slot = springrep::primitive::cylinder(&across, 0.5, 12.0, "s").unwrap();
+    let step = Frame::WORLD.translated(Vec3::new(5.0, -1.0, 9.8));
+    let lower = springrep::primitive::block(&step, Vec3::new(6.0, 12.0, 1.0), "l").unwrap();
+    let body = difference(&difference(&cube, &slot).unwrap(), &lower).unwrap();
+    let rim = measure::edge_at(&body, Vec3::new(2.0, 0.0, 10.0))
+        .unwrap()
+        .0;
+    let out = fillet_variable(&body, rim, Vec3::ZERO, 1.0, 1.0, "f");
+    assert!(matches!(out, Err(Error::Unsupported(_))), "{out:?}");
+}
+
+#[test]
 fn a_variable_fillet_on_a_closed_edge_is_the_fillet_or_refused() {
     // A closed edge has no end for a variable fillet's radius to change between: with its two
     // radii one it is the fillet of that radius; with them unequal it is refused as invalid.
