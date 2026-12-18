@@ -101,7 +101,7 @@ use crate::{
     error::invalid,
     geom::{Curve, Surface},
     math::{Frame, Point3, Vec2, Vec3},
-    profile::{NamedSegment, Profile, ProfileLoop, Segment, region::Region},
+    profile::{NamedSegment, Profile, ProfileLoop, Segment},
     sweep, tol,
     topo::{Brep, CoedgeId, CoedgeSpec, EdgeId, FaceId, FaceName, Facts, OnFace, PCurve, VertexId},
 };
@@ -2087,6 +2087,8 @@ fn blend_settled(
         vec![[Ok(run::Beyond::default()), Ok(run::Beyond::default())]; picked.len()];
     let mut cornered = false;
     let mut flats: Vec<flat_corner::Flat> = Vec::new();
+    // The ends of rings that meet the end of another across a flat, with the flat's plane.
+    let mut across = Vec::new();
     let mut vertices: Vec<&VertexId> = by_vertex.keys().collect();
     vertices.sort();
     for &v in vertices {
@@ -2130,10 +2132,28 @@ fn blend_settled(
                 let (s, o) = (&sections[*i], &outlines[*i]);
                 let spline = matches!(s.path, Path::Prism { .. });
                 ends[*i][end] = wall_end(body, &picked[*i], o, v, spline)?;
-                if let Some(clip) =
-                    meets_across_flat(body, &picked, (&sections, &outlines), *i, v, ends[*i][end])
+                if let End::Trim(flat @ Clip::Plane { origin, keep }) = ends[*i][end]
+                    && let Some((clip, j, far)) = meets_across_flat(
+                        body,
+                        &picked,
+                        (&sections, &outlines),
+                        *i,
+                        v,
+                        ends[*i][end],
+                    )
                 {
+                    // The flat still trims the ring, which runs on past it only into air.
                     ends[*i][end] = End::Trim(clip);
+                    beyonds[*i][end] = Ok(run::Beyond {
+                        extra: vec![flat],
+                        run: body.vertex(v).point.dist(body.vertex(far).point),
+                        ..Default::default()
+                    });
+                    across.push((
+                        (*i, end),
+                        (j, end_index(body, picked[j].edge, far)),
+                        (origin, keep),
+                    ));
                     continue;
                 }
                 beyonds[*i][end] = run::beyond(body, &picked, &picked[*i], s, o, v);
@@ -2482,6 +2502,15 @@ fn blend_settled(
                 corners.push((at.clone(), ball));
             }
         }
+    }
+
+    // A ring ends on the plane between it and the arc across a flat only where that arc ends there
+    // too.
+    if across
+        .iter()
+        .any(|&(a, b, _)| !across.iter().any(|&(c, d, _)| (c, d) == (b, a)))
+    {
+        return Err(Error::InvalidInput(UNDER_END.into()));
     }
 
     // Balls within the tolerance of taking an edge whole take it whole: a strip no wider than the
@@ -2896,6 +2925,12 @@ fn blend_settled(
             tooled(tools)
         }
     }?;
+    if across
+        .iter()
+        .any(|&(_, _, wall)| facing(&out, wall) > facing(body, wall))
+    {
+        return Err(Error::InvalidInput(UNDER_END.into()));
+    }
     if left_on(body, &out, &run_ends) {
         return Err(Error::Unsupported(
             "a blend on a circle whose end section never clears the cylinder or cone it ends on"
@@ -5883,10 +5918,10 @@ fn bends_away(body: &Brep, f: FaceId, at: Point3, n: Vec3, along: Vec3, o: &Outl
 }
 
 /// The end at `v` of ring `i` on a flat parallel to its axis that part of its section lies nearer
-/// the axis than, where the flat's straight edge across the ring's plane face runs to another
-/// picked arc of the same circle with the same section, as across a flat of a double-D shaft. The
-/// two pieces make one ring, and each ends on the plane through the axis square to the flat,
-/// where they meet. None at any other end.
+/// the axis than, with air past the flat, where the flat's straight edge across the ring's plane
+/// face runs to the vertex `far` of picked arc `j` of the same circle with the same section, as
+/// across a flat of a double-D shaft. The two pieces make one ring, and each ends on the plane
+/// through the axis square to the flat, where they meet. None at any other end.
 fn meets_across_flat(
     body: &Brep,
     picked: &[Picked],
@@ -5894,7 +5929,7 @@ fn meets_across_flat(
     i: usize,
     v: VertexId,
     end: End,
-) -> Option<Clip> {
+) -> Option<(Clip, usize, VertexId)> {
     let (s, o) = (&sections[i], &outlines[i]);
     let (Path::Ring { circle, .. }, End::Trim(Clip::Plane { origin, keep })) = (s.path, end) else {
         return None;
@@ -5906,20 +5941,21 @@ fn meets_across_flat(
     {
         return None;
     }
+    let mine = cap_points(o);
+    let within = |a: &[Vec2], b: &[Vec2]| {
+        a.iter()
+            .all(|&p| b.iter().any(|&q| p.dist(q) <= tol::LINEAR))
+    };
     let same = |j: usize| {
         let Path::Ring { circle: c, .. } = sections[j].path else {
             return false;
         };
-        let mine = cap_points(o);
         let theirs: Vec<Vec2> = cap_points(&outlines[j])
             .into_iter()
             .map(|q| Vec2::new(q.x, q.y * c.z.dot(circle.z)))
             .collect();
-        let within = |a: &[Vec2], b: &[Vec2]| {
-            a.iter()
-                .all(|&p| b.iter().any(|&q| p.dist(q) <= tol::LINEAR))
-        };
-        c.origin.dist(circle.origin) <= tol::LINEAR
+        sections[j].convex
+            && c.origin.dist(circle.origin) <= tol::LINEAR
             && parallel(c.z, circle.z)
             && within(&mine, &theirs)
             && within(&theirs, &mine)
@@ -5942,60 +5978,39 @@ fn meets_across_flat(
                 if id == pk.edge || !matches!(e.curve, Some(Curve::Line(_))) {
                     continue;
                 }
-                let meets = picked.iter().enumerate().any(|(j, other)| {
+                let flat = body.coedge_face(body.partner(c)?);
+                if outward(body, flat, near).dot(keep) >= 0.0 {
+                    return None;
+                }
+                let j = picked.iter().enumerate().position(|(j, other)| {
                     let e = body.edge(other.edge);
                     j != i
                         && (e.start == far || e.end == far)
                         && other.faces.contains(&face)
                         && same(j)
-                });
-                if meets && flat_covers(body, pk, [v, far], &circle, o) {
-                    return Some(Clip::Plane {
-                        origin: circle.origin,
-                        keep: (near - body.vertex(far).point).unit()?,
-                    });
-                }
+                })?;
+                let clip = Clip::Plane {
+                    origin: circle.origin,
+                    keep: (near - body.vertex(far).point).unit()?,
+                };
+                return Some((clip, j, far));
             }
         }
     }
     None
 }
 
-/// Whether the flat a ring ends on at `ends[0]`, running across to `ends[1]`, lies on its plane all
-/// round the section `o` turned to it: no edge of the flat but those at its two ends passes inside
-/// the section there, as one over a shoulder short of the section's depth would. Past such a flat
-/// the ring runs on only through air.
-fn flat_covers(body: &Brep, pk: &Picked, ends: [VertexId; 2], circle: &Frame, o: &Outline) -> bool {
-    const SAMPLES: usize = 64;
-    let Ok(section) = Region::of(&o.profile) else {
-        return false;
-    };
-    let flats: Vec<FaceId> = faces_at(body, ends[0])
-        .into_iter()
-        .filter(|f| !pk.faces.contains(f))
-        .collect();
-    let [flat] = flats[..] else {
-        return false;
-    };
-    body.face(flat)
-        .loops
-        .iter()
-        .flat_map(|&l| &body.lp(l).coedges)
-        .all(|&c| {
-            let e = body.edge(body.coedge(c).edge);
-            if ends.iter().any(|&x| e.start == x || e.end == x) {
-                return true;
-            }
-            let Some(curve) = &e.curve else {
-                return false;
-            };
-            let (t0, t1) = e.range;
-            (0..=SAMPLES).all(|n| {
-                let rel = curve.eval(t0 + (t1 - t0) * n as f64 / SAMPLES as f64) - circle.origin;
-                let y = rel.dot(circle.z);
-                !section.contains(Vec2::new((rel - circle.z * y).norm(), y))
-            })
+/// How many faces of `b` lie on the plane through `origin` square to `keep` and face along
+/// `keep`. A ring trimmed by a flat it runs on past ([`meets_across_flat`]) leaves such a face where
+/// the flat stops short of its section, as over a shoulder, and material past the flat stays.
+fn facing(b: &Brep, (origin, keep): (Point3, Vec3)) -> usize {
+    b.face_ids()
+        .filter(|&f| {
+            matches!(&b.face(f).surface, Surface::Plane(p)
+                if parallel(p.frame.z, keep) && (p.frame.origin - origin).dot(keep).abs() <= tol::LINEAR)
+                && outward(b, f, origin).dot(keep) > 0.0
         })
+        .count()
 }
 
 /// The end of a straight piece at a corner `v` where several planes besides its edge's own two
