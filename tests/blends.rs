@@ -4343,3 +4343,44 @@ fn a_ball_swung_round_a_corner_whose_contact_dips_as_near_an_end_as_the_toleranc
         assert_eq!(patches, 2, "off {off}");
     }
 }
+
+#[test]
+fn a_chamfer_that_leaves_part_of_a_picked_edge_sharp_names_where() {
+    // A plate's top at z = 13 with a pocket 3 deep over x 7.75 to 10.25 and y 14.75 to 18.5, and
+    // a boss standing on it from x = 11, 0.75 past the pocket's side, its foot along x = 11 from
+    // y = 13.5 to 22.5. A 2 mm chamfer of the foot, alone or with the pocket's corner nearest it,
+    // is refused as leaving part of the foot sharp, across the pocket's width. The refusal names
+    // the foot by its faces and gives a point of it there.
+    use springrep::{blend::chamfer_edges, measure::edge_at};
+    let v = Vec3::new;
+    let plate = springrep::primitive::block(&Frame::WORLD, v(20.0, 39.0, 13.0), "b").unwrap();
+    let corner = Frame::WORLD.translated(v(7.75, 14.75, 10.0));
+    let pocket = springrep::primitive::block(&corner, v(2.5, 3.75, 5.0), "p").unwrap();
+    let corner = Frame::WORLD.translated(v(11.0, 13.5, 9.0));
+    let boss = springrep::primitive::block(&corner, v(6.0, 9.0, 7.0), "r").unwrap();
+    let body = union(&difference(&plate, &pocket).unwrap(), &boss).unwrap();
+    let [pocket, foot] = [v(10.25, 18.5, 11.5), v(11.0, 18.0, 13.0)].map(|p| {
+        let (e, d) = edge_at(&body, p).unwrap();
+        assert!(d < 1e-9);
+        e
+    });
+    for picks in [&[pocket, foot][..], &[foot]] {
+        let why = match chamfer_edges(&body, picks, 2.0, "c") {
+            Err(Error::Unsupported(why)) => why,
+            other => panic!("{:?}", other.map(|b| measure::volume(&b))),
+        };
+        assert!(
+            why.contains("picked edge between faces b.end and r.u_min sharp"),
+            "{why}"
+        );
+        let at: Vec<f64> = why
+            .rsplit_once("at (")
+            .and_then(|(_, p)| p.strip_suffix(')'))
+            .map(|p| p.split(", ").filter_map(|c| c.parse().ok()).collect())
+            .unwrap_or_default();
+        assert!(
+            matches!(at[..], [x, y, z] if x == 11.0 && z == 13.0 && (14.75..=18.5).contains(&y)),
+            "{why}"
+        );
+    }
+}
