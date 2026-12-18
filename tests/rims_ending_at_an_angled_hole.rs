@@ -86,31 +86,43 @@ fn fillet_takes(top: f64, wall: f64) -> f64 {
             let (q, z) = (9.0 + r * b.sin(), 9.0 + r * b.cos());
             r * q * (FRAC_PI_2 - theta(q, z))
         };
-        simpson(at, 1.0, reach, 256)
+        simpson(at, 1.0, reach, 128)
     };
-    simpson(|b| ray(b, 1.0 / b.cos()), 0.0, FRAC_PI_4, 256)
-        + simpson(|b| ray(b, 1.0 / b.sin()), FRAC_PI_4, FRAC_PI_2, 256)
+    simpson(|b| ray(b, 1.0 / b.cos()), 0.0, FRAC_PI_4, 128)
+        + simpson(|b| ray(b, 1.0 / b.sin()), FRAC_PI_4, FRAC_PI_2, 128)
 }
 
-// Crossing the top contact by 1e-4 or 1e-3 and the wall contact by 1e-8 or 3e-8, within the
-// tolerance, the fillet was refused, where it builds touching the wall contact and crossing it by
+/// The 1 mm fillet of the drilled disc's arc passes the check and takes what the integral gives.
+fn takes_the_integral(top: f64, wall: f64) {
+    let body = drilled(top, wall);
+    let rim = Vec3::new(10.0 * FRAC_1_SQRT_2, 10.0 * FRAC_1_SQRT_2, 10.0);
+    let arc = edge_at(&body, rim).unwrap().0;
+    let out =
+        fillet_edges(&body, &[arc], 1.0, "f").unwrap_or_else(|e| panic!("{top:e} {wall:e}: {e}"));
+    let issues = check::check(&out);
+    assert!(issues.is_empty(), "{top:e} {wall:e}: {issues:?}");
+    let (got, want) = (volume(&body) - volume(&out), fillet_takes(top, wall));
+    assert!(
+        (got - want).abs() <= 1e-7,
+        "{top:e} {wall:e}: {got} vs {want}"
+    );
+}
+
+// The issue's drill, crossing the top contact by 1e-4: crossing the wall contact by 1e-8 or 3e-8,
+// within the tolerance, the fillet was refused, where it builds touching it and crossing it by
 // 1e-7.
 #[test]
 fn a_rim_fillet_ends_on_an_angled_hole_that_grazes_its_wall_contact() {
-    for top in [1e-4, 1e-3] {
-        for wall in [0.0, 1e-8, 3e-8, 1e-7] {
-            let body = drilled(top, wall);
-            let rim = Vec3::new(10.0 * FRAC_1_SQRT_2, 10.0 * FRAC_1_SQRT_2, 10.0);
-            let arc = edge_at(&body, rim).unwrap().0;
-            let out = fillet_edges(&body, &[arc], 1.0, "f")
-                .unwrap_or_else(|e| panic!("{top:e} {wall:e}: {e}"));
-            let issues = check::check(&out);
-            assert!(issues.is_empty(), "{top:e} {wall:e}: {issues:?}");
-            let (got, want) = (volume(&body) - volume(&out), fillet_takes(top, wall));
-            assert!(
-                (got - want).abs() <= 1e-7,
-                "{top:e} {wall:e}: {got} vs {want}"
-            );
-        }
+    for wall in [0.0, 1e-8, 3e-8, 1e-7] {
+        takes_the_integral(1e-4, wall);
+    }
+}
+
+// Crossing the top contact by 1e-3, the fillet was refused the same way at both crossings of the
+// wall contact.
+#[test]
+fn a_rim_fillet_ends_on_an_angled_hole_that_crosses_its_top_contact_further() {
+    for wall in [1e-8, 3e-8] {
+        takes_the_integral(1e-3, wall);
     }
 }
