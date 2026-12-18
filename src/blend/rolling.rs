@@ -1021,6 +1021,15 @@ fn ring_of(roll: &Roll) -> Option<Ring> {
     }
     // The section at the start, in its half plane, on the link's own faces.
     let sec = roll.raw_section(0.0, None).ok()?;
+    // A transverse rim can hold the starting contact inside the trimmed
+    // face all round without the rotated ball staying tangent to the wall.
+    // A coaxial circular rim, by contrast, turns with the section.
+    if roll.rims.iter().any(|rim| {
+        !matches!(&roll.body.edge(rim.edge).curve, Some(Curve::Circle(c))
+            if along(c.frame.z) && on(c.frame.origin))
+    }) {
+        return None;
+    }
     let local = |p: Point3| {
         let d = p - origin;
         (Vec2::new(d.dot(x), d.dot(z)), d.dot(frame.y))
@@ -1885,9 +1894,19 @@ impl Roll<'_> {
             {
                 t = u;
             }
-            let (on_curve, along) = c.d1(t);
+            let (mut on_curve, mut along) = c.d1(t);
             if on_curve.dist(near) > r {
                 continue;
+            }
+            if let (Surface::Cylinder(a), Surface::Cylinder(b)) = (surface, self.surface(rim.other))
+                && let Some((p, tangent)) = cylinder_rim_foot(a, b, q, on_curve)
+                && (p.dist(on_curve) <= tol::LINEAR
+                    || nearest_param(c, p, x.range).is_ok_and(|u| {
+                        c.eval(u.clamp(x.range.0, x.range.1)).dist(p) <= tol::LINEAR
+                    }))
+            {
+                on_curve = p;
+                along = tangent;
             }
             let (e, _, uv) = self.foot_near(own, on_curve, near_uv);
             if e.dist(on_curve) > tol::LINEAR {
@@ -8115,12 +8134,31 @@ fn rolled(
                 });
                 // A seam the contact crosses at its far end, as at a sphere's pole, has its face
                 // on both sides: it goes, and the face closes over where it was. A seam cut back
-                // to its end for any other reason, as where the contact runs into a hole the seam
-                // ends on, is refused like any other edge.
+                // to the vertex of a rim ridden through it also goes: both
+                // sides of that rim are stitched afresh, with the riding
+                // contact already sharing the rim vertex.
                 let seam = matches!(body.edge_uses(e), &[a, b] if body.coedge_face(a) == body.coedge_face(b));
+                let ridden_through = |w: VertexId| {
+                    let Some(v) = vmap[w.index()] else {
+                        return false;
+                    };
+                    let mut incident = 0;
+                    for (j, pair) in ridden.iter().enumerate() {
+                        for (k, ri) in pair.iter().enumerate() {
+                            if let Some(ri) = ri
+                                && let Some(edge) = pieces[j][k]
+                                && body.coedge_face(body.edge_uses(e)[0]) == roll.rims[*ri].own
+                            {
+                                let x = out.edge(edge);
+                                incident += usize::from(x.start == v) + usize::from(x.end == v);
+                            }
+                        }
+                    }
+                    incident == 2
+                };
                 if let Some((p, w)) = other
-                    && (faces_go || seam && seam_ends.contains(&w))
                     && p.dist(body.vertex(w).point) <= tol::LINEAR
+                    && (faces_go || seam && (seam_ends.contains(&w) || ridden_through(w)))
                 {
                     dropped_edges.insert(e);
                     continue;
@@ -8365,6 +8403,22 @@ fn rolled(
                 for i in lp {
                     let (e, reversed, old) = parts[i];
                     match old {
+                        // A retained part of a ridden rim can begin a
+                        // full turn from the original edge's seed. Follow
+                        // the part itself from the preceding contact.
+                        Some(c)
+                            if split.contains_key(&body.coedge(c).edge)
+                                && face.surface.u_period().is_some() =>
+                        {
+                            if hint.is_none() {
+                                let range = out.edge(e).range;
+                                hint = Some(
+                                    body.coedge_uvs(c, &[if reversed { range.1 } else { range.0 }])
+                                        [0],
+                                );
+                            }
+                            push_new(&mut specs, &mut hint, &out, e, reversed);
+                        }
                         Some(c) => push_old(&mut specs, &mut hint, &out, c, e),
                         None => push_new(&mut specs, &mut hint, &out, e, reversed),
                     }
@@ -9281,6 +9335,39 @@ fn rim_nearest(c: &Curve, points: &[(f64, Point3)], p: Point3, range: (f64, f64)
         }
     }
     t
+}
+
+// A fitted intersection can follow the edge within tolerance while its
+// tangent moves the nearest point too far for a smooth rolling path.
+// Solve the two cylinder equations and (p-q)·(a×b)=0 together, where
+// a and b are the radial vectors and their derivatives are projections.
+fn cylinder_rim_foot(
+    a: &crate::geom::Cylinder,
+    b: &crate::geom::Cylinder,
+    q: Point3,
+    mut p: Point3,
+) -> Option<(Point3, Vec3)> {
+    let flat = |v: Vec3, z: Vec3| v - z * v.dot(z);
+    for _ in 0..8 {
+        let u = flat(p - a.frame.origin, a.frame.z);
+        let v = flat(p - b.frame.origin, b.frame.z);
+        let t = u.cross(v);
+        let d = p - q;
+        let row = t + flat(v.cross(d), a.frame.z) + flat(d.cross(u), b.frame.z);
+        let step = solve3(
+            [u, v, row],
+            [
+                (u.dot(u) - a.radius * a.radius) * 0.5,
+                (v.dot(v) - b.radius * b.radius) * 0.5,
+                d.dot(t),
+            ],
+        )?;
+        if step.norm() <= SETTLED {
+            return Some((p, t));
+        }
+        p -= step;
+    }
+    None
 }
 
 /// The junctions each side's contact passes by way of a far face rather than crossing: two
