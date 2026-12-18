@@ -23,7 +23,7 @@ pub(super) struct Run {
 }
 
 /// The faces of the edges at `v`.
-pub(super) fn faces_at(s: &Brep, v: VertexId) -> Vec<FaceId> {
+fn faces_at(s: &Brep, v: VertexId) -> Vec<FaceId> {
     let mut out: Vec<FaceId> = s
         .coedge_ids()
         .filter(|&c| {
