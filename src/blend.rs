@@ -7659,10 +7659,12 @@ fn piece(s: &Section, o: &Outline, ends: [End; 2], runs: [f64; 2], feature: &str
                 }
                 _ => None,
             });
-            // Ends on one plane through the axis a whole turn apart close the ring on itself.
+            // Ends on one plane through the axis a whole turn apart close the ring on itself,
+            // unless its section reaches the axis.
             let full = full
-                || matches!(meridians, [Some(m0), Some(m1)]
-                    if (span + m0 + m1 - TAU).abs() <= tol::ANGULAR);
+                || (inner > tol::LINEAR
+                    && matches!(meridians, [Some(m0), Some(m1)]
+                        if (span + m0 + m1 - TAU).abs() <= tol::ANGULAR));
             let (a0, total) = if full {
                 (t0, TAU)
             } else {
