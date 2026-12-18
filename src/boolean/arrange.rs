@@ -50,8 +50,13 @@ impl Graph<'_> {
                 tr.uv_along(self.surface, tr.param(fraction_at(tr, reach)))
             }
         };
+        // Read from the trim's own start where that lies within a node's gap of its node: an end
+        // merged into a vertex a hair off it would turn a short chord by the hair.
+        let start = Some(tr.uv(self.surface, tr.t0, tr.uv0))
+            .filter(|&uv| self.metric(uv, tr.uv0) <= NODE_GAP)
+            .unwrap_or(tr.uv0);
         let chord = chord_uv
-            .and_then(|uv| direction_angle(self.oriented(uv - tr.uv0)))
+            .and_then(|uv| direction_angle(self.oriented(uv - start)))
             .or(tangent)
             .unwrap_or(0.0);
         let tangent = tangent.unwrap_or(chord);
@@ -212,6 +217,11 @@ fn clockwise_turn(back: Departure, c: Departure) -> f64 {
         } else {
             BEND * 1e-9
         };
+    }
+    if d2.abs() <= 1e-13 {
+        // Chords that agree to the last bits, as two that run just past the edge of the surface's
+        // domain and both project onto it, say nothing of the order: the tangents decide it.
+        return d - BEND * signed_angle(c.chord - c.tangent);
     }
     if d2 > 0.0 { d2 * BEND } else { TAU + d2 * BEND }
 }
