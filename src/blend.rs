@@ -2512,6 +2512,28 @@ fn blend_settled(
                         let Some(split) =
                             ridge::find(body, &picked, &sections, at, v, radius, feature)?
                         else {
+                            // A skew corner's ball can project behind a vertex.
+                            // The edges of the inner polyhedron still join the
+                            // centres, even when a strip cannot be cut back.
+                            if matches!(why, Error::Unsupported(_))
+                                && picked.len() == body.edge_ids().count()
+                                && spines.is_empty()
+                            {
+                                ctx.poll()?;
+                                let picks: HashMap<_, _> =
+                                    picked.iter().map(|pk| (pk.edge, &pk.pairs)).collect();
+                                if picks.len() == picked.len()
+                                    && let Ok(out) =
+                                        crate::edit::rounded_polytope(body, radius, feature, |e| {
+                                            picks[&e]
+                                                .iter()
+                                                .map(|&p| kind.face_name(feature, p))
+                                                .collect()
+                                        })
+                                {
+                                    return Ok(out);
+                                }
+                            }
                             return Err(why);
                         };
                         for (i, end, e) in ridge::ends(body, &picked, &split, v)? {
@@ -10013,6 +10035,13 @@ mod tests {
             Vec3::new(0.0, 4.0, 0.0),
             Vec3::new(8.0, 5.0, 3.0),
         ];
+        assert_inner_box_grown(w);
+        // The inward corner displacement at w0 + w2 now projects
+        // backwards along w1, so no positive cutback closes this strip.
+        assert_inner_box_grown([w[0], Vec3::new(1., 4., 0.), Vec3::new(8., 6., 3.)]);
+    }
+
+    fn assert_inner_box_grown(w: [Vec3; 3]) {
         let body = parallelepiped(Vec3::ZERO, w).unwrap();
         let r = 0.5;
         let volume = w[0].cross(w[1]).dot(w[2]).abs();
