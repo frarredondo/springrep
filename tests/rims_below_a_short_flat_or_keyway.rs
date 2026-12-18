@@ -13,12 +13,17 @@
 use std::f64::consts::PI;
 
 use springrep::{
+    Error,
     blend::{chamfer_edges, fillet_edges},
-    boolean::difference,
+    boolean::{difference, union},
     check,
-    math::{Frame, Vec3},
+    math::{Frame, Vec2, Vec3},
     measure::{edge_at, volume},
     primitive::{block, cylinder},
+    profile::{NamedSegment, Profile},
+    rays::Rays,
+    sweep::extrude,
+    tol,
     topo::{Brep, EdgeId},
 };
 
@@ -156,4 +161,181 @@ fn a_blend_of_both_arcs_closes_below_two_short_keyways() {
     took(&body, &out, chamfer_takes(d, h, KEY, 2.0));
     let out = fillet_edges(&body, &rim, d, "f").unwrap();
     took(&body, &out, fillet_takes(d, h, |q| 2.0 * key(q)));
+}
+
+/// A block from (`x`, `y`, `z`) of the given `size`.
+fn slab(x: f64, y: f64, z: f64, size: Vec3) -> Brep {
+    block(&Frame::WORLD.translated(Vec3::new(x, y, z)), size, "slab").unwrap()
+}
+
+/// `out` is sound, and holds each of `kept` and none of `taken`.
+fn holds(out: &Brep, kept: &[Vec3], taken: &[Vec3]) {
+    let issues = check::check(out);
+    assert!(issues.is_empty(), "{issues:?}");
+    let rays = Rays::new(out).unwrap();
+    for &p in kept {
+        assert_eq!(rays.holds(p), Some(true), "{p:?}");
+    }
+    for &p in taken {
+        assert_eq!(rays.holds(p), Some(false), "{p:?}");
+    }
+}
+
+// The ring closes only where it runs on past the cut's walls through air. A post on the flat's
+// floor, a wall standing on a base past the flat, and a rib on the keyway's floor against its back
+// keep all their material.
+#[test]
+fn a_blend_leaves_what_stands_in_a_short_cut() {
+    let flat = cut(&shaft(), 0.0, 6.0, 12.0, 1.0);
+    let post = slab(7.0, -0.4, TOP - 1.0, Vec3::new(0.8, 0.8, 3.0));
+    let body = union(&flat, &post).unwrap();
+    let rim = [arc(&body, PI)];
+    let inside = [Vec3::new(7.75, 0.0, TOP - 0.4)];
+    let out = chamfer_edges(&body, &rim, 1.5, "c").unwrap();
+    holds(&out, &inside, &[]);
+    let out = fillet_edges(&body, &rim, 1.5, "f").unwrap();
+    holds(&out, &inside, &[]);
+
+    let base = slab(-12.0, -12.0, -2.0, Vec3::new(24.0, 24.0, 2.0));
+    let wall = slab(7.2, -2.0, -2.0, Vec3::new(0.6, 4.0, TOP + 2.0));
+    let body = union(&union(&flat, &base).unwrap(), &wall).unwrap();
+    let out = chamfer_edges(&body, &[arc(&body, PI)], 1.5, "c").unwrap();
+    holds(&out, &[Vec3::new(7.5, 0.0, TOP - 0.3)], &[]);
+
+    let key = cut(&shaft(), 0.0, 5.0, 2.0, 0.8);
+    let rib = slab(5.0, -0.5, TOP - 0.8, Vec3::new(2.8, 1.0, 0.6));
+    let body = union(&key, &rib).unwrap();
+    let out = chamfer_edges(&body, &[arc(&body, PI)], 1.2, "c").unwrap();
+    holds(&out, &[Vec3::new(7.5, 0.0, TOP - 0.4)], &[]);
+
+    let above = Frame::WORLD.translated(Vec3::new(0.0, 0.0, TOP));
+    let round = cylinder(&above, R, 0.5, "boss").unwrap();
+    let boss = difference(
+        &round,
+        &slab(-10.0, -10.0, TOP - 0.1, Vec3::new(16.0, 20.0, 1.0)),
+    );
+    let body = union(&shaft(), &boss.unwrap()).unwrap();
+    let out = chamfer_edges(&body, &[arc(&body, PI)], 1.5, "c").unwrap();
+    holds(&out, &[Vec3::new(7.9, 0.0, TOP - 0.1)], &[]);
+}
+
+// Below the cut's floor the ring closes only through the shaft. Where a plate the shaft stands in
+// comes up to the flat's floor, or to just below it, the ring would cut a moat into the plate. A
+// plate up to the floor that starts short of the flat's plane is refused, as it was.
+#[test]
+fn a_blend_leaves_a_plate_below_a_short_flat() {
+    let flat = cut(&shaft(), 0.0, 6.0, 12.0, 1.0);
+    for top in [TOP - 1.0, TOP - 1.1] {
+        let plate = slab(6.0, -10.0, 0.0, Vec3::new(10.0, 20.0, top));
+        let body = union(&flat, &plate).unwrap();
+        let out = chamfer_edges(&body, &[arc(&body, PI)], 1.5, "c").unwrap();
+        holds(&out, &[Vec3::new(7.9, 0.0, TOP - 1.2)], &[]);
+    }
+    let plate = slab(5.5, -10.0, 0.0, Vec3::new(10.5, 20.0, TOP - 1.0));
+    let body = union(&flat, &plate).unwrap();
+    let out = chamfer_edges(&body, &[arc(&body, PI)], 1.5, "c");
+    assert!(matches!(out, Err(Error::Unsupported(_))), "{out:?}");
+}
+
+// The rim of a bore runs round air, and past a flat or a lug that fills the bore's top the hub is
+// solid: a ring closed there would cut a trench across the hub's top.
+#[test]
+fn a_blend_of_a_bore_rim_leaves_the_hub_past_a_short_flat_or_lug() {
+    let hub = slab(-14.0, -14.0, 0.0, Vec3::new(28.0, 28.0, TOP));
+    let below = Frame::WORLD.translated(Vec3::new(0.0, 0.0, -1.0));
+    let inside = [
+        Vec3::new(8.15, 0.0, TOP - 0.1),
+        Vec3::new(8.5, 0.0, TOP - 0.3),
+    ];
+
+    let t = (6.0 / R).acos();
+    let y = R * t.sin();
+    let d = Profile::outline(vec![
+        NamedSegment::arc(Vec2::ZERO, R, t, 2.0 * (PI - t), "arc"),
+        NamedSegment::line(Vec2::new(6.0, -y), Vec2::new(6.0, y), "flat"),
+    ]);
+    let round = cylinder(&below, R, TOP + 0.2, "bore").unwrap();
+    let at = Frame::WORLD.translated(Vec3::new(0.0, 0.0, TOP - 0.8));
+    let flatted = extrude(&d, &at, 2.0, "bore").unwrap();
+    let body = difference(&difference(&hub, &round).unwrap(), &flatted).unwrap();
+    let out = chamfer_edges(&body, &[arc(&body, PI)], 1.2, "c").unwrap();
+    holds(&out, &inside, &[]);
+
+    let bore = cylinder(&below, R, TOP + 2.0, "bore").unwrap();
+    let lug = slab(5.0, -2.0, TOP - 0.8, Vec3::new(5.0, 4.0, 0.8));
+    let body = union(&difference(&hub, &bore).unwrap(), &lug).unwrap();
+    let out = chamfer_edges(&body, &[arc(&body, PI)], 1.2, "c").unwrap();
+    holds(&out, &inside, &[]);
+}
+
+// A cut that takes half the rim or more leaves an arc whose ends face each other across less than
+// a half turn of shaft, not of cut. Such a blend ends on the cut's walls, as it did.
+#[test]
+fn a_blend_past_a_cut_of_half_the_rim_or_more_ends_on_its_walls() {
+    let body = cut(&shaft(), 0.0, -2.0, 12.0, 1.0);
+    let rim = [arc(&body, PI)];
+    let blended = [Vec3::new(-7.9, 0.0, TOP - 0.05)];
+    let out = chamfer_edges(&body, &rim, 1.5, "c").unwrap();
+    holds(&out, &[], &blended);
+    let out = fillet_edges(&body, &rim, 1.5, "f").unwrap();
+    holds(&out, &[], &blended);
+
+    // A flat y = 1 leaves the rim from 7.2° to 172.8°, and a keyway at 120° splits it in two.
+    let wide = slab(-12.0, -12.0, TOP - 0.8, Vec3::new(24.0, 13.0, 2.0));
+    let body = difference(&shaft(), &wide).unwrap();
+    let body = cut(&body, 2.0 * PI / 3.0, 5.0, 1.5, 0.8);
+    let at = [PI / 4.0, 5.0 * PI / 6.0];
+    let rim = at.map(|a| arc(&body, a));
+    let blended = at.map(|a| Vec3::new(7.9 * a.cos(), 7.9 * a.sin(), TOP - 0.05));
+    let out = chamfer_edges(&body, &rim, 1.2, "c").unwrap();
+    holds(&out, &[], &blended);
+    let out = fillet_edges(&body, &rim, 1.2, "f").unwrap();
+    holds(&out, &[], &blended);
+}
+
+// A keyway 8 wide floored one tolerance above the blend's contact on the shaft's side is as deep
+// as the blend, to the tolerance, and the blend ends on its walls. The shaft is tilted and stands
+// 500 from the cutter's corner, where the floor's plane has its origin, so the floor's height
+// rounds a little differently at either end of the keyway. Taken as short of the blend at one end
+// alone, the blend was refused, and at both, the ring closed under a floor it does not pass below
+// and its ends missed the keyway's corners.
+#[test]
+fn a_blend_ends_on_the_walls_of_a_keyway_as_deep_as_it_to_the_tolerance() {
+    let d = R - 4.0_f64.hypot(4.0) - tol::LINEAR;
+    let h = d - tol::LINEAR;
+    for (about_z, about_x) in [(2.34, 4.22), (3.89, 7.07), (10.09, 18.47)] {
+        let ((s, c), (u, v)) = (f64::sin_cos(about_z), f64::sin_cos(about_x));
+        let x = Vec3::new(c, s, 0.0);
+        let y = Vec3::new(-s * v, c * v, u);
+        let z = Vec3::new(s * u, -c * u, v);
+        let at = Frame::new(x * 500.0 + z * (h - TOP), z, x).unwrap();
+        let shaft = cylinder(&at, R, TOP, "shaft").unwrap();
+        let at = Frame::new(-y * 4.0, z, x).unwrap();
+        let cutter = block(&at, Vec3::new(496.0, 8.0, h + 1.0), "cut").unwrap();
+        let body = difference(&shaft, &cutter).unwrap();
+        let rim = [edge_at(&body, x * 500.0 + y * R + z * h).unwrap().0];
+        let out = chamfer_edges(&body, &rim, d, "c").unwrap();
+        took(&body, &out, chamfer_takes(d, h, (4.0, false), 1.0));
+        let out = fillet_edges(&body, &rim, d, "f").unwrap();
+        took(&body, &out, fillet_takes(d, h, |q| 2.0 * (4.0 / q).asin()));
+    }
+}
+
+// A keyway down to a wider collar, and a flat or keyway through a disc thinner than the blend, have
+// no round shaft below them for the ring to close through. Each is refused, as it was.
+#[test]
+fn a_blend_past_a_cut_with_no_shaft_below_it_is_refused() {
+    let collar = cylinder(&Frame::WORLD, 11.0, TOP - 0.8, "collar").unwrap();
+    let body = cut(&union(&shaft(), &collar).unwrap(), 0.0, 5.0, 2.0, 0.8);
+    let out = chamfer_edges(&body, &[arc(&body, PI)], 1.2, "c");
+    assert!(matches!(out, Err(Error::Unsupported(_))), "{out:?}");
+
+    let disc = cylinder(&Frame::WORLD, R, 1.0, "disc").unwrap();
+    let rim = |body: &Brep| [edge_at(body, Vec3::new(-R, 0.0, 1.0)).unwrap().0];
+    let body = difference(&disc, &slab(6.0, -12.0, -1.0, Vec3::new(6.0, 24.0, 3.0))).unwrap();
+    let out = chamfer_edges(&body, &rim(&body), 1.5, "c");
+    assert!(matches!(out, Err(Error::InvalidInput(_))), "{out:?}");
+    let body = difference(&disc, &slab(5.0, -2.0, -1.0, Vec3::new(7.0, 4.0, 3.0))).unwrap();
+    let out = fillet_edges(&body, &rim(&body), 1.5, "f");
+    assert!(matches!(out, Err(Error::Unsupported(_))), "{out:?}");
 }
