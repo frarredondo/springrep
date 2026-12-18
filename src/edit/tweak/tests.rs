@@ -290,6 +290,36 @@ fn a_spline_walled_can_with_a_rounded_rim_grows_and_shells_by_steiners_area() {
 }
 
 #[test]
+fn an_intersection_edge_carried_on_a_plane_drops_the_surfaces_it_was_cut_from() {
+    // The plane z = 0 cut by the R5 sphere about the origin along a half circle, carried with the
+    // plane up 0.5: the sphere did not move with it, so the carried curve keeps only its points.
+    let plane = Surface::Plane(Plane {
+        frame: Frame::WORLD,
+    });
+    let moved = offset_surface(&plane, 0.5).unwrap();
+    let sphere = Surface::Sphere(Sphere {
+        frame: Frame::WORLD,
+        radius: 5.0,
+    });
+    let pts: Vec<Point3> = (0..=16)
+        .map(|k| {
+            let a = std::f64::consts::PI * k as f64 / 16.0;
+            Point3::new(5.0 * a.cos(), 5.0 * a.sin(), 0.0)
+        })
+        .collect();
+    let ic = crate::geom::IntersectionCurve::fit(&pts, plane.clone(), sphere, false).unwrap();
+    let old = Curve::Intersection(Box::new(ic));
+    let range = old.domain();
+    let (c, run, along) = carried_line(&plane, &moved, &old, range).unwrap();
+    assert!(matches!(c, Curve::BSpline(_)));
+    assert!(along && run == range);
+    for k in 0..=8 {
+        let t = range.0 + (range.1 - range.0) * k as f64 / 8.0;
+        assert!(c.eval(t).dist(old.eval(t) + Vec3::new(0.0, 0.0, 0.5)) < 1e-12);
+    }
+}
+
+#[test]
 fn a_spline_sphere_octant_offset_is_the_octant_of_the_grown_sphere() {
     // The octant of the R5 sphere as a rational B-spline, offset 0.5 along its normal: the fitted
     // bicubic must lie on the R5.5 sphere about the same centre wherever it is sampled, not only at
