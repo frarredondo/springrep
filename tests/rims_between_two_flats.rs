@@ -436,3 +436,22 @@ fn a_blend_of_the_whole_rim_of_a_turned_shaft_takes_the_same_however_it_is_picke
         blends_take(&body, &order.map(|k| edges[k]), (3.0, h, [true; 2]), 1.5);
     }
 }
+
+// A wall's foot filleted with the rim adds its piece before the rim's are cut, and takes off what
+// a fillet fills along its 8 mm. The rim's fillet was refused as it was on the shaft alone.
+#[test]
+fn a_fillet_of_the_whole_rim_of_a_turned_shaft_meets_beside_a_filled_edge() {
+    let h = [2.75; 2];
+    let at = Frame::WORLD.translated(Vec3::new(-4.0, -4.0, -2.0));
+    let base = block(&at, Vec3::new(12.0, 8.0, 2.0), "base").unwrap();
+    let at = Frame::WORLD.translated(Vec3::new(7.0, -4.0, -2.0));
+    let wall = block(&at, Vec3::new(1.0, 8.0, 5.0), "wall").unwrap();
+    let body = union(&union(&double_d(3.0, h), &base).unwrap(), &wall).unwrap();
+    let foot = edge_at(&body, Vec3::new(7.0, 0.0, 0.0)).unwrap().0;
+    let edges = [&rim(&body, 3.0, h)[..], &[foot]].concat();
+    let body = turned(body, 3.6251865886418173, 0.2841776662357715);
+    let out = fillet_edges(&body, &edges, 1.5, "f").unwrap();
+    let fills = (1.0 - PI / 4.0) * 1.5 * 1.5 * 8.0;
+    let takes = rim_takes(3.0, h, [true; 2], 1.5, |u| round(1.5, u));
+    took(&body, &out, takes - fills);
+}
