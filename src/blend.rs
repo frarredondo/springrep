@@ -2274,11 +2274,14 @@ fn blend_settled(
                 if let Ok(b) = &mut beyonds[*i][end]
                     && let Some(run) =
                         ring_past_short_edge(body, &picked[*i], s, o, ends[*i][end], end, b)
-                            .or_else(|| {
-                                fill_past_short_edge(body, &picked[*i], s, o, ends[*i][end], end, v)
-                            })
                 {
                     b.run = run;
+                } else if let Ok(b) = &mut beyonds[*i][end]
+                    && let Some((run, behind)) =
+                        fill_past_short_edge(body, &picked[*i], s, o, ends[*i][end], end, v)
+                {
+                    b.run = run;
+                    b.behind = Some(behind);
                 }
                 closes[*i][end] = match ends[*i][end] {
                     End::Exact if plain => Some(strip::Close::Square),
@@ -7097,12 +7100,13 @@ fn ring_past_short_edge(
 /// parallel to its axis that its section never clears, as a pocket's floor fill past a short
 /// bevel: the walls past the bevel end it instead. Each circle about the axis through the section
 /// leaves the floor where it first meets the floor's edge on from `v`, up to where the section's
-/// nearest circle meets that edge, so the ring turns on just past the farthest of those points.
-/// Measured at the edge as [`piece`] turns it. None unless that stretch of the floor's edge is
-/// straight, between plane walls parallel to the axis that stand on the floor to above the
-/// section, and comes nearer the axis all the way, so that each circle meets it once; and None
-/// where another edge of the floor lies outside the nearest circle within that turn, as past a rib
-/// or at a keyway, where the fill would come out again.
+/// nearest circle meets that edge, so the ring turns on just past the farthest of those points,
+/// and what it takes past them is cut away again: the frame, outline and height of the prism over
+/// the floor past that stretch of its edge, within the turn. Measured at the edge as [`piece`]
+/// turns it. None unless that stretch is straight, between plane walls parallel to the axis that
+/// stand on the floor to above the section, and comes nearer the axis all the way, so that each
+/// circle meets it once, without turning back behind `v`; and None where another edge of the floor
+/// lies outside the nearest circle within that turn, as at a boss in the fill's way.
 fn fill_past_short_edge(
     body: &Brep,
     pk: &Picked,
@@ -7111,7 +7115,7 @@ fn fill_past_short_edge(
     end: End,
     k: usize,
     v: VertexId,
-) -> Option<f64> {
+) -> Option<(f64, (Frame, Profile, f64))> {
     let (
         Path::Ring {
             circle,
@@ -7178,7 +7182,7 @@ fn fill_past_short_edge(
     let at = lp.coedges.iter().position(|&c| c == c0)?;
     let forward = body.coedge_end(c0) == v;
     let start = flat(body.vertex(v).point);
-    let mut a = start;
+    let mut path = vec![start];
     let (mut turn, mut farthest) = (0.0, 0.0_f64);
     let mut walked = Vec::new();
     let mut rest = None;
@@ -7197,6 +7201,7 @@ fn fill_past_short_edge(
         } else {
             body.coedge_start(c)
         };
+        let a = path[path.len() - 1];
         let b = flat(body.vertex(w).point);
         let length = a.dist(b);
         if length <= tol::LINEAR {
@@ -7213,20 +7218,27 @@ fn fill_past_short_edge(
             return None;
         }
         turn += way * a.cross(e).atan2(a.dot(e));
+        if turn < -tol::ANGULAR {
+            return None;
+        }
         farthest = farthest.max(turn);
+        path.push(e);
         if meets.is_some() {
-            rest = Some((c, e, b));
+            rest = Some((c, b));
             break;
         }
-        a = b;
     }
-    let (last, m, b) = rest?;
+    let (last, b) = rest?;
+    let m = path[path.len() - 1];
     let stop = farthest + 1e-2;
     if stop >= PI {
         return None;
     }
-    let (sin, cos) = (way * stop).sin_cos();
-    let close = Vec2::new(start.x * cos - start.y * sin, start.x * sin + start.y * cos);
+    let turned = |t: f64, r: f64| {
+        let (sin, cos) = (way * t).sin_cos();
+        Vec2::new(start.x * cos - start.y * sin, start.x * sin + start.y * cos) * (r / start.norm())
+    };
+    let close = turned(stop, 1.0);
     // Whether the floor's edge from `p` to `q` reaches outside the nearest circle within the turn.
     let within = |mut p: Vec2, mut q: Vec2| {
         for side in [start.perp() * way, close.perp() * -way] {
@@ -7264,7 +7276,25 @@ fn fill_past_short_edge(
             }
         }
     }
-    Some(stop * s.p.x)
+    // Past the walked edge within the turn, inside the nearest circle back from where it meets
+    // the edge, and out beyond the section.
+    let far = 2.0 * (s.p.x + top) / (0.25 * stop).cos();
+    path.extend([
+        m * 0.5,
+        turned(stop, 0.5 * inner),
+        turned(stop, far),
+        turned(0.5 * stop, far),
+        turned(0.0, far),
+    ]);
+    let area: f64 = (0..path.len())
+        .map(|i| path[i].cross(path[(i + 1) % path.len()]))
+        .sum();
+    if area < 0.0 {
+        path.reverse();
+    }
+    let frame = circle.translated(circle.z * (s.p.y - 2.0 * top));
+    let behind = Profile::polygon(&path, &["behind"]);
+    Some((stop * s.p.x, (frame, behind, 4.0 * top)))
 }
 
 /// Where the section point `q` of a ring lies turned on `turn` past its end `k`.
@@ -7549,6 +7579,15 @@ fn trimmed(
             if walls != 1 || tool.solid_ids().count() != 1 {
                 return Err(Error::Unsupported(
                     "a fillet not cut once by its spline wall".into(),
+                ));
+            }
+        }
+        if let Some((frame, outline, height)) = &bk.behind {
+            let cut = sweep::extrude(outline, frame, *height, &format!("{feature}_behind_{k}"))?;
+            tool = boolean::difference(&tool, &cut)?;
+            if tool.solid_ids().count() != 1 {
+                return Err(Error::Unsupported(
+                    "a pocket fill not cut once by the walls past its end".into(),
                 ));
             }
         }
