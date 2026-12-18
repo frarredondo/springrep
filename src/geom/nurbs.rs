@@ -1033,6 +1033,26 @@ impl NurbsCurve {
         })
     }
 
+    /// Whether the curve is periodic, its ends meeting, but turns where they meet: the direction it
+    /// leaves its start in is not the one it reaches its end in, within [`tol::TANGENT`].
+    pub(crate) fn closes_at_a_corner(&self) -> bool {
+        if self.period.is_none() {
+            return false;
+        }
+        let (a, b) = self.domain();
+        let (p, i) = (self.basis.degree, self.basis.span(b));
+        // The last span's own derivative at the end, which `d1` would take at the start instead.
+        let (_, arriving, _) = self
+            .basis
+            .ders_then(i, b, 1, |n| self.ders_from(n, p, i, 1));
+        match (self.d1(a).1.unit(), arriving.unit()) {
+            (Some(leaving), Some(arriving)) => {
+                leaving.dot(arriving) <= 0.0 || leaving.cross(arriving).norm() > tol::TANGENT
+            }
+            _ => true,
+        }
+    }
+
     pub fn transformed(&self, t: &Transform) -> NurbsCurve {
         NurbsCurve {
             ctrl: self.ctrl.iter().map(|&p| t.point(p)).collect(),

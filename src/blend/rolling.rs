@@ -1167,7 +1167,8 @@ impl Roll<'_> {
     }
 
     /// The point and unit tangent of link `i`'s edge `d` along it from its start in `s`; `d` past
-    /// either end reads the edge's curve continued past its range.
+    /// either end reads the edge's curve continued past its range, but not on past a corner where
+    /// a closed curve closes, beyond which it goes back along the curve's other end.
     fn on_link(&self, i: usize, d: f64) -> Result<(Point3, Vec3)> {
         let l = &self.links[i];
         let e = self.body.edge(l.edge);
@@ -1176,7 +1177,18 @@ impl Roll<'_> {
         } else {
             e.range.1 - d
         };
-        let (p, dt) = e.curve.as_ref().expect("a picked edge has a curve").d1(t);
+        let curve = e.curve.as_ref().expect("a picked edge has a curve");
+        let (p, dt) = curve.d1(t);
+        if let Curve::Nurbs(n) = curve
+            && let Some(period) = n.period().filter(|_| n.closes_at_a_corner())
+        {
+            let (a, _) = n.domain();
+            let corner = a + period * ((0.5 * (e.range.0 + e.range.1) - a) / period).floor();
+            let slack = tol::param(dt.norm());
+            if t < corner - slack || t > corner + period + slack {
+                return unsupported("that runs on past a corner where its own curve closes");
+            }
+        }
         let Some(along) = (if l.forward { dt } else { -dt }).unit() else {
             return unsupported("on an edge with no tangent");
         };
