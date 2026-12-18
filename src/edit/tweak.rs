@@ -1486,7 +1486,7 @@ fn settle(p: Point3, on: &[&Surface]) -> Option<Point3> {
         // move by one distance: their rows say the same, and one of them is kept.
         let mut kept: Vec<(Vec3, f64)> = Vec::new();
         for r in rows {
-            if !kept.iter().any(|q| q.0.cross(r.0).norm() <= 1e-9) {
+            if !kept.iter().any(|q| q.0.cross(r.0).norm() <= tol::TANGENT) {
                 kept.push(r);
             }
         }
