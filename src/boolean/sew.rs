@@ -18,7 +18,7 @@ use crate::{
     geom::{Curve, Surface},
     math::{Aabb, Point3, Vec2, Vec3},
     measure, tol,
-    topo::{Brep, CoedgeId, CoedgeSpec, EdgeId, FaceMemo, FaceName, VertexId, radial},
+    topo::{Brep, CoedgeId, CoedgeSpec, EdgeId, FaceId, FaceMemo, FaceName, VertexId, radial},
 };
 
 /// An edge piece's geometry, by piece id.
@@ -880,20 +880,33 @@ fn assemble_checked(
         }
         // A sheet thinner on average than a few tolerances, as between two surfaces that cross at
         // a glancing angle, holds no material the tolerance resolves: its volume's sign is
-        // rounding. Its thickness is twice its volume over its area.
+        // rounding. Its thickness is twice its volume over its area. A sheet whose faces are each
+        // that narrow, twice a face's area over its perimeter, is as thin, though its volume can
+        // read far more: between two traces of one curve a little apart, each face's trims lie
+        // within the tolerance of the other's, yet the area they differ by outweighs the volume.
         let flat: Vec<bool> = trial
             .solid_ids()
             .zip(&volumes)
             .map(|(s, v)| {
                 // No sheet of a model's size this thin holds more; most are ruled out unmeasured.
-                v.abs() <= THIN * tol::MODEL_SIZE * tol::MODEL_SIZE
-                    && 2.0 * measure::solid_volume(&trial, s).abs()
-                        <= THIN
-                            * trial
-                                .solid_faces(s)
-                                .into_iter()
-                                .map(|f| measure::face_area(&trial, f))
-                                .sum::<f64>()
+                if v.abs() > THIN * tol::MODEL_SIZE * tol::MODEL_SIZE {
+                    return false;
+                }
+                let faces = trial.solid_faces(s);
+                let area = |&f: &FaceId| measure::face_area(&trial, f);
+                let narrow = |f: &FaceId| {
+                    let rim: f64 = trial
+                        .face(*f)
+                        .loops
+                        .iter()
+                        .flat_map(|&lp| &trial.lp(lp).coedges)
+                        .map(|&c| measure::edge_length(&trial, trial.coedge(c).edge))
+                        .sum();
+                    2.0 * area(f).abs() <= THIN * rim
+                };
+                2.0 * measure::solid_volume(&trial, s).abs()
+                    <= THIN * faces.iter().map(area).sum::<f64>()
+                    || faces.iter().all(narrow)
             })
             .collect();
         if flat.iter().any(|&x| x) && !flat.iter().all(|&x| x) {
