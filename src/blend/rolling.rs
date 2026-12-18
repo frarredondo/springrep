@@ -4005,32 +4005,42 @@ impl Roll<'_> {
     /// distance does not deepen as `v` leaves the end.
     ///
     /// The least lies at the vertex of the parabola through the point's distance a ten thousandth
-    /// of the ball's radius either way along the blend, each vertex sought from the last. As `v`
-    /// leaves the end it deepens at the rate the distance there does (the envelope theorem), read
-    /// by a one-sided difference of second order, and the point would only touch where the least,
-    /// run back past the end at that rate, comes up to the surface.
+    /// of the ball's radius either way along its path, as [`Roll::touch_at`] steps, each vertex
+    /// sought from the last within the ball's radius along the path. As `v` leaves the end it
+    /// deepens at the rate the distance there does (the envelope theorem), read by a one-sided
+    /// difference of second order, and the point would only touch where the least, run back past
+    /// the end at that rate, comes up to the surface: `None` too where that lies a whole section
+    /// or more past it, as no bend is left there to grade.
     fn near_touch(&self, e: &End, k: usize, s: f64) -> Result<Option<f64>> {
         let guess = self.section(s, None)?.guess();
-        let side =
-            |t: f64, v: f64| -> Result<f64> { Ok(e.side(self.section(t, Some(guess))?.at(v)?)) };
-        let (v, h) = (k as f64, 1e-4 * self.radius);
+        let point = |t: f64, v: f64| -> Result<Point3> { self.section(t, Some(guess))?.at(v) };
+        let side = |t: f64, v: f64| -> Result<f64> { Ok(e.side(point(t, v)?)) };
+        let (v, step) = (k as f64, 1e-4 * self.radius);
+        // How far `s` runs as the point moves a unit length along its path.
+        let per = 2.0 * step / point(s + step, v)?.dist(point(s - step, v)?);
+        if !per.is_finite() {
+            return Ok(None);
+        }
+        let h = step * per.min(1.0);
         let mut least = s;
-        let mut step = f64::INFINITY;
+        let mut moved = f64::INFINITY;
         for _ in 0..40 {
             let (lo, mid, hi) = (side(least - h, v)?, side(least, v)?, side(least + h, v)?);
             let bend = hi - 2.0 * mid + lo;
             if bend <= 0.0 {
                 break;
             }
-            step = 0.5 * h * (hi - lo) / bend;
-            least -= step;
-            if step.abs() <= 1e-3 * h {
+            moved = 0.5 * h * (hi - lo) / bend;
+            least -= moved;
+            if !least.is_finite() || (least - s).abs() > self.radius * per {
+                return Ok(None);
+            }
+            if moved.abs() <= 1e-3 * h {
                 break;
             }
         }
         let deepest = side(least, v)?;
-        let beyond = (least - s) * e.onward;
-        if step.abs() > 1e-3 * h || deepest >= 0.0 || beyond <= 0.0 || beyond > self.radius {
+        if moved.abs() > 1e-3 * h || deepest >= 0.0 || (least - s) * e.onward <= 0.0 {
             return Ok(None);
         }
         let (inward, dv) = (1.0 - 2.0 * v, 1e-3);
@@ -4041,6 +4051,9 @@ impl Roll<'_> {
             return Ok(None);
         }
         let past = deepest / rate;
+        if !past.is_finite() || past >= 1.0 {
+            return Ok(None);
+        }
         Ok(Some(past + (past * past + past).sqrt()))
     }
 
@@ -5367,10 +5380,14 @@ fn fit_trim(ctx: &Ctx, roll: &Roll, e: &End, from: f64) -> Result<Trim> {
         }
     }
     if e.tangent.is_none() && touch == [None; 2] {
-        let near = [
-            roll.near_touch(e, 0, ends.0)?,
-            roll.near_touch(e, 1, ends.1)?,
-        ];
+        // An end the point does not cross close by may lead its search where no section
+        // settles; that leaves the other end's near touch to stand.
+        let near_touch = |k: usize, s: f64| match roll.near_touch(e, k, s) {
+            Err(Error::Canceled) => Err(Error::Canceled),
+            Err(_) => Ok(None),
+            found => found,
+        };
+        let near = [near_touch(0, ends.0)?, near_touch(1, ends.1)?];
         if let [Some(c), None] | [None, Some(c)] = near {
             let grade = Grade(near.map(|c| c.is_some()), c);
             for &n in &SAMPLES {
