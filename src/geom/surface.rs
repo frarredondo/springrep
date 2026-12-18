@@ -176,7 +176,35 @@ impl Surface {
     }
 
     pub fn eval(&self, u: f64, v: f64) -> Point3 {
-        self.d1(u, v).0
+        match self {
+            Surface::Plane(s) => s.frame.at(u, v),
+            Surface::Cylinder(s) => s.frame.origin + s.frame.radial(u) * s.radius + s.frame.z * v,
+            Surface::Cone(s) => {
+                let f = &s.frame;
+                let (sa, ca) = s.half_angle.sin_cos();
+                let rho = s.radius + v * sa;
+                f.origin + f.radial(u) * rho + f.z * (v * ca)
+            }
+            Surface::Sphere(s) => {
+                let (sv, cv) = v.sin_cos();
+                s.frame.origin + (s.frame.radial(u) * cv + s.frame.z * sv) * s.radius
+            }
+            Surface::Torus(s) => {
+                let (sv, cv) = v.sin_cos();
+                let rho = s.major + s.minor * cv;
+                s.frame.origin + s.frame.radial(u) * rho + s.frame.z * (s.minor * sv)
+            }
+            Surface::Extrusion(s) => s.curve.eval(u) + s.dir * v,
+            Surface::Revolution(s) => {
+                Transform::rotation(s.origin, s.axis, u).point(s.curve.eval(v))
+            }
+            Surface::Ruled(s) => {
+                let ta = s.a_range.0 + u * (s.a_range.1 - s.a_range.0);
+                let tb = s.b_range.0 + u * (s.b_range.1 - s.b_range.0);
+                s.a.eval(ta).lerp(s.b.eval(tb), v)
+            }
+            Surface::Nurbs(s) => s.eval(u, v),
+        }
     }
 
     /// The point and its two first partial derivatives.
@@ -1544,6 +1572,16 @@ mod tests {
             assert_eq!(s.a_kind(), format!("{article} {}", s.kind()));
         }
         assert!(all().iter().any(|s| s.a_kind() == "an extrusion"));
+    }
+
+    #[test]
+    fn eval_matches_d1_point_to_the_bit() {
+        let bits = |v: Vec3| v.to_array().map(f64::to_bits);
+        for s in all().into_iter().chain([height_field()]) {
+            for &(u, v) in &[(0.0, 0.0), (0.3, 0.4), (0.7, 0.2), (1.0, 1.0)] {
+                assert_eq!(bits(s.eval(u, v)), bits(s.d1(u, v).0), "{}", s.kind());
+            }
+        }
     }
 
     #[test]
