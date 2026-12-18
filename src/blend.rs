@@ -2383,6 +2383,48 @@ fn blend_settled(
                 // At a convex corner each edge runs on past the vertex into air, so each piece runs
                 // on through the other's wall.
                 let into_air = leaves_into_air(body, &picked, &sections, (*i, *j), v);
+                // A ring that would run on under a flat, toward the arc across it, where the other
+                // piece is the flat's top edge and meets only that arc at the flat's far end, meets
+                // that arc on the plane between them as it would with the flat left sharp. The
+                // flat's piece still runs on through the ring's wall and takes what lies under it.
+                if into_air
+                    && let Some((a, ea, clip, met, far, (origin, keep))) =
+                        [(*i, ei), (*j, ej)].into_iter().find_map(|(a, ea)| {
+                            let Ok(End::Trim(Clip::Plane { origin, keep })) =
+                                free_end(body, &picked[a], &outlines[a], v)
+                            else {
+                                return None;
+                            };
+                            let (clip, met, far) = meets_across_flat(
+                                body,
+                                &picked,
+                                (&sections, &outlines),
+                                a,
+                                v,
+                                (origin, keep),
+                            )?;
+                            Some((a, ea, clip, met, far, (origin, keep)))
+                        })
+                    && let (b, eb) = if a == *i { (*j, ej) } else { (*i, ei) }
+                    && let edge = body.edge(picked[b].edge)
+                    && (edge.start == far || edge.end == far)
+                    && by_vertex.get(&far).is_some_and(|at| at.len() == 2)
+                    && let Ok(tb) = through(body, &picked[b], &outlines[b], v)
+                {
+                    ends[a][ea] = End::Trim(clip);
+                    beyonds[a][ea] = Ok(run::Beyond {
+                        extra: vec![Clip::Plane { origin, keep }],
+                        run: body.vertex(v).point.dist(body.vertex(far).point),
+                        ..Default::default()
+                    });
+                    across.push((
+                        (a, ea),
+                        (met, end_index(body, picked[met].edge, far)),
+                        (origin, keep),
+                    ));
+                    ends[b][eb] = tb;
+                    continue;
+                }
                 if into_air
                     && let (Ok(ti), Ok(tj)) = (
                         through(body, &picked[*i], &outlines[*i], v),
