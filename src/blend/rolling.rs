@@ -1201,6 +1201,26 @@ impl Roll<'_> {
         let Some(along) = (if l.forward { dt } else { -dt }).unit() else {
             return unsupported("on an edge with no tangent");
         };
+        // A bevel stands square to the junction. Differentiating the
+        // fitted intersection magnifies its error at short knot spans;
+        // the two cylinder normals give the tangent directly. Keep the
+        // curve's sense, and its tangent where the faces only graze.
+        if matches!(self.shape, Shape::Bevel { .. } | Shape::Angled { .. })
+            && matches!(e.curve, Some(Curve::Intersection(_)))
+            && l.faces
+                .iter()
+                .all(|&f| matches!(self.surface(f), Surface::Cylinder(_)))
+        {
+            let [u, v] = l.faces.map(|f| self.foot_on(f, p).1);
+            let t = u.cross(v);
+            // Near a graze, normalizing the cross product magnifies
+            // the error in the normals at the fitted point.
+            let sine = t.norm();
+            let sense = t.dot(along);
+            if sine > NEARLY_TANGENT && sense.abs() > tol::ANGULAR {
+                return Ok((p, t * (sense.signum() / sine)));
+            }
+        }
         Ok((p, along))
     }
 

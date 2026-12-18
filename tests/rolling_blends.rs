@@ -541,6 +541,51 @@ fn a_rolling_ball_round_a_closed_junction_across_a_seam_matches_one_clear_of_it(
 }
 
 #[test]
+fn a_tee_bevel_stands_square_to_the_cylinders_junction() {
+    use springrep::primitive::cylinder;
+    let bar = cylinder(
+        &Frame::new(
+            Vec3::new(-15., 0., 0.),
+            Vec3::X,
+            Vec3::new(0., FRAC_PI_2.cos(), -1.),
+        )
+        .unwrap(),
+        6.,
+        30.,
+        "bar",
+    )
+    .unwrap();
+    let r = 0.8 * 6.;
+    for seam in [
+        Vec3::X,
+        Vec3::new(0.2841700787311104, -0.9587738869795915, 0.),
+    ] {
+        let stem = cylinder(
+            &Frame::new(Vec3::ZERO, Vec3::Z, seam).unwrap(),
+            r,
+            14.,
+            "stem",
+        )
+        .unwrap();
+        let tee = union(&bar, &stem).unwrap();
+        let junction = measure::edge_at(&tee, Vec3::new(r, 0., 6.)).unwrap().0;
+        let b = springrep::blend::chamfer_edges(&tee, &[junction], 1., "bevel").unwrap();
+        assert!(check::check(&b).is_empty());
+        // At y = 0 the section is the xz plane. The contacts
+        // are one unit out along the bar and one up the stem.
+        for sign in [-1., 1.] {
+            for p in [
+                Vec3::new(sign * (r + 1.), 0., 6.),
+                Vec3::new(sign * r, 0., 7.),
+            ] {
+                let (_, d) = measure::edge_at(&b, p).unwrap();
+                assert!(d < 1e-7, "{p:?}: {d}");
+            }
+        }
+    }
+}
+
+#[test]
 fn a_rolling_ball_round_a_junction_from_where_a_seam_crosses_it_is_the_same_at_any_turn() {
     use springrep::primitive::cylinder;
     // A tee: the bar of radius 6 along x joined by the stem of radius 4.8 up z, the saddle
