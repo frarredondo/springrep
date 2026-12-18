@@ -20,7 +20,7 @@ use springrep::{
     check,
     math::{Frame, Vec2, Vec3},
     measure::{edge_at, volume},
-    primitive::block,
+    primitive::{block, cylinder},
     profile::{NamedSegment, Profile},
     sweep::extrude,
     topo::Brep,
@@ -83,6 +83,11 @@ fn crossing(q: f64, p: (f64, f64), e: (f64, f64)) -> f64 {
 /// A plate with a pocket whose outline runs round the arc of radius `r` from its end at angle `a`
 /// through 2π − 2a, then straight from the arc's end at −a through `corners` back to it.
 fn pocket(r: f64, a: f64, corners: &[(f64, f64)]) -> Brep {
+    pocket_in(20.0, r, a, corners)
+}
+
+/// [`pocket`] in a plate that ends at x = `back`.
+fn pocket_in(back: f64, r: f64, a: f64, corners: &[(f64, f64)]) -> Brep {
     let mut outline = vec![(r * a.cos(), -r * a.sin())];
     outline.extend_from_slice(corners);
     outline.push((r * a.cos(), r * a.sin()));
@@ -94,7 +99,7 @@ fn pocket(r: f64, a: f64, corners: &[(f64, f64)]) -> Brep {
     let tool = extrude(&Profile::outline(sides), &Frame::WORLD, 12.0, "tool").unwrap();
     let at = Frame::WORLD.translated(Vec3::new(-20.0, -20.0, -2.0));
     difference(
-        &block(&at, Vec3::new(40.0, 40.0, 8.0), "plate").unwrap(),
+        &block(&at, Vec3::new(20.0 + back, 40.0, 8.0), "plate").unwrap(),
         &tool,
     )
     .unwrap()
@@ -132,6 +137,7 @@ fn fills(body: Brep, r: f64, d: f64, [chamfer, round]: [f64; 2]) {
             assert!(issues.is_empty(), "{issues:?}");
             let got = volume(&out) - volume(&b);
             assert!((got - want).abs() < 1e-6, "added {got}, want {want}");
+            assert_eq!(out.face_ids().count(), b.face_ids().count() + 1);
         }
     }
 }
@@ -144,8 +150,8 @@ const RIB: [(f64, f64); 5] = [
     (4.04, 2.69),
 ];
 
-#[test]
-fn a_pocket_floor_fill_stops_at_a_rib_past_the_bevel() {
+/// What fills 0.6 wide add along the floor of the pocket with [`RIB`], a chamfer's and a round's.
+fn past_rib() -> [f64; 2] {
     // A rib stands on the flat x = 4.04 from y = 1.9 to the bevel's foot at y = 2.69, out to
     // x = 3.54. Past the bevels the fill's lower end meets the flat, and its upper end the rib's
     // top, then its side once q drops below √(3.54² + 2.69²). Even at q = 4.4 that is at
@@ -164,9 +170,14 @@ fn a_pocket_floor_fill_stops_at_a_rib_past_the_bevel() {
         };
         q * (TAU - above - below)
     };
-    let want = [false, true].map(|round| gain(5.0, 0.6, round, length, &[foot, tip]));
+    [false, true].map(|round| gain(5.0, 0.6, round, length, &[foot, tip]))
+}
+
+#[test]
+fn a_pocket_floor_fill_stops_at_a_rib_past_the_bevel() {
+    let want = past_rib();
     assert!((want[0] - 4.401459).abs() < 1e-6 && (want[1] - 1.904794).abs() < 1e-6);
-    fills(pocket(5.0, a, &RIB), 5.0, 0.6, want);
+    fills(pocket(5.0, 0.652, &RIB), 5.0, 0.6, want);
 }
 
 #[test]
@@ -216,6 +227,40 @@ fn a_pocket_floor_fill_meets_the_flat_short_of_a_keyway() {
         (5.6, 5.486),
     ];
     fills(pocket(8.0, a, &corners), 8.0, 1.2, want);
+}
+
+#[test]
+fn a_pocket_floor_fill_leaves_what_lies_behind_the_walls_past_the_bevel() {
+    // The fill turns on into the walls past each bevel. Behind them lie the back of a plate 0.27
+    // behind a flat at x = 4.38, or a second pocket there, or holes through the rib of the first
+    // test, and the fill takes nothing of them.
+    let a = 0.652_f64;
+    let end = (5.0 * a.cos(), 5.0 * a.sin());
+    let flat = [(4.38, -2.0), (4.38, 2.0)];
+    let foot = 4.38_f64.hypot(2.0);
+    let length = |q: f64| {
+        let wall = if q > foot {
+            crossing(q, (4.38, 2.0), end)
+        } else {
+            (4.38 / q).acos()
+        };
+        q * (TAU - 2.0 * wall)
+    };
+    let want = [false, true].map(|round| gain(5.0, 0.6, round, length, &[foot]));
+    let at = |x, y, z| Frame::WORLD.translated(Vec3::new(x, y, z));
+    let second = block(&at(4.65, -2.0, 0.0), Vec3::new(4.0, 4.0, 12.0), "second").unwrap();
+    fills(pocket_in(4.65, 5.0, a, &flat), 5.0, 0.6, want);
+    fills(
+        difference(&pocket(5.0, a, &flat), &second).unwrap(),
+        5.0,
+        0.6,
+        want,
+    );
+    for (x, y, r) in [(3.8, 2.4, 0.15), (3.85, 2.62, 0.05)] {
+        let hole = cylinder(&at(x, y, -5.0), r, 15.0, "hole").unwrap();
+        let body = difference(&pocket(5.0, a, &RIB), &hole).unwrap();
+        fills(body, 5.0, 0.6, past_rib());
+    }
 }
 
 #[test]
