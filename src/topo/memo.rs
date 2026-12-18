@@ -190,6 +190,11 @@ pub(crate) struct KeptScan {
     pub needed: Option<f64>,
 }
 
+/// The solid with each face spanning more than a turn of its surface cut into pieces within one
+/// turn each (with face names stripped, since face names are not part of the arena memo), and the
+/// source face of each piece ([`crate::step::turns::within_turns`]).
+pub(crate) type WithinTurns = Arc<(crate::topo::Brep, Vec<crate::topo::FaceId>)>;
+
 /// What queries derive from a whole arena, kept for as long as the arena stays as it is.
 #[derive(Default)]
 pub(crate) struct ArenaMemo {
@@ -210,6 +215,9 @@ pub(crate) struct ArenaMemo {
     /// The checker's record of the flags it found the arena sound with, a bit for each (see
     /// `check::remembered`): written and read by the checker alone.
     pub sound: AtomicU64,
+    /// `step::turns::within_turns` cut geometry and piece-to-source map, kept so repeated writes
+    /// cut and check once while taking current face names from the solid being written.
+    pub within_turns: OnceLock<Option<WithinTurns>>,
 }
 
 /// One arena's memo. A copy of the arena shares it, its geometry being the same, until either
