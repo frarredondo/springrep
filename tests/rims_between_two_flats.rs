@@ -399,3 +399,23 @@ fn the_whole_rim_past_a_shoulder_under_its_flats_is_refused() {
     }
     under_its_end(chamfer_edges(&body, &rim(&body, 10.0, [9.75; 2]), 1.5, "c"));
 }
+
+// The issue's shaft turned and moved off the origin. Cut after the arcs' ring, the flats' pieces
+// failed to split the faces it left there, and the fillet was refused.
+#[test]
+fn a_blend_of_the_whole_rim_of_a_turned_shaft_meets_inside_the_flats() {
+    let h = [2.75; 2];
+    let mut body = double_d(3.0, h);
+    let (s, c) = 3.6251865886418173_f64.sin_cos();
+    let (u, v) = 0.2841776662357715_f64.sin_cos();
+    let m = [[c, -s * v, s * u], [s, c * v, -c * u], [0.0, u, v]];
+    let shift = Vec3::new(13.7, -41.3, 27.1);
+    body.transform_similar(m, shift).unwrap();
+    let place = |x: f64, y: f64| {
+        let p = m.map(|row| row[0] * x + row[1] * y + row[2] * TOP);
+        Vec3::new(p[0], p[1], p[2]) + shift
+    };
+    let edges = [(0.0, 3.0), (0.0, -3.0), (2.75, 0.0), (-2.75, 0.0)]
+        .map(|(x, y)| edge_at(&body, place(x, y)).unwrap().0);
+    blends_take(&body, &edges, (3.0, h, [true; 2]), 1.5);
+}
