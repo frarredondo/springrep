@@ -206,3 +206,26 @@ fn flats_milled_to_the_chamfers_depth_take_it_wherever_the_shaft_is_turned() {
         }
     }
 }
+
+// A flat milled 1 down leaves a shoulder within the chamfer's 1.5, and a slot cut in from the other
+// flat ends on a wall on that flat's plane, facing the axis. The step the shoulder would leave on
+// that plane joins the slot's wall, so it adds no face there, only area.
+#[test]
+fn a_shoulder_past_a_flat_beside_a_wall_on_its_plane_is_refused() {
+    let mut body = cylinder(&Frame::WORLD, 10.0, TOP, "s").unwrap();
+    for (at, size) in [
+        (
+            Vec3::new(-29.75, -20.0, -1.0),
+            Vec3::new(20.0, 40.0, TOP + 2.0),
+        ),
+        (
+            Vec3::new(9.75, -20.0, TOP - 1.0),
+            Vec3::new(20.0, 40.0, 2.0),
+        ),
+        (Vec3::new(-12.0, -1.5, 5.0), Vec3::new(21.75, 3.0, 5.8)),
+    ] {
+        let cut = block(&Frame::WORLD.translated(at), size, "cut").unwrap();
+        body = difference(&body, &cut).unwrap();
+    }
+    under_its_end(chamfer_edges(&body, &arcs(&body, 10.0), 1.5, "c"));
+}
