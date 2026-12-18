@@ -6633,8 +6633,8 @@ fn ring_run(s: &Section, o: &Outline, clip: &Clip, k: usize, ext: f64) -> Option
 /// The run past end `k` of a ring that ends on a plane parallel to its axis, as a rim blend deeper
 /// than a short bevel at its vertex, where its section wholly clears one of the planes parallel to
 /// the axis past the short edge, `extra`, sooner than that end plane or where it never clears the
-/// end plane: that plane ends it instead. Measured as [`piece`] turns it, as far as the section
-/// needs to clear the first such plane. None where there is none.
+/// end plane: that plane ends it instead. Measured at the edge as [`piece`] turns it, as far as the
+/// section needs to clear the first such plane. None where there is none.
 fn ring_past_short_edge(
     s: &Section,
     o: &Outline,
@@ -6666,7 +6666,7 @@ fn ring_past_short_edge(
         .filter_map(turn)
         .filter(|&[need, ..]| need < end_need)
         .min_by(|a, b| a[0].total_cmp(&b[0]))?;
-    Some(on * nearest_axis(&o.profile.loops[0].segments))
+    Some(on * s.p.x)
 }
 
 /// Where the section point `q` of a ring lies turned on `turn` past its end `k`.
@@ -7386,13 +7386,21 @@ fn piece(s: &Section, o: &Outline, ends: [End; 2], runs: [f64; 2], feature: &str
                 // would go most of the way round, or stops short of the wall or comes back out
                 // through it, or the wall crosses the ring again, it turns only as far as that end
                 // needs. Where some point never reaches a plane, the blend would run on round under
-                // the face it ends on, and cutting the tool there leaves no blend, unless it runs
-                // on to a plane past a short edge that ends it instead.
+                // the face it ends on, and cutting the tool there leaves no blend. A run on to the
+                // plane past a short edge turns as far as that plane needs.
+                for k in 0..2 {
+                    if runs[k] > 0.0 {
+                        turn[k] = runs[k] / s.p.x;
+                    }
+                }
                 let wide = span + turn[0] + turn[1] >= TAU - 1e-3;
                 for k in 0..2 {
                     let (End::Trim(clip), None) = (ends[k], meridians[k]) else {
                         continue;
                     };
+                    if runs[k] > 0.0 {
+                        continue;
+                    }
                     let clear = match clip {
                         Clip::Plane { origin, keep } => (ats[k] - origin).dot(keep) > tol::LINEAR,
                         Clip::About { axis, .. } if !wide && parallel(circle.z, axis) => false,
@@ -7407,7 +7415,7 @@ fn piece(s: &Section, o: &Outline, ends: [End; 2], runs: [f64; 2], feature: &str
                             turn[k] = on;
                             ext[k] = ext[k].max(on * s.p.x);
                         }
-                        None if matches!(clip, Clip::Plane { .. }) && runs[k] <= 0.0 => {
+                        None if matches!(clip, Clip::Plane { .. }) => {
                             return Err(Error::InvalidInput(UNDER_END.into()));
                         }
                         _ => {}
