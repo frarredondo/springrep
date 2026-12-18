@@ -6932,6 +6932,12 @@ fn trimmed(
 /// Whether a contact line of a straight piece passes outside the cylinder or cone that trims end
 /// `k`. That surface then ends only part of the strip, and the rest runs on to the tool's own end.
 fn passes_beside(s: &Section, o: &Outline, end: End, k: usize) -> bool {
+    matches!(end, End::Trim(Clip::About { inside: false, .. })) && misses_round(s, o, end, k)
+}
+
+/// Whether a contact line of a straight piece passes wholly outside the cylinder or cone that
+/// trims end `k`.
+fn misses_round(s: &Section, o: &Outline, end: End, k: usize) -> bool {
     let (
         Path::Prism { frame, .. },
         End::Trim(Clip::About {
@@ -6939,7 +6945,7 @@ fn passes_beside(s: &Section, o: &Outline, end: End, k: usize) -> bool {
             axis,
             r0,
             slope,
-            inside: false,
+            ..
         }),
     ) = (s.path, end)
     else {
@@ -6956,11 +6962,11 @@ fn passes_beside(s: &Section, o: &Outline, end: End, k: usize) -> bool {
 /// whose axis lies square to it, is left standing past that surface: its contact misses the
 /// surface, as one under a boss's cap misses the cap's rim. The lines along the piece beyond a
 /// tangent plane of the surface along it lie on the side the surface takes away all along, but
-/// [`piece`] trims them near the vertex only, at most up to the plane through the axis behind it.
-/// Past that plane the far end, and the planes the strip spills onto, may keep them. Where each
-/// keeps a line is linear across the section, so the corners of the section's part beyond the
-/// tangent plane are the points to ask. A strip that spills onto the surface itself is trimmed by
-/// it all along, and so is a piece that ends on it at both ends.
+/// [`piece`] trims them only up to the plane through the axis behind the vertex. Past that plane
+/// the far end, and the planes the strip spills onto, may keep them. Where each keeps a line is
+/// linear across the section, so the corners of the section's part beyond the tangent plane are
+/// the points to ask. A piece that ends on the surface at both ends is trimmed by it all along,
+/// and a strip that spills onto the surface itself is left to that spill's trim.
 fn fills_past_rim(s: &Section, o: &Outline, ends: [End; 2], k: usize, spills: &[Spill]) -> bool {
     let (
         Path::Prism { frame, length },
@@ -6979,6 +6985,14 @@ fn fills_past_rim(s: &Section, o: &Outline, ends: [End; 2], k: usize, spills: &[
     };
     let onward = if k == 1 { frame.z } else { -frame.z };
     let b = (s.path.place(s.p, k == 1) - origin).dot(onward);
+    if s.convex
+        || ends[1 - k] == ends[k]
+        || onward.dot(axis).abs() > tol::ANGULAR
+        || b <= 0.0
+        || !misses_round(s, o, ends[k], k)
+    {
+        return false;
+    }
     let trims: Vec<Clip> = spills
         .iter()
         .filter_map(|sp| match sp.clip {
@@ -6986,28 +7000,18 @@ fn fills_past_rim(s: &Section, o: &Outline, ends: [End; 2], k: usize, spills: &[
             _ => None,
         })
         .collect();
-    let misses = o.reach.iter().any(|&(dir, width)| {
-        let p = s.path.place(s.p + dir * width, k == 1) - origin;
-        let [qa, qb, qc, slack] = off_round(p, frame.z, axis, r0, slope);
-        qa > 0.0 && qc - qb * qb / qa > slack
-    });
-    if s.convex
-        || ends[1 - k] == ends[k]
-        || trims.contains(&clip)
-        || onward.dot(axis).abs() > tol::ANGULAR
-        || b <= 0.0
-        || !misses
-    {
+    if trims.contains(&clip) {
         return false;
     }
-    let far = match ends[1 - k] {
-        End::Trim(c @ Clip::Plane { .. }) => Some(c),
-        _ => None,
+    let (far, end) = match ends[1 - k] {
+        End::Trim(c @ Clip::Plane { .. }) => (Some(c), f64::INFINITY),
+        End::Short(d) => (None, length - d),
+        _ => (None, length),
     };
     // Whether the far end and the planes the strip spills onto keep part of the line through `p`
     // past the plane through the axis.
     let kept = |p: Point3| {
-        let (mut from, mut to) = (b, if far.is_some() { f64::INFINITY } else { length });
+        let (mut from, mut to) = (b, end);
         for c in trims.iter().chain(&far) {
             if let Clip::Plane { origin, keep } = *c {
                 let (at, rate) = ((p - origin).dot(keep), onward.dot(keep));
