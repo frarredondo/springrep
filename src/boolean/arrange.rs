@@ -777,6 +777,24 @@ mod tests {
     }
 
     #[test]
+    fn departures_whose_chords_agree_with_the_arrival_s_are_ordered_by_their_tangents() {
+        // Each runs along the arrival's chord, bent 0.1 rad either way off its tangent, as two
+        // that run just past the edge of the surface's domain both project onto it: a tangent a
+        // hair clockwise of the arrival's is met first and a hair counter-clockwise last, each
+        // turn within (0, 2π].
+        let across = dep(PI, PI);
+        for chord in [0.1, -0.1] {
+            let back = dep(0.0, chord);
+            let (cw, ccw) = (dep(-1e-10, chord), dep(1e-10, chord));
+            let (first, last) = (clockwise_turn(back, cw), clockwise_turn(back, ccw));
+            assert!(first > 0.0 && first < 1e-9, "{chord}: {first}");
+            assert!(last <= TAU && last > TAU - 1e-9, "{chord}: {last}");
+            assert_eq!(order(back, cw, across), Ordering::Less);
+            assert_eq!(order(back, ccw, across), Ordering::Greater);
+        }
+    }
+
+    #[test]
     fn a_cut_whose_tangent_is_carried_past_the_arrival_is_ordered_by_its_chord() {
         // Beside a corner where the surface's map nearly drops rank, a fitted cut's tangent is
         // carried round to a hair clockwise of the boundary edge, while its chord leaves well
