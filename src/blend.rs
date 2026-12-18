@@ -1637,12 +1637,24 @@ fn carried(body: &Brep, e: EdgeId, out: &Brep) -> Option<EdgeId> {
 }
 
 /// Whether part of `body`'s edge `e` is left in `out`, made from `body` by booleans: an edge they
-/// trim keeps its curve.
+/// trim keeps its curve, and one a cut ends on can leave a new edge along its line, either way
+/// round.
 fn remains(body: &Brep, e: EdgeId, out: &Brep) -> bool {
     let rim = body.edge(e);
     out.edge_ids().any(|id| {
         let left = out.edge(id);
-        left.curve == rim.curve && left.range.0 < rim.range.1 && rim.range.0 < left.range.1
+        if left.curve == rim.curve {
+            return left.range.0 < rim.range.1 && rim.range.0 < left.range.1;
+        }
+        let (Some(Curve::Line(a)), Some(Curve::Line(b))) = (&left.curve, &rim.curve) else {
+            return false;
+        };
+        let off = a.origin - b.origin;
+        if !parallel(a.dir, b.dir) || (off - b.dir * off.dot(b.dir)).norm() > tol::LINEAR {
+            return false;
+        }
+        let [s, t] = [left.start, left.end].map(|v| (out.vertex(v).point - b.origin).dot(b.dir));
+        s.min(t) < rim.range.1 - tol::LINEAR && rim.range.0 + tol::LINEAR < s.max(t)
     })
 }
 
