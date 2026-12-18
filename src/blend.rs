@@ -5875,7 +5875,25 @@ fn overlap(
                     continue;
                 };
                 let (dir, wa) = outlines[i].reach[k];
-                let wb = outlines[j].reach[l].1;
+                let (dir_b, wb) = outlines[j].reach[l];
+                // On a face straight across both sections the strips share one line, and one
+                // running the same way as this one starts at its edge and reaches away from it.
+                let dir_b = match (sections[i].path, sections[j].path) {
+                    (Path::Prism { frame: fa, .. }, Path::Prism { frame: fb, .. }) => {
+                        let v = fb.x * dir_b.x + fb.y * dir_b.y;
+                        Vec2::new(v.dot(fa.x), v.dot(fa.y))
+                    }
+                    (Path::Ring { circle: ca, .. }, Path::Ring { circle: cb, .. }) => {
+                        Vec2::new(dir_b.x, dir_b.y * cb.z.dot(ca.z))
+                    }
+                    _ => Vec2::ZERO,
+                };
+                let straight = matches!(
+                    (sections[i].touched(k).0, sections[j].touched(l).0),
+                    (Trace::Line, Trace::Line)
+                );
+                let away = straight && dir_b.dot(dir) > 0.0;
+                let toward = if away { 0.0 } else { wb };
                 let (t0, t1) = eb.range;
                 let Some(cv) = &eb.curve else { continue };
                 for n in 0..=SAMPLES {
@@ -5886,7 +5904,7 @@ fn overlap(
                     // Strips that overlap by the tolerance meet, however the overlap rounds: read
                     // with its few ulps to spare, as the sewing reads the gap between their
                     // contacts, which it joins in one vertex.
-                    let over = wa + wb - reach;
+                    let over = wa + toward - reach;
                     if inside
                         && reach > tol::LINEAR
                         && !tol::within(over, tol::LINEAR, q)
