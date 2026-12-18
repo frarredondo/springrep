@@ -1315,6 +1315,58 @@ pub(crate) fn offset_surface(s: &Surface, d: f64) -> Result<Surface> {
     })
 }
 
+/// The edge `old` over `range` of a face on `from`, carried to `to`, which is `from` moved along
+/// its normal keeping its parameters: on a plane, `old` moved with the plane; on an extrusion,
+/// where `old` is a line of one `v`, the moved extrusion's curve at that `v`. Returned with its
+/// run, which is increasing, and whether it goes the way `old` did. `None` for any other surface,
+/// or where `old` is no such line.
+fn carried_line(
+    from: &Surface,
+    to: &Surface,
+    old: &Curve,
+    (t0, t1): (f64, f64),
+) -> Option<(Curve, (f64, f64), bool)> {
+    match (from, to) {
+        (Surface::Plane(p), Surface::Plane(q)) => {
+            let shift = p.frame.z * p.frame.z.dot(q.frame.origin - p.frame.origin);
+            Some((
+                old.transformed(&Transform::translation(shift)),
+                (t0, t1),
+                true,
+            ))
+        }
+        (Surface::Extrusion(e), Surface::Extrusion(m)) if e.dir == m.dir => {
+            let at = |k: usize| old.eval(t0 + (t1 - t0) * k as f64 / 8.0);
+            let uvs: Vec<Vec2> = (0..=8).map(|k| from.project(at(k))).collect();
+            let v = uvs[0].y;
+            if uvs.iter().enumerate().any(|(k, uv)| {
+                (uv.y - v).abs() * e.dir.norm() > tol::LINEAR
+                    || from.eval(uv.x, uv.y).dist(at(k)) > tol::LINEAR
+            }) {
+                return None;
+            }
+            // The run of `u` the edge makes, taken the short way round a period at each step.
+            let steps: Vec<f64> = uvs
+                .windows(2)
+                .map(|w| {
+                    let d = w[1].x - w[0].x;
+                    e.curve
+                        .period()
+                        .map_or(d, |p| (d + 0.5 * p).rem_euclid(p) - 0.5 * p)
+                })
+                .collect();
+            let along = steps.iter().all(|&d| d > 0.0);
+            if !along && !steps.iter().all(|&d| d < 0.0) {
+                return None;
+            }
+            let (u0, u1) = (uvs[0].x, uvs[0].x + steps.iter().sum::<f64>());
+            let c = m.curve.transformed(&Transform::translation(m.dir * v));
+            Some((c, (u0.min(u1), u0.max(u1)), along))
+        }
+        _ => None,
+    }
+}
+
 /// The seam `old` over `range` of a surface of revolution `from` moved to the revolution `to`,
 /// where it is a meridian, a line of one `u`: the same parameter line of `to`, which keeps the
 /// parameters, as its meridian curve turned to that `u` over the seam's run of `v`. Where the old
@@ -1912,6 +1964,32 @@ fn move_faces_carried(
                 edges.push(out.add_edge(c, (0.0, end), s, t));
                 continue;
             }
+        }
+        // Two faces tangent along the edge, moved by one distance, carry each of its points along
+        // their shared normal. A plane, or an extrusion the edge is a line of one `v` on, keeps its
+        // parameters as it moves and carries the edge with it. The moved surfaces only touch
+        // there, where an intersection finds no curve or a stray piece of one.
+        let ends = |along: bool| if along { (s, t) } else { (t, s) };
+        let carried = || {
+            faces.iter().find_map(|&f| {
+                carried_line(&b.face(f).surface, surface_of(f), old, x.range).filter(
+                    |(c, (lo, hi), along)| {
+                        let (start, end) = ends(*along);
+                        c.eval(*lo).dist(out.vertex(start).point) <= tol::LINEAR
+                            && c.eval(*hi).dist(out.vertex(end).point) <= tol::LINEAR
+                            && lies_on(c, (*lo, *hi))
+                    },
+                )
+            })
+        };
+        if tangent()
+            && alike()
+            && let Some((c, range, along)) = carried()
+        {
+            let (start, end) = ends(along);
+            flipped[e.index()] = !along;
+            edges.push(out.add_edge(c, range, start, end));
+            continue;
         }
         let mut region = old.bbox(x.range.0, x.range.1);
         region.add(a);
