@@ -116,6 +116,16 @@ fn rim(body: &Brep, r: f64, h: [f64; 2]) -> [EdgeId; 4] {
     [north, south, right, left]
 }
 
+/// `body` tilted by `tilt` about x, then turned by `turn` about z, and moved off the origin.
+fn turned(mut body: Brep, turn: f64, tilt: f64) -> Brep {
+    let (s, c) = turn.sin_cos();
+    let (u, v) = tilt.sin_cos();
+    let m = [[c, -s * v, s * u], [s, c * v, -c * u], [0.0, u, v]];
+    body.transform_similar(m, Vec3::new(13.7, -41.3, 27.1))
+        .unwrap();
+    body
+}
+
 /// Chamfers and fillets `edges` `d` wide, each taking what [`rim_takes`] gives for a shaft of
 /// radius `r` with flats `h`, those `cut` blended too.
 fn blends_take(body: &Brep, edges: &[EdgeId], (r, h, cut): (f64, [f64; 2], [bool; 2]), d: f64) {
@@ -405,17 +415,24 @@ fn the_whole_rim_past_a_shoulder_under_its_flats_is_refused() {
 #[test]
 fn a_blend_of_the_whole_rim_of_a_turned_shaft_meets_inside_the_flats() {
     let h = [2.75; 2];
-    let mut body = double_d(3.0, h);
-    let (s, c) = 3.6251865886418173_f64.sin_cos();
-    let (u, v) = 0.2841776662357715_f64.sin_cos();
-    let m = [[c, -s * v, s * u], [s, c * v, -c * u], [0.0, u, v]];
-    let shift = Vec3::new(13.7, -41.3, 27.1);
-    body.transform_similar(m, shift).unwrap();
-    let place = |x: f64, y: f64| {
-        let p = m.map(|row| row[0] * x + row[1] * y + row[2] * TOP);
-        Vec3::new(p[0], p[1], p[2]) + shift
-    };
-    let edges = [(0.0, 3.0), (0.0, -3.0), (2.75, 0.0), (-2.75, 0.0)]
-        .map(|(x, y)| edge_at(&body, place(x, y)).unwrap().0);
+    let body = double_d(3.0, h);
+    let edges = rim(&body, 3.0, h);
+    let body = turned(body, 3.6251865886418173, 0.2841776662357715);
     blends_take(&body, &edges, (3.0, h, [true; 2]), 1.5);
+}
+
+// Picked round the rim, or the arcs and then the left flat before the right, a flat's piece cut
+// after an arc's left a solid with open edges, and the fillet was refused.
+#[test]
+fn a_blend_of_the_whole_rim_of_a_turned_shaft_takes_the_same_however_it_is_picked() {
+    let h = [2.75; 2];
+    for (turn, tilt, order) in [
+        (0.5, 0.3, [0, 3, 1, 2]),
+        (3.6251865886418173, 0.2841776662357715, [0, 1, 3, 2]),
+    ] {
+        let body = double_d(3.0, h);
+        let edges = rim(&body, 3.0, h);
+        let body = turned(body, turn, tilt);
+        blends_take(&body, &order.map(|k| edges[k]), (3.0, h, [true; 2]), 1.5);
+    }
 }
