@@ -1664,7 +1664,8 @@ fn chamfer_distances_raw(ctx: &Ctx, s: &Brep, edges: &[(EdgeId, f64)]) -> Result
     out.ok_or_else(|| Error::InvalidInput("no edges to chamfer".into()))
 }
 
-/// `s` with the three edges at a corner of three square planes rounded at `radius`, each round
+/// Round the selected edges at `radius`. Where no three selected edges
+/// meet this is an ordinary fillet. At a corner of three square planes, each round is
 /// held whole until `setback` from the corner and the corner between them a patch tangent to
 /// them all.
 ///
@@ -1695,6 +1696,25 @@ pub(in crate::blend) fn fillet_setback_in(
     (setback, fallback): (f64, Fallback),
     feature: &str,
 ) -> Result<Brep> {
+    if !(radius > 0.0 && setback > radius) {
+        return Err(Error::InvalidInput(
+            "a corner set back no further than its radius".into(),
+        ));
+    }
+    // Count distinct named edges, before following tangent chains. A
+    // closed edge contributes only once at its seam.
+    let named: std::collections::BTreeSet<_> = edges.iter().copied().collect();
+    let mut degree = std::collections::BTreeMap::new();
+    for id in s.edge_ids().filter(|id| named.contains(id)) {
+        let e = s.edge(id);
+        *degree.entry(e.start).or_insert(0) += 1;
+        if e.end != e.start {
+            *degree.entry(e.end).or_insert(0) += 1;
+        }
+    }
+    if degree.values().all(|&n| n < 3) {
+        return super::fillet_edges_falling(ctx, s, edges, radius, fallback, feature);
+    }
     Ok(named_made(
         fillet_setback_falling(ctx, s, edges, radius, setback, fallback)?,
         feature,
@@ -1863,6 +1883,25 @@ fn corner_cube(at: Point3, a: &[Vec3; 3], size: f64) -> Result<Brep> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn setback_needs_three_named_edges_at_the_same_vertex() {
+        let b = crate::primitive::block(&Frame::WORLD, Vec3::new(10., 10., 10.), "box").unwrap();
+        let edges = [(0., 0.), (10., 0.), (10., 10.)].map(|(x, y)| {
+            crate::measure::edge_at(&b, Point3::new(x, y, 5.))
+                .unwrap()
+                .0
+        });
+        for n in 1..=3 {
+            let out = fillet_setback(&b, &edges[..n], 1., 3., "f").unwrap();
+            let removed = 10. * (1. - PI / 4.) * n as f64;
+            assert!((crate::measure::volume(&out) - (1000. - removed)).abs() < 1e-7);
+        }
+        assert!(matches!(
+            fillet_setback(&b, &edges[..1], 1., 1., "f"),
+            Err(Error::InvalidInput(_))
+        ));
+    }
 
     #[test]
     fn a_set_back_corner_whose_rounds_cross_shallowly_keeps_each_corner_once() {
