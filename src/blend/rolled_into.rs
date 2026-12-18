@@ -496,11 +496,13 @@ fn patches(body: &Brep, name: &FaceName) -> usize {
         count += 1;
         let mut next = vec![first];
         while let Some(f) = next.pop() {
-            for c in body.coedge_ids().filter(|&c| body.coedge_face(c) == f) {
-                for &d in body.edge_uses(body.coedge(c).edge) {
-                    let g = body.coedge_face(d);
-                    if left.remove(&g) {
-                        next.push(g);
+            for &lp in &body.face(f).loops {
+                for &c in &body.lp(lp).coedges {
+                    for &d in body.edge_uses(body.coedge(c).edge) {
+                        let g = body.coedge_face(d);
+                        if left.remove(&g) {
+                            next.push(g);
+                        }
                     }
                 }
             }
