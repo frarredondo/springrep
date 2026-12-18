@@ -1002,6 +1002,64 @@ fn a_bevel_on_a_rational_quadratic_rim_ends_where_its_contact_crosses_a_hole_twi
     }
 }
 
+#[test]
+fn bevels_on_a_rational_quadratic_rim_and_foot_end_where_their_contacts_cross_a_hole_close_by() {
+    // A quarter disc of radius 10, 6 high, on a 4 high slab, less an upright hole of radius ρ a
+    // little over 1 about (10, 0). Bevelled by 1 along the disc's top rim, the top contact, the
+    // circle of radius 9, crosses the hole twice close by (9, 0); along its foot, the contact on
+    // the slab, the circle of radius 11, crosses it twice close by (11, 0). At radius q the angle
+    // the hole leaves is A(q) = π/2 − acos((q² + 100 − ρ²)/(20q)), and the bevel is
+    // 1 − |q − 10| deep: the rim's takes `∫ q·A(q)·(q − 9) dq` over 9 to 10, and the foot's adds
+    // `∫ q·A(q)·(11 − q) dq` over 10 to 11, integrated in q = 10 ∓ (1 − t²), which eases the
+    // crossings' near touch. The fit holds each bevel to a tenth of the tolerance, so the volume
+    // to that times the bevel's area.
+    let (r, h) = (10.0, 6.0);
+    let slab = extrude(
+        &Profile::rect(Vec2::new(15.0, 15.0), 30.0, 30.0),
+        &Frame::WORLD,
+        4.0,
+        "b",
+    )
+    .unwrap();
+    let mut disc = quarter_disc(r, h, false);
+    let mut spline = quarter_disc(r, h, true);
+    for b in [&mut disc, &mut spline] {
+        b.transform(&Transform::translation(Vec3::Z * 4.0));
+    }
+    let mid = FRAC_1_SQRT_2 * r;
+    for rho in [1.0 + 1e-7, 1.0 + 1e-6, 1.0 + 1e-3, 1.1] {
+        let frame = Frame::WORLD.translated(-Vec3::Z);
+        let circle = Profile::circle(Vec2::new(r, 0.0), 2.0 * rho);
+        let hole = extrude(&circle, &frame, 12.0, "h").unwrap();
+        let angle = |q: f64| PI / 2.0 - ((q * q + r * r - rho * rho) / (2.0 * r * q)).acos();
+        let rim = |t: f64| {
+            let q = r - 1.0 + t * t;
+            q * angle(q) * t * t * 2.0 * t
+        };
+        let foot = |t: f64| {
+            let q = r + 1.0 - t * t;
+            q * angle(q) * t * t * 2.0 * t
+        };
+        let rim = adaptive_simpson(&rim, 0.0, 1.0, 1e-13);
+        let foot = -adaptive_simpson(&foot, 0.0, 1.0, 1e-13);
+        for (body, kind) in [(&disc, "arc"), (&spline, "rational quadratic")] {
+            let body = boolean::union(&slab, body).unwrap();
+            let body = boolean::difference(&body, &hole).unwrap();
+            for (name, z, want, area) in [("rim", 10.0, rim, r - 0.5), ("foot", 4.0, foot, r + 0.5)]
+            {
+                let what = format!("{kind} ρ {rho} {name}");
+                let allowed = 0.1 * tol::LINEAR * 2f64.sqrt() * PI / 2.0 * area;
+                for got in bevelled(&body, Point3::new(mid, mid, z), 1.0, false, &what) {
+                    assert!(
+                        (got - want).abs() < allowed,
+                        "{what}: removed {got}, want {want}"
+                    );
+                }
+            }
+        }
+    }
+}
+
 /// A plate on `frame` whose straight rim, `len` long up to the origin, turns `kink` away from the
 /// plate into a hollow of radius `r`, and the hollow's centre.
 fn rim_into_a_hollow(frame: &Frame, kink: f64, r: f64, len: f64) -> (Brep, Vec2) {
