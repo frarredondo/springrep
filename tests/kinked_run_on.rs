@@ -1002,18 +1002,9 @@ fn a_bevel_on_a_rational_quadratic_rim_ends_where_its_contact_crosses_a_hole_twi
     }
 }
 
-#[test]
-fn bevels_on_a_rational_quadratic_rim_and_foot_end_where_their_contacts_cross_a_hole_close_by() {
-    // A quarter disc of radius 10, 6 high, on a 4 high slab, less an upright hole of radius ρ a
-    // little over 1 about (10, 0). Bevelled by 1 along the disc's top rim, the top contact, the
-    // circle of radius 9, crosses the hole twice close by (9, 0); along its foot, the contact on
-    // the slab, the circle of radius 11, crosses it twice close by (11, 0). At radius q the angle
-    // the hole leaves is A(q) = π/2 − acos((q² + 100 − ρ²)/(20q)), and the bevel is
-    // 1 − |q − 10| deep: the rim's takes `∫ q·A(q)·(q − 9) dq` over 9 to 10, and the foot's adds
-    // `∫ q·A(q)·(11 − q) dq` over 10 to 11, integrated in q = 10 ∓ (1 − t²), which eases the
-    // crossings' near touch. The fit holds each bevel to a tenth of the tolerance, so the volume
-    // to that times the bevel's area.
-    let (r, h) = (10.0, 6.0);
+/// A quarter disc of radius 10, 6 high, its rim the circle's arc or the rational quadratic,
+/// standing on a 4 high slab, less an upright hole of radius `rho` about (10, 0).
+fn boss_by_a_hole(spline: bool, rho: f64) -> Brep {
     let slab = extrude(
         &Profile::rect(Vec2::new(15.0, 15.0), 30.0, 30.0),
         &Frame::WORLD,
@@ -1021,40 +1012,91 @@ fn bevels_on_a_rational_quadratic_rim_and_foot_end_where_their_contacts_cross_a_
         "b",
     )
     .unwrap();
-    let mut disc = quarter_disc(r, h, false);
-    let mut spline = quarter_disc(r, h, true);
-    for b in [&mut disc, &mut spline] {
-        b.transform(&Transform::translation(Vec3::Z * 4.0));
-    }
-    let mid = FRAC_1_SQRT_2 * r;
+    let mut disc = quarter_disc(10.0, 6.0, spline);
+    disc.transform(&Transform::translation(Vec3::Z * 4.0));
+    let frame = Frame::WORLD.translated(-Vec3::Z);
+    let circle = Profile::circle(Vec2::new(10.0, 0.0), 2.0 * rho);
+    let hole = extrude(&circle, &frame, 12.0, "h").unwrap();
+    boolean::difference(&boolean::union(&slab, &disc).unwrap(), &hole).unwrap()
+}
+
+/// The angle round the origin the hole of radius `rho` about (10, 0) leaves of the quarter
+/// circle of radius `q` about it.
+fn left_by_the_hole(q: f64, rho: f64) -> f64 {
+    PI / 2.0 - ((q * q + 100.0 - rho * rho) / (20.0 * q)).acos()
+}
+
+#[test]
+fn bevels_on_a_rational_quadratic_rim_and_foot_end_where_their_contacts_cross_a_hole_close_by() {
+    // The boss of radius 10 on its slab, less a hole of radius ρ a little over 1 about (10, 0),
+    // built and read back from STEP. Bevelled by 1 along the boss's top rim, the top contact, the
+    // circle of radius 9, crosses the hole twice close by (9, 0); along its foot, the contact on
+    // the slab, the circle of radius 11, crosses it twice close by (11, 0). At radius q the angle
+    // the hole leaves is A(q) = π/2 − acos((q² + 100 − ρ²)/(20q)), and the bevel is
+    // 1 − |q − 10| deep: the rim's takes `∫ q·A(q)·(q − 9) dq` over 9 to 10, and the foot's adds
+    // `∫ q·A(q)·(11 − q) dq` over 10 to 11, integrated in q = 10 ∓ (1 − t²), which eases the
+    // crossings' near touch. The fit holds each bevel to a tenth of the tolerance, so the volume
+    // to that times the bevel's area.
+    let mid = FRAC_1_SQRT_2 * 10.0;
     for rho in [1.0 + 1e-7, 1.0 + 1e-6, 1.0 + 1e-3, 1.1] {
-        let frame = Frame::WORLD.translated(-Vec3::Z);
-        let circle = Profile::circle(Vec2::new(r, 0.0), 2.0 * rho);
-        let hole = extrude(&circle, &frame, 12.0, "h").unwrap();
-        let angle = |q: f64| PI / 2.0 - ((q * q + r * r - rho * rho) / (2.0 * r * q)).acos();
         let rim = |t: f64| {
-            let q = r - 1.0 + t * t;
-            q * angle(q) * t * t * 2.0 * t
+            let q = 9.0 + t * t;
+            q * left_by_the_hole(q, rho) * t * t * 2.0 * t
         };
         let foot = |t: f64| {
-            let q = r + 1.0 - t * t;
-            q * angle(q) * t * t * 2.0 * t
+            let q = 11.0 - t * t;
+            q * left_by_the_hole(q, rho) * t * t * 2.0 * t
         };
         let rim = adaptive_simpson(&rim, 0.0, 1.0, 1e-13);
         let foot = -adaptive_simpson(&foot, 0.0, 1.0, 1e-13);
-        for (body, kind) in [(&disc, "arc"), (&spline, "rational quadratic")] {
-            let body = boolean::union(&slab, body).unwrap();
-            let body = boolean::difference(&body, &hole).unwrap();
-            for (name, z, want, area) in [("rim", 10.0, rim, r - 0.5), ("foot", 4.0, foot, r + 0.5)]
-            {
+        for (spline, kind) in [(false, "arc"), (true, "rational quadratic")] {
+            let body = boss_by_a_hole(spline, rho);
+            for (name, z, want, area) in [("rim", 10.0, rim, 9.5), ("foot", 4.0, foot, 10.5)] {
                 let what = format!("{kind} ρ {rho} {name}");
                 let allowed = 0.1 * tol::LINEAR * 2f64.sqrt() * PI / 2.0 * area;
-                for got in bevelled(&body, Point3::new(mid, mid, z), 1.0, false, &what) {
+                for got in bevelled(&body, Point3::new(mid, mid, z), 1.0, true, &what) {
                     assert!(
                         (got - want).abs() < allowed,
                         "{what}: removed {got}, want {want}"
                     );
                 }
+            }
+        }
+    }
+}
+
+#[test]
+fn rounds_on_a_rational_quadratic_rim_and_foot_end_where_their_contacts_cross_a_hole_close_by() {
+    // The same bosses rounded by 1 along their rim and foot. The rim's round has its centres on
+    // the circle of radius 9 at height 9, and at radius q = 9 + sin φ takes 1 − cos φ off the
+    // top; the foot's has them on the circle of radius 11 at height 5, and at q = 11 − sin φ adds
+    // 1 − cos φ to the slab. So each takes or adds `∫ q·A(q)·(1 − cos φ)·cos φ dφ` over a
+    // quarter turn, integrated in φ = πt²/2, which eases the crossings' near touch at φ = 0.
+    let mid = FRAC_1_SQRT_2 * 10.0;
+    for rho in [1.0 + 1e-6, 1.0 + 1e-3] {
+        let round = |from: f64, way: f64| {
+            let f = |t: f64| {
+                let phi = PI / 2.0 * t * t;
+                let q = from + way * phi.sin();
+                q * left_by_the_hole(q, rho) * (1.0 - phi.cos()) * phi.cos() * PI * t
+            };
+            adaptive_simpson(&f, 0.0, 1.0, 1e-13)
+        };
+        let (rim, foot) = (round(9.0, 1.0), -round(11.0, -1.0));
+        for (spline, kind) in [(false, "arc"), (true, "rational quadratic")] {
+            let body = boss_by_a_hole(spline, rho);
+            for (name, z, want, area) in [("rim", 10.0, rim, 9.5), ("foot", 4.0, foot, 10.5)] {
+                let what = format!("{kind} ρ {rho} {name}");
+                let edge = measure::edge_at(&body, Point3::new(mid, mid, z)).unwrap().0;
+                let out = fillet_edges(&body, &[edge], 1.0, "f")
+                    .unwrap_or_else(|e| panic!("{what}: {e}"));
+                assert!(check::check(&out).is_empty(), "{what}");
+                let got = measure::volume(&body) - measure::volume(&out);
+                let allowed = 0.1 * tol::LINEAR * PI / 2.0 * PI / 2.0 * area;
+                assert!(
+                    (got - want).abs() < allowed,
+                    "{what}: removed {got}, want {want}"
+                );
             }
         }
     }
