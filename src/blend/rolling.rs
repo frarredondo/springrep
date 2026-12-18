@@ -3998,6 +3998,52 @@ impl Roll<'_> {
         Ok(Some(if touches { least } else { s }))
     }
 
+    /// Where the section's point at `v` = `k` crosses end `e`'s face twice close by, `s` its
+    /// crossing on the chain's side, how far past that end it would only touch, as the trim
+    /// curve's parameter measures it ([`Grade`]): `None` where, along the blend, the point comes
+    /// nearest the face's surface on the kept side, or back towards the chain, or where that least
+    /// distance does not deepen as `v` leaves the end.
+    ///
+    /// The least lies at the vertex of the parabola through the point's distance a ten thousandth
+    /// of the ball's radius either way along the blend, each vertex sought from the last. As `v`
+    /// leaves the end it deepens at the rate the distance there does (the envelope theorem), read
+    /// by a one-sided difference of second order, and the point would only touch where the least,
+    /// run back past the end at that rate, comes up to the surface.
+    fn near_touch(&self, e: &End, k: usize, s: f64) -> Result<Option<f64>> {
+        let guess = self.section(s, None)?.guess();
+        let side =
+            |t: f64, v: f64| -> Result<f64> { Ok(e.side(self.section(t, Some(guess))?.at(v)?)) };
+        let (v, h) = (k as f64, 1e-4 * self.radius);
+        let mut least = s;
+        let mut step = f64::INFINITY;
+        for _ in 0..40 {
+            let (lo, mid, hi) = (side(least - h, v)?, side(least, v)?, side(least + h, v)?);
+            let bend = hi - 2.0 * mid + lo;
+            if bend <= 0.0 {
+                break;
+            }
+            step = 0.5 * h * (hi - lo) / bend;
+            least -= step;
+            if step.abs() <= 1e-3 * h {
+                break;
+            }
+        }
+        let deepest = side(least, v)?;
+        let beyond = (least - s) * e.onward;
+        if step.abs() > 1e-3 * h || deepest >= 0.0 || beyond <= 0.0 || beyond > self.radius {
+            return Ok(None);
+        }
+        let (inward, dv) = (1.0 - 2.0 * v, 1e-3);
+        let rate = (-3.0 * deepest + 4.0 * side(least, v + inward * dv)?
+            - side(least, v + 2.0 * inward * dv)?)
+            / (2.0 * dv);
+        if rate >= 0.0 {
+            return Ok(None);
+        }
+        let past = deepest / rate;
+        Ok(Some(past + (past * past + past).sqrt()))
+    }
+
     /// The rounding of a distance from the point `at` to a surface: of the point's coordinates,
     /// or of the ball's radius near the origin.
     fn rounding(&self, at: Point3) -> f64 {
@@ -4979,16 +5025,23 @@ struct Trim {
 /// There `s*` goes as the square root of `v`'s distance from that end, which no polynomial in `v`
 /// follows; in `t`, that distance growing as the square of `t`'s, it is smooth, and so is the trim
 /// curve.
+///
+/// Where the point crosses the end face twice close by at one end instead ([`Roll::near_touch`]),
+/// `s*` goes as the square root of `v`'s distance from where, a little past that end, it would
+/// only touch, and the second field is how far past it lies in `t`, `c`: `v` then grows from
+/// that end as `t·(t + 2c)/(1 + 2c)`, which makes the distance from the touch `(t + c)²/(1 + 2c)`.
+/// It is 0 where the point only touches.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
-struct Grade([bool; 2]);
+struct Grade([bool; 2], f64);
 
 impl Grade {
     /// The section's `v` at the curve's parameter `t`.
     fn v(self, t: f64) -> f64 {
+        let c = self.1;
         match self.0 {
             [false, false] => t,
-            [true, false] => t * t,
-            [false, true] => t * (2.0 - t),
+            [true, false] => t * (t + 2.0 * c) / (1.0 + 2.0 * c),
+            [false, true] => t * (2.0 + 2.0 * c - t) / (1.0 + 2.0 * c),
             [true, true] => t * t * (3.0 - 2.0 * t),
         }
     }
@@ -4996,10 +5049,11 @@ impl Grade {
     /// The curve's parameter at the section's `v`, the inverse of [`Grade::v`].
     fn t(self, v: f64) -> f64 {
         let v = v.clamp(0.0, 1.0);
+        let c = self.1;
         match self.0 {
             [false, false] => v,
-            [true, false] => v.sqrt(),
-            [false, true] => 1.0 - (1.0 - v).sqrt(),
+            [true, false] => (c * c + v * (1.0 + 2.0 * c)).sqrt() - c,
+            [false, true] => 1.0 - ((c * c + (1.0 - v) * (1.0 + 2.0 * c)).sqrt() - c),
             [true, true] => 0.5 - ((1.0 - 2.0 * v).asin() / 3.0).sin(),
         }
     }
@@ -5290,64 +5344,96 @@ fn fit_round_the_cylinder(
     Ok(None)
 }
 
+/// End `e`'s trim, fitted at each count in turn. Where it fits at none, and the section's point
+/// crosses the end face twice close by at one end of it ([`Roll::near_touch`]), it is fitted again
+/// closing up towards that end as [`Grade`] says.
 fn fit_trim(ctx: &Ctx, roll: &Roll, e: &End, from: f64) -> Result<Trim> {
+    let grade = |touch: [Option<f64>; 2]| Grade(touch.map(|t| t.is_some()), 0.0);
     let mut touch = [None; 2];
+    let mut ends = (from, from);
     for (i, &n) in SAMPLES.iter().enumerate() {
-        let mut samples = trim_samples(ctx, roll, e, from, touch, n)?;
+        let mut samples = trim_samples(ctx, roll, e, from, touch, grade(touch), n)?;
         // The first count's ends tell where the section's point only touches the end face; a
         // nearly tangent end face is trimmed through the side's crossing instead.
         if i == 0 && e.tangent.is_none() {
-            let ends = (samples[0].1, samples[n].1);
+            ends = (samples[0].1, samples[n].1);
             touch = [roll.touch_at(e, 0, ends.0)?, roll.touch_at(e, 1, ends.1)?];
             if touch != [None; 2] {
-                samples = trim_samples(ctx, roll, e, from, touch, n)?;
+                samples = trim_samples(ctx, roll, e, from, touch, grade(touch), n)?;
             }
         }
-        let grade = Grade(touch.map(|t| t.is_some()));
-        let pts = samples
-            .iter()
-            .map(|&(v, s)| roll.section(s, None)?.at(v))
-            .collect::<Result<Vec<_>>>()?;
-        let ts: Vec<f64> = (0..=n).map(|i| i as f64 / n as f64).collect();
-        let curve = BSpline::interpolate_at(&pts, &ts)?;
-        let mut worst = 0.0f64;
-        for (i, &(_, near)) in samples[..n].iter().enumerate() {
-            ctx.poll()?;
-            let t = (i as f64 + 0.5) / n as f64;
-            let v = grade.v(t);
-            let s = roll.trim_at(e, v, near)?;
-            let miss = if e.tangent.is_some() || grade != Grade::default() {
-                roll.trim_miss(e, v, s, curve.eval(t))?
-            } else {
-                curve.eval(t).dist(roll.section(s, None)?.at(v)?)
-            };
-            worst = worst.max(miss);
+        if let Some(trim) = fitted_trim(ctx, roll, e, samples, grade(touch))? {
+            return Ok(trim);
         }
-        if worst <= FIT * tol::LINEAR {
-            return Ok(Trim {
-                samples,
-                curve,
-                grade,
-            });
+    }
+    if e.tangent.is_none() && touch == [None; 2] {
+        let near = [
+            roll.near_touch(e, 0, ends.0)?,
+            roll.near_touch(e, 1, ends.1)?,
+        ];
+        if let [Some(c), None] | [None, Some(c)] = near {
+            let grade = Grade(near.map(|c| c.is_some()), c);
+            for &n in &SAMPLES {
+                let samples = trim_samples(ctx, roll, e, from, touch, grade, n)?;
+                if let Some(trim) = fitted_trim(ctx, roll, e, samples, grade)? {
+                    return Ok(trim);
+                }
+            }
         }
     }
     unsupported("whose trim by its end face does not fit within the tolerance")
 }
 
+/// The curve through end `e`'s trim `samples`, spaced as `grade` says: `None` where it strays from
+/// the trim midway between them by more than [`FIT`] of the tolerance.
+fn fitted_trim(
+    ctx: &Ctx,
+    roll: &Roll,
+    e: &End,
+    samples: Vec<(f64, f64)>,
+    grade: Grade,
+) -> Result<Option<Trim>> {
+    let n = samples.len() - 1;
+    let pts = samples
+        .iter()
+        .map(|&(v, s)| roll.section(s, None)?.at(v))
+        .collect::<Result<Vec<_>>>()?;
+    let ts: Vec<f64> = (0..=n).map(|i| i as f64 / n as f64).collect();
+    let curve = BSpline::interpolate_at(&pts, &ts)?;
+    let mut worst = 0.0f64;
+    for (i, &(_, near)) in samples[..n].iter().enumerate() {
+        ctx.poll()?;
+        let t = (i as f64 + 0.5) / n as f64;
+        let v = grade.v(t);
+        let s = roll.trim_at(e, v, near)?;
+        let miss = if e.tangent.is_some() || grade != Grade::default() {
+            roll.trim_miss(e, v, s, curve.eval(t))?
+        } else {
+            curve.eval(t).dist(roll.section(s, None)?.at(v)?)
+        };
+        worst = worst.max(miss);
+    }
+    Ok((worst <= FIT * tol::LINEAR).then_some(Trim {
+        samples,
+        curve,
+        grade,
+    }))
+}
+
 /// `n + 1` samples `(v, s*)` of end `e`'s trim, each sought from the last, the first from
-/// `from`: spaced as [`Grade`] says for the ends where `touch` holds the touch's `s*`
-/// ([`Roll::touch_at`]). Where one end touches, it takes that `s*`. Where both do, as a ball
-/// about the corner the two contacts end at touches them, the ends stay on the roots sought
-/// there: on the touches, one lies on the ball's seam, where the face has no single next edge.
+/// `from`, spaced as `grade` says. Where `touch` holds the touch's `s*` at one end
+/// ([`Roll::touch_at`]), that end takes it. Where both do, as a ball about the corner the two
+/// contacts end at touches them, the ends stay on the roots sought there: on the touches, one lies
+/// on the ball's seam, where the face has no single next edge.
 fn trim_samples(
     ctx: &Ctx,
     roll: &Roll,
     e: &End,
     from: f64,
     touch: [Option<f64>; 2],
+    grade: Grade,
     n: usize,
 ) -> Result<Vec<(f64, f64)>> {
-    let grade = Grade(touch.map(|t| t.is_some()));
     let mut samples = Vec::with_capacity(n + 1);
     let mut last = from;
     for i in 0..=n {
