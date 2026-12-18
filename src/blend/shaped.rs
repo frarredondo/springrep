@@ -360,12 +360,31 @@ fn section_blend(
     setback: &dyn Fn(f64) -> f64,
     blend: &dyn Fn(Vec2, Vec2, Vec2) -> Segment,
 ) -> Result<Brep> {
-    section_blend_by(ctx, s, edges, &|alpha, _| [setback(alpha); 2], blend)
+    section_blend_by(
+        ctx,
+        s,
+        edges,
+        Setbacks::Chord(&|alpha, _| [setback(alpha); 2]),
+        blend,
+    )
 }
 
 /// The setbacks of a section blend along its edge's two faces, in the order the edge's coedges
 /// come, from the angle between the faces and the faces themselves.
-type Setbacks<'a> = &'a dyn Fn(f64, [FaceId; 2]) -> [f64; 2];
+#[derive(Clone, Copy)]
+enum Setbacks<'a> {
+    Chord(&'a dyn Fn(f64, [FaceId; 2]) -> [f64; 2]),
+    G2 { offset: f64, center: f64 },
+}
+
+impl Setbacks<'_> {
+    fn distances(self, alpha: f64, faces: [FaceId; 2]) -> [f64; 2] {
+        match self {
+            Self::Chord(back) => back(alpha, faces),
+            Self::G2 { offset, .. } => [offset / (alpha / 2.).tan(); 2],
+        }
+    }
+}
 
 /// [`section_blend`] set back `setback(α, faces)` along each edge's two faces.
 fn section_blend_by(
@@ -510,7 +529,7 @@ fn section_cut(
         mark,
         from,
         None,
-        &|alpha, _| [setback(alpha); 2],
+        Setbacks::Chord(&|alpha, _| [setback(alpha); 2]),
         blend,
     )
 }
@@ -545,7 +564,14 @@ fn section_tool(
     setback: &dyn Fn(f64) -> f64,
     blend: &dyn Fn(Vec2, Vec2, Vec2) -> Segment,
 ) -> Result<SectionTool> {
-    section_tool_ending(s, mark, from, None, &|alpha, _| [setback(alpha); 2], blend)
+    section_tool_ending(
+        s,
+        mark,
+        from,
+        None,
+        Setbacks::Chord(&|alpha, _| [setback(alpha); 2]),
+        blend,
+    )
 }
 
 /// [`section_tool`] ending on the planes `ends` where given, in place of those its edge ends on in
@@ -595,7 +621,7 @@ fn section_tool_ending(
         sec.frame.origin += z * (ahead - back);
     }
     let faces = fit::faces_of(s, e)?;
-    let d = setback(along[0].dot(along[1]).clamp(-1.0, 1.0).acos(), faces);
+    let d = setback.distances(along[0].dot(along[1]).clamp(-1.0, 1.0).acos(), faces);
     if !(d[0] > tol::LINEAR && d[1] > tol::LINEAR) {
         return Err(Error::InvalidInput(
             "a section blend's setbacks must be positive".into(),
@@ -744,7 +770,7 @@ fn fillet_conic_raw(
         ctx,
         s,
         edges,
-        &|_, faces| faces.map(straight),
+        Setbacks::Chord(&|_, faces| faces.map(straight)),
         &|a, apex, b| Segment::Bezier {
             ctrl: vec![a, apex, b],
             weights: vec![1.0, w, 1.0],
@@ -826,13 +852,13 @@ fn fillet_conic_two_edges_raw(
         ctx,
         s,
         &[edge],
-        &|_, faces| {
+        Setbacks::Chord(&|_, faces| {
             if faces[0] == first {
                 [along_first, along_other]
             } else {
                 [along_other, along_first]
             }
-        },
+        }),
         &|a, apex, b| Segment::Bezier {
             ctrl: vec![a, apex, b],
             weights: vec![1.0, w, 1.0],
@@ -1004,7 +1030,9 @@ fn g2_section(a: Vec2, apex: Vec2, b: Vec2, w: f64) -> Segment {
 ///
 /// An edge may also be a circle, whole or an arc, between a plane square to its axis and a
 /// cylinder or cone about it, or two such: the blend is then the section turned about the axis.
-/// A setback that runs past a face is refused. Each blend ends as [`fillet_conic`]'s does.
+/// For a circular trace of a sphere or torus, a quintic shares the sizing
+/// ball's contacts and each trace's curvature there. A setback that runs
+/// past a face is refused. Each blend ends as [`fillet_conic`]'s does.
 pub fn fillet_g2(
     s: &Brep,
     edges: &[EdgeId],
@@ -1036,11 +1064,11 @@ fn fillet_g2_raw(ctx: &Ctx, s: &Brep, edges: &[EdgeId], offset: f64, center: f64
             "a G2 fillet's sizes must be positive".into(),
         ));
     }
-    section_blend(
+    section_blend_by(
         ctx,
         s,
         edges,
-        &|alpha| offset / (alpha / 2.0).tan(),
+        Setbacks::G2 { offset, center },
         &|a, apex, b| {
             let (da, db) = (a - apex, b - apex);
             let alpha = (da.dot(db) / (da.norm() * db.norm()))
