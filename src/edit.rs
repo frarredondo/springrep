@@ -563,10 +563,24 @@ fn moved_and_rounded_by(
                 if radius * radius / (distance + q) <= tol::LINEAR {
                     continue;
                 }
-                let hollow = dimple(rim.frame.origin, up, radius, distance, feature)?;
-                let hollow = rim_named(hollow, &convex, e, feature);
-                let hollow =
-                    not_near_others(ctx, s, hollow, &[g], &walls, &convex, distance, feature)?;
+                ctx.poll()?;
+                // At a supporting mouth the only other face that can reach
+                // the dimple before its rim is the bore's own floor. A box
+                // around a distant round can overlap without its slab doing so.
+                let blind = offset_drilled::blind(s, f, f64::INFINITY);
+                let hollow = if let Some(bore) = &blind
+                    && distance - bore.depth > q + tol::LINEAR
+                {
+                    floored_dimple(s, bore, &convex, distance, feature)?
+                } else {
+                    let hollow = dimple(rim.frame.origin, up, radius, distance, feature)?;
+                    let hollow = rim_named(hollow, &convex, e, feature);
+                    if blind.is_some() {
+                        hollow
+                    } else {
+                        not_near_others(ctx, s, hollow, &[g], &walls, &convex, distance, feature)?
+                    }
+                };
                 if hollow.face_count() > 0 {
                     out = boolean::twins::difference_in(ctx, &out, &hollow)?;
                 }

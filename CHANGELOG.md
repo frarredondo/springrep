@@ -6,6 +6,9 @@ Growing a shallow blind bore until its floor rises past the rim keeps the
 round centred on the original rim and trims it at the raised floor (#687,
 #686).
 
+Growing a blind bore shut on a supporting plane no longer requests slabs
+of unrelated corner rounds (#685).
+
 ## 2.4.0
 
 `boolean::imprint` cuts the faces of separate parts where they lie on each
