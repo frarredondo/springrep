@@ -742,6 +742,11 @@ impl Surface {
                 self.refine_projection(p, std::iter::once(Vec2::new(u, v)))
             }
             Surface::Extrusion(s) => {
+                if let Curve::Nurbs(c) = &s.curve
+                    && let Some(seed) = nurbs_extrusion_seed(c, s.dir, p)
+                {
+                    return self.refine_projection(p, std::iter::once(seed));
+                }
                 let (a, b) = finite_domain(&s.curve);
                 let seeds = curve_seeds(&s.curve, a, b)
                     .into_iter()
@@ -1197,6 +1202,55 @@ pub(crate) fn extrusion_near(e: &Extrusion, p: Point3, mut u: f64) -> Option<Vec
     (step.abs() <= 1e-9 * (1.0 + u.abs())).then(|| Vec2::new(u, (p - e.curve.eval(u)).dot(e.dir)))
 }
 
+/// The nearest of [`curve_seeds`]'s seeds on an extrusion of NURBS curve `c` along `dir`, bit for
+/// bit, pruning knot spans whose control-point ball cannot come as near `p` across `dir` as the
+/// best seed found so far. `None` where the curve's domain is clipped by [`finite_domain`] or its
+/// period differs from its domain.
+fn nurbs_extrusion_seed(c: &super::NurbsCurve, dir: Vec3, p: Point3) -> Option<Vec2> {
+    let (a, b) = c.domain();
+    if a < -1e4 || b > 1e4 || c.period().is_some_and(|t| t != b - a) {
+        return None;
+    }
+    let unit = dir.unit()?;
+    let spans = c.spans();
+    if spans.is_empty() {
+        return None;
+    }
+    let lower = |s: &super::nurbs::CurveSpan| {
+        let off = s.centre - p;
+        let gap = (off - unit * off.dot(unit)).norm();
+        (gap - s.radius) - 1e-11 * (1.0 + gap + s.radius)
+    };
+    let (first, _) = spans
+        .iter()
+        .enumerate()
+        .map(|(k, s)| (k, lower(s)))
+        .min_by(|x, y| x.1.total_cmp(&y.1))?;
+    let mut best = (f64::INFINITY, usize::MAX, Vec2::ZERO);
+    let consider = |best: &mut (f64, usize, Vec2), idx: usize, u: f64| {
+        let q = c.eval(u);
+        let v = (p - q).dot(dir);
+        let d = (q + dir * v).dist(p);
+        if d < best.0 || (d == best.0 && idx < best.1) {
+            *best = (d, idx, Vec2::new(u, v));
+        }
+    };
+    let search_span = |best: &mut (f64, usize, Vec2), k: usize, s: &super::nurbs::CurveSpan| {
+        for i in 0..8 {
+            consider(best, k * 8 + i, s.t0 + (s.t1 - s.t0) * i as f64 / 8.0);
+        }
+    };
+    search_span(&mut best, first, &spans[first]);
+    consider(&mut best, spans.len() * 8, b);
+    for (k, s) in spans.iter().enumerate() {
+        let lb = lower(s);
+        if k != first && (lb <= best.0 || lb.is_nan()) {
+            search_span(&mut best, k, s);
+        }
+    }
+    Some(best.2)
+}
+
 fn finite_domain(c: &Curve) -> (f64, f64) {
     let (a, b) = c.domain();
     (a.max(-1e4), b.min(1e4))
@@ -1581,6 +1635,59 @@ mod tests {
             for &(u, v) in &[(0.0, 0.0), (0.3, 0.4), (0.7, 0.2), (1.0, 1.0)] {
                 assert_eq!(bits(s.eval(u, v)), bits(s.d1(u, v).0), "{}", s.kind());
             }
+        }
+    }
+
+    #[test]
+    fn nurbs_extrusion_seed_matches_full_seed_scan_to_the_bit() {
+        use crate::geom::NurbsCurve;
+        let n = 16usize;
+        let ctrl: Vec<Vec3> = (0..n)
+            .map(|i| {
+                let a = TAU * i as f64 / n as f64;
+                Vec3::new(
+                    3.0 * a.cos() + 0.6 * (3.0 * a).sin(),
+                    2.5 * a.sin(),
+                    0.4 * (2.0 * a).cos(),
+                )
+            })
+            .collect();
+        let mut knots = vec![0.0; 4];
+        knots.extend((1..n - 3).map(|i| i as f64 / (n - 3) as f64));
+        knots.extend([1.0; 4]);
+        let weights: Vec<f64> = (0..n).map(|i| 1.0 + 0.2 * (i % 3) as f64).collect();
+        let c = NurbsCurve::new(3, knots, ctrl, Some(weights)).unwrap();
+        let dir = Vec3::new(0.2, -0.3, 1.0).unit().unwrap();
+        let surf = Surface::Extrusion(Box::new(Extrusion {
+            curve: Curve::Nurbs(Box::new(c.clone())),
+            dir,
+        }));
+        let (a, b) = finite_domain(&Curve::Nurbs(Box::new(c.clone())));
+        let all_u = curve_seeds(&Curve::Nurbs(Box::new(c.clone())), a, b);
+        for k in 0..400 {
+            let x = k as f64 * 0.618;
+            let p = match k % 3 {
+                0 => surf.eval((x * 0.13).fract(), (x * 1.7).sin() * 4.0),
+                1 => {
+                    surf.eval((x * 0.29).fract(), (x * 0.9).cos() * 3.0)
+                        + Vec3::new(x.sin(), (2.0 * x).cos(), (3.0 * x).sin()) * 1e-4
+                }
+                _ => Vec3::new(5.0 * x.sin(), 5.0 * (1.3 * x).cos(), 5.0 * (2.1 * x).sin()),
+            };
+            let got = nurbs_extrusion_seed(&c, dir, p).unwrap();
+            let mut want = (f64::INFINITY, Vec2::ZERO);
+            for &u in &all_u {
+                let seed = Vec2::new(u, (p - c.eval(u)).dot(dir));
+                let d = surf.eval(seed.x, seed.y).dist(p);
+                if d < want.0 {
+                    want = (d, seed);
+                }
+            }
+            assert_eq!(
+                (got.x.to_bits(), got.y.to_bits()),
+                (want.1.x.to_bits(), want.1.y.to_bits()),
+                "case {k}"
+            );
         }
     }
 

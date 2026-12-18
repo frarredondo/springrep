@@ -798,6 +798,28 @@ pub struct NurbsCurve {
     weights: Option<Vec<f64>>,
     period: Option<f64>,
     stationary: StationaryCache,
+    spans: CurveSpanCache,
+}
+
+/// One nonempty knot span of a [`NurbsCurve`] with a ball holding its control points: every point
+/// of the curve on the span lies in their convex hull and so inside the ball.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct CurveSpan {
+    pub t0: f64,
+    pub t1: f64,
+    pub centre: Point3,
+    pub radius: f64,
+}
+
+/// Each nonempty knot span's [`CurveSpan`], worked out on first use and shared with the curve's
+/// copies. It depends only on the curve, so it never takes part in equality.
+#[derive(Clone, Debug, Default)]
+struct CurveSpanCache(Arc<OnceLock<Vec<CurveSpan>>>);
+
+impl PartialEq for CurveSpanCache {
+    fn eq(&self, _: &CurveSpanCache) -> bool {
+        true
+    }
 }
 
 /// Along each of x, y and z, the parameters where that coordinate of a curve is stationary, each
@@ -834,6 +856,7 @@ impl NurbsCurve {
             weights,
             period: None,
             stationary: StationaryCache::default(),
+            spans: CurveSpanCache::default(),
         };
         let (a, b) = c.domain();
         if c.eval(a).dist(c.eval(b)) <= tol::LINEAR {
@@ -858,6 +881,7 @@ impl NurbsCurve {
             weights,
             period,
             stationary: StationaryCache::default(),
+            spans: CurveSpanCache::default(),
         })
     }
 
@@ -989,10 +1013,32 @@ impl NurbsCurve {
         })
     }
 
+    /// The nonempty knot spans with a ball holding each span's control points.
+    pub(crate) fn spans(&self) -> &[CurveSpan] {
+        self.spans.0.get_or_init(|| {
+            let p = self.basis.degree;
+            (p..self.ctrl.len())
+                .filter(|&i| self.basis.knots[i + 1] > self.basis.knots[i])
+                .map(|i| {
+                    let pts = &self.ctrl[i - p..=i];
+                    let centre = pts.iter().fold(Vec3::ZERO, |a, &q| a + q) / pts.len() as f64;
+                    let radius = pts.iter().map(|q| q.dist(centre)).fold(0.0, f64::max);
+                    CurveSpan {
+                        t0: self.basis.knots[i],
+                        t1: self.basis.knots[i + 1],
+                        centre,
+                        radius: radius * (1.0 + 1e-12) + 1e-12,
+                    }
+                })
+                .collect()
+        })
+    }
+
     pub fn transformed(&self, t: &Transform) -> NurbsCurve {
         NurbsCurve {
             ctrl: self.ctrl.iter().map(|&p| t.point(p)).collect(),
             stationary: StationaryCache::default(),
+            spans: CurveSpanCache::default(),
             ..self.clone()
         }
     }
