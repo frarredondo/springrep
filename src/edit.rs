@@ -128,17 +128,6 @@ fn opened(s: &Brep, open: &[FaceId], t: f64, wall: Wall, feature: &str) -> Resul
             "a shell open at a face that closes as the walls move".into(),
         ));
     }
-    let mut cuts = Vec::with_capacity(open.len());
-    for &f in open {
-        let face = sheet::from_faces(&moved, &[f])?;
-        cuts.push(sheet::thicken(
-            &face,
-            front,
-            back,
-            sheet::Corners::Sharp,
-            feature,
-        )?);
-    }
     let inner = FaceName::new(feature, FaceName::INNER);
     let name = |b: &mut Brep, keep: bool| {
         for f in b.face_ids().collect::<Vec<_>>() {
@@ -151,8 +140,24 @@ fn opened(s: &Brep, open: &[FaceId], t: f64, wall: Wall, feature: &str) -> Resul
             b.set_face_names(f, names);
         }
     };
-    for cut in &mut cuts {
-        name(cut, false);
+    // Outward, a cut's back lies on the opening and is the rim where a wall meets it square: it
+    // keeps the opening's names. Thickened from a sheet with none, the cut names only its sides.
+    let mut cuts = Vec::with_capacity(open.len());
+    for &f in open {
+        let mut face = sheet::from_faces(&moved, &[f])?;
+        for g in face.face_ids().collect::<Vec<_>>() {
+            face.set_face_names(g, Default::default());
+        }
+        let mut cut = sheet::thicken(&face, front, back, sheet::Corners::Sharp, feature)?;
+        for g in cut.face_ids().collect::<Vec<_>>() {
+            let names = if wall == Wall::Outward && cut.face(g).names.is_empty() {
+                s.face(f).names.clone()
+            } else {
+                std::iter::once(inner.clone()).collect()
+            };
+            cut.set_face_names(g, names);
+        }
+        cuts.push(cut);
     }
     let cut = |outer: &Brep, cavity: &Brep| {
         let tools: Vec<&Brep> = std::iter::once(cavity).chain(&cuts).collect();
