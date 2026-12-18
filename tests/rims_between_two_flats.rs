@@ -174,3 +174,35 @@ fn arcs_that_do_not_both_end_across_a_flat_into_air_are_refused() {
     let [north, south] = arcs(&body, 10.0);
     under_its_end(chamfer_edges(&body, &[north, south, corner], 1.5, "c"));
 }
+
+// Flats milled down to the chamfer's depth from the top of a turned shaft meet its section only
+// at their corners, and the chamfer takes what it takes between full flats; milled 0.001 short of
+// it they leave a shoulder within the section, and it is refused. Either way, wherever the shaft
+// is turned about its axis.
+#[test]
+fn flats_milled_to_the_chamfers_depth_take_it_wherever_the_shaft_is_turned() {
+    let z = Vec3::new(0.27, -0.43, 0.86).unit().unwrap();
+    for turn in [1.13_f64, 3.89] {
+        let x = Vec3::new(turn.cos(), turn.sin(), 0.13);
+        let frame = Frame::new(Vec3::new(13.7, -41.3, 27.1), z, x).unwrap();
+        for depth in [1.5, 1.499] {
+            let mut body = cylinder(&frame, 10.0, TOP, "s").unwrap();
+            for x in [9.75, -29.75] {
+                let at = frame.translated(frame.x * x + frame.y * -20.0 + frame.z * (TOP - depth));
+                let cut = block(&at, Vec3::new(20.0, 40.0, 3.5), "flat").unwrap();
+                body = difference(&body, &cut).unwrap();
+            }
+            let arcs = [10.0, -10.0].map(|y| {
+                edge_at(&body, frame.to_world(Vec3::new(0.0, y, TOP)))
+                    .unwrap()
+                    .0
+            });
+            let out = chamfer_edges(&body, &arcs, 1.5, "c");
+            if depth == 1.5 {
+                took(&body, &out.unwrap(), chamfer_takes(10.0, [9.75; 2], 1.5));
+            } else {
+                under_its_end(out);
+            }
+        }
+    }
+}
