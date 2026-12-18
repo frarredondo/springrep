@@ -5344,6 +5344,19 @@ fn check_width(
                 let edge = body.edge(body.coedge(c).edge);
                 let Some(cv) = &edge.curve else { continue };
                 let (t0, t1) = edge.range;
+                // An earlier concave round may end flush on a plane
+                // across the run. A convex cut continues with the same
+                // section there, taking only what lies inside the body.
+                if s.convex
+                    && body.face(onto.face).reversed
+                    && let Path::Prism { frame, .. } = s.path
+                    && let Some(f) = run::across(body, c)
+                    && let Surface::Plane(p) = &body.face(f).surface
+                    && parallel(p.frame.z, frame.z)
+                    && run::convex(body, c) == Some(true)
+                {
+                    continue;
+                }
                 if past.iter().any(|&(o, n)| {
                     (0..=SAMPLES).all(|i| {
                         let q = cv.eval(t0 + (t1 - t0) * i as f64 / SAMPLES as f64);
