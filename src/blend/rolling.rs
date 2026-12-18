@@ -2450,7 +2450,7 @@ impl Roll<'_> {
         })
     }
 
-    /// Where both planes give way at once to equal rounds of radius R, the crease
+    /// Where the walls give way to equal rounds of radius R, the crease
     /// scales about the axes' intersection to the crossing of the offset cylinders
     /// of radius R-r. Carry each radial direction over from the crease: near r=R
     /// projecting the centre back to a cylinder loses the direction altogether.
@@ -2473,11 +2473,23 @@ impl Roll<'_> {
         if !self.links[next]
             .faces
             .iter()
-            .all(|&f| matches!(self.surface(f), Surface::Plane(_)))
+            .all(|&f| face.contains(&f) || matches!(self.surface(f), Surface::Plane(_)))
         {
             return None;
         }
         let origin = end.point + (end.centre - end.point) * (a.radius / self.radius);
+        // If one wall has already given way to a round, the scaled
+        // centre must still lie in the next link's end section. At an
+        // oblique join the two parameterizations would jump there.
+        if self.links[next].faces.iter().any(|f| face.contains(f)) {
+            let link = &self.links[next];
+            let (joint, direction) = self
+                .on_link(next, if i == 0 { 0. } else { link.len })
+                .ok()?;
+            if (joint - origin).dot(direction.unit()?).abs() > SETTLED {
+                return None;
+            }
+        }
         let radial = |c: &crate::geom::Cylinder, q: Point3| {
             let d = q - c.frame.origin;
             d - c.frame.z * d.dot(c.frame.z)
