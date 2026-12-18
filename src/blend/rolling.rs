@@ -2117,9 +2117,19 @@ impl Roll<'_> {
             }
             let t0 = lo + step * m as f64;
             let (mut a, mut b) = ((t0 - step).max(lo), (t0 + step).min(hi));
+            // One probe of a golden-section step is a probe of the next
+            // in exact arithmetic. Recompute both parameters as before and
+            // reuse the distance only where the rounded bits agree.
+            let mut last: Option<[(u64, f64); 2]> = None;
             for _ in 0..80 {
                 let (x, y) = (b - g * (b - a), a + g * (b - a));
-                if away(x)?.0 < away(y)?.0 {
+                let distance = |t: f64| match last.iter().flatten().find(|p| p.0 == t.to_bits()) {
+                    Some(&(_, d)) => Ok(d),
+                    None => away(t).map(|p| p.0),
+                };
+                let (dx, dy) = (distance(x)?, distance(y)?);
+                last = Some([(x.to_bits(), dx), (y.to_bits(), dy)]);
+                if dx < dy {
                     b = y;
                 } else {
                     a = x;
