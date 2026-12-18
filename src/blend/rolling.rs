@@ -7754,6 +7754,81 @@ fn rolled(
     gone.extend(ends.iter().map(|e| e.vertex));
     gone.extend(dropped_vertices.iter().copied());
     gone.extend(hops.iter().map(|h| h.vertex));
+    // On a torus pierced by this chain alone, both chart seams can
+    // move. Put the new chart centre on the contact so a strip passing
+    // over the old seam crossing leaves one inner loop.
+    let mut charts = HashMap::default();
+    if closed && roll.slides.is_empty() && roll.rims.is_empty() {
+        for (k, &f) in segments[0].face.iter().enumerate() {
+            let Surface::Torus(t) = &body.face(f).surface else {
+                continue;
+            };
+            if t.major <= t.minor
+                || body.face(f).reversed
+                || !segments.iter().all(|s| s.face[k] == f)
+            {
+                continue;
+            }
+            let mut seams = BTreeSet::new();
+            let only_chain = body
+                .face(f)
+                .loops
+                .iter()
+                .flat_map(|&l| &body.lp(l).coedges)
+                .all(|&c| {
+                    let e = body.coedge(c).edge;
+                    if chain_edges.contains(&e) {
+                        return true;
+                    }
+                    seams.insert(e);
+                    matches!(
+                        body.edge_uses(e),
+                        &[a, b] if body.coedge_face(a) == body.coedge_face(b)
+                    )
+                });
+            // Leave the old chart in place unless a contact passes
+            // the far end of a seam along its circle.
+            let mut past = false;
+            for i in 0..inner {
+                if let (Some(j), Some(s)) = (&roll.joints[i][k], crossing[i][k])
+                    && seams.contains(&j.edge)
+                {
+                    let edge = body.edge(j.edge);
+                    let Some(Curve::Circle(c)) = &edge.curve else {
+                        continue;
+                    };
+                    let starts = edge.start == vertices[i];
+                    let p = roll.section(s, None)?.contact[k];
+                    let q = body
+                        .vertex(if starts { edge.end } else { edge.start })
+                        .point;
+                    let forward = c.frame.z.cross(q - c.frame.origin);
+                    let sign = if starts { 1. } else { -1. };
+                    past |= (p - q).dot(forward) * sign > tol::LINEAR * c.radius
+                        && edge.range.1 - edge.range.0 < PI;
+                }
+            }
+            if !only_chain || !past {
+                continue;
+            }
+            let mid = body
+                .face(f)
+                .surface
+                .project(roll.section(bounds[0], None)?.contact[k]);
+            let corner = mid - Vec2::new(PI, PI);
+            if !matches!(
+                face_domain(body, f).locate(body.face(f).surface.eval(corner.x, corner.y)),
+                Where::Inside(_)
+            ) {
+                continue;
+            }
+            for e in seams {
+                dropped_edges.insert(e);
+                gone.extend([body.edge(e).start, body.edge(e).end]);
+            }
+            charts.insert(f, (k, corner));
+        }
+    }
     let mut vmap: Vec<Option<VertexId>> = vec![None; body.vertex_ids().count()];
     for w in body.vertex_ids() {
         if !gone.contains(&w) {
@@ -8413,6 +8488,63 @@ fn rolled(
             });
             *hint = Some(face.surface.project_near(out.vertex(to).point, end_uv));
         };
+        if let Some(&(k, corner)) = charts.get(&f) {
+            let Surface::Torus(t) = &face.surface else {
+                unreachable!()
+            };
+            let id = made(&mut out);
+            let (u, v) = (corner.x, corner.y);
+            let tip = out.add_vertex(face.surface.eval(u, v));
+            let radial = t.frame.radial(u);
+            let circle = |out: &mut Brep, frame, radius| {
+                out.add_edge(Curve::Circle(Circle { frame, radius }), (0., TAU), tip, tip)
+            };
+            let a = circle(
+                &mut out,
+                Frame::new(
+                    t.frame.origin + t.frame.z * (t.minor * v.sin()),
+                    t.frame.z,
+                    radial,
+                )?,
+                t.major + t.minor * v.cos(),
+            );
+            let b = circle(
+                &mut out,
+                Frame::new(
+                    t.frame.origin + radial * t.major,
+                    radial.cross(t.frame.z),
+                    radial * v.cos() + t.frame.z * v.sin(),
+                )?,
+                t.minor,
+            );
+            let x = Vec2::new(1., 0.);
+            let y = Vec2::new(0., 1.);
+            let side = |edge, reversed, origin, dir| CoedgeSpec {
+                edge,
+                reversed,
+                pcurve: PCurve::Affine { origin, dir },
+            };
+            out.add_loop(
+                id,
+                vec![
+                    side(a, false, corner, x),
+                    side(b, false, corner + x * TAU, y),
+                    side(a, true, corner + y * TAU, x),
+                    side(b, true, corner, y),
+                ],
+            );
+            let mut specs = Vec::new();
+            let mut hint = Some(corner + Vec2::new(PI, PI));
+            for i in 0..m {
+                let Some(e) = pieces[if k == 0 { i } else { m - 1 - i }][k] else {
+                    return unsupported("with an incomplete torus contact");
+                };
+                push_new(&mut specs, &mut hint, &out, e, k == 1);
+            }
+            out.add_loop(id, specs);
+            fmap[f.index()] = Some(id);
+            continue;
+        }
         if stitched.contains(&f) {
             // A face a slide's edge or a ridden rim is split on: its loops are walked afresh from
             // every edge it keeps or gains, each with the body's coedge it copies, by the
