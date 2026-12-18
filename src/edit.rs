@@ -67,8 +67,8 @@ pub fn shell(s: &Brep, open: &[FaceId], thickness: f64, wall: Wall, feature: &st
         ));
     }
     followed(s, open, thickness, wall, feature).or_else(|e| match e {
-        Error::Unsupported(_) if wall == Wall::Inward && rounded_into(s, open) => {
-            opened(s, open, thickness, feature).map_err(|_| e)
+        Error::Unsupported(_) if rounded_into(s, open) => {
+            opened(s, open, thickness, wall, feature).map_err(|_| e)
         }
         _ => Err(e),
     })
@@ -112,36 +112,66 @@ fn rounded_into(s: &Brep, open: &[FaceId]) -> bool {
     tangent
 }
 
-/// An inward shell open at faces its walls run into through rounds, which the walls leave as they
-/// move: every face is moved in, the open ones too, so the faces that were tangent still are, and
-/// each opening is cut straight out from where it moved to. The wall ends there along its own
-/// normal.
-fn opened(s: &Brep, open: &[FaceId], t: f64, feature: &str) -> Result<Brep> {
-    let by: HashMap<FaceId, f64> = s.face_ids().map(|f| (f, -t)).collect();
-    let (cavity, _, kept) = tweak::offset_faces_traced(&Ctx::NONE, s, &by)?;
+/// A shell open at faces its walls run into through rounds, which the walls leave as they move:
+/// every face is moved through the wall, the open ones too, so the faces that were tangent still
+/// are, and each opening is cut straight through the wall from where it moved to. The wall ends
+/// there along its own normal.
+fn opened(s: &Brep, open: &[FaceId], t: f64, wall: Wall, feature: &str) -> Result<Brep> {
+    let (by, front, back) = match wall {
+        Wall::Inward => (-t, t, 0.0),
+        Wall::Outward => (t, 0.0, t),
+    };
+    let by: HashMap<FaceId, f64> = s.face_ids().map(|f| (f, by)).collect();
+    let (mut moved, _, kept) = tweak::offset_faces_traced(&Ctx::NONE, s, &by)?;
     if !kept {
         return Err(Error::Unsupported(
             "a shell open at a face that closes as the walls move".into(),
         ));
     }
-    let mut tools = vec![cavity];
+    let mut cuts = Vec::with_capacity(open.len());
     for &f in open {
-        let face = sheet::from_faces(&tools[0], &[f])?;
-        tools.push(sheet::thicken(
+        let face = sheet::from_faces(&moved, &[f])?;
+        cuts.push(sheet::thicken(
             &face,
-            t,
-            0.0,
+            front,
+            back,
             sheet::Corners::Sharp,
             feature,
         )?);
     }
     let inner = FaceName::new(feature, FaceName::INNER);
-    for b in &mut tools {
+    let name = |b: &mut Brep, keep: bool| {
         for f in b.face_ids().collect::<Vec<_>>() {
-            b.set_face_names(f, std::iter::once(inner.clone()).collect());
+            let mut names = if keep {
+                b.face(f).names.clone()
+            } else {
+                Default::default()
+            };
+            names.insert(inner.clone());
+            b.set_face_names(f, names);
+        }
+    };
+    for cut in &mut cuts {
+        name(cut, false);
+    }
+    let cut = |outer: &Brep, cavity: &Brep| {
+        let tools: Vec<&Brep> = std::iter::once(cavity).chain(&cuts).collect();
+        boolean::difference_all(outer, &tools)
+    };
+    match wall {
+        Wall::Inward => {
+            name(&mut moved, false);
+            cut(s, &moved)
+        }
+        Wall::Outward => {
+            for f in moved.face_ids().collect::<Vec<_>>() {
+                moved.set_face_names(f, Default::default());
+            }
+            let mut cavity = s.clone();
+            name(&mut cavity, true);
+            cut(&moved, &cavity)
         }
     }
-    boolean::difference_all(s, &tools.iter().collect::<Vec<_>>())
 }
 
 /// [`shell`] with each wall followed to where the faces beside it move.
