@@ -2599,6 +2599,22 @@ fn foot_blends_of_a_post_off_the_centre_of_a_ball_cross_past_its_corners() {
 }
 
 #[test]
+fn a_post_wall_through_the_pole_rounds_across_it() {
+    // The west wall lies on x = 0, from y = -2 to 14, so the pole
+    // splits its foot into two arcs of the same great circle.
+    let (c, s) = (Vec2::new(8., 6.), Vec2::new(16., 16.));
+    let stops = [0, 1, 2, 3].map(|w| under(c, s, w));
+    assert_foot_with(
+        (c, s),
+        Size::Round(1.5),
+        &[0, 1, 2, 3],
+        &stops,
+        &[[0, 1], [1, 2], [2, 3], [3, 0]],
+        false,
+    );
+}
+
+#[test]
 fn foot_fillets_a_hair_off_the_centre_of_a_ball_build_on_both_sides_of_one_level() {
     // A post ε off the ball's centre brings two foot rounds of 5.92 to its edge 0.147·ε apart.
     // Within 1.5e-7 of each other they share one corner on the edge; farther apart the higher
