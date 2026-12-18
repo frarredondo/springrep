@@ -2477,6 +2477,13 @@ fn blend_settled(
             }
         }
     }
+    for i in 0..picked.len() {
+        if (0..2).any(|k| fills_past_rim(&sections[i], &outlines[i], ends[i], k, &spills[i])) {
+            return Err(Error::Unsupported(
+                "a straight blend whose contact misses the cylinder or cone it ends on".into(),
+            ));
+        }
+    }
 
     // Balls within the tolerance of taking an edge whole take it whole: a strip no wider than the
     // tolerance is no face. The fillet is the full round, at the radius that is one exactly.
@@ -6942,6 +6949,93 @@ fn passes_beside(s: &Section, o: &Outline, end: End, k: usize) -> bool {
         let p = s.path.place(s.p + dir * width, k == 1) - origin;
         let [a, b, c, slack] = off_round(p, frame.z, axis, r0, slope);
         a > 0.0 && c - b * b / a > slack
+    })
+}
+
+/// Whether a straight piece that fills, and ends at end `k` on a cylinder or cone kept inside
+/// whose axis lies square to it, is left standing past that surface: its contact misses the
+/// surface, as one under a boss's cap misses the cap's rim. The lines along the piece beyond a
+/// tangent plane of the surface along it lie on the side the surface takes away all along, but
+/// [`piece`] trims them near the vertex only, at most up to the plane through the axis behind it.
+/// Past that plane the far end, and the planes the strip spills onto, may keep them. Where each
+/// keeps a line is linear across the section, so the corners of the section's part beyond the
+/// tangent plane are the points to ask. A strip that spills onto the surface itself is trimmed by
+/// it all along, and so is a piece that ends on it at both ends.
+fn fills_past_rim(s: &Section, o: &Outline, ends: [End; 2], k: usize, spills: &[Spill]) -> bool {
+    let (
+        Path::Prism { frame, length },
+        End::Trim(
+            clip @ Clip::About {
+                origin,
+                axis,
+                r0,
+                slope,
+                inside: true,
+            },
+        ),
+    ) = (s.path, ends[k])
+    else {
+        return false;
+    };
+    let onward = if k == 1 { frame.z } else { -frame.z };
+    let b = (s.path.place(s.p, k == 1) - origin).dot(onward);
+    let trims: Vec<Clip> = spills
+        .iter()
+        .filter_map(|sp| match sp.clip {
+            Bound::Clip(c) => Some(c),
+            _ => None,
+        })
+        .collect();
+    let misses = o.reach.iter().any(|&(dir, width)| {
+        let p = s.path.place(s.p + dir * width, k == 1) - origin;
+        let [qa, qb, qc, slack] = off_round(p, frame.z, axis, r0, slope);
+        qa > 0.0 && qc - qb * qb / qa > slack
+    });
+    if s.convex
+        || ends[1 - k] == ends[k]
+        || trims.contains(&clip)
+        || onward.dot(axis).abs() > tol::ANGULAR
+        || b <= 0.0
+        || !misses
+    {
+        return false;
+    }
+    let far = match ends[1 - k] {
+        End::Trim(c @ Clip::Plane { .. }) => Some(c),
+        _ => None,
+    };
+    // Whether the far end and the planes the strip spills onto keep part of the line through `p`
+    // past the plane through the axis.
+    let kept = |p: Point3| {
+        let (mut from, mut to) = (b, if far.is_some() { f64::INFINITY } else { length });
+        for c in trims.iter().chain(&far) {
+            if let Clip::Plane { origin, keep } = *c {
+                let (at, rate) = ((p - origin).dot(keep), onward.dot(keep));
+                if rate > 0.0 {
+                    to = to.min(at / rate);
+                } else if rate < 0.0 {
+                    from = from.max(at / rate);
+                } else if at < 0.0 {
+                    return false;
+                }
+            }
+        }
+        to > from + tol::LINEAR
+    };
+    let across = axis.cross(onward);
+    let beyond = |p: Point3, side: f64| {
+        let q = p - origin;
+        side * q.dot(across) - (r0 + slope * q.dot(axis))
+    };
+    let cap: Vec<Point3> = cap_points(o)
+        .into_iter()
+        .map(|q| s.path.place(q, k == 1))
+        .collect();
+    cap.iter().zip(cap.iter().cycle().skip(1)).any(|(&p, &q)| {
+        [-1.0, 1.0].into_iter().any(|side| {
+            let (bp, bq) = (beyond(p, side), beyond(q, side));
+            bp >= 0.0 && kept(p) || bp * bq < 0.0 && kept(p + (q - p) * (bp / (bp - bq)))
+        })
     })
 }
 
