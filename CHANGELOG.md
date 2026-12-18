@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+Nearest-point searches on spline surfaces use fewer temporary arrays when
+bounding the distance and subdividing patches (#690).
+
 Growing a shallow blind bore until its floor rises past the rim keeps the
 round centred on the original rim and trims it at the raised floor (#687,
 #686).
