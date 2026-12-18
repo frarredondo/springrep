@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+Growing a shallow blind bore until its floor rises past the rim keeps the
+round centred on the original rim and trims it at the raised floor (#687,
+#686).
+
 ## 2.4.0
 
 `boolean::imprint` cuts the faces of separate parts where they lie on each
