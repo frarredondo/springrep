@@ -2521,6 +2521,13 @@ fn blend_settled(
             }
         }
     }
+    for i in 0..picked.len() {
+        if (0..2).any(|k| fills_past_rim(&sections[i], &outlines[i], ends[i], k, &spills[i])) {
+            return Err(Error::Unsupported(
+                "a straight blend whose contact misses the cylinder or cone it ends on".into(),
+            ));
+        }
+    }
 
     // A ring ends on the plane between it and the arc across a flat only where that arc ends there
     // too.
@@ -7166,6 +7173,12 @@ fn trimmed(
 /// Whether a contact line of a straight piece passes outside the cylinder or cone that trims end
 /// `k`. That surface then ends only part of the strip, and the rest runs on to the tool's own end.
 fn passes_beside(s: &Section, o: &Outline, end: End, k: usize) -> bool {
+    matches!(end, End::Trim(Clip::About { inside: false, .. })) && misses_round(s, o, end, k)
+}
+
+/// Whether a contact line of a straight piece passes wholly outside the cylinder or cone that
+/// trims end `k`.
+fn misses_round(s: &Section, o: &Outline, end: End, k: usize) -> bool {
     let (
         Path::Prism { frame, .. },
         End::Trim(Clip::About {
@@ -7173,7 +7186,7 @@ fn passes_beside(s: &Section, o: &Outline, end: End, k: usize) -> bool {
             axis,
             r0,
             slope,
-            inside: false,
+            ..
         }),
     ) = (s.path, end)
     else {
@@ -7183,6 +7196,91 @@ fn passes_beside(s: &Section, o: &Outline, end: End, k: usize) -> bool {
         let p = s.path.place(s.p + dir * width, k == 1) - origin;
         let [a, b, c, slack] = off_round(p, frame.z, axis, r0, slope);
         a > 0.0 && c - b * b / a > slack
+    })
+}
+
+/// Whether a straight piece that fills, and ends at end `k` on a cylinder or cone kept inside
+/// whose axis lies square to it, is left standing past that surface: its contact misses the
+/// surface, as one under a boss's cap misses the cap's rim. The lines along the piece beyond a
+/// tangent plane of the surface along it lie on the side the surface takes away all along, but
+/// [`piece`] trims them only up to the plane through the axis behind the vertex. Past that plane
+/// the far end, and the planes the strip spills onto, may keep them. Where each keeps a line is
+/// linear across the section, so the corners of the section's part beyond the tangent plane are
+/// the points to ask. A piece that ends on the surface at both ends is trimmed by it all along,
+/// and a strip that spills onto the surface itself is left to that spill's trim.
+fn fills_past_rim(s: &Section, o: &Outline, ends: [End; 2], k: usize, spills: &[Spill]) -> bool {
+    let (
+        Path::Prism { frame, length },
+        End::Trim(
+            clip @ Clip::About {
+                origin,
+                axis,
+                r0,
+                slope,
+                inside: true,
+            },
+        ),
+    ) = (s.path, ends[k])
+    else {
+        return false;
+    };
+    let onward = if k == 1 { frame.z } else { -frame.z };
+    let b = (s.path.place(s.p, k == 1) - origin).dot(onward);
+    if s.convex
+        || ends[1 - k] == ends[k]
+        || onward.dot(axis).abs() > tol::ANGULAR
+        || b <= 0.0
+        || !misses_round(s, o, ends[k], k)
+    {
+        return false;
+    }
+    let trims: Vec<Clip> = spills
+        .iter()
+        .filter_map(|sp| match sp.clip {
+            Bound::Clip(c) => Some(c),
+            _ => None,
+        })
+        .collect();
+    if trims.contains(&clip) {
+        return false;
+    }
+    let (far, end) = match ends[1 - k] {
+        End::Trim(c @ Clip::Plane { .. }) => (Some(c), f64::INFINITY),
+        End::Short(d) => (None, length - d),
+        _ => (None, length),
+    };
+    // Whether the far end and the planes the strip spills onto keep part of the line through `p`
+    // past the plane through the axis.
+    let kept = |p: Point3| {
+        let (mut from, mut to) = (b, end);
+        for c in trims.iter().chain(&far) {
+            if let Clip::Plane { origin, keep } = *c {
+                let (at, rate) = ((p - origin).dot(keep), onward.dot(keep));
+                if rate > 0.0 {
+                    to = to.min(at / rate);
+                } else if rate < 0.0 {
+                    from = from.max(at / rate);
+                } else if at < 0.0 {
+                    return false;
+                }
+            }
+        }
+        to > from + tol::LINEAR
+    };
+    let across = axis.cross(onward);
+    let beyond = |p: Point3, side: f64| {
+        let q = p - origin;
+        side * q.dot(across) - (r0 + slope * q.dot(axis))
+    };
+    let cap: Vec<Point3> = cap_points(o)
+        .into_iter()
+        .map(|q| s.path.place(q, k == 1))
+        .collect();
+    cap.iter().zip(cap.iter().cycle().skip(1)).any(|(&p, &q)| {
+        [-1.0, 1.0].into_iter().any(|side| {
+            let (bp, bq) = (beyond(p, side), beyond(q, side));
+            bp >= 0.0 && kept(p) || bp * bq < 0.0 && kept(p + (q - p) * (bp / (bp - bq)))
+        })
     })
 }
 
@@ -7672,6 +7770,9 @@ fn piece(s: &Section, o: &Outline, ends: [End; 2], runs: [f64; 2], feature: &str
                 // either side of the plane through the axis at the same distance. The near
                 // crossings are the surface's far side, which the edge's run up to the vertex
                 // keeps.
+                // A fill whose contact misses the surface lies past it all the way back to that
+                // plane.
+                let misses = !s.convex && misses_round(s, o, ends[k], k);
                 let axial = match (s.path, clip) {
                     (
                         Path::Prism { .. },
@@ -7684,14 +7785,23 @@ fn piece(s: &Section, o: &Outline, ends: [End; 2], runs: [f64; 2], feature: &str
                     ) if onward.dot(axis).abs() <= tol::ANGULAR => {
                         // The trim's box, square to the axis, reaches √2·reach behind the vertex
                         // at its corners.
-                        Some((ats[k] - origin).dot(onward)).filter(|&b| b > 0.0 && b < 1.5 * reach)
+                        Some((ats[k] - origin).dot(onward))
+                            .filter(|&b| b > 0.0 && (misses || b < 1.5 * reach))
                     }
                     _ => None,
                 };
+                // Across the axis, the trim's box reaches that plane, or the piece's far end
+                // short of it, from every point of the section.
+                let across = match (axial, s.path) {
+                    (Some(b), Path::Prism { length, .. }) if misses => {
+                        reach.max(b.min(length + ext[1 - k]) + o.radius)
+                    }
+                    _ => reach,
+                };
                 let past = if enters {
-                    axial.map(|b| (onward, b))
+                    axial.map(|b| (onward, b, across))
                 } else {
-                    Some((onward, 0.0))
+                    Some((onward, 0.0, reach))
                 };
                 clipped_past(&tool, &clip, ats[k], past, reach, feature)?
             };
@@ -7803,20 +7913,20 @@ fn clipped(tool: &Brep, clip: &Clip, at: Point3, reach: f64, feature: &str) -> R
     clipped_past(tool, clip, at, None, reach, feature)
 }
 
-/// [`clipped`], and with `onward` `(d, b)` only what lies past the plane square to `d` that lies
-/// `b` behind `at`.
+/// [`clipped`], and with `onward` `(d, b, w)` only what lies past the plane square to `d` that
+/// lies `b` behind `at`, within `w` of `at` across the axis of a cylinder or cone.
 fn clipped_past(
     tool: &Brep,
     clip: &Clip,
     at: Point3,
-    onward: Option<(Vec3, f64)>,
+    onward: Option<(Vec3, f64, f64)>,
     reach: f64,
     feature: &str,
 ) -> Result<Brep> {
-    let square = Profile::rect(Vec2::ZERO, 2.0 * reach, 2.0 * reach);
     match *clip {
         Clip::Plane { origin, keep } => {
             let o = at - keep * (at - origin).dot(keep);
+            let square = Profile::rect(Vec2::ZERO, 2.0 * reach, 2.0 * reach);
             let wrong = sweep::extrude(&square, &Frame::from_axis(o, -keep)?, reach, feature)?;
             boolean::difference(tool, &wrong)
         }
@@ -7827,19 +7937,21 @@ fn clipped_past(
             slope,
             inside,
         } => {
+            let across = onward.map_or(reach, |(_, _, w)| w);
+            let square = Profile::rect(Vec2::ZERO, 2.0 * across, 2.0 * across);
             let mut near = sweep::extrude(
                 &square,
                 &Frame::from_axis(at - axis * reach, axis)?,
                 2.0 * reach,
                 feature,
             )?;
-            if let Some((d, b)) = onward {
-                // The cube's part behind the plane, its corners within `√3·reach` of `at`.
-                let wide = Profile::rect(Vec2::ZERO, 4.0 * reach, 4.0 * reach);
+            if let Some((d, b, _)) = onward {
+                // The box's part behind the plane, its corners within `√3·across` of `at`.
+                let wide = Profile::rect(Vec2::ZERO, 4.0 * across, 4.0 * across);
                 let behind = sweep::extrude(
                     &wide,
                     &Frame::from_axis(at - d * b, -d)?,
-                    2.0 * reach,
+                    2.0 * across,
                     feature,
                 )?;
                 near = boolean::difference(&near, &behind)?;
