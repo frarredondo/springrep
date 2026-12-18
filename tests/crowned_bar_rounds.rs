@@ -107,15 +107,19 @@ fn body() -> Brep {
     out
 }
 
-/// Fillets of radius `R` in turn, each a list of pairs under its own feature `s<i>`.
-fn rounded(steps: &[&[(&str, &str)]]) -> Brep {
-    let mut b = body();
+/// Fillets of radius `R` in turn on `b`, each a list of pairs under its own feature `s<first + i>`.
+fn rounded_from(mut b: Brep, first: usize, steps: &[&[(&str, &str)]]) -> Brep {
     for (i, pairs) in steps.iter().enumerate() {
-        b = fillet(&b, pairs, R, &format!("s{i}"))
-            .unwrap_or_else(|e| panic!("fillet {i} of {pairs:?}: {e}"));
+        b = fillet(&b, pairs, R, &format!("s{}", first + i))
+            .unwrap_or_else(|e| panic!("fillet {} of {pairs:?}: {e}", first + i));
         assert!(check::check(&b).is_empty(), "{:?}", check::check(&b));
     }
     b
+}
+
+/// Fillets of radius `R` in turn, each a list of pairs under its own feature `s<i>`.
+fn rounded(steps: &[&[(&str, &str)]]) -> Brep {
+    rounded_from(body(), 0, steps)
 }
 
 fn watertight(b: &Brep) -> bool {
@@ -450,12 +454,12 @@ fn a_straight_root_ends_on_the_round_of_a_cylindrical_wall() {
     let end = |b: &Brep| root(b, [0., 10., 0.], "end");
     let side = |b: &Brep| root(b, [5., 2., 0.], "side");
     let joined = |b: &Brep| union(&base, b).unwrap();
-    let out = side(&end(&joined(&core)));
+    let first = end(&joined(&core));
+    let out = side(&first);
     let expected = intersection(&side(&joined(&strip)), &end(&joined(&post))).unwrap();
     // The side needs the same continuation past the earlier torus even
     // when a swept corner is requested. No two new rounds meet here.
     use springrep::blend::{CornerOther, Edges, FilletOptions, Radius, fillet_with};
-    let first = end(&joined(&core));
     let edge = measure::edge_at(&first, Vec3::new(5., 2., 0.)).unwrap().0;
     let swept = fillet_with(
         &first,
@@ -475,8 +479,9 @@ fn a_straight_root_ends_on_the_round_of_a_cylindrical_wall() {
 
 #[test]
 fn the_wall_round_runs_under_the_crown_rounded_first() {
-    let expected = rounded(&[&[HUB_WALL], &[HUB_CROWN]]);
-    let b = rounded(&[&[HUB_CROWN], &[HUB_WALL]]);
+    let base = body();
+    let expected = rounded_from(base.clone(), 0, &[&[HUB_WALL], &[HUB_CROWN]]);
+    let b = rounded_from(base, 0, &[&[HUB_CROWN], &[HUB_WALL]]);
     assert!(watertight(&b));
     assert_close(
         "crown then wall",
@@ -488,8 +493,9 @@ fn the_wall_round_runs_under_the_crown_rounded_first() {
 
 #[test]
 fn the_flat_round_runs_under_the_crown_and_wall_rounds() {
-    let expected = rounded(&[&[HUB_WALL, HUB_CROWN, HUB_FLAT]]);
-    let b = rounded(&[&[HUB_WALL], &[HUB_CROWN], &[HUB_FLAT]]);
+    let base = body();
+    let expected = rounded_from(base.clone(), 0, &[&[HUB_WALL, HUB_CROWN, HUB_FLAT]]);
+    let b = rounded_from(base, 0, &[&[HUB_WALL], &[HUB_CROWN], &[HUB_FLAT]]);
     assert!(watertight(&b));
     assert_close("flat last", measure::volume(&b), measure::volume(&expected));
 }
@@ -500,7 +506,7 @@ fn the_crown_s_round_crosses_the_flat_s_round_made_first() {
     // all along when that was made; the crown's round, run on over the flat, puts back what lies
     // inside both, and the two rounds crease where they cross, past the flat's edge.
     let flat = rounded(&[&[HUB_FLAT]]);
-    let both = rounded(&[&[HUB_FLAT], &[HUB_CROWN]]);
+    let both = rounded_from(flat.clone(), 1, &[&[HUB_CROWN]]);
     assert!(watertight(&both));
     assert!(assert_ball_touches(&both, "s1").0 >= 4);
     let added = measure::volume(&both) - measure::volume(&flat);
@@ -513,11 +519,12 @@ fn the_crown_s_round_runs_over_the_walls_rounds_made_first_or_with_it() {
     // crown falls to the wall: the crown's round to the hub ends on that cylinder, where it
     // was refused, as ending on a face that is no plane. It is rolled on over the wall's round
     // and kept where it lies inside the bar or inside that round, made again whole.
+    let base = body();
     for steps in [
         &[&[HUB_WALL][..], &[HUB_CROWN][..]][..],
         &[&[HUB_CROWN, HUB_WALL][..]][..],
     ] {
-        let b = rounded(steps);
+        let b = rounded_from(base.clone(), 0, steps);
         assert!(watertight(&b));
         let crown = format!("s{}", steps.len() - 1);
         let (crowns, fitted_walls) = assert_ball_touches(&b, &crown);
@@ -570,7 +577,7 @@ fn the_crown_s_round_runs_over_the_walls_rounds_made_first_or_with_it() {
 fn the_crown_s_round_and_the_flat_s_in_one_fillet_cross_as_made_one_after_the_other() {
     // In one fillet the flat's round, swept, is made first and the crown's rolled over it.
     let b = body();
-    let both = rounded(&[&[HUB_CROWN, HUB_FLAT]]);
+    let both = rounded_from(b.clone(), 0, &[&[HUB_CROWN, HUB_FLAT]]);
     assert!(watertight(&both));
     assert!(assert_ball_touches(&both, "s0").0 >= 4);
     assert_close(
