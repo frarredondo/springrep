@@ -106,10 +106,10 @@ fn added(height: impl Fn(f64) -> f64) -> f64 {
     let flat = Vec2::new(P.x, P.y - DRILL).norm();
     let bevel = (P + along * DRILL).norm();
     assert!(R - SIZE < near && flat < d && d < bevel && bevel < d + DRILL);
-    simpson(&f, R - SIZE, near)
+    simpson(f, R - SIZE, near)
         + simpson(|s| f(near + s * s) * 2.0 * s, 0.0, (flat - near).sqrt())
-        + simpson(&f, flat, d)
-        + simpson(&f, d, bevel)
+        + simpson(f, flat, d)
+        + simpson(f, d, bevel)
         + simpson(|s| f(R - s * s) * 2.0 * s, 0.0, (R - bevel).sqrt())
 }
 
