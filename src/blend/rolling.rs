@@ -9818,26 +9818,23 @@ mod tests {
     }
 
     #[test]
-    fn a_round_on_a_top_level_across_runs_on_its_curve_where_straight_does_not_check() {
+    fn a_round_on_a_top_level_across_runs_on_its_curve_or_straight_to_the_same_solid() {
         // A Bézier slab whose top does not vary across, its front edge's heights 10, 10, 10, 40,
         // rounded 1. Run on along the edge's cubic, the round is one face to each trim, the slab's
-        // six faces and it. Run on straight with the ends cut, as before, the pieces past the cuts
-        // leave an edge with one face on it, so the solid fails the checker and the round refused.
+        // six faces and it. Run on straight with the ends cut, the side at x = 0, square to the
+        // edge there, trims the round along the cut, and the round ends on that trim: the same
+        // faces, and the same material to within the fit.
         let rows: Vec<Vec<f64>> = [10.0, 10.0, 10.0, 40.0].map(|h| vec![h; 4]).to_vec();
         let body = slab_of(&[0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0], &rows);
         let made = rounded(&body, 1.0, None).unwrap();
         assert!(check::check(&made).is_empty());
         assert_eq!(counts(&made), (1, 7, 15, 10));
         assert!(made == rounded(&body, 1.0, Some(Past::Curve)).unwrap());
-        match rounded(&body, 1.0, Some(Past::Straight)) {
-            Err(Error::Unsupported(m)) => {
-                assert!(
-                    m.contains("does not check") && m.contains("used by 1 coedges"),
-                    "{m}"
-                )
-            }
-            other => panic!("straight: {:?}", other.map(|b| counts(&b))),
-        }
+        let straight = rounded(&body, 1.0, Some(Past::Straight)).unwrap();
+        assert!(check::check(&straight).is_empty());
+        assert_eq!(counts(&straight), (1, 7, 15, 10));
+        let (a, b) = (measure::volume(&made), measure::volume(&straight));
+        assert!((a - b).abs() < 1e-6, "{a} against {b}");
     }
 
     #[test]
