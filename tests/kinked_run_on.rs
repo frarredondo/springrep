@@ -90,6 +90,88 @@ fn a_straight_blend_refuses_to_run_past_a_hollow_its_section_misses() {
 }
 
 #[test]
+fn a_chamfer_filling_under_a_boss_cap_refuses_to_run_past_its_rim() {
+    // A cylinder of radius 4 along y from y = 5, its axis at x = 17 and z = h, stands 1 mm out of
+    // the block's side x = 20, and its cap meets that side along a line. A chamfer of setback d
+    // there fills x − 20 + 5 − y ≤ d out to the cylinder continued past the cap: at t = x − 17,
+    // within s = √(16 − t²) of z = h. Past d = 1 its contact on the cap misses the cap's rim.
+    let r: f64 = 4.0;
+    let base = primitive::block(&Frame::WORLD, Vec3::new(20.0, 20.0, 10.0), "b").unwrap();
+    let filled = |h: f64, seam: Vec3, d: f64| {
+        let at = Frame::new(Point3::new(17.0, 5.0, h), Vec3::Y, seam).unwrap();
+        let boss = primitive::cylinder(&at, r, 10.0, "t").unwrap();
+        let body = boolean::union(&base, &boss).unwrap();
+        let edge = measure::edge_at(&body, Point3::new(20.0, 5.0, h - 1.0))
+            .unwrap()
+            .0;
+        chamfer_edges(&body, &[edge], d, "c")
+            .map(|out| (measure::volume(&out) - measure::volume(&body), out))
+    };
+    // ∫(d + 3 − t)·s dt.
+    let s = |t: f64| (t * (r * r - t * t).sqrt() + r * r * (t / r).asin()) / 2.0;
+    let m = |t: f64| (r * r - t * t).powf(1.5) / 3.0;
+    let f = |d: f64, t: f64| (d + 3.0) * s(t) + m(t);
+    let d = 2.5;
+
+    // With h = 5 the edge ends on the cylinder at both ends, and the fill lies within s of z = 5.
+    let (got, out) = filled(5.0, -Vec3::X, d).unwrap();
+    let want = 2.0 * (f(d, 4.0) - f(d, 3.0));
+    assert!((got - want).abs() < 1e-6, "added {got}, want {want}");
+    assert!(check::check(&out).is_empty(), "{:?}", check::check(&out));
+
+    // With h = 8 the edge runs up from the cylinder to the block's top, which the fill stops on
+    // where 8 + s passes it, for t < √12. The seam at x = 21 splits the cap's rim there, and the
+    // strip runs over the arc past it.
+    let (got, out) = filled(8.0, Vec3::X, d).unwrap();
+    let k = 12.0_f64.sqrt();
+    let want = 2.0 * f(d, 4.0) - f(d, 3.0) - f(d, k) + 2.0 * (d + 3.0) * (k - 3.0) - (k * k - 9.0);
+    assert!((got - want).abs() < 1e-6, "added {got}, want {want}");
+    assert!(check::check(&out).is_empty(), "{:?}", check::check(&out));
+
+    // With the seam at x = 13 the cap's rim runs from the vertex back past the strip in one edge.
+    for d in [1.5, 2.5] {
+        assert!(
+            matches!(filled(8.0, -Vec3::X, d), Err(Error::Unsupported(_))),
+            "d {d}"
+        );
+    }
+
+    // A cone and a cylinder tilted across the block's front corner, each with its cap's rim
+    // within 2.5 of where the cap meets the block's side.
+    let tilted = |c: Vec3, axis: Vec3| {
+        let n = axis.unit().unwrap();
+        Frame::from_axis(c - n * 15.0, n).unwrap()
+    };
+    let f = tilted(
+        Vec3::new(3.7269228647515096, 8.875110552995094, 4.5647081050145),
+        Vec3::new(-0.30968177494242677, 0.675552462098763, 0.20776478523199327),
+    );
+    let g = tilted(
+        Vec3::new(7.041957221462653, 16.555875509784578, 7.798931600620369),
+        Vec3::new(-0.4511816157009374, 0.5466164446063686, 0.29085004173412266),
+    );
+    for (boss, y, z) in [
+        (
+            primitive::cone(&f, 11.350441249632585, 10.781262438588488, 30.0, "t"),
+            0.294392,
+            1.010139,
+        ),
+        (
+            primitive::cylinder(&g, 6.874042826071718, 30.0, "t"),
+            8.36052,
+            3.790907,
+        ),
+    ] {
+        let body = boolean::union(&base, &boss.unwrap()).unwrap();
+        let edge = measure::edge_at(&body, Point3::new(20.0, y, z)).unwrap().0;
+        assert!(matches!(
+            chamfer_edges(&body, &[edge], 2.5, "c"),
+            Err(Error::Unsupported(_))
+        ));
+    }
+}
+
+#[test]
 fn a_straight_blend_refuses_to_run_across_a_notch_centred_on_its_rim() {
     let plate = primitive::block(&Frame::WORLD, Vec3::new(60.0, 40.0, 10.0), "p").unwrap();
 
