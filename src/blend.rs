@@ -6155,9 +6155,10 @@ fn bends_away(body: &Brep, f: FaceId, at: Point3, n: Vec3, along: Vec3, o: &Outl
 /// The end at `v` of ring `i` on a flat parallel to its axis, its plane through `origin` keeping
 /// the side `keep`, that part of its section lies nearer the axis than, with air past the flat,
 /// where the flat's straight edge across the ring's plane face runs to the vertex `far` of picked
-/// arc `j` of the same circle with the same section, as across a flat of a double-D shaft. The two
-/// pieces make one ring, and each ends on the plane through the axis square to the flat, where
-/// they meet. None at any other end.
+/// arc `j` of the same circle with the same section, as across a flat of a double-D shaft, or to
+/// the far end of the ring's own arc, as across a D shaft's one flat (`j` is then `i`). The pieces
+/// make one ring, and each end lies on the plane through the axis square to the flat, where they
+/// meet. None at any other end.
 fn meets_across_flat(
     body: &Brep,
     picked: &[Picked],
@@ -6220,10 +6221,7 @@ fn meets_across_flat(
                 }
                 let j = picked.iter().enumerate().position(|(j, other)| {
                     let e = body.edge(other.edge);
-                    j != i
-                        && (e.start == far || e.end == far)
-                        && other.faces.contains(&face)
-                        && same(j)
+                    (e.start == far || e.end == far) && other.faces.contains(&face) && same(j)
                 })?;
                 let clip = Clip::Plane {
                     origin: circle.origin,
@@ -7906,6 +7904,12 @@ fn piece(s: &Section, o: &Outline, ends: [End; 2], runs: [f64; 2], feature: &str
                 }
                 _ => None,
             });
+            // Ends on one plane through the axis a whole turn apart close the ring on itself,
+            // unless its section reaches the axis.
+            let full = full
+                || (inner > tol::LINEAR
+                    && matches!(meridians, [Some(m0), Some(m1)]
+                        if (span + m0 + m1 - TAU).abs() <= tol::ANGULAR));
             let (a0, total) = if full {
                 (t0, TAU)
             } else {
