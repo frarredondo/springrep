@@ -1498,12 +1498,7 @@ fn blend_selected(
         let bare = crate::edit::twins::delete_faces(ctx, body, &gone)?;
         let again = pick(&bare, pairs, skip, false)?;
         let out = redo(ctx, &make(&bare, again)?, body, &earlier)?;
-        if picked.iter().any(|pk| remains(body, pk.edge, &out)) {
-            return Err(Error::Unsupported(
-                "a blend that leaves part of a picked edge sharp".into(),
-            ));
-        }
-        return Ok(out);
+        return none_left_sharp(body, &picked, out);
     }
     let made = if sense.values().any(|s| s[0] && s[1]) {
         let concave: Vec<Picked> = picked
@@ -1540,12 +1535,7 @@ fn blend_selected(
         Err(too_big(body, &picked, kind, e))
     })?;
     // A wall that trims a piece at its end can meet it again along the picked edge.
-    if picked.iter().any(|pk| remains(body, pk.edge, &out)) {
-        return Err(Error::Unsupported(
-            "a blend that leaves part of a picked edge sharp".into(),
-        ));
-    }
-    Ok(out)
+    none_left_sharp(body, &picked, out)
 }
 
 /// A fillet's refusal `e` as what it is where the ball is too big for a face it must roll on
@@ -1636,26 +1626,56 @@ fn carried(body: &Brep, e: EdgeId, out: &Brep) -> Option<EdgeId> {
     })
 }
 
-/// Whether part of `body`'s edge `e` is left in `out`, made from `body` by booleans: an edge they
+/// Where part of `body`'s edge `e` is left in `out`, made from `body` by booleans: an edge they
 /// trim keeps its curve, and one a cut ends on can leave a new edge along its line, either way
-/// round.
-fn remains(body: &Brep, e: EdgeId, out: &Brep) -> bool {
+/// round. The point is midway along the part left.
+fn remains(body: &Brep, e: EdgeId, out: &Brep) -> Option<Point3> {
     let rim = body.edge(e);
-    out.edge_ids().any(|id| {
+    let curve = rim.curve.as_ref()?;
+    out.edge_ids().find_map(|id| {
         let left = out.edge(id);
-        if left.curve == rim.curve {
-            return left.range.0 < rim.range.1 && rim.range.0 < left.range.1;
-        }
-        let (Some(Curve::Line(a)), Some(Curve::Line(b))) = (&left.curve, &rim.curve) else {
-            return false;
+        let [s, t] = if left.curve == rim.curve {
+            if !(left.range.0 < rim.range.1 && rim.range.0 < left.range.1) {
+                return None;
+            }
+            [left.range.0, left.range.1]
+        } else {
+            let (Some(Curve::Line(a)), Curve::Line(b)) = (&left.curve, curve) else {
+                return None;
+            };
+            let off = a.origin - b.origin;
+            if !parallel(a.dir, b.dir) || (off - b.dir * off.dot(b.dir)).norm() > tol::LINEAR {
+                return None;
+            }
+            let [s, t] =
+                [left.start, left.end].map(|v| (out.vertex(v).point - b.origin).dot(b.dir));
+            if !(s.min(t) < rim.range.1 - tol::LINEAR && rim.range.0 + tol::LINEAR < s.max(t)) {
+                return None;
+            }
+            [s, t]
         };
-        let off = a.origin - b.origin;
-        if !parallel(a.dir, b.dir) || (off - b.dir * off.dot(b.dir)).norm() > tol::LINEAR {
-            return false;
-        }
-        let [s, t] = [left.start, left.end].map(|v| (out.vertex(v).point - b.origin).dot(b.dir));
-        s.min(t) < rim.range.1 - tol::LINEAR && rim.range.0 + tol::LINEAR < s.max(t)
+        let (from, to) = (s.min(t).max(rim.range.0), s.max(t).min(rim.range.1));
+        Some(curve.eval(0.5 * (from + to)))
     })
+}
+
+/// `out`, unless it leaves part of one of the `picked` edges of `body` sharp ([`remains`]).
+fn none_left_sharp(body: &Brep, picked: &[Picked], out: Brep) -> Result<Brep> {
+    let Some((pk, p)) = picked
+        .iter()
+        .find_map(|pk| Some((pk, remains(body, pk.edge, &out)?)))
+    else {
+        return Ok(out);
+    };
+    Err(Error::Unsupported(format!(
+        "a blend that leaves part of the picked edge between faces {} and {} sharp, at ({:.3}, \
+         {:.3}, {:.3})",
+        face_label(body, pk.faces[0]),
+        face_label(body, pk.faces[1]),
+        p.x,
+        p.y,
+        p.z
+    )))
 }
 
 /// [`blend_picked`]; `settled` once a fillet's radius has been moved, within the tolerance, to the
@@ -1965,7 +1985,11 @@ fn blend_settled(
                         match parts {
                             // An edge only the chain reached has no name to pick it again by once
                             // the first pass has taken the edge it runs on from.
-                            Ok(out) if !picked.iter().any(|pk| remains(body, pk.edge, &out)) => {
+                            Ok(out)
+                                if !picked
+                                    .iter()
+                                    .any(|pk| remains(body, pk.edge, &out).is_some()) =>
+                            {
                                 return Ok(out);
                             }
                             Err(Error::Canceled) => return Err(Error::Canceled),

@@ -1287,7 +1287,10 @@ pub(super) fn blend(
         out.rename_faces(|n| (*n != round).then(|| n.clone()));
     }
     // A wall can cut a run again beyond its corner.
-    if group.iter().any(|&i| remains(body, picked[i].edge, &out)) {
+    if group
+        .iter()
+        .any(|&i| remains(body, picked[i].edge, &out).is_some())
+    {
         return unsupported("whose cut leaves part of a picked edge sharp");
     }
     let problems = check::check(&out);
