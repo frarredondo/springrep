@@ -4654,12 +4654,9 @@ fn earlier_rounds(body: &Brep, pk: &Picked) -> Vec<Earlier> {
 const ONTO: &str = "onto_";
 
 /// `s` with its side `k` run on over the edge of coedge `c`, which its plane face meets the next
-/// face tangentially along, onto that face ([`Onto`]): none unless the edge is straight, along
-/// `s`'s own, and the next face a cylinder along it, so one section holds all along.
+/// face tangentially along, onto that face ([`Onto`]). One section must
+/// hold all along a straight extrusion or a full turn about the same axis.
 fn run_onto(body: &Brep, pk: &Picked, s: &Section, k: usize, c: CoedgeId) -> Option<Section> {
-    let Path::Prism { frame, .. } = s.path else {
-        return None;
-    };
     if s.onto[k].is_some() || !matches!(s.trace[k], Trace::Line) {
         return None;
     }
@@ -4668,6 +4665,38 @@ fn run_onto(body: &Brep, pk: &Picked, s: &Section, k: usize, c: CoedgeId) -> Opt
         return None;
     }
     let edge = body.edge(body.coedge(c).edge);
+    if let Path::Ring {
+        circle, full: true, ..
+    } = s.path
+    {
+        let Some(Curve::Circle(joint)) = &edge.curve else {
+            return None;
+        };
+        if !parallel(joint.frame.z, circle.z)
+            || (joint.frame.origin - circle.origin).cross(circle.z).norm() > tol::LINEAR
+            || (edge.range.1 - edge.range.0 - TAU).abs() > tol::ANGULAR
+        {
+            return None;
+        }
+        let (rho, level, radius) =
+            circle_meridian(&body.face(face).surface, circle.origin, circle.z)?;
+        let mut next = *s;
+        next.onto[k] = Some(Onto {
+            joint: Vec2::new(
+                joint.radius,
+                (joint.frame.origin - circle.origin).dot(circle.z),
+            ),
+            face,
+            trace: Trace::Circle {
+                centre: Vec2::new(rho, (level - circle.origin).dot(circle.z)),
+                radius,
+            },
+        });
+        return Some(next);
+    }
+    let Path::Prism { frame, .. } = s.path else {
+        return None;
+    };
     let Some(Curve::Line(l)) = &edge.curve else {
         return None;
     };
@@ -5308,6 +5337,10 @@ fn check_width(
         let whole = turn(contact);
         for &lp in &body.face(onto.face).loops {
             for &c in &body.lp(lp).coedges {
+                // A meridian seam is not a boundary of the support.
+                if run::across(body, c) == Some(onto.face) {
+                    continue;
+                }
                 let edge = body.edge(body.coedge(c).edge);
                 let Some(cv) = &edge.curve else { continue };
                 let (t0, t1) = edge.range;
