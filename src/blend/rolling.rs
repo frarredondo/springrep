@@ -7710,23 +7710,29 @@ fn rolled(
         return tool::solid(ctx, &roll, &segments, names, spec);
     }
 
+    // A trim that lies along a bound's arc, as where an end face stands square to a chain run on
+    // straight and cut at its end, is that arc: the blend ends on the trim's edges there, and
+    // nothing past the bound is kept, though the trim may lie within the tolerance beyond it.
+    let along = |t: &Trim, b: f64| t.samples.iter().all(|&(_, s)| close(s, b));
     // Where each segment is kept: `s` from `lower(v)` to `upper(v)`.
     let start_trim = end_index(&ends, true).map(|ti| &trims[ti]);
     let end_trim = end_index(&ends, false).map(|ti| &trims[ti]);
+    let bound_along = |t: &Trim| bounds.iter().copied().find(|&b| along(t, b));
+    let kept_from = start_trim
+        .and_then(bound_along)
+        .unwrap_or(f64::NEG_INFINITY);
+    let kept_to = end_trim.and_then(bound_along).unwrap_or(f64::INFINITY);
     let lower = |j: usize, v: f64| match start_trim {
-        Some(t) => segments[j].a.max(t.s_at(v)),
+        Some(t) => segments[j].a.max(t.s_at(v)).max(kept_from),
         None => segments[j].a,
     };
     let upper = |j: usize, v: f64| match end_trim {
-        Some(t) => segments[j].b.min(t.s_at(v)),
+        Some(t) => segments[j].b.min(t.s_at(v)).min(kept_to),
         None => segments[j].b,
     };
     let alive: Vec<bool> = (0..m)
         .map(|j| (0..=64).any(|i| upper(j, i as f64 / 64.0) > lower(j, i as f64 / 64.0) + 1e-9))
         .collect();
-    // A trim that lies along a bound's arc, as where an end face stands square to a chain run on
-    // straight and cut at its end, is that arc: the blend ends on the trim's edges there.
-    let along = |t: &Trim, b: f64| t.samples.iter().all(|&(_, s)| close(s, b));
 
     // The rebuilt solid.
     let mut out = Brep::new();
@@ -7805,6 +7811,9 @@ fn rolled(
     for (ti, t) in trims.iter().enumerate() {
         let mut vs = vec![0.0, 1.0];
         for (bi, &b) in bounds.iter().enumerate() {
+            if along(t, b) {
+                continue;
+            }
             for w in t.samples.windows(2) {
                 let ((v0, s0), (v1, s1)) = (w[0], w[1]);
                 if (s0 - b) * (s1 - b) < 0.0 {
