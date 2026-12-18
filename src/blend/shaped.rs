@@ -1400,20 +1400,22 @@ fn variable_wedge(ctx: &Ctx, s: &Brep, e: EdgeId, feet: [Point3; 2], n: Vec3) ->
         let (p, outward) = plane_of(s, f)?;
         wedge = boolean::twins::intersection_in(ctx, &wedge, &half_space(s, p, -outward)?)?;
     }
-    let mut trim_to_body = false;
+    let mut open = Vec::new();
     for v in [x.start, x.end] {
         if let Ok((p, keep, _)) = ends::end_plane(s, v, faces, mid) {
             wedge = boolean::twins::intersection_in(ctx, &wedge, &half_space(s, p, keep)?)?;
         } else {
-            trim_to_body = true;
+            open.push(s.vertex(v).point);
         }
     }
-    if !trim_to_body {
+    if open.is_empty() {
         return Ok(wedge);
     }
     // A curved face or several planes at an end: let the body trim the wedge and keep only the
     // pieces on this edge and on the contact lines abreast of it. One that meets the edge's line
-    // again past an end has run on under a post or a slot, where no round goes.
+    // again past an end, or that meets the body past an end it trims on a face other than the
+    // edge's two that faces sideways or back rather than on, as an end wall does, has run on under
+    // a post or a slot, where no round goes.
     let cut = boolean::twins::intersection_in(ctx, &wedge, s)?;
     let mut kept: Option<Brep> = None;
     for id in cut.solid_ids() {
@@ -1428,7 +1430,10 @@ fn variable_wedge(ctx: &Ctx, s: &Brep, e: EdgeId, feet: [Point3; 2], n: Vec3) ->
                 (p - a).cross(b - a).norm() <= tol::LINEAR * a.dist(b)
                     && p.dist(mid) > 0.5 * a.dist(b) + tol::LINEAR
             });
-            if runs_on {
+            let behind = open
+                .iter()
+                .any(|&end| behind_a_face(s, &part, faces, mid, end));
+            if runs_on || behind {
                 return Err(Error::Unsupported(
                     "a variable fillet whose cut runs on past the end of its edge".into(),
                 ));
@@ -1440,6 +1445,24 @@ fn variable_wedge(ctx: &Ctx, s: &Brep, e: EdgeId, feet: [Point3; 2], n: Vec3) ->
         }
     }
     kept.ok_or_else(|| Error::Unsupported("a variable fillet with no wedge on its edge".into()))
+}
+
+/// Whether `part` meets `s` past `end`, the end of an edge between `faces` whose middle is
+/// `mid`, on a face other than those two where it faces sideways or back toward the edge.
+fn behind_a_face(s: &Brep, part: &Brep, faces: [FaceId; 2], mid: Point3, end: Point3) -> bool {
+    let Some(on) = (end - mid).unit() else {
+        return false;
+    };
+    part.face_ids().any(|f| {
+        measure::face_samples(part, f, 6)
+            .into_iter()
+            .any(|(p, outward)| {
+                (p - end).dot(on) > tol::LINEAR
+                    && outward.dot(on) <= tol::ANGULAR
+                    && measure::face_at(s, p)
+                        .is_some_and(|(g, d)| d <= tol::LINEAR && !faces.contains(&g))
+            })
+    })
 }
 
 /// `s` with each of `edges` rounded at its own radius, each edge with its tangent chain. Where

@@ -3761,6 +3761,135 @@ fn a_variable_fillet_that_would_run_on_under_a_round_slot_is_refused() {
 }
 
 #[test]
+fn a_variable_fillet_that_would_run_on_under_a_round_slot_to_a_lower_rim_is_refused() {
+    // As above, but the rim beyond the slot is lower, by 0.2 or by 0.6, below the slot's floor:
+    // the wedge still joins it below the slot.
+    let cube = block("b", 10.0, 10.0, 10.0);
+    let across = Frame::from_axis(Vec3::new(5.0, -1.0, 10.0), Vec3::Y).unwrap();
+    let slot = springrep::primitive::cylinder(&across, 0.5, 12.0, "s").unwrap();
+    for drop in [0.2, 0.6] {
+        let step = Frame::WORLD.translated(Vec3::new(5.0, -1.0, 10.0 - drop));
+        let lower = springrep::primitive::block(&step, Vec3::new(6.0, 12.0, 1.0), "l").unwrap();
+        let body = difference(&difference(&cube, &slot).unwrap(), &lower).unwrap();
+        let rim = measure::edge_at(&body, Vec3::new(2.0, 0.0, 10.0))
+            .unwrap()
+            .0;
+        let out = fillet_variable(&body, rim, Vec3::ZERO, 1.0, 1.0, "f");
+        assert!(matches!(out, Err(Error::Unsupported(_))), "{drop}: {out:?}");
+    }
+}
+
+/// The integral of `f(t)` over the section a unit round takes from a right-angled corner, the
+/// unit square less a quarter disc, `t` the distance from either wall: the section is its own
+/// mirror image. With `t = 1 − cos θ` the integrand is smooth, and Simpson's rule in θ is split
+/// where `f` may kink, at `t = ½`.
+fn under_unit_round(f: impl Fn(f64) -> f64) -> f64 {
+    let g = |th: f64| f(1.0 - th.cos()) * (1.0 - th.sin()) * th.sin();
+    let simpson = |a: f64, b: f64| {
+        const N: usize = 400;
+        let h = (b - a) / N as f64;
+        let sum: f64 = (0..=N)
+            .map(|i| {
+                let w = match i {
+                    0 => 1.0,
+                    i if i == N => 1.0,
+                    i if i % 2 == 1 => 4.0,
+                    _ => 2.0,
+                };
+                w * g(a + h * i as f64)
+            })
+            .sum();
+        sum * h / 3.0
+    };
+    simpson(0.0, PI / 3.0) + simpson(PI / 3.0, FRAC_PI_2)
+}
+
+fn assert_volume(b: &Brep, volume: f64) {
+    let issues = check::check(b);
+    assert!(issues.is_empty(), "{issues:?}");
+    let v = measure::volume(b);
+    assert!(
+        (v - volume).abs() <= 1e-9 * volume,
+        "volume {v} vs {volume}"
+    );
+}
+
+#[test]
+fn a_variable_fillet_from_a_round_slot_runs_across_a_bevel_onto_the_end_wall() {
+    // A 2 deep slot ends the rim on the left. On the right a 0.5 bevel ends it, and the round of 1
+    // runs on across the bevel onto the end wall. Across the round at `t` from a wall, the slot
+    // leaves material from x = √(4 − t²) and the bevel keeps it to x = min(9.5 + t, 10).
+    let pts = [
+        (0.0, 0.0),
+        (9.5, 0.0),
+        (10.0, 0.5),
+        (10.0, 10.0),
+        (0.0, 10.0),
+    ]
+    .map(|(x, y)| Vec2::new(x, y));
+    let bevelled = extrude(
+        &Profile::polygon(&pts, &["s0", "s1", "s2", "s3", "s4"]),
+        &at_z(0.0),
+        10.0,
+        "b",
+    )
+    .unwrap();
+    let across = Frame::from_axis(Vec3::new(0.0, -1.0, 10.0), Vec3::Y).unwrap();
+    let slot = primitive::cylinder(&across, 2.0, 12.0, "s").unwrap();
+    let body = difference(&bevelled, &slot).unwrap();
+    let rim = measure::edge_at(&body, Vec3::new(5.0, 0.0, 10.0))
+        .unwrap()
+        .0;
+    let out = fillet_variable(&body, rim, Vec3::new(2.0, 0.0, 10.0), 1.0, 1.0, "f").unwrap();
+    let cut = under_unit_round(|t| (9.5 + t).min(10.0) - (4.0 - t * t).sqrt());
+    assert_volume(&out, 1000.0 - 1.25 - 10.0 * PI - cut);
+}
+
+#[test]
+fn a_variable_fillet_runs_on_round_a_curved_corner_onto_the_end_wall() {
+    // The front right corner is an arc about (9, 1) from (9.5, 0) to (10, 0.5), meeting neither
+    // wall tangent. The round of 1 crosses it onto the end wall. The arc keeps the material to
+    // x = 9 + √(5/4 − (1 − t)²) at `t` from the front, up to t = ½. Off the block the corner loses
+    // the triangle less the segment of the arc, whose angle at the centre has cosine 0.8.
+    let (center, radius) = (Vec2::new(9.0, 1.0), 1.25_f64.sqrt());
+    let (start, end) = ((-1.0_f64).atan2(0.5), (-0.5_f64).atan2(1.0));
+    let line = |a: (f64, f64), b: (f64, f64), name: &str| {
+        let (a, b) = (Vec2::new(a.0, a.1), Vec2::new(b.0, b.1));
+        seg(Segment::Line { a, b }, name)
+    };
+    let arc = Segment::Arc {
+        center,
+        radius,
+        start,
+        sweep: end - start,
+    };
+    let segments = vec![
+        line((0.0, 0.0), (9.5, 0.0), "s0"),
+        seg(arc, "c"),
+        line((10.0, 0.5), (10.0, 10.0), "s1"),
+        line((10.0, 10.0), (0.0, 10.0), "s2"),
+        line((0.0, 10.0), (0.0, 0.0), "s3"),
+    ];
+    let profile = Profile {
+        loops: vec![ProfileLoop { segments }],
+    };
+    let body = extrude(&profile, &at_z(0.0), 10.0, "b").unwrap();
+    let rim = measure::edge_at(&body, Vec3::new(5.0, 0.0, 10.0))
+        .unwrap()
+        .0;
+    let out = fillet_variable(&body, rim, Vec3::ZERO, 1.0, 1.0, "f").unwrap();
+    let corner = 0.125 - 0.625 * (0.8_f64.acos() - 0.6);
+    let cut = under_unit_round(|t| {
+        if t < 0.5 {
+            9.0 + (1.25 - (1.0 - t).powi(2)).sqrt()
+        } else {
+            10.0
+        }
+    });
+    assert_volume(&out, 1000.0 - 10.0 * corner - cut);
+}
+
+#[test]
 fn a_variable_fillet_on_a_closed_edge_is_the_fillet_or_refused() {
     // A closed edge has no end for a variable fillet's radius to change between: with its two
     // radii one it is the fillet of that radius; with them unequal it is refused as invalid.
