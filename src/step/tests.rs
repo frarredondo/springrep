@@ -65,46 +65,78 @@ fn ball(r: f64) -> Brep {
 /// Writes `b`, reads it back, and checks the copy is valid with the same measures and names.
 /// `b` written as STEP, with pcurves and without, and read back as the same solid each way.
 fn round_trip(b: &Brep) -> Brep {
-    assert_within_step_domains(b);
     let bare = write_with(b, "part", &WriteOptions::default().pcurves(false)).unwrap();
+    let text = write(b, "part").unwrap();
+    round_trip_written(b, &bare, &text)
+}
+
+fn round_trip_written(b: &Brep, bare: &str, text: &str) -> Brep {
+    assert_within_step_domains(b);
     for kind in [
         "PCURVE",
         "SURFACE_CURVE",
         "SEAM_CURVE",
         "DEFINITIONAL_REPRESENTATION",
     ] {
-        assert_eq!(instances(&bare, kind), 0, "{kind} without pcurves");
+        assert_eq!(instances(bare, kind), 0, "{kind} without pcurves");
     }
-    read_back(b, &bare);
-    let text = write(b, "part").unwrap();
     assert_eq!(
         write_with(b, "part", &WriteOptions::default()).unwrap(),
         text
     );
-    read_back(b, &text)
+    let expected = ReadBackWant::of(b);
+    expected.check(bare);
+    expected.check(text)
 }
 
-fn read_back(b: &Brep, text: &str) -> Brep {
-    assert!(check::check(b).is_empty());
-    let back = read(text.as_bytes(), "imp").unwrap();
-    assert!(back.rejected.is_empty(), "{:?}", back.rejected);
-    let c = back.brep;
-    assert!(check::check(&c).is_empty(), "{:?}", check::check(&c));
-    assert_eq!(c.solid_ids().count(), b.solid_ids().count());
-    // A face over more than a turn of its surface is written as pieces ([`super::turns`]).
-    let pieces = super::turns::within_turns(b).map(|(pieces, _)| pieces);
-    let written = pieces.as_ref().unwrap_or(b);
-    assert_eq!(c.face_count(), written.face_count());
-    for (got, want, what) in [
-        (measure::volume(&c), measure::volume(b), "volume"),
-        (measure::area(&c), measure::area(b), "area"),
-    ] {
-        assert!((got - want).abs() <= 1e-9 * want, "{what} {got} vs {want}");
+struct ReadBackWant {
+    solids: usize,
+    faces: usize,
+    volume: f64,
+    area: f64,
+    bbox: crate::math::Aabb,
+    names: std::collections::BTreeMap<String, usize>,
+}
+
+impl ReadBackWant {
+    fn of(b: &Brep) -> Self {
+        assert!(check::check(b).is_empty());
+        // A face over more than a turn of its surface is written as pieces ([`super::turns`]).
+        let pieces = super::turns::within_turns(b).map(|(pieces, _)| pieces);
+        let written = pieces.as_ref().unwrap_or(b);
+        Self {
+            solids: b.solid_ids().count(),
+            faces: written.face_count(),
+            volume: measure::volume(b),
+            area: measure::area(b),
+            bbox: measure::bbox(b),
+            names: written.name_counts(),
+        }
     }
-    let (bb, cb) = (measure::bbox(b), measure::bbox(&c));
-    assert!((bb.min - cb.min).max_abs().max((bb.max - cb.max).max_abs()) < 1e-9);
-    assert_eq!(c.name_counts(), written.name_counts());
-    c
+
+    fn check(&self, text: &str) -> Brep {
+        let back = read(text.as_bytes(), "imp").unwrap();
+        assert!(back.rejected.is_empty(), "{:?}", back.rejected);
+        let c = back.brep;
+        assert!(check::check(&c).is_empty(), "{:?}", check::check(&c));
+        assert_eq!(c.solid_ids().count(), self.solids);
+        assert_eq!(c.face_count(), self.faces);
+        for (got, want, what) in [
+            (measure::volume(&c), self.volume, "volume"),
+            (measure::area(&c), self.area, "area"),
+        ] {
+            assert!((got - want).abs() <= 1e-9 * want, "{what} {got} vs {want}");
+        }
+        let cb = measure::bbox(&c);
+        assert!(
+            (self.bbox.min - cb.min)
+                .max_abs()
+                .max((self.bbox.max - cb.max).max_abs())
+                < 1e-9
+        );
+        assert_eq!(c.name_counts(), self.names);
+        c
+    }
 }
 
 #[test]
@@ -6057,12 +6089,12 @@ fn a_face_round_more_than_a_turn_of_its_surface_is_written_as_two_within_one_eac
     let bare = write_with(&b, "part", &WriteOptions::default().pcurves(false)).unwrap();
     assert_eq!(instances(&bare, "ADVANCED_FACE"), pieces.face_count());
     // The faces written, each piece as the face it is cut from.
-    let (_, mut faces) = super::write_faces(&b, "part").unwrap();
+    let (text, mut faces) = super::write_faces(&b, "part").unwrap();
     let mut want = of.clone();
     faces.sort();
     want.sort();
     assert_eq!(faces, want);
-    round_trip(&b);
+    round_trip_written(&b, &bare, &text);
 }
 
 /// `text`, written without pcurves, with each edge's line and each face's plane given in a form
