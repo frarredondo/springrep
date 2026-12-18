@@ -2925,10 +2925,10 @@ fn blend_settled(
             tooled(tools)
         }
     }?;
-    if across
-        .iter()
-        .any(|&(_, _, wall)| facing(&out, wall) > facing(body, wall))
-    {
+    if across.iter().any(|&(_, _, wall)| {
+        let ((n, a), (m, b)) = (facing(&out, wall), facing(body, wall));
+        n > m || a > b + tol::LINEAR * (1.0 + b)
+    }) {
         return Err(Error::InvalidInput(UNDER_END.into()));
     }
     if left_on(body, &out, &run_ends) {
@@ -6000,17 +6000,19 @@ fn meets_across_flat(
     None
 }
 
-/// How many faces of `b` lie on the plane through `origin` square to `keep` and face along
-/// `keep`. A ring trimmed by a flat it runs on past ([`meets_across_flat`]) leaves such a face where
-/// the flat stops short of its section, as over a shoulder, and material past the flat stays.
-fn facing(b: &Brep, (origin, keep): (Point3, Vec3)) -> usize {
+/// How many faces of `b` lie on the plane through `origin` square to `keep` and face along `keep`,
+/// and their area. A ring trimmed by a flat it runs on past ([`meets_across_flat`]) takes nothing
+/// past the flat and adds nothing short of it, so these faces only grow: where the flat stops short
+/// of the section, as over a shoulder, the trim leaves a step that is a new such face or widens one
+/// it joins, and material past the flat stays.
+fn facing(b: &Brep, (origin, keep): (Point3, Vec3)) -> (usize, f64) {
     b.face_ids()
         .filter(|&f| {
             matches!(&b.face(f).surface, Surface::Plane(p)
                 if parallel(p.frame.z, keep) && (p.frame.origin - origin).dot(keep).abs() <= tol::LINEAR)
                 && outward(b, f, origin).dot(keep) > 0.0
         })
-        .count()
+        .fold((0, 0.0), |(n, a), f| (n + 1, a + crate::measure::face_area(b, f)))
 }
 
 /// The end of a straight piece at a corner `v` where several planes besides its edge's own two
