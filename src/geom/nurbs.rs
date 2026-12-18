@@ -797,6 +797,28 @@ pub struct NurbsCurve {
     weights: Option<Vec<f64>>,
     period: Option<f64>,
     stationary: StationaryCache,
+    spans: CurveSpanCache,
+}
+
+/// One nonempty knot span of a [`NurbsCurve`] with a ball holding its control points: every point
+/// of the curve on the span lies in their convex hull and so inside the ball.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct CurveSpan {
+    pub t0: f64,
+    pub t1: f64,
+    pub centre: Point3,
+    pub radius: f64,
+}
+
+/// Each nonempty knot span's [`CurveSpan`], worked out on first use and shared with the curve's
+/// copies. It depends only on the curve, so it never takes part in equality.
+#[derive(Clone, Debug, Default)]
+struct CurveSpanCache(Arc<OnceLock<Vec<CurveSpan>>>);
+
+impl PartialEq for CurveSpanCache {
+    fn eq(&self, _: &CurveSpanCache) -> bool {
+        true
+    }
 }
 
 /// Along each of x, y and z, the parameters where that coordinate of a curve is stationary, each
@@ -833,6 +855,7 @@ impl NurbsCurve {
             weights,
             period: None,
             stationary: StationaryCache::default(),
+            spans: CurveSpanCache::default(),
         };
         let (a, b) = c.domain();
         if c.eval(a).dist(c.eval(b)) <= tol::LINEAR {
@@ -857,6 +880,7 @@ impl NurbsCurve {
             weights,
             period,
             stationary: StationaryCache::default(),
+            spans: CurveSpanCache::default(),
         })
     }
 
@@ -988,10 +1012,32 @@ impl NurbsCurve {
         })
     }
 
+    /// The nonempty knot spans with a ball holding each span's control points.
+    pub(crate) fn spans(&self) -> &[CurveSpan] {
+        self.spans.0.get_or_init(|| {
+            let p = self.basis.degree;
+            (p..self.ctrl.len())
+                .filter(|&i| self.basis.knots[i + 1] > self.basis.knots[i])
+                .map(|i| {
+                    let pts = &self.ctrl[i - p..=i];
+                    let centre = pts.iter().fold(Vec3::ZERO, |a, &q| a + q) / pts.len() as f64;
+                    let radius = pts.iter().map(|q| q.dist(centre)).fold(0.0, f64::max);
+                    CurveSpan {
+                        t0: self.basis.knots[i],
+                        t1: self.basis.knots[i + 1],
+                        centre,
+                        radius: radius * (1.0 + 1e-12) + 1e-12,
+                    }
+                })
+                .collect()
+        })
+    }
+
     pub fn transformed(&self, t: &Transform) -> NurbsCurve {
         NurbsCurve {
             ctrl: self.ctrl.iter().map(|&p| t.point(p)).collect(),
             stationary: StationaryCache::default(),
+            spans: CurveSpanCache::default(),
             ..self.clone()
         }
     }
@@ -1277,11 +1323,12 @@ const SEED_RUN: usize = 8;
 /// them costs about as much.
 const SCANS_BEFORE_BLOCKS: u32 = 16;
 
-/// A box round each row of the seeds and round each run of [`SEED_RUN`] seeds of a row, which
-/// say where no seed can be among the nearest, and the seeds that have another within the
-/// distance global projection takes as one point.
+/// A box round each group of [`SEED_RUN`] rows, each row of the seeds, and each run of
+/// [`SEED_RUN`] seeds of a row, which say where no seed can be among the nearest, and the seeds
+/// that have another within the distance global projection takes as one point.
 #[derive(Clone, Debug)]
 struct SeedBlocks {
+    groups: Vec<Aabb>,
     rows: Vec<Aabb>,
     runs: Vec<Aabb>,
     runs_per_row: usize,
@@ -2429,7 +2476,15 @@ impl NurbsSurface {
                 pts.iter().for_each(|&(_, q)| bb.add(q));
                 bb
             };
-            let rows = grid.seeds.chunks(grid.row).map(hull).collect();
+            let rows: Vec<Aabb> = grid.seeds.chunks(grid.row).map(hull).collect();
+            let groups = rows
+                .chunks(SEED_RUN)
+                .map(|chunk| {
+                    let mut bb = Aabb::EMPTY;
+                    chunk.iter().for_each(|b| bb.union(b));
+                    bb
+                })
+                .collect();
             let runs = grid
                 .seeds
                 .chunks(grid.row)
@@ -2461,6 +2516,7 @@ impl NurbsSurface {
                 }
             }
             SeedBlocks {
+                groups,
                 rows,
                 runs,
                 runs_per_row: grid.row.div_ceil(SEED_RUN),
@@ -2534,13 +2590,36 @@ impl NurbsSurface {
                 }
             }
         };
-        // The row whose box is nearest first, so the rest are measured against a near fourth.
-        let gaps: Vec<f64> = blocks.rows.iter().map(|b| box_gap2(b, p)).collect();
-        let first = (0..gaps.len()).min_by(|&a, &b| gaps[a].total_cmp(&gaps[b]))?;
+        // Start in the row whose group and row boxes are nearest, so the rest are pruned against
+        // a near fourth without scanning every row on long narrow surfaces.
+        let (first_group, _) = blocks
+            .groups
+            .iter()
+            .enumerate()
+            .map(|(g, b)| (g, box_gap2(b, p)))
+            .min_by(|a, b| a.1.total_cmp(&b.1))?;
+        let g_start = first_group * SEED_RUN;
+        let g_end = (g_start + SEED_RUN).min(blocks.rows.len());
+        let (first, _) = (g_start..g_end)
+            .map(|r| (r, box_gap2(&blocks.rows[r], p)))
+            .min_by(|a, b| a.1.total_cmp(&b.1))?;
         row(first, &mut near);
-        for (r, &gap) in gaps.iter().enumerate() {
-            if r != first && gap <= near[3].0 {
+        for (i, rb) in blocks.rows[g_start..g_end].iter().enumerate() {
+            let r = g_start + i;
+            if r != first && box_gap2(rb, p) <= near[3].0 {
                 row(r, &mut near);
+            }
+        }
+        for (g, gb) in blocks.groups.iter().enumerate() {
+            if g == first_group || box_gap2(gb, p) > near[3].0 {
+                continue;
+            }
+            let start = g * SEED_RUN;
+            let end = (start + SEED_RUN).min(blocks.rows.len());
+            for (i, rb) in blocks.rows[start..end].iter().enumerate() {
+                if box_gap2(rb, p) <= near[3].0 {
+                    row(start + i, &mut near);
+                }
             }
         }
         if crowded <= near[3].0 {
@@ -2690,9 +2769,8 @@ impl NurbsSurface {
         let ((s, eu), (t, ev)) = (local((u - ku[iu]) / hu), local((v - kv[iv]) / hv));
         let c = self.cell(iu, iv, eu, ev);
         let add = |a: [f64; 4], b: [f64; 4], k: f64| std::array::from_fn(|i| a[i] * k + b[i]);
-        // Each row along u evaluated in t with its first two t derivatives (the second halved).
-        let mut r = [[[0.0; 4]; 3]; MAX_POLY_DEGREE + 1];
-        for k in 0..=pu {
+        // Evaluate rows from pu down to 0 and fold them in s directly, avoiding a zeroed scratch array.
+        let eval_row = |k: usize| {
             let row = &c[k * (pv + 1)..(k + 1) * (pv + 1)];
             let (mut p0, mut p1, mut p2) = (row[pv], [0.0; 4], [0.0; 4]);
             for l in (0..pv).rev() {
@@ -2704,37 +2782,35 @@ impl NurbsSurface {
                 }
                 p0 = add(p0, row[l], t);
             }
-            r[k] = [p0, p1, std::array::from_fn(|i| 2.0 * p2[i])];
-        }
-        // The rows' values, t derivatives and second t derivatives, each in s.
-        let horner = |j: usize, want: usize| {
-            let (mut q0, mut q1, mut q2) = (r[pu][j], [0.0; 4], [0.0; 4]);
-            for k in (0..pu).rev() {
-                if want >= 2 {
-                    q2 = add(q2, q1, s);
-                }
-                if want >= 1 {
-                    q1 = add(q1, q0, s);
-                }
-                q0 = add(q0, r[k][j], s);
-            }
-            (q0, q1, std::array::from_fn(|i| 2.0 * q2[i]))
+            (p0, p1, std::array::from_fn(|i| 2.0 * p2[i]))
         };
-        let scale = |a: [f64; 4], k: f64| std::array::from_fn(|i| a[i] * k);
+        let (mut a, mut a_t, mut a_tt) = eval_row(pu);
+        let (mut a_s, mut a_ss, mut a_st) = ([0.0; 4], [0.0; 4], [0.0; 4]);
+        for k in (0..pu).rev() {
+            let (p0, p1, p2) = eval_row(k);
+            if order >= 2 {
+                a_ss = add(a_ss, a_s, s);
+                a_st = add(a_st, a_t, s);
+                a_tt = add(a_tt, p2, s);
+            }
+            if order >= 1 {
+                a_s = add(a_s, a, s);
+                a_t = add(a_t, p1, s);
+            }
+            a = add(a, p0, s);
+        }
+        let scale = |x: [f64; 4], k: f64| std::array::from_fn(|i| x[i] * k);
         let mut out = [[0.0; 4]; 6];
-        let (a, a_s, a_ss) = horner(0, order);
         out[0] = a;
         if order == 0 {
             return (out, 1);
         }
-        let (a_t, a_st, _) = horner(1, order - 1);
         out[1] = scale(a_s, 1.0 / hu);
         out[2] = scale(a_t, 1.0 / hv);
         if order == 1 {
             return (out, 3);
         }
-        let (a_tt, _, _) = horner(2, 0);
-        out[3] = scale(a_ss, 1.0 / (hu * hu));
+        out[3] = scale(std::array::from_fn(|i| 2.0 * a_ss[i]), 1.0 / (hu * hu));
         out[4] = scale(a_st, 1.0 / (hu * hv));
         out[5] = scale(a_tt, 1.0 / (hv * hv));
         (out, 6)
