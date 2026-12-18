@@ -1413,7 +1413,13 @@ fn variable_wedge(ctx: &Ctx, s: &Brep, e: EdgeId, feet: [Point3; 2], n: Vec3) ->
     }
     // A curved face or several planes at an end: let the body trim the wedge and keep only the
     // pieces on this edge and on the contact lines abreast of it. One that meets the edge's line
-    // again past an end has run on under a post or a slot, where no round goes.
+    // again past an end, or a face there other than those at the edge's ends, has run on under a
+    // post or a slot, where no round goes.
+    let past = |p: Point3| (p - mid).dot(b - a).abs() / a.dist(b) > 0.5 * a.dist(b) + tol::LINEAR;
+    let near: Vec<FaceId> = [x.start, x.end]
+        .into_iter()
+        .flat_map(|v| ends::faces_at(s, v))
+        .collect();
     let cut = boolean::twins::intersection_in(ctx, &wedge, s)?;
     let mut kept: Option<Brep> = None;
     for id in cut.solid_ids() {
@@ -1428,7 +1434,16 @@ fn variable_wedge(ctx: &Ctx, s: &Brep, e: EdgeId, feet: [Point3; 2], n: Vec3) ->
                 (p - a).cross(b - a).norm() <= tol::LINEAR * a.dist(b)
                     && p.dist(mid) > 0.5 * a.dist(b) + tol::LINEAR
             });
-            if runs_on {
+            let reaches_beyond = part.face_ids().any(|f| {
+                let Some(uv) = boolean::face_domain(&part, f).interior_point() else {
+                    return false;
+                };
+                let p = part.face(f).surface.eval(uv.x, uv.y);
+                past(p)
+                    && measure::face_at(s, p)
+                        .is_some_and(|(g, d)| d <= tol::LINEAR && !near.contains(&g))
+            });
+            if runs_on || reaches_beyond {
                 return Err(Error::Unsupported(
                     "a variable fillet whose cut runs on past the end of its edge".into(),
                 ));
