@@ -41,8 +41,10 @@ fn wall_at(c: f64, y: f64) -> f64 {
     0.5 * (lo + hi)
 }
 
-/// The plate with its wall's peak `c` above the rim and its back at x = `back`.
-fn plate(c: f64, back: f64) -> Brep {
+/// The plate with its wall's peak `c` above the rim and its back at x = `back`. Where `stepped`,
+/// its right end runs on 2 further in front of the rim's end, from y = −2 to 2, so the rim ends
+/// there in a concave corner.
+fn plate(c: f64, back: f64, stepped: bool) -> Brep {
     let end = wall_at(c, 0.0);
     let (a, b) = (Vec2::new(end, 0.0), Vec2::new(6.0, 0.0));
     let (rear, e) = (Vec2::new(back, 2.0), Vec2::new(back, wall(c, back)));
@@ -51,16 +53,30 @@ fn plate(c: f64, back: f64) -> Brep {
         weights: vec![1.0; ctrl.len()],
         ctrl,
     };
-    let outline = Profile::outline(vec![
-        NamedSegment::new(bezier(vec![a, a + (b - a) * 0.51, b]), "front"),
-        NamedSegment::line(b, Vec2::new(6.0, 2.0), "right"),
-        NamedSegment::line(Vec2::new(6.0, 2.0), rear, "rear"),
-        NamedSegment::line(rear, e, "back"),
-        NamedSegment::new(
-            bezier(vec![e, e + tangent(back), a - tangent(end), a]),
-            "wall",
-        ),
-    ]);
+    let mut corners = vec![b];
+    if stepped {
+        corners.extend([
+            Vec2::new(6.0, -2.0),
+            Vec2::new(8.0, -2.0),
+            Vec2::new(8.0, 2.0),
+        ]);
+    } else {
+        corners.push(Vec2::new(6.0, 2.0));
+    }
+    corners.push(rear);
+    let mut segments = vec![NamedSegment::new(
+        bezier(vec![a, a + (b - a) * 0.51, b]),
+        "front",
+    )];
+    for (k, pair) in corners.windows(2).enumerate() {
+        segments.push(NamedSegment::line(pair[0], pair[1], &format!("right_{k}")));
+    }
+    segments.push(NamedSegment::line(rear, e, "back"));
+    segments.push(NamedSegment::new(
+        bezier(vec![e, e + tangent(back), a - tangent(end), a]),
+        "wall",
+    ));
+    let outline = Profile::outline(segments);
     extrude(&outline, &Frame::WORLD, 4.0, "p").unwrap()
 }
 
@@ -96,10 +112,16 @@ fn rounded_volume(c: f64, back: f64) -> f64 {
 #[test]
 fn a_fillet_that_would_round_the_plate_again_past_a_gap_at_its_end_wall_is_refused() {
     // With the peak 0.005 above the round's top, the gap runs from x = 0.06974 to −0.07175, and
-    // the wall is back at y = 0.83895 at x = −0.45. With 0.0001, it is about 0.02 wide.
+    // the wall is back at y = 0.83895 at x = −0.45. With 0.0001, it is about 0.02 wide. Stepped,
+    // the rim's other end is a concave corner, which another way of rolling the round takes.
     for c in [1.005, 1.0001] {
-        let made = round_rim(&plate(c, -0.5)).map(|_| ());
-        assert!(matches!(made, Err(Error::Unsupported(_))), "{c}: {made:?}");
+        for stepped in [false, true] {
+            let made = round_rim(&plate(c, -0.5, stepped)).map(|_| ());
+            assert!(
+                matches!(made, Err(Error::Unsupported(_))),
+                "{c}, {stepped}: {made:?}"
+            );
+        }
     }
 }
 
@@ -108,7 +130,7 @@ fn a_fillet_that_ends_on_a_spline_wall_takes_its_section_where_the_plate_does_no
     // The plate's back cut off at x = −0.05, short of where the wall comes back across the strip,
     // and a peak 0.02 above the round's top, whose wall comes back across it from x = −0.1424.
     for (c, back) in [(1.005, -0.05), (1.02, -0.5)] {
-        let out = round_rim(&plate(c, back)).unwrap();
+        let out = round_rim(&plate(c, back, false)).unwrap();
         assert!(check::check(&out).is_empty());
         let want = rounded_volume(c, back);
         let got = measure::volume(&out);
