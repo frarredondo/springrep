@@ -221,7 +221,7 @@ fn clockwise_turn(back: Departure, c: Departure) -> f64 {
     if d2.abs() <= 1e-13 {
         // Chords that agree to the last bits, as two that run just past the edge of the surface's
         // domain and both project onto it, say nothing of the order: the tangents decide it.
-        return d - BEND * signed_angle(c.chord - c.tangent);
+        return d;
     }
     if d2 > 0.0 { d2 * BEND } else { TAU + d2 * BEND }
 }
