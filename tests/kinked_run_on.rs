@@ -1394,21 +1394,42 @@ fn grooved_and_filleted(r: f64) -> f64 {
 fn a_fillet_where_a_groove_meets_a_round_wall_runs_on_to_the_top_past_the_groove() {
     // From 2.31 the balls do not settle run on along the edge's curve, which turns back 7 across,
     // and the fillet runs on straight instead, cut at both ends of the edge: at the one on the
-    // plane y = 0, square to the edge, the plane trims it along that cut.
-    let disc = quarter_disc(10.0, 12.0, false);
-    let at = Frame::new(Point3::new(-2.0, 0.0, 0.0), Vec3::X, Vec3::Y).unwrap();
-    let groove = extrude(&Profile::circle(Vec2::new(0.0, 18.0), 14.0), &at, 20.0, "g").unwrap();
-    let body = boolean::difference(&disc, &groove).unwrap();
-    let on_edge = Point3::new(96f64.sqrt(), 2.0, 18.0 - 45f64.sqrt());
-    let edge = measure::edge_at(&body, on_edge).unwrap().0;
-    for r in [2.3, 2.4, 2.5] {
-        let out = fillet_edges(&body, &[edge], r, "f").unwrap_or_else(|e| panic!("{r}: {e}"));
-        assert!(
-            check::check(&out).is_empty(),
-            "{r}: {:?}",
-            check::check(&out)
-        );
-        let (got, want) = (measure::volume(&out), grooved_and_filleted(r));
-        assert!((got - want).abs() < 1e-7, "{r}: {got}, want {want}");
+    // plane y = 0, square to the edge, the plane trims it along that cut. Turned 30° about x, the
+    // trim lies only within the tolerance of the cut, a little past it here and short of it
+    // there: the round ends on it all the same, one edge shared with the plane.
+    let turn = Transform::rotation(Point3::ZERO, Vec3::X, PI / 6.0);
+    for turned in [false, true] {
+        let mut disc = quarter_disc(10.0, 12.0, false);
+        let at = Frame::new(Point3::new(-2.0, 0.0, 0.0), Vec3::X, Vec3::Y).unwrap();
+        let mut groove =
+            extrude(&Profile::circle(Vec2::new(0.0, 18.0), 14.0), &at, 20.0, "g").unwrap();
+        let mut on_edge = Point3::new(96f64.sqrt(), 2.0, 18.0 - 45f64.sqrt());
+        if turned {
+            disc.transform(&turn);
+            groove.transform(&turn);
+            on_edge = turn.point(on_edge);
+        }
+        let body = boolean::difference(&disc, &groove).unwrap();
+        let edge = measure::edge_at(&body, on_edge).unwrap().0;
+        for r in [2.3, 2.4, 2.5] {
+            let out = fillet_edges(&body, &[edge], r, "f")
+                .unwrap_or_else(|e| panic!("{turned} {r}: {e}"));
+            assert!(
+                check::check(&out).is_empty(),
+                "{turned} {r}: {:?}",
+                check::check(&out)
+            );
+            // The disc's six faces and the round, whole or cut at the edge's end on the top.
+            let counts = (out.face_count(), out.edge_ids().count());
+            assert!(
+                matches!(counts, (7, 15) | (8, 18)),
+                "{turned} {r}: {counts:?}"
+            );
+            let (got, want) = (measure::volume(&out), grooved_and_filleted(r));
+            assert!(
+                (got - want).abs() < 1e-7,
+                "{turned} {r}: {got}, want {want}"
+            );
+        }
     }
 }
