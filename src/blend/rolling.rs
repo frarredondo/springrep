@@ -7733,15 +7733,24 @@ fn rolled(
         return tool::solid(ctx, &roll, &segments, names, spec);
     }
 
+    // A trim that lies along a bound's arc, as where an end face stands square to a chain run on
+    // straight and cut at its end, is that arc: the blend ends on the trim's edges there, and
+    // nothing past the bound is kept, though the trim may lie within the tolerance beyond it.
+    let along = |t: &Trim, b: f64| t.samples.iter().all(|&(_, s)| close(s, b));
     // Where each segment is kept: `s` from `lower(v)` to `upper(v)`.
     let start_trim = end_index(&ends, true).map(|ti| &trims[ti]);
     let end_trim = end_index(&ends, false).map(|ti| &trims[ti]);
+    let bound_along = |t: &Trim| bounds.iter().copied().find(|&b| along(t, b));
+    let kept_from = start_trim
+        .and_then(bound_along)
+        .unwrap_or(f64::NEG_INFINITY);
+    let kept_to = end_trim.and_then(bound_along).unwrap_or(f64::INFINITY);
     let lower = |j: usize, v: f64| match start_trim {
-        Some(t) => segments[j].a.max(t.s_at(v)),
+        Some(t) => segments[j].a.max(t.s_at(v)).max(kept_from),
         None => segments[j].a,
     };
     let upper = |j: usize, v: f64| match end_trim {
-        Some(t) => segments[j].b.min(t.s_at(v)),
+        Some(t) => segments[j].b.min(t.s_at(v)).min(kept_to),
         None => segments[j].b,
     };
     let alive: Vec<bool> = (0..m)
@@ -7900,6 +7909,9 @@ fn rolled(
     for (ti, t) in trims.iter().enumerate() {
         let mut vs = vec![0.0, 1.0];
         for (bi, &b) in bounds.iter().enumerate() {
+            if along(t, b) {
+                continue;
+            }
             for w in t.samples.windows(2) {
                 let ((v0, s0), (v1, s1)) = (w[0], w[1]);
                 if (s0 - b) * (s1 - b) < 0.0 {
@@ -7937,6 +7949,9 @@ fn rolled(
     // parameter curve on that segment's surface is known: the segment is kept with the arc.
     let mut arcs: Vec<Vec<Arc>> = vec![Vec::new(); bounds.len()];
     for (bi, &b) in bounds.iter().enumerate() {
+        if trims.iter().any(|t| along(t, b)) {
+            continue;
+        }
         let owner = (0..m).find_map(|j| {
             let sg = &segments[j];
             let s = [sg.a, sg.b].into_iter().find(|&s| close(s, b))?;
@@ -8978,7 +8993,7 @@ fn rolled(
                     let x = out.edge(e);
                     let mid = trims[ti].grade.v(0.5 * (x.range.0 + x.range.1));
                     let s = trims[ti].s_at(mid);
-                    if s > sg.a + 1e-9 && s < sg.b - 1e-9 {
+                    if (s > sg.a + 1e-9 && s < sg.b - 1e-9) || along(&trims[ti], b_here) {
                         parts.push((v0, on_face(e, !at_start, Vec2::new(s, mid), out)));
                     }
                 }
@@ -10001,26 +10016,23 @@ mod tests {
     }
 
     #[test]
-    fn a_round_on_a_top_level_across_runs_on_its_curve_where_straight_does_not_check() {
+    fn a_round_on_a_top_level_across_runs_on_its_curve_or_straight_to_the_same_solid() {
         // A Bézier slab whose top does not vary across, its front edge's heights 10, 10, 10, 40,
         // rounded 1. Run on along the edge's cubic, the round is one face to each trim, the slab's
-        // six faces and it. Run on straight with the ends cut, as before, the pieces past the cuts
-        // leave an edge with one face on it, so the solid fails the checker and the round refused.
+        // six faces and it. Run on straight with the ends cut, the side at x = 0, square to the
+        // edge there, trims the round along the cut, and the round ends on that trim: the same
+        // faces, and the same material to within the fit.
         let rows: Vec<Vec<f64>> = [10.0, 10.0, 10.0, 40.0].map(|h| vec![h; 4]).to_vec();
         let body = slab_of(&[0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0], &rows);
         let made = rounded(&body, 1.0, None).unwrap();
         assert!(check::check(&made).is_empty());
         assert_eq!(counts(&made), (1, 7, 15, 10));
         assert!(made == rounded(&body, 1.0, Some(Past::Curve)).unwrap());
-        match rounded(&body, 1.0, Some(Past::Straight)) {
-            Err(Error::Unsupported(m)) => {
-                assert!(
-                    m.contains("does not check") && m.contains("used by 1 coedges"),
-                    "{m}"
-                )
-            }
-            other => panic!("straight: {:?}", other.map(|b| counts(&b))),
-        }
+        let straight = rounded(&body, 1.0, Some(Past::Straight)).unwrap();
+        assert!(check::check(&straight).is_empty());
+        assert_eq!(counts(&straight), (1, 7, 15, 10));
+        let (a, b) = (measure::volume(&made), measure::volume(&straight));
+        assert!((a - b).abs() < 1e-6, "{a} against {b}");
     }
 
     #[test]
