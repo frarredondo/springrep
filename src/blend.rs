@@ -2260,7 +2260,7 @@ fn blend_settled(
     let mut cornered = false;
     let mut flats: Vec<flat_corner::Flat> = Vec::new();
     // The ends of rings that meet the end of another across a flat or a cut, with the plane of
-    // the wall each ends on.
+    // the flat that still trims each.
     let mut across = Vec::new();
     let mut vertices: Vec<&VertexId> = by_vertex.keys().collect();
     vertices.sort();
@@ -2325,7 +2325,7 @@ fn blend_settled(
                     across.push((
                         (*i, end),
                         (j, end_index(body, picked[j].edge, far)),
-                        (origin, keep),
+                        Some((origin, keep)),
                     ));
                     continue;
                 }
@@ -2341,11 +2341,7 @@ fn blend_settled(
                 {
                     // Nothing past the cut's walls trims the ring, which closes below its floor.
                     ends[*i][end] = End::Trim(clip);
-                    across.push((
-                        (*i, end),
-                        (j, end_index(body, picked[j].edge, far)),
-                        (origin, keep),
-                    ));
+                    across.push(((*i, end), (j, end_index(body, picked[j].edge, far)), None));
                     continue;
                 }
                 beyonds[*i][end] = run::beyond(body, &picked, &picked[*i], s, o, v);
@@ -2529,7 +2525,7 @@ fn blend_settled(
                     across.push((
                         (a, ea),
                         (met, end_index(body, picked[met].edge, far)),
-                        (origin, keep),
+                        Some((origin, keep)),
                     ));
                     ends[b][eb] = tb;
                     continue;
@@ -3229,8 +3225,8 @@ fn blend_settled(
             tooled(tools)
         }
     }?;
-    if across.iter().any(|&(_, _, wall)| {
-        let ((n, a), (m, b)) = (facing(&out, wall), facing(body, wall));
+    if across.iter().filter_map(|&(_, _, flat)| flat).any(|flat| {
+        let ((n, a), (m, b)) = (facing(&out, flat), facing(body, flat));
         n > m || a > b + tol::LINEAR * (1.0 + b)
     }) {
         return Err(Error::InvalidInput(UNDER_END.into()));
