@@ -6424,13 +6424,15 @@ fn same_ring((sections, outlines): (&[Section], &[Outline]), i: usize, j: usize)
 
 /// The end at `v` of ring `i` on a wall parallel to its axis, its plane through `origin` keeping
 /// the side `keep`, that its section stays clear of, where the wall is one of a cut's into the
-/// ring's plane face that stop short of the section's depth, as a flat or keyway milled partway
-/// down does. The cut's straight edges across that face run from `v` to the vertex `far` of picked
-/// arc `j` of the same circle with the same section, every vertex between them no farther from the
-/// axis than the section's nearest point. Above the cut's floor the ring runs on past its walls
-/// only into air, and below it through the shaft, so the pieces make one ring, each end on the
-/// plane through the axis square to the chord from `v` to `far` as across a flat
-/// ([`meets_across_flat`]), with nothing past the walls trimming it. None at any other end.
+/// ring's plane face that stops short of the section's depth, as a flat or keyway milled partway
+/// down a shaft does. The ring runs round the shaft: its plane face lies on the axis's side of it.
+/// The cut's straight edges across that face, each convex, run from `v` to the vertex `far` of
+/// picked arc `j` of the same circle with the same section, less than a half turn on, every vertex
+/// between them no farther from the axis than the section's nearest point, and from `v` to `far`
+/// the ring sweeps only air above the cut's floor and the shaft below it ([`sweeps_shaft`]). So
+/// the pieces make one ring, each end on the plane through the axis square to the chord from `v`
+/// to `far` as across a flat ([`meets_across_flat`]), with nothing past the walls trimming it. None
+/// at any other end, and so at both ends of a cut or at neither.
 fn closes_under_cut(
     body: &Brep,
     picked: &[Picked],
@@ -6443,63 +6445,50 @@ fn closes_under_cut(
     let Path::Ring { circle, .. } = s.path else {
         return None;
     };
-    let inner = nearest_axis(&o.profile.loops[0].segments);
-    if !s.convex
-        || keep.dot(circle.z).abs() > tol::ANGULAR
-        || inner <= tol::LINEAR
-        || inner < (circle.origin - origin).dot(keep) - tol::LINEAR
-    {
-        return None;
-    }
-    let heights = cap_points(o).into_iter().map(|q| q.y);
-    let low = heights.clone().fold(f64::INFINITY, f64::min);
-    let high = heights.fold(f64::NEG_INFINITY, f64::max);
-    let height = |p: Point3| (p - circle.origin).dot(circle.z);
-    let off_axis = |p: Point3| {
-        let r = p - circle.origin;
-        (r - circle.z * r.dot(circle.z)).norm()
-    };
     let pk = &picked[i];
     let k = pk
         .faces
         .iter()
         .position(|&f| matches!(body.face(f).surface, Surface::Plane(_)))?;
     let face = pk.faces[k];
+    let inner = nearest_axis(&o.profile.loops[0].segments);
+    if !s.convex
+        || s.m[k].x >= 0.0
+        || keep.dot(circle.z).abs() > tol::ANGULAR
+        || inner <= tol::LINEAR
+        || inner < (circle.origin - origin).dot(keep) - tol::LINEAR
+    {
+        return None;
+    }
+    let off_axis = |p: Point3| {
+        let r = p - circle.origin;
+        (r - circle.z * r.dot(circle.z)).norm()
+    };
     let coedges = &body.lp(body.coedge(pk.coedges[k]).lp).coedges;
     let n = coedges.len();
     let at = coedges.iter().position(|&c| c == pk.coedges[k])?;
-    let head = |c: CoedgeId| {
-        let (co, e) = (body.coedge(c), body.edge(body.coedge(c).edge));
-        if co.reversed { e.start } else { e.end }
+    let co = body.coedge(pk.coedges[k]);
+    let head = if co.reversed {
+        body.edge(co.edge).start
+    } else {
+        body.edge(co.edge).end
     };
-    let forward = head(pk.coedges[k]) == v;
     let mut u = v;
-    let mut short = false;
+    let mut walls = Vec::new();
     for step in 1..n {
-        let c = coedges[if forward { at + step } else { at + n - step } % n];
+        let c = coedges[if head == v { at + step } else { at + n - step } % n];
         let e = body.edge(body.coedge(c).edge);
-        if !matches!(e.curve, Some(Curve::Line(_))) {
-            return None;
-        }
         let wall = body.coedge_face(body.partner(c)?);
         let Surface::Plane(p) = &body.face(wall).surface else {
             return None;
         };
-        if p.frame.z.dot(circle.z).abs() > tol::ANGULAR {
+        if !matches!(e.curve, Some(Curve::Line(_)))
+            || p.frame.z.dot(circle.z).abs() > tol::ANGULAR
+            || run::convex(body, c) != Some(true)
+        {
             return None;
         }
-        let (bottom, top) = body
-            .face(wall)
-            .loops
-            .iter()
-            .flat_map(|&l| &body.lp(l).coedges)
-            .map(|&c| height(body.vertex(head(c)).point))
-            .fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), h| {
-                (a.min(h), b.max(h))
-            });
-        short |= bottom >= low - tol::LINEAR
-            && top <= high + tol::LINEAR
-            && top - bottom < high - low - tol::LINEAR;
+        walls.push(wall);
         u = if e.start == u { e.end } else { e.start };
         let ending: Vec<usize> = (0..picked.len())
             .filter(|&j| {
@@ -6509,17 +6498,123 @@ fn closes_under_cut(
             .collect();
         match ending[..] {
             [] if off_axis(body.vertex(u).point) <= inner + tol::LINEAR => {}
-            [j] if short && picked[j].faces.contains(&face) && same_ring(rings, i, j) => {
+            [j] if picked[j].faces.contains(&face) && same_ring(rings, i, j) => {
+                let (near, far) = (body.vertex(v).point, body.vertex(u).point);
+                let chord = (near - far).unit()?;
+                // Each arc leaves its end away from the other: the cut takes the lesser turn.
+                let lesser = [(pk.edge, v, chord), (picked[j].edge, u, -chord)]
+                    .into_iter()
+                    .all(|(e, at, away)| {
+                        leaving(body, e, at).is_some_and(|d| d.dot(away) > tol::ANGULAR)
+                    });
                 let clip = Clip::Plane {
                     origin: circle.origin,
-                    keep: (body.vertex(v).point - body.vertex(u).point).unit()?,
+                    keep: chord,
                 };
-                return Some((clip, j, u));
+                return (lesser && sweeps_shaft(body, pk, (s, o), k, &walls, [near, far]))
+                    .then_some((clip, j, u));
             }
             _ => return None,
         }
     }
     None
+}
+
+/// Whether the ring of `pk`, of section `s` and outline `o`, its plane face `pk.faces[k]`, run on
+/// from `near` to `far` past the `walls` of a cut into that face, sweeps only air above the cut's
+/// floor and the shaft below it. The walls stand on floors square to the axis that face the way
+/// the ring's plane face does, above the section's deepest point. Walls and floors are bounded by
+/// each other and the ring's two faces alone, so the shaft runs on under the floors.
+/// And no other face's box comes within the tolerance of the box round what the ring sweeps from
+/// `near` to `far`, so nothing stands in the cut or cuts into the shaft there.
+fn sweeps_shaft(
+    body: &Brep,
+    pk: &Picked,
+    (s, o): (&Section, &Outline),
+    k: usize,
+    walls: &[FaceId],
+    [near, far]: [Point3; 2],
+) -> bool {
+    let Path::Ring { circle, .. } = s.path else {
+        return false;
+    };
+    let cap = cap_points(o);
+    let most = |f: fn(&Vec2) -> f64| cap.iter().map(f).fold(f64::NEG_INFINITY, f64::max);
+    let (outer, high, low) = (most(|q| q.x), most(|q| q.y), -most(|q| -q.y));
+    let up = s.n[k].y;
+    let deep = if up > 0.0 { low } else { high };
+    let (face, side) = (pk.faces[k], pk.faces[1 - k]);
+    let around = |f: FaceId| {
+        body.face(f)
+            .loops
+            .iter()
+            .flat_map(|&l| &body.lp(l).coedges)
+            .map(|&c| body.partner(c).map(|c| body.coedge_face(c)))
+    };
+    let mut floors: Vec<FaceId> = Vec::new();
+    for g in walls.iter().flat_map(|&w| around(w)) {
+        let Some(g) = g else {
+            return false;
+        };
+        if g == face || g == side || walls.contains(&g) || floors.contains(&g) {
+            continue;
+        }
+        let Surface::Plane(p) = &body.face(g).surface else {
+            return false;
+        };
+        // The floor's height is taken at a vertex of it: its plane's origin may lie far off.
+        let mut coedges = body.face(g).loops.iter().flat_map(|&l| &body.lp(l).coedges);
+        let Some(&c) = coedges.next() else {
+            return false;
+        };
+        let at = body.vertex(body.coedge_start(c)).point;
+        let n = outward(body, g, p.frame.origin);
+        let above = ((at - circle.origin).dot(circle.z) - deep) * up;
+        // A floor one tolerance above is still where the side's contact ends ([`run::beyond`]),
+        // however the arc at either end of the cut rounds its height.
+        if !parallel(n, circle.z)
+            || n.dot(circle.z) * up <= 0.0
+            || tol::within(above, tol::LINEAR, at)
+        {
+            return false;
+        }
+        floors.push(g);
+    }
+    if floors.is_empty()
+        || floors
+            .iter()
+            .flat_map(|&f| around(f))
+            .any(|g| !g.is_some_and(|g| g == side || walls.contains(&g)))
+    {
+        return false;
+    }
+    let radial = |p: Point3| {
+        let r = p - circle.origin;
+        (r - circle.z * r.dot(circle.z)).unit()
+    };
+    let (Some(a), Some(b), Some(chord)) = (radial(near), radial(far), (near - far).unit()) else {
+        return false;
+    };
+    let Some(mid) = (a + b).unit() else {
+        return false;
+    };
+    let inner = nearest_axis(&o.profile.loops[0].segments);
+    let wide = outer * a.dot(chord).abs().max(b.dot(chord).abs());
+    let swept = [
+        (mid, inner * a.dot(mid).min(b.dot(mid)), outer),
+        (chord, -wide, wide),
+        (circle.z, low, high),
+    ];
+    body.face_ids()
+        .filter(|&f| f != face && f != side && !walls.contains(&f) && !floors.contains(&f))
+        .all(|f| {
+            let bb = crate::measure::face_box(body, f);
+            let (c, h) = (bb.center() - circle.origin, (bb.max - bb.min) * 0.5);
+            swept.iter().any(|&(d, lo, hi)| {
+                let reach = h.x * d.x.abs() + h.y * d.y.abs() + h.z * d.z.abs();
+                c.dot(d) + reach < lo - tol::LINEAR || c.dot(d) - reach > hi + tol::LINEAR
+            })
+        })
 }
 
 /// How many faces of `b` lie on the plane through `origin` square to `keep` and face along `keep`,
