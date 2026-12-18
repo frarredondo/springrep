@@ -126,9 +126,9 @@ fn a_fillet_that_would_round_the_plate_again_past_a_gap_at_its_end_wall_is_refus
 }
 
 #[test]
-fn a_fillet_that_ends_on_a_spline_wall_takes_its_section_where_the_plate_does_not_come_back() {
+fn a_fillet_that_stops_at_its_spline_end_wall_takes_its_section() {
     // The plate's back cut off at x = −0.05, short of where the wall comes back across the strip,
-    // and a peak 0.02 above the round's top, whose wall comes back across it from x = −0.1424.
+    // and a peak 0.02 above the round's top, whose wall comes back across it from x = −0.14573.
     for (c, back) in [(1.005, -0.05), (1.02, -0.5)] {
         let out = round_rim(&plate(c, back, false)).unwrap();
         assert!(check::check(&out).is_empty());
