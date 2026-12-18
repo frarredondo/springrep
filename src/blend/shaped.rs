@@ -17,7 +17,6 @@ use crate::{
     math::{Frame, Point3, Vec2, Vec3},
     measure,
     profile::{NamedSegment, Profile, ProfileLoop, Segment},
-    rays::Rays,
     sweep::{extrude, revolve},
     tol,
     topo::{Brep, EdgeId, FaceId, FaceName},
@@ -1414,9 +1413,9 @@ fn variable_wedge(ctx: &Ctx, s: &Brep, e: EdgeId, feet: [Point3; 2], n: Vec3) ->
     }
     // A curved face or several planes at an end: let the body trim the wedge and keep only the
     // pieces on this edge and on the contact lines abreast of it. One that meets the edge's line
-    // again past an end, or that reaches past an end the body trims somewhere that cannot see
-    // that end straight along the edge, has run on under a post or a slot, where no round goes.
-    let rays = Rays::new(s)?;
+    // again past an end, or that meets the body past an end it trims on a face other than the
+    // edge's two that faces sideways or back rather than on, as an end wall does, has run on under
+    // a post or a slot, where no round goes.
     let cut = boolean::twins::intersection_in(ctx, &wedge, s)?;
     let mut kept: Option<Brep> = None;
     for id in cut.solid_ids() {
@@ -1431,10 +1430,9 @@ fn variable_wedge(ctx: &Ctx, s: &Brep, e: EdgeId, feet: [Point3; 2], n: Vec3) ->
                 (p - a).cross(b - a).norm() <= tol::LINEAR * a.dist(b)
                     && p.dist(mid) > 0.5 * a.dist(b) + tol::LINEAR
             });
-            let mut behind = false;
-            for &end in &open {
-                behind = behind || behind_a_face(&rays, &part, mid, end)?;
-            }
+            let behind = open
+                .iter()
+                .any(|&end| behind_a_face(s, &part, faces, mid, end));
             if runs_on || behind {
                 return Err(Error::Unsupported(
                     "a variable fillet whose cut runs on past the end of its edge".into(),
@@ -1449,23 +1447,22 @@ fn variable_wedge(ctx: &Ctx, s: &Brep, e: EdgeId, feet: [Point3; 2], n: Vec3) ->
     kept.ok_or_else(|| Error::Unsupported("a variable fillet with no wedge on its edge".into()))
 }
 
-/// Whether some point of `part` past `end`, the end of an edge whose middle is `mid`, looks
-/// straight back along the edge at a face of the body `rays` casts in before it reaches the
-/// plane square to the edge at `end`.
-fn behind_a_face(rays: &Rays, part: &Brep, mid: Point3, end: Point3) -> Result<bool> {
-    let Some(back) = (mid - end).unit() else {
-        return Ok(false);
+/// Whether `part` meets `s` past `end`, the end of an edge between `faces` whose middle is
+/// `mid`, on a face other than those two where it faces sideways or back toward the edge.
+fn behind_a_face(s: &Brep, part: &Brep, faces: [FaceId; 2], mid: Point3, end: Point3) -> bool {
+    let Some(on) = (end - mid).unit() else {
+        return false;
     };
-    for f in part.face_ids() {
-        for (p, outward) in measure::face_samples(part, f, 6) {
-            let past = (end - p).dot(back);
-            let from = p - outward * (10.0 * tol::LINEAR);
-            if past > tol::LINEAR && !rays.cast(from, back, (0.0, past))?.is_empty() {
-                return Ok(true);
-            }
-        }
-    }
-    Ok(false)
+    part.face_ids().any(|f| {
+        measure::face_samples(part, f, 6)
+            .into_iter()
+            .any(|(p, outward)| {
+                (p - end).dot(on) > tol::LINEAR
+                    && outward.dot(on) <= tol::ANGULAR
+                    && measure::face_at(s, p)
+                        .is_some_and(|(g, d)| d <= tol::LINEAR && !faces.contains(&g))
+            })
+    })
 }
 
 /// `s` with each of `edges` rounded at its own radius, each edge with its tangent chain. Where
