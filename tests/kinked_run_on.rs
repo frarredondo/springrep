@@ -172,6 +172,52 @@ fn a_chamfer_filling_under_a_boss_cap_refuses_to_run_past_its_rim() {
 }
 
 #[test]
+fn a_chamfer_filling_under_a_boss_cap_is_trimmed_back_to_the_plane_through_the_axis() {
+    // As above, with a cylinder of radius r whose axis lies at x = 20 − c and z = h: at
+    // t = x − 20 + c the fill lies within s = √(r² − t²) of z = h, below the block's top at z = 10.
+    // Each plane through the axis lies farther behind its vertex than the chamfer reaches past it,
+    // and the cylinder ends the fill all along the edge.
+    let base = primitive::block(&Frame::WORLD, Vec3::new(20.0, 20.0, 10.0), "b").unwrap();
+    for (r, c, h, d) in [
+        (4.0_f64, 3.0, 5.0, 1.05),
+        (10.0, 9.0, 5.0, 1.5),
+        (10.0, 9.0, 10.0, 1.5),
+        (50.0, 49.5, 13.0, 1.0),
+    ] {
+        // ∫(d + c − t)·s dt and ∫(d + c − t) dt.
+        let fs = |t: f64| {
+            (d + c) * (t * (r * r - t * t).sqrt() + r * r * (t / r).asin()) / 2.0
+                + (r * r - t * t).powf(1.5) / 3.0
+        };
+        let fl = |t: f64| (d + c) * t - t * t / 2.0;
+        // With the axis below the top, h + s stays below it and the edge ends on the cylinder at
+        // both ends. Otherwise the fill runs from h − s up to the top while h − s lies below it.
+        let e = 10.0 - h;
+        let want = if e > 0.0 {
+            2.0 * (fs(r) - fs(c))
+        } else {
+            let k = (r * r - e * e).sqrt();
+            fs(k) - fs(c) + e * (fl(k) - fl(c))
+        };
+        let foot = h - (r * r - c * c).sqrt();
+        for seam in [Vec3::X, -Vec3::X] {
+            let at = Frame::new(Point3::new(20.0 - c, 5.0, h), Vec3::Y, seam).unwrap();
+            let boss = primitive::cylinder(&at, r, 10.0, "t").unwrap();
+            let body = boolean::union(&base, &boss).unwrap();
+            let mid = Point3::new(20.0, 5.0, (foot + h.min(10.0)) / 2.0);
+            let edge = measure::edge_at(&body, mid).unwrap().0;
+            let out = chamfer_edges(&body, &[edge], d, "c").unwrap();
+            let got = measure::volume(&out) - measure::volume(&body);
+            assert!(
+                (got - want).abs() < 1e-6,
+                "r {r}, h {h}, seam {seam:?}: added {got}, want {want}"
+            );
+            assert!(check::check(&out).is_empty(), "{:?}", check::check(&out));
+        }
+    }
+}
+
+#[test]
 fn a_straight_blend_refuses_to_run_across_a_notch_centred_on_its_rim() {
     let plate = primitive::block(&Frame::WORLD, Vec3::new(60.0, 40.0, 10.0), "p").unwrap();
 
