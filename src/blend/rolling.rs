@@ -7724,6 +7724,9 @@ fn rolled(
     let alive: Vec<bool> = (0..m)
         .map(|j| (0..=64).any(|i| upper(j, i as f64 / 64.0) > lower(j, i as f64 / 64.0) + 1e-9))
         .collect();
+    // A trim that lies along a bound's arc, as where an end face stands square to a chain run on
+    // straight and cut at its end, is that arc: the blend ends on the trim's edges there.
+    let along = |t: &Trim, b: f64| t.samples.iter().all(|&(_, s)| close(s, b));
 
     // The rebuilt solid.
     let mut out = Brep::new();
@@ -7839,6 +7842,9 @@ fn rolled(
     // parameter curve on that segment's surface is known: the segment is kept with the arc.
     let mut arcs: Vec<Vec<Arc>> = vec![Vec::new(); bounds.len()];
     for (bi, &b) in bounds.iter().enumerate() {
+        if trims.iter().any(|t| along(t, b)) {
+            continue;
+        }
         let owner = (0..m).find_map(|j| {
             let sg = &segments[j];
             let s = [sg.a, sg.b].into_iter().find(|&s| close(s, b))?;
@@ -8823,7 +8829,7 @@ fn rolled(
                     let x = out.edge(e);
                     let mid = trims[ti].grade.v(0.5 * (x.range.0 + x.range.1));
                     let s = trims[ti].s_at(mid);
-                    if s > sg.a + 1e-9 && s < sg.b - 1e-9 {
+                    if (s > sg.a + 1e-9 && s < sg.b - 1e-9) || along(&trims[ti], b_here) {
                         parts.push((v0, on_face(e, !at_start, Vec2::new(s, mid), out)));
                     }
                 }
