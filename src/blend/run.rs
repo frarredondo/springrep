@@ -16,7 +16,8 @@ use super::{
 };
 use crate::{
     geom::Surface,
-    math::{Point3, Vec3},
+    math::{Frame, Point3, Vec3},
+    profile::Profile,
     tol,
     topo::{Brep, CoedgeId, EdgeId, FaceId, VertexId},
 };
@@ -47,6 +48,9 @@ pub(super) struct Beyond {
     pub sunk: bool,
     /// Whether a contact curve ends on a vertex past the edge, which sewing cannot place.
     pub on_vertex: bool,
+    /// What lies past the walls that end a pocket's fill turned on into them by `run`, cut from the
+    /// piece: a prism on the frame's plane over the outline, as high as given.
+    pub behind: Option<(Frame, Profile, f64)>,
 }
 
 impl Beyond {

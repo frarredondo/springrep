@@ -2276,6 +2276,12 @@ fn blend_settled(
                         ring_past_short_edge(body, &picked[*i], s, o, ends[*i][end], end, b)
                 {
                     b.run = run;
+                } else if let Ok(b) = &mut beyonds[*i][end]
+                    && let Some((run, behind)) =
+                        fill_past_short_edge(body, &picked[*i], s, o, ends[*i][end], end, v)
+                {
+                    b.run = run;
+                    b.behind = Some(behind);
                 }
                 closes[*i][end] = match ends[*i][end] {
                     End::Exact if plain => Some(strip::Close::Square),
@@ -7116,6 +7122,207 @@ fn ring_past_short_edge(
     (need < end_need).then_some(on * s.p.x)
 }
 
+/// The run past end `k`, at `v`, of a concave ring along a plane floor that ends on a plane
+/// parallel to its axis that its section never clears, as a pocket's floor fill past a short
+/// bevel: the walls past the bevel end it instead. Each circle about the axis through the section
+/// leaves the floor where it first meets the floor's edge on from `v`, up to where the section's
+/// nearest circle meets that edge, so the ring turns on just past the farthest of those points,
+/// and what it takes past them is cut away again: the frame, outline and height of the prism over
+/// the floor past that stretch of its edge, within the turn. Measured at the edge as [`piece`]
+/// turns it. None unless that stretch is straight, between plane walls parallel to the axis that
+/// stand on the floor to above the section, and comes nearer the axis all the way, so that each
+/// circle meets it once, without turning back behind `v`; and None where another edge of the floor
+/// lies outside the nearest circle within that turn, as at a boss in the fill's way.
+fn fill_past_short_edge(
+    body: &Brep,
+    pk: &Picked,
+    s: &Section,
+    o: &Outline,
+    end: End,
+    k: usize,
+    v: VertexId,
+) -> Option<(f64, (Frame, Profile, f64))> {
+    let (
+        Path::Ring {
+            circle,
+            t0,
+            span,
+            full: false,
+        },
+        End::Trim(clip @ Clip::Plane { .. }),
+    ) = (s.path, end)
+    else {
+        return None;
+    };
+    if s.convex || ring_turn(&circle, (t0, span), k, &o.profile, &clip, 0.0).is_some() {
+        return None;
+    }
+    let floor = (0..2).find(|&j| {
+        matches!(&body.face(pk.faces[j]).surface, Surface::Plane(p) if parallel(p.frame.z, circle.z))
+    })?;
+    let segments = &o.profile.loops[0].segments;
+    let inner = nearest_axis(segments);
+    // How far the section stands off the floor, and which way along the axis.
+    let off = segments
+        .iter()
+        .map(|sg| sg.segment.start().y - s.p.y)
+        .max_by(|a, b| a.abs().total_cmp(&b.abs()))?;
+    let (top, up) = (off.abs(), off.signum());
+    let height = |w: VertexId| ((body.vertex(w).point - circle.origin).dot(circle.z) - s.p.y) * up;
+    let flat = |p: Point3| {
+        let d = p - circle.origin;
+        Vec2::new(d.dot(circle.x), d.dot(circle.y))
+    };
+    // Whether the face across `c` is a plane wall that stands on the floor along it to above the
+    // section: each of its edges straight, and on the floor, above the section, or up the axis.
+    let upright = |c: CoedgeId| {
+        let Some(f) = run::across(body, c) else {
+            return false;
+        };
+        let Surface::Plane(p) = &body.face(f).surface else {
+            return false;
+        };
+        let stands = |x: &CoedgeId| {
+            let edge = body.edge(body.coedge(*x).edge);
+            let Some(Curve::Line(line)) = &edge.curve else {
+                return false;
+            };
+            let [a, b] = [edge.start, edge.end].map(height);
+            a >= -tol::LINEAR
+                && b >= -tol::LINEAR
+                && (parallel(line.dir, circle.z)
+                    || a.max(b) <= tol::LINEAR
+                    || a.min(b) >= top - tol::LINEAR)
+        };
+        p.frame.z.dot(circle.z).abs() <= tol::ANGULAR
+            && body
+                .face(f)
+                .loops
+                .iter()
+                .all(|&l| body.lp(l).coedges.iter().all(stands))
+    };
+    let way = if k == 0 { -1.0 } else { 1.0 };
+    let c0 = pk.coedges[floor];
+    let lp = body.lp(body.coedge(c0).lp);
+    let n = lp.coedges.len();
+    let at = lp.coedges.iter().position(|&c| c == c0)?;
+    let forward = body.coedge_end(c0) == v;
+    let start = flat(body.vertex(v).point);
+    let mut path = vec![start];
+    let (mut turn, mut farthest) = (0.0, 0.0_f64);
+    let mut walked = Vec::new();
+    let mut rest = None;
+    for step in 1..n {
+        let c = lp.coedges[if forward {
+            (at + step) % n
+        } else {
+            (at + n - step) % n
+        }];
+        if !matches!(body.edge(body.coedge(c).edge).curve, Some(Curve::Line(_))) || !upright(c) {
+            return None;
+        }
+        walked.push(c);
+        let w = if forward {
+            body.coedge_end(c)
+        } else {
+            body.coedge_start(c)
+        };
+        let a = path[path.len() - 1];
+        let b = flat(body.vertex(w).point);
+        let length = a.dist(b);
+        if length <= tol::LINEAR {
+            return None;
+        }
+        // Where the nearest circle, from outside it, first meets the edge.
+        let u = (b - a) / length;
+        let gap = inner * inner - a.cross(u).powi(2);
+        let meets = (gap >= 0.0)
+            .then(|| -a.dot(u) - gap.sqrt())
+            .filter(|t| (0.0..=length).contains(t));
+        let e = meets.map_or(b, |t| a + u * t);
+        if (e - a).dot(e) > tol::LINEAR * length {
+            return None;
+        }
+        turn += way * a.cross(e).atan2(a.dot(e));
+        if turn < -tol::ANGULAR {
+            return None;
+        }
+        farthest = farthest.max(turn);
+        path.push(e);
+        if meets.is_some() {
+            rest = Some((c, b));
+            break;
+        }
+    }
+    let (last, b) = rest?;
+    let m = path[path.len() - 1];
+    let stop = farthest + 1e-2;
+    if stop >= PI {
+        return None;
+    }
+    let turned = |t: f64, r: f64| {
+        let (sin, cos) = (way * t).sin_cos();
+        Vec2::new(start.x * cos - start.y * sin, start.x * sin + start.y * cos) * (r / start.norm())
+    };
+    let close = turned(stop, 1.0);
+    // Whether the floor's edge from `p` to `q` reaches outside the nearest circle within the turn.
+    let within = |mut p: Vec2, mut q: Vec2| {
+        for side in [start.perp() * way, close.perp() * -way] {
+            let (fp, fq) = (side.dot(p), side.dot(q));
+            if fp < 0.0 && fq < 0.0 {
+                return false;
+            }
+            if fp < 0.0 {
+                p = p.lerp(q, fp / (fp - fq));
+            } else if fq < 0.0 {
+                q = q.lerp(p, fq / (fq - fp));
+            }
+        }
+        p.norm().max(q.norm()) > inner + tol::LINEAR
+    };
+    for &l in &body.face(pk.faces[floor]).loops {
+        for &c in &body.lp(l).coedges {
+            if c == c0 || (c != last && walked.contains(&c)) {
+                continue;
+            }
+            let edge = body.edge(body.coedge(c).edge);
+            if !matches!(edge.curve, Some(Curve::Line(_))) {
+                return None;
+            }
+            let (p, q) = if c == last {
+                (m, b)
+            } else {
+                (
+                    flat(body.vertex(edge.start).point),
+                    flat(body.vertex(edge.end).point),
+                )
+            };
+            if within(p, q) {
+                return None;
+            }
+        }
+    }
+    // Past the walked edge within the turn, inside the nearest circle back from where it meets
+    // the edge, and out beyond the section.
+    let far = 2.0 * (s.p.x + top) / (0.25 * stop).cos();
+    path.extend([
+        m * 0.5,
+        turned(stop, 0.5 * inner),
+        turned(stop, far),
+        turned(0.5 * stop, far),
+        turned(0.0, far),
+    ]);
+    let area: f64 = (0..path.len())
+        .map(|i| path[i].cross(path[(i + 1) % path.len()]))
+        .sum();
+    if area < 0.0 {
+        path.reverse();
+    }
+    let frame = circle.translated(circle.z * (s.p.y - 2.0 * top));
+    let behind = Profile::polygon(&path, &["behind"]);
+    Some((stop * s.p.x, (frame, behind, 4.0 * top)))
+}
+
 /// Where the section point `q` of a ring lies turned on `turn` past its end `k`.
 fn ring_point(s: &Section, k: usize, turn: f64, q: Vec2) -> Point3 {
     let Path::Ring {
@@ -7398,6 +7605,15 @@ fn trimmed(
             if walls != 1 || tool.solid_ids().count() != 1 {
                 return Err(Error::Unsupported(
                     "a fillet not cut once by its spline wall".into(),
+                ));
+            }
+        }
+        if let Some((frame, outline, height)) = &bk.behind {
+            let cut = sweep::extrude(outline, frame, *height, &format!("{feature}_behind_{k}"))?;
+            tool = boolean::difference(&tool, &cut)?;
+            if tool.solid_ids().count() != 1 {
+                return Err(Error::Unsupported(
+                    "a pocket fill not cut once by the walls past its end".into(),
                 ));
             }
         }
