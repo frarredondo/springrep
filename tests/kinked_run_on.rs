@@ -572,6 +572,66 @@ fn a_straight_bevel_reaches_the_wall_after_a_short_hollow() {
     assert!((got - want).abs() < 1e-6, "removed {got}, want {want}");
 }
 
+#[test]
+fn a_rim_blend_runs_on_past_short_bevels_to_the_flat() {
+    // A shaft of radius 5 with a flat at x = 4, both its upright edges bevelled by 1. The upper
+    // bevel runs from (4, 2) on the flat to the point of the rim a chord of 1 from (4, 3), and its
+    // plane lies h from the axis, nearer than the circle of the top contact of a blend deeper than
+    // 5 − h. The flat past the bevel's end still meets that circle. A blend a little shallower
+    // than 5 − h meets the bevel's plane only past the bevel's end, after the flat.
+    let a = 0.8_f64.acos();
+    let outline = vec![
+        NamedSegment::arc(Vec2::ZERO, 5.0, a, 2.0 * (PI - a), "arc"),
+        NamedSegment::line(Vec2::new(4.0, -3.0), Vec2::new(4.0, 3.0), "flat"),
+    ];
+    let shaft = extrude(&Profile::outline(outline), &Frame::WORLD, 12.0, "d").unwrap();
+    let uprights = [3.0, -3.0].map(|y| {
+        measure::edge_at(&shaft, Point3::new(4.0, y, 6.0))
+            .unwrap()
+            .0
+    });
+    let body = chamfer_edges(&shaft, &uprights, 1.0, "upright").unwrap();
+    let rim = measure::edge_at(&body, Point3::new(-5.0, 0.0, 12.0))
+        .unwrap()
+        .0;
+
+    let tip = a + 2.0 * 0.1_f64.asin();
+    let (dx, dy) = (5.0 * tip.cos() - 4.0, 5.0 * tip.sin() - 2.0);
+    let (nx, ny) = (dy / dx.hypot(dy), -dx / dx.hypot(dy));
+    let (h, phi) = (4.0 * nx + 2.0 * ny, ny.atan2(nx));
+    // At depth u in from the rim the circle of radius q = 5 − u holds material round from the
+    // first wall it meets on the upper half, at polar angle θ, to its mirror: the bevel's plane
+    // for q ≥ √20, past the bevel's end the flat.
+    let takes = |deep: &dyn Fn(f64) -> f64, d: f64| {
+        let f = |u: f64| {
+            let q = 5.0 - u;
+            let theta = if q * q >= 20.0 {
+                phi + (h / q).acos()
+            } else {
+                (4.0 / q).acos()
+            };
+            2.0 * q * (PI - theta) * deep(u)
+        };
+        let kink = 5.0 - 20.0_f64.sqrt();
+        adaptive_simpson(&f, 0.0, kink, 1e-12) + adaptive_simpson(&f, kink, d, 1e-12)
+    };
+    for (round, d) in [(false, 0.75), (true, 0.75), (false, 0.546)] {
+        let (out, want) = if round {
+            let want = takes(&|u| d - (2.0 * d * u - u * u).sqrt(), d);
+            (fillet_edges(&body, &[rim], d, "rim"), want)
+        } else {
+            (chamfer_edges(&body, &[rim], d, "rim"), takes(&|u| d - u, d))
+        };
+        let out = out.unwrap_or_else(|e| panic!("round {round}, d {d}: {e}"));
+        assert!(check::check(&out).is_empty(), "{:?}", check::check(&out));
+        let got = measure::volume(&body) - measure::volume(&out);
+        assert!(
+            (got - want).abs() < 1e-6,
+            "round {round}, d {d}: removed {got}, want {want}"
+        );
+    }
+}
+
 /// A quarter disc of radius `r` about the origin, `h` high, its rim the circle's arc or the
 /// rational quadratic Bézier with middle weight cos 45°, the same arc.
 fn quarter_disc(r: f64, h: f64, spline: bool) -> Brep {
