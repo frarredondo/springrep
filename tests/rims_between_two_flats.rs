@@ -11,12 +11,13 @@ use std::f64::consts::PI;
 use springrep::{
     Error,
     blend::{chamfer_edges, fillet_edges},
-    boolean::difference,
+    boolean::{difference, union},
     check,
     math::{Frame, Vec2, Vec3},
     measure::{edge_at, volume},
     primitive::{block, cylinder},
     profile::{NamedSegment, Profile},
+    rays::Rays,
     sweep::extrude,
     topo::{Brep, EdgeId},
 };
@@ -126,4 +127,50 @@ fn a_chamfer_past_a_flat_with_no_arc_or_no_air_beyond_it_is_refused() {
         body = difference(&body, &cut).unwrap();
     }
     under_its_end(chamfer_edges(&body, &arcs(&body, 10.0), 1.5, "c"));
+}
+
+// Past the flats the ring runs on only through air. A wall standing 0.1 clear of a flat, and a lug
+// on a flat below where the chamfer meets it, keep all their material.
+#[test]
+fn a_chamfer_of_both_arcs_leaves_what_stands_past_the_flats() {
+    let shaft = double_d(10.0, [9.75; 2]);
+    let at = Frame::WORLD.translated(Vec3::new(-15.0, -15.0, -2.0));
+    let base = block(&at, Vec3::new(30.0, 30.0, 2.0), "base").unwrap();
+    let at = Frame::WORLD.translated(Vec3::new(9.85, -5.0, -2.0));
+    let wall = block(&at, Vec3::new(3.0, 10.0, TOP + 2.0), "wall").unwrap();
+    let body = union(&union(&shaft, &base).unwrap(), &wall).unwrap();
+    let out = chamfer_edges(&body, &arcs(&body, 10.0), 1.5, "c").unwrap();
+    took(&body, &out, chamfer_takes(10.0, [9.75; 2], 1.5));
+    let rays = Rays::new(&out).unwrap();
+    assert_eq!(rays.holds(Vec3::new(9.92, 0.0, TOP - 0.5)), Some(true));
+
+    let shaft = double_d(10.0, [7.0; 2]);
+    let at = Frame::WORLD.translated(Vec3::new(7.0, -2.0, 0.0));
+    let lug = block(&at, Vec3::new(4.0, 4.0, TOP - 1.5), "lug").unwrap();
+    let body = union(&shaft, &lug).unwrap();
+    let out = chamfer_edges(&body, &arcs(&body, 10.0), 4.0, "c").unwrap();
+    took(&body, &out, chamfer_takes(10.0, [7.0; 2], 4.0));
+    let rays = Rays::new(&out).unwrap();
+    assert_eq!(rays.holds(Vec3::new(9.5, 0.0, TOP - 2.0)), Some(true));
+}
+
+// Walls rising past the flats from the shaft's top hold material on the far side of the flats'
+// plane, and a corner edge picked at one end of a flat ends the far arc there with it, not on the
+// plane between the arcs. Either way the arcs do not make one ring, and each is refused as if
+// alone.
+#[test]
+fn arcs_that_do_not_both_end_across_a_flat_into_air_are_refused() {
+    let mut body = cylinder(&Frame::WORLD, 10.0, TOP, "s").unwrap();
+    for x in [9.75, -14.75] {
+        let at = Frame::WORLD.translated(Vec3::new(x, -5.0, 0.0));
+        let wall = block(&at, Vec3::new(5.0, 10.0, TOP + 6.0), "wall").unwrap();
+        body = union(&body, &wall).unwrap();
+    }
+    under_its_end(chamfer_edges(&body, &arcs(&body, 10.0), 1.5, "c"));
+
+    let body = double_d(10.0, [9.75; 2]);
+    let y = (10.0_f64 * 10.0 - 9.75 * 9.75).sqrt();
+    let corner = edge_at(&body, Vec3::new(9.75, -y, TOP / 2.0)).unwrap().0;
+    let [north, south] = arcs(&body, 10.0);
+    under_its_end(chamfer_edges(&body, &[north, south, corner], 1.5, "c"));
 }
