@@ -343,6 +343,7 @@ pub(super) fn blend(
     // body's faces whole, before the other pieces cut them: those go first.
     let mut order: Vec<(usize, Brep)> = pieces.into_iter().enumerate().collect();
     order.sort_by_key(|(r, _)| keeps[*r].is_some());
+    let round = FaceName::new(rolling::tool::MARK, "round");
     for (r, mut piece) in order {
         ctx.poll()?;
         for f in piece.face_ids().collect::<Vec<FaceId>>() {
@@ -357,7 +358,7 @@ pub(super) fn blend(
             } else if let (true, Some(k)) = (kept, keeps[r]) {
                 BTreeSet::from([FaceName::new(SIDE_MARK, format!("{}_{}", first_of[r], k))])
             } else if blend {
-                names.clone()
+                names.iter().cloned().chain([round.clone()]).collect()
             } else {
                 BTreeSet::new()
             };
@@ -384,6 +385,12 @@ pub(super) fn blend(
                  join the body: {e}"
             )),
         })?;
+        // A curved end wall can bend back into the piece's run on past a gap its whole section
+        // clears, and the piece would round the body again there, away from the run.
+        if patches(&out, &round, &blend_names) > 1 {
+            return unsupported("whose piece rounds the body again past a gap beyond its end");
+        }
+        out.rename_faces(|n| (*n != round).then(|| n.clone()));
     }
     let problems = check::check(&out);
     if !problems.is_empty() {
@@ -476,6 +483,32 @@ pub(super) fn contacts_on_body(
         }
     }
     on
+}
+
+/// How many patches the faces of `body` named `mark` make, any two in one where they share a
+/// vertex, as do faces named by any of `rounds` they touch: a run's round can meet its own other
+/// faces only at the point where its contacts cross, and can be cut in two by another run's round
+/// it crosses past a corner.
+pub(super) fn patches(body: &Brep, mark: &FaceName, rounds: &BTreeSet<FaceName>) -> usize {
+    let mut left: Vec<(bool, BTreeSet<VertexId>)> = body
+        .face_ids()
+        .filter(|&f| body.face(f).names.iter().any(|n| rounds.contains(n)))
+        .map(|f| {
+            let loops = body.face(f).loops.iter().map(|&lp| body.lp(lp));
+            let vertices = loops.flat_map(|l| l.coedges.iter().map(|&c| body.coedge_start(c)));
+            (body.face(f).names.contains(mark), vertices.collect())
+        })
+        .collect();
+    let mut count = 0;
+    while let Some((mut marked, mut patch)) = left.pop() {
+        while let Some(k) = left.iter().position(|(_, f)| !f.is_disjoint(&patch)) {
+            let (m, f) = left.swap_remove(k);
+            marked |= m;
+            patch.extend(f);
+        }
+        count += usize::from(marked);
+    }
+    count
 }
 
 /// The centre of the circle through `a`, `b` and `c`, or none where they lie on a line.
