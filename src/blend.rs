@@ -2139,7 +2139,7 @@ fn blend_settled(
                         (&sections, &outlines),
                         *i,
                         v,
-                        ends[*i][end],
+                        (origin, keep),
                     )
                 {
                     // The flat still trims the ring, which runs on past it only into air.
@@ -5917,21 +5917,22 @@ fn bends_away(body: &Brep, f: FaceId, at: Point3, n: Vec3, along: Vec3, o: &Outl
     }
 }
 
-/// The end at `v` of ring `i` on a flat parallel to its axis that part of its section lies nearer
-/// the axis than, with air past the flat, where the flat's straight edge across the ring's plane
-/// face runs to the vertex `far` of picked arc `j` of the same circle with the same section, as
-/// across a flat of a double-D shaft. The two pieces make one ring, and each ends on the plane
-/// through the axis square to the flat, where they meet. None at any other end.
+/// The end at `v` of ring `i` on a flat parallel to its axis, its plane through `origin` keeping
+/// the side `keep`, that part of its section lies nearer the axis than, with air past the flat,
+/// where the flat's straight edge across the ring's plane face runs to the vertex `far` of picked
+/// arc `j` of the same circle with the same section, as across a flat of a double-D shaft. The two
+/// pieces make one ring, and each ends on the plane through the axis square to the flat, where
+/// they meet. None at any other end.
 fn meets_across_flat(
     body: &Brep,
     picked: &[Picked],
     (sections, outlines): (&[Section], &[Outline]),
     i: usize,
     v: VertexId,
-    end: End,
+    (origin, keep): (Point3, Vec3),
 ) -> Option<(Clip, usize, VertexId)> {
     let (s, o) = (&sections[i], &outlines[i]);
-    let (Path::Ring { circle, .. }, End::Trim(Clip::Plane { origin, keep })) = (s.path, end) else {
+    let Path::Ring { circle, .. } = s.path else {
         return None;
     };
     if !s.convex
@@ -6008,11 +6009,16 @@ fn meets_across_flat(
 fn facing(b: &Brep, (origin, keep): (Point3, Vec3)) -> (usize, f64) {
     b.face_ids()
         .filter(|&f| {
-            matches!(&b.face(f).surface, Surface::Plane(p)
-                if parallel(p.frame.z, keep) && (p.frame.origin - origin).dot(keep).abs() <= tol::LINEAR)
+            let Surface::Plane(p) = &b.face(f).surface else {
+                return false;
+            };
+            parallel(p.frame.z, keep)
+                && (p.frame.origin - origin).dot(keep).abs() <= tol::LINEAR
                 && outward(b, f, origin).dot(keep) > 0.0
         })
-        .fold((0, 0.0), |(n, a), f| (n + 1, a + crate::measure::face_area(b, f)))
+        .fold((0, 0.0), |(n, a), f| {
+            (n + 1, a + crate::measure::face_area(b, f))
+        })
 }
 
 /// The end of a straight piece at a corner `v` where several planes besides its edge's own two
