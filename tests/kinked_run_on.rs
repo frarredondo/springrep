@@ -24,7 +24,7 @@ use springrep::{
     step,
     sweep::extrude,
     tol,
-    topo::Brep,
+    topo::{Brep, EdgeId},
 };
 
 /// Composite Simpson's rule over `[a, b]`.
@@ -572,64 +572,122 @@ fn a_straight_bevel_reaches_the_wall_after_a_short_hollow() {
     assert!((got - want).abs() < 1e-6, "removed {got}, want {want}");
 }
 
-#[test]
-fn a_rim_blend_runs_on_past_short_bevels_to_the_flat() {
-    // A shaft of radius 5 with a flat at x = 4, both its upright edges bevelled by 1. The upper
-    // bevel runs from (4, 2) on the flat to the point of the rim a chord of 1 from (4, 3), and its
-    // plane lies h from the axis, nearer than the circle of the top contact of a blend deeper than
-    // 5 − h. The flat past the bevel's end still meets that circle. A blend a little shallower
-    // than 5 − h meets the bevel's plane only past the bevel's end, after the flat.
+/// A shaft of radius 5 and 12 high with a flat at x = 4 and, `twin`, its mirror at x = −4, the
+/// upright edges of each flat bevelled by `b`; with the arc rim through (−5, 0, 12), or through
+/// (0, 5, 12) between twin flats.
+fn bevelled_shaft(b: f64, twin: bool) -> (Brep, EdgeId) {
     let a = 0.8_f64.acos();
-    let outline = vec![
-        NamedSegment::arc(Vec2::ZERO, 5.0, a, 2.0 * (PI - a), "arc"),
-        NamedSegment::line(Vec2::new(4.0, -3.0), Vec2::new(4.0, 3.0), "flat"),
-    ];
-    let shaft = extrude(&Profile::outline(outline), &Frame::WORLD, 12.0, "d").unwrap();
-    let uprights = [3.0, -3.0].map(|y| {
-        measure::edge_at(&shaft, Point3::new(4.0, y, 6.0))
-            .unwrap()
-            .0
-    });
-    let body = chamfer_edges(&shaft, &uprights, 1.0, "upright").unwrap();
-    let rim = measure::edge_at(&body, Point3::new(-5.0, 0.0, 12.0))
-        .unwrap()
-        .0;
-
-    let tip = a + 2.0 * 0.1_f64.asin();
-    let (dx, dy) = (5.0 * tip.cos() - 4.0, 5.0 * tip.sin() - 2.0);
-    let (nx, ny) = (dy / dx.hypot(dy), -dx / dx.hypot(dy));
-    let (h, phi) = (4.0 * nx + 2.0 * ny, ny.atan2(nx));
-    // At depth u in from the rim the circle of radius q = 5 − u holds material round from the
-    // first wall it meets on the upper half, at polar angle θ, to its mirror: the bevel's plane
-    // for q ≥ √20, past the bevel's end the flat.
-    let takes = |deep: &dyn Fn(f64) -> f64, d: f64| {
-        let f = |u: f64| {
-            let q = 5.0 - u;
-            let theta = if q * q >= 20.0 {
-                phi + (h / q).acos()
-            } else {
-                (4.0 / q).acos()
-            };
-            2.0 * q * (PI - theta) * deep(u)
-        };
-        let kink = 5.0 - 20.0_f64.sqrt();
-        adaptive_simpson(&f, 0.0, kink, 1e-12) + adaptive_simpson(&f, kink, d, 1e-12)
+    let (y, x) = (Vec2::new(0.0, 3.0), Vec2::new(4.0, 0.0));
+    let outline = if twin {
+        vec![
+            NamedSegment::arc(Vec2::ZERO, 5.0, a, PI - 2.0 * a, "top"),
+            NamedSegment::line(y - x, -y - x, "left"),
+            NamedSegment::arc(Vec2::ZERO, 5.0, PI + a, PI - 2.0 * a, "bottom"),
+            NamedSegment::line(x - y, x + y, "right"),
+        ]
+    } else {
+        vec![
+            NamedSegment::arc(Vec2::ZERO, 5.0, a, 2.0 * (PI - a), "arc"),
+            NamedSegment::line(x - y, x + y, "flat"),
+        ]
     };
-    for (round, d) in [(false, 0.75), (true, 0.75), (false, 0.546)] {
+    let shaft = extrude(&Profile::outline(outline), &Frame::WORLD, 12.0, "d").unwrap();
+    let sides: &[f64] = if twin { &[4.0, -4.0] } else { &[4.0] };
+    let uprights: Vec<EdgeId> = sides
+        .iter()
+        .flat_map(|&x| [3.0, -3.0].map(|y| Point3::new(x, y, 6.0)))
+        .map(|p| measure::edge_at(&shaft, p).unwrap().0)
+        .collect();
+    let body = chamfer_edges(&shaft, &uprights, b, "upright").unwrap();
+    let on_rim = if twin {
+        Point3::new(0.0, 5.0, 12.0)
+    } else {
+        Point3::new(-5.0, 0.0, 12.0)
+    };
+    let rim = measure::edge_at(&body, on_rim).unwrap().0;
+    (body, rim)
+}
+
+/// What a blend `d` deep on the rim of [`bevelled_shaft`] takes, `deep(u)` high at depth u in from
+/// the rim. Each bevel runs from 3 − b up the flat to the point of the rim a chord of b from the
+/// flat's corner, and its plane lies h from the axis. The circle of radius q = 5 − u holds
+/// material round from the first wall it meets on the upper half, at polar angle θ, to its mirror
+/// in y = 0, or in x = 0 between twin flats: the bevel's plane where q reaches the bevel's end on
+/// the flat, past that end the flat.
+fn bevelled_rim_takes(b: f64, twin: bool, deep: &dyn Fn(f64) -> f64, d: f64) -> f64 {
+    let tip = 0.8_f64.acos() + 2.0 * (b / 10.0).asin();
+    let (dx, dy) = (5.0 * tip.cos() - 4.0, 5.0 * tip.sin() - (3.0 - b));
+    let (nx, ny) = (dy / dx.hypot(dy), -dx / dx.hypot(dy));
+    let (h, phi) = (4.0 * nx + (3.0 - b) * ny, ny.atan2(nx));
+    let end = 4.0_f64.hypot(3.0 - b);
+    let f = |u: f64| {
+        let q = 5.0 - u;
+        let theta = if q >= end {
+            phi + (h / q).acos()
+        } else {
+            (4.0 / q).acos()
+        };
+        let arc = if twin {
+            PI - 2.0 * theta
+        } else {
+            2.0 * (PI - theta)
+        };
+        q * arc * deep(u)
+    };
+    let kink = (5.0 - end).min(d);
+    adaptive_simpson(&f, 0.0, kink, 1e-12) + adaptive_simpson(&f, kink, d, 1e-12)
+}
+
+/// Blends `round` or not, `d` deep, on the rim of [`bevelled_shaft`] with bevels of `b`, each
+/// checked against [`bevelled_rim_takes`].
+fn rim_blends_past_bevels(twin: bool, cases: &[(f64, bool, f64)]) {
+    for &(b, round, d) in cases {
+        let (body, rim) = bevelled_shaft(b, twin);
         let (out, want) = if round {
-            let want = takes(&|u| d - (2.0 * d * u - u * u).sqrt(), d);
+            let want = bevelled_rim_takes(b, twin, &|u| d - (2.0 * d * u - u * u).sqrt(), d);
             (fillet_edges(&body, &[rim], d, "rim"), want)
         } else {
-            (chamfer_edges(&body, &[rim], d, "rim"), takes(&|u| d - u, d))
+            let want = bevelled_rim_takes(b, twin, &|u| d - u, d);
+            (chamfer_edges(&body, &[rim], d, "rim"), want)
         };
-        let out = out.unwrap_or_else(|e| panic!("round {round}, d {d}: {e}"));
-        assert!(check::check(&out).is_empty(), "{:?}", check::check(&out));
+        let what = format!("bevel {b}, round {round}, d {d}");
+        let out = out.unwrap_or_else(|e| panic!("{what}: {e}"));
+        assert!(
+            check::check(&out).is_empty(),
+            "{what}: {:?}",
+            check::check(&out)
+        );
         let got = measure::volume(&body) - measure::volume(&out);
         assert!(
             (got - want).abs() < 1e-6,
-            "round {round}, d {d}: removed {got}, want {want}"
+            "{what}: removed {got}, want {want}"
         );
     }
+}
+
+#[test]
+fn a_rim_blend_runs_on_past_short_bevels_to_the_flat() {
+    // With bevels of 1 the bevel's plane lies 4.4533 from the axis, nearer than the circle of the
+    // top contact of a blend deeper than 0.5467, while the flat past the bevel's end still meets
+    // that circle. A blend a little shallower meets the bevel's plane only past the bevel's end,
+    // after the flat. Smaller bevels leave the section far from their planes.
+    rim_blends_past_bevels(
+        false,
+        &[
+            (1.0, false, 0.75),
+            (1.0, true, 0.75),
+            (1.0, false, 0.546),
+            (0.05, false, 0.75),
+            (0.5, true, 0.95),
+        ],
+    );
+}
+
+#[test]
+fn a_rim_blend_between_two_flats_runs_on_past_small_bevels() {
+    // The top arc alone, between flats at x = ±4. Each end stops on its own flat, short of y = 0,
+    // and leaves the bottom arc's rim sharp.
+    rim_blends_past_bevels(true, &[(0.1, false, 0.95), (0.02, true, 0.9)]);
 }
 
 /// A quarter disc of radius `r` about the origin, `h` high, its rim the circle's arc or the
