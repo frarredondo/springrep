@@ -1444,8 +1444,8 @@ fn blend_selected(
     // `Vanish`), the concave one first, as below. Picked by id, the piece cut off takes a new id:
     // the pick after the cut finds both pieces from the first pick, as after a concave cut. Only
     // one such point a chain is built so: with more, convex and concave pieces alternate along
-    // it, and that is refused below. A chamfer does not die out to a point, and is refused as
-    // between faces that meet tangentially.
+    // it, and that is refused below. A chamfer stays full width where the
+    // faces come flush: its section runs straight through without a split.
     let flips: Vec<(EdgeId, Vec<f64>)> = picked
         .iter()
         .filter(|_| matches!(kind, Kind::Fillet { .. }))

@@ -3134,15 +3134,14 @@ impl Roll<'_> {
         f: FaceId,
         d: f64,
     ) -> Result<Point3> {
-        let faces = self.links[i].faces;
-        let (nk, no) = (
-            outward(self.body, faces[k], e),
-            outward(self.body, faces[1 - k], e),
-        );
+        let nk = outward(self.body, self.links[i].faces[k], e);
         let Some(mut m) = along.cross(nk).unit() else {
             return unsupported("along which a face runs square to the edge");
         };
-        if m.dot(no) * self.side < 0.0 {
+        // The chain runs as side zero uses it. Its interior is to the
+        // left on that face, the other face's to the right, even where
+        // their normals coincide and the edge changes convexity.
+        if k == 0 {
             m = -m;
         }
         let mut q = e + m * d;
