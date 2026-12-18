@@ -219,6 +219,23 @@ fn a_blend_leaves_what_stands_in_a_short_cut() {
     holds(&out, &[Vec3::new(7.9, 0.0, TOP - 0.1)], &[]);
 }
 
+// With a post in one of two opposite keyways, the ring closes below the other alone. The steps
+// left below the post's keyway lie on the planes of the other keyway's walls too.
+#[test]
+fn a_blend_of_both_arcs_closes_below_the_keyway_with_no_post_in_it() {
+    let (d, h) = (1.2, 0.8);
+    let keys = cut(&cut(&shaft(), 0.0, 5.0, 2.0, h), PI, 5.0, 2.0, h);
+    let post = slab(7.0, -0.4, TOP - h, Vec3::new(0.8, 0.8, 2.0));
+    let body = union(&keys, &post).unwrap();
+    let rim = [arc(&body, PI / 2.0), arc(&body, -PI / 2.0)];
+    let post = [Vec3::new(7.4, 0.0, TOP - 0.4)];
+    let below = [Vec3::new(-7.98, 0.0, TOP - 0.85)];
+    let out = chamfer_edges(&body, &rim, d, "c").unwrap();
+    holds(&out, &post, &below);
+    let out = fillet_edges(&body, &rim, d, "f").unwrap();
+    holds(&out, &post, &below);
+}
+
 // Below the cut's floor the ring closes only through the shaft. Where a plate the shaft stands in
 // comes up to the flat's floor, or to just below it, the ring would cut a moat into the plate. A
 // plate up to the floor that starts short of the flat's plane is refused, as it was.
