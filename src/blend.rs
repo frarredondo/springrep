@@ -101,7 +101,7 @@ use crate::{
     error::invalid,
     geom::{Curve, Surface},
     math::{Frame, Point3, Vec2, Vec3},
-    profile::{NamedSegment, Profile, ProfileLoop, Segment},
+    profile::{NamedSegment, Profile, ProfileLoop, Segment, region::Region},
     sweep, tol,
     topo::{Brep, CoedgeId, CoedgeSpec, EdgeId, FaceId, FaceName, Facts, OnFace, PCurve, VertexId},
 };
@@ -2130,6 +2130,12 @@ fn blend_settled(
                 let (s, o) = (&sections[*i], &outlines[*i]);
                 let spline = matches!(s.path, Path::Prism { .. });
                 ends[*i][end] = wall_end(body, &picked[*i], o, v, spline)?;
+                if let Some(clip) =
+                    meets_across_flat(body, &picked, (&sections, &outlines), *i, v, ends[*i][end])
+                {
+                    ends[*i][end] = End::Trim(clip);
+                    continue;
+                }
                 beyonds[*i][end] = run::beyond(body, &picked, &picked[*i], s, o, v);
                 let plain = beyonds[*i][end]
                     .as_ref()
@@ -5874,6 +5880,122 @@ fn bends_away(body: &Brep, f: FaceId, at: Point3, n: Vec3, along: Vec3, o: &Outl
         Surface::Nurbs(s) => behind::nurbs_behind(s, at, n, reach),
         _ => false,
     }
+}
+
+/// The end at `v` of ring `i` on a flat parallel to its axis that part of its section lies nearer
+/// the axis than, where the flat's straight edge across the ring's plane face runs to another
+/// picked arc of the same circle with the same section, as across a flat of a double-D shaft. The
+/// two pieces make one ring, and each ends on the plane through the axis square to the flat,
+/// where they meet. None at any other end.
+fn meets_across_flat(
+    body: &Brep,
+    picked: &[Picked],
+    (sections, outlines): (&[Section], &[Outline]),
+    i: usize,
+    v: VertexId,
+    end: End,
+) -> Option<Clip> {
+    let (s, o) = (&sections[i], &outlines[i]);
+    let (Path::Ring { circle, .. }, End::Trim(Clip::Plane { origin, keep })) = (s.path, end) else {
+        return None;
+    };
+    if !s.convex
+        || keep.dot(circle.z).abs() > tol::ANGULAR
+        || nearest_axis(&o.profile.loops[0].segments)
+            >= (circle.origin - origin).dot(keep) - tol::LINEAR
+    {
+        return None;
+    }
+    let same = |j: usize| {
+        let Path::Ring { circle: c, .. } = sections[j].path else {
+            return false;
+        };
+        let mine = cap_points(o);
+        let theirs: Vec<Vec2> = cap_points(&outlines[j])
+            .into_iter()
+            .map(|q| Vec2::new(q.x, q.y * c.z.dot(circle.z)))
+            .collect();
+        let within = |a: &[Vec2], b: &[Vec2]| {
+            a.iter()
+                .all(|&p| b.iter().any(|&q| p.dist(q) <= tol::LINEAR))
+        };
+        c.origin.dist(circle.origin) <= tol::LINEAR
+            && parallel(c.z, circle.z)
+            && within(&mine, &theirs)
+            && within(&theirs, &mine)
+    };
+    let near = body.vertex(v).point;
+    let pk = &picked[i];
+    for &face in &pk.faces {
+        if !matches!(body.face(face).surface, Surface::Plane(_)) {
+            continue;
+        }
+        for &l in &body.face(face).loops {
+            for &c in &body.lp(l).coedges {
+                let id = body.coedge(c).edge;
+                let e = body.edge(id);
+                let far = match (e.start == v, e.end == v) {
+                    (true, false) => e.end,
+                    (false, true) => e.start,
+                    _ => continue,
+                };
+                if id == pk.edge || !matches!(e.curve, Some(Curve::Line(_))) {
+                    continue;
+                }
+                let meets = picked.iter().enumerate().any(|(j, other)| {
+                    let e = body.edge(other.edge);
+                    j != i
+                        && (e.start == far || e.end == far)
+                        && other.faces.contains(&face)
+                        && same(j)
+                });
+                if meets && flat_covers(body, pk, [v, far], &circle, o) {
+                    return Some(Clip::Plane {
+                        origin: circle.origin,
+                        keep: (near - body.vertex(far).point).unit()?,
+                    });
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Whether the flat a ring ends on at `ends[0]`, running across to `ends[1]`, lies on its plane all
+/// round the section `o` turned to it: no edge of the flat but those at its two ends passes inside
+/// the section there, as one over a shoulder short of the section's depth would. Past such a flat
+/// the ring runs on only through air.
+fn flat_covers(body: &Brep, pk: &Picked, ends: [VertexId; 2], circle: &Frame, o: &Outline) -> bool {
+    const SAMPLES: usize = 64;
+    let Ok(section) = Region::of(&o.profile) else {
+        return false;
+    };
+    let flats: Vec<FaceId> = faces_at(body, ends[0])
+        .into_iter()
+        .filter(|f| !pk.faces.contains(f))
+        .collect();
+    let [flat] = flats[..] else {
+        return false;
+    };
+    body.face(flat)
+        .loops
+        .iter()
+        .flat_map(|&l| &body.lp(l).coedges)
+        .all(|&c| {
+            let e = body.edge(body.coedge(c).edge);
+            if ends.iter().any(|&x| e.start == x || e.end == x) {
+                return true;
+            }
+            let Some(curve) = &e.curve else {
+                return false;
+            };
+            let (t0, t1) = e.range;
+            (0..=SAMPLES).all(|n| {
+                let rel = curve.eval(t0 + (t1 - t0) * n as f64 / SAMPLES as f64) - circle.origin;
+                let y = rel.dot(circle.z);
+                !section.contains(Vec2::new((rel - circle.z * y).norm(), y))
+            })
+        })
 }
 
 /// The end of a straight piece at a corner `v` where several planes besides its edge's own two
