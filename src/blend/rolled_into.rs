@@ -387,7 +387,7 @@ pub(super) fn blend(
         })?;
         // A curved end wall can bend back into the piece's run on past a gap its whole section
         // clears, and the piece would round the body again there, away from the run.
-        if patches(&out, &round) > 1 {
+        if patches(&out, &round, &blend_names) > 1 {
             return unsupported("whose piece rounds the body again past a gap beyond its end");
         }
         out.rename_faces(|n| (*n != round).then(|| n.clone()));
@@ -485,28 +485,28 @@ pub(super) fn contacts_on_body(
     on
 }
 
-/// How many patches the faces of `body` named `name` make, faces that share an edge being in one.
-fn patches(body: &Brep, name: &FaceName) -> usize {
-    let mut left: BTreeSet<FaceId> = body
+/// How many patches the faces of `body` named `mark` make, any two in one where they share a
+/// vertex, as do faces named by any of `rounds` they touch: a run's round can meet its own other
+/// faces only at the point where its contacts cross, and can be cut in two by another run's round
+/// it crosses past a corner.
+pub(super) fn patches(body: &Brep, mark: &FaceName, rounds: &BTreeSet<FaceName>) -> usize {
+    let mut left: Vec<(bool, BTreeSet<VertexId>)> = body
         .face_ids()
-        .filter(|&f| body.face(f).names.contains(name))
+        .filter(|&f| body.face(f).names.iter().any(|n| rounds.contains(n)))
+        .map(|f| {
+            let loops = body.face(f).loops.iter().map(|&lp| body.lp(lp));
+            let vertices = loops.flat_map(|l| l.coedges.iter().map(|&c| body.coedge_start(c)));
+            (body.face(f).names.contains(mark), vertices.collect())
+        })
         .collect();
     let mut count = 0;
-    while let Some(first) = left.pop_first() {
-        count += 1;
-        let mut next = vec![first];
-        while let Some(f) = next.pop() {
-            for &lp in &body.face(f).loops {
-                for &c in &body.lp(lp).coedges {
-                    for &d in body.edge_uses(body.coedge(c).edge) {
-                        let g = body.coedge_face(d);
-                        if left.remove(&g) {
-                            next.push(g);
-                        }
-                    }
-                }
-            }
+    while let Some((mut marked, mut patch)) = left.pop() {
+        while let Some(k) = left.iter().position(|(_, f)| !f.is_disjoint(&patch)) {
+            let (m, f) = left.swap_remove(k);
+            marked |= m;
+            patch.extend(f);
         }
+        count += usize::from(marked);
     }
     count
 }

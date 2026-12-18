@@ -44,7 +44,9 @@ use std::collections::BTreeSet;
 
 use super::{
     Clip, Kind, Picked, Rims, SIDE_MARK, bend_between, clipped, cuts_along, faces_at, leaving,
-    outward, remains, rolled_into::contacts_on_body, rolling, run, shared_edges, sides_on_body,
+    outward, remains,
+    rolled_into::{contacts_on_body, patches},
+    rolling, run, shared_edges, sides_on_body,
 };
 use crate::{
     Error, Result, boolean,
@@ -1224,6 +1226,7 @@ pub(super) fn blend(
     let mut queue: std::collections::VecDeque<(usize, Brep, bool)> =
         pieces.into_iter().map(|(r, p)| (r, p, false)).collect();
     let mut out = body.clone();
+    let round = FaceName::new(rolling::tool::MARK, "round");
     while let Some((r, mut piece, again)) = queue.pop_front() {
         ctx.poll()?;
         for f in piece.face_ids().collect::<Vec<FaceId>>() {
@@ -1240,7 +1243,11 @@ pub(super) fn blend(
                 BTreeSet::new()
             };
         }
-        let (tool, mut facts) = sides_on_body(piece.clone(), body, picked, &out);
+        let (mut tool, mut facts) = sides_on_body(piece.clone(), body, picked, &out);
+        tool.rename_faces(|n| {
+            let mark = blend_names.contains(n).then(|| round.clone());
+            [n.clone()].into_iter().chain(mark)
+        });
         // Its contacts lie on the faces of the body they touch.
         let touching = shared_edges(&out, &tool);
         facts.on_face.extend(touching.on_face);
@@ -1272,6 +1279,12 @@ pub(super) fn blend(
                 )));
             }
         }
+        // As [`super::rolled_into`] checks its own: past a gap a curved end wall bends back
+        // across, the piece would round the body again.
+        if patches(&out, &round, &blend_names) > 1 {
+            return unsupported("whose piece rounds the body again past a gap beyond its end");
+        }
+        out.rename_faces(|n| (*n != round).then(|| n.clone()));
     }
     // A wall can cut a run again beyond its corner.
     if group.iter().any(|&i| remains(body, picked[i].edge, &out)) {
