@@ -5672,14 +5672,21 @@ fn overlap(
                 let (dir_b, wb) = outlines[j].reach[l];
                 // On a face straight across both sections the strips share one line, and one
                 // running the same way as this one starts at its edge and reaches away from it.
-                let lift =
-                    |q: Vec2| in_section(&sections[i], sections[j].path.place_along(q, 0.5)).0;
-                let pb = sections[j].p;
+                let dir_b = match (sections[i].path, sections[j].path) {
+                    (Path::Prism { frame: fa, .. }, Path::Prism { frame: fb, .. }) => {
+                        let v = fb.x * dir_b.x + fb.y * dir_b.y;
+                        Vec2::new(v.dot(fa.x), v.dot(fa.y))
+                    }
+                    (Path::Ring { circle: ca, .. }, Path::Ring { circle: cb, .. }) => {
+                        Vec2::new(dir_b.x, dir_b.y * cb.z.dot(ca.z))
+                    }
+                    _ => Vec2::ZERO,
+                };
                 let straight = matches!(
                     (sections[i].trace[k], sections[j].trace[l]),
                     (Trace::Line, Trace::Line)
                 );
-                let away = straight && (lift(pb + dir_b) - lift(pb)).dot(dir) > 0.0;
+                let away = straight && dir_b.dot(dir) > 0.0;
                 let toward = if away { 0.0 } else { wb };
                 let (t0, t1) = eb.range;
                 let Some(cv) = &eb.curve else { continue };
