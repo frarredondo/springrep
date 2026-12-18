@@ -2,7 +2,8 @@
 //! chamfered by 0.3 mm. The notch's axis is upright, 85.3171 mm from the disc's, and its radius at
 //! height z is 35.726 − 0.1z, so it reaches 0.4089 mm into the top rim and further into the bottom
 //! one: deeper than the bevel at every height. Each section of the result is a disc with one bite
-//! out of its side, so the result is one shell.
+//! out of its side, so the result is one shell. So it is with the notch moved out until it reaches
+//! only 0.301 mm into the top rim, a hundredth of a millimetre past the bevel.
 //!
 //! At radius r and height z the notch takes the arc of the circle that lies within ρ(z) of its
 //! axis, 2 acos((r² + d² − ρ²) / 2rd) of it, d the distance between the axes. A bevel takes the
@@ -24,19 +25,19 @@ use springrep::{
 const R: f64 = 50.0;
 const DEPTH: f64 = 4.0;
 const SETBACK: f64 = 0.3;
-/// The notch's radius on the disc's top face, and how far into the disc it reaches there.
+/// The notch's radius on the disc's top face.
 const NOTCH: f64 = 35.726;
-const REACH: f64 = 0.4089;
 /// The direction of the notch's axis from the disc's, about z.
 const TOWARD: f64 = 1.9515;
 
-fn axis_distance() -> f64 {
-    R + NOTCH - REACH
+/// The distance between the axes where the notch reaches `reach` into the disc's top face.
+fn axis_distance(reach: f64) -> f64 {
+    R + NOTCH - reach
 }
 
-/// The disc from z = −4 to 0, its seam turned `seam` about z, with the notch cut.
-fn notched(seam: f64) -> Brep {
-    let d = axis_distance();
+/// The disc from z = −4 to 0, its seam turned `seam` about z, with the notch cut `reach` into it.
+fn notched(reach: f64, seam: f64) -> Brep {
+    let d = axis_distance(reach);
     let at = Frame::WORLD.translated(Vec3::new(d * TOWARD.cos(), d * TOWARD.sin(), -4.5));
     let notch = cone(&at, NOTCH + 0.45, NOTCH - 0.05, 5.0, "notch").unwrap();
     let x = Vec3::new(seam.cos(), seam.sin(), 0.0);
@@ -44,9 +45,9 @@ fn notched(seam: f64) -> Brep {
     difference(&cylinder(&base, R, DEPTH, "disc").unwrap(), &notch).unwrap()
 }
 
-/// The angle of the circle of radius `r` at height `z` that the notch leaves.
-fn kept(r: f64, z: f64) -> f64 {
-    let (d, rho) = (axis_distance(), NOTCH - 0.1 * z);
+/// The angle of the circle of radius `r` at height `z` that the notch cut `reach` in leaves.
+fn kept(reach: f64, r: f64, z: f64) -> f64 {
+    let (d, rho) = (axis_distance(reach), NOTCH - 0.1 * z);
     let cos = (r * r + d * d - rho * rho) / (2.0 * r * d);
     TAU - 2.0 * cos.clamp(-1.0, 1.0).acos()
 }
@@ -62,14 +63,14 @@ fn simpson(f: impl Fn(f64) -> f64, a: f64, b: f64) -> f64 {
 
 /// What the bevel of the rim at height `rim` takes: at depth `t` into the disc its section runs
 /// from radius `R − SETBACK + t` out to the side.
-fn bevel(rim: f64) -> f64 {
+fn bevel(reach: f64, rim: f64) -> f64 {
     let inward = if rim < 0.0 { 1.0 } else { -1.0 };
-    let across = |t: f64| simpson(|r| kept(r, rim + inward * t) * r, R - SETBACK + t, R);
+    let across = |t: f64| simpson(|r| kept(reach, r, rim + inward * t) * r, R - SETBACK + t, R);
     simpson(across, 0.0, SETBACK)
 }
 
-fn chamfered(seam: f64, rims: &[f64]) {
-    let body = notched(seam);
+fn chamfered(reach: f64, seam: f64, rims: &[f64]) {
+    let body = notched(reach, seam);
     let edges: Vec<_> = rims
         .iter()
         .map(|&z| measure::edge_at(&body, Vec3::new(R, 0.0, z)).unwrap().0)
@@ -86,7 +87,7 @@ fn chamfered(seam: f64, rims: &[f64]) {
         .collect();
     assert_eq!(shells.len(), 1, "faces of each shell: {shells:?}");
     let got = measure::volume(&body) - measure::volume(&out);
-    let want: f64 = rims.iter().map(|&z| bevel(z)).sum();
+    let want: f64 = rims.iter().map(|&z| bevel(reach, z)).sum();
     assert!(
         (got - want).abs() <= 1e-8 * want,
         "{got:.12} against {want:.12}: off by {:e}",
@@ -96,10 +97,16 @@ fn chamfered(seam: f64, rims: &[f64]) {
 
 #[test]
 fn a_top_rim_bevel_beside_a_shallow_conical_notch_is_one_shell() {
-    chamfered(4.0, &[0.0]);
+    chamfered(0.4089, 4.0, &[0.0]);
 }
 
 #[test]
 fn both_rim_bevels_beside_a_shallow_conical_notch_are_one_shell() {
-    chamfered(0.2992, &[0.0, -DEPTH]);
+    chamfered(0.4089, 0.2992, &[0.0, -DEPTH]);
+}
+
+#[test]
+fn bevels_beside_a_conical_notch_just_deeper_than_them_are_one_shell() {
+    chamfered(0.301, 4.0, &[0.0]);
+    chamfered(0.301, 0.2992, &[0.0, -DEPTH]);
 }
