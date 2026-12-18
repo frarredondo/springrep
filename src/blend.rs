@@ -4253,9 +4253,14 @@ struct Redo {
 /// A convex toroidal round crossed at both ends by the selected chains.
 /// At or beyond its tube radius the ball cannot trace the old round.
 fn crossed_tube(body: &Brep, picked: &[Picked], radius: f64) -> Option<Redo> {
-    let mut tubes:BTreeSet<_>=picked.iter().flat_map(|pk|pk.faces).filter(|&f|{
-        matches!(&body.face(f).surface,Surface::Torus(t) if radius>=t.minor && !body.face(f).reversed)
-    }).collect();
+    let mut tubes: BTreeSet<_> = picked
+        .iter()
+        .flat_map(|pk| pk.faces)
+        .filter(|&f| {
+            let face = body.face(f);
+            matches!(&face.surface, Surface::Torus(t) if radius >= t.minor && !face.reversed)
+        })
+        .collect();
     if tubes.len() != 1 {
         return None;
     }
@@ -4283,7 +4288,10 @@ impl Redo {
         {
             return Ok(edge);
         }
-        Err(Error::Unsupported("an earlier round run on round a later one, whose faces do not meet again along one edge".into()))
+        Err(Error::Unsupported(
+            "an earlier round run on round a later one, whose faces do not meet again along one edge"
+                .into(),
+        ))
     }
 }
 
