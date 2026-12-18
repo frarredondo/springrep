@@ -521,7 +521,7 @@ pub(super) fn beyond(
             walked.push(c);
             // A contact that ends on the edge's far vertex leaves that vertex where it is, on the
             // contact; the trims are the same, but sewing has no point to cut the edge back to.
-            if f_far.abs() <= tol::LINEAR {
+            if tol::within(f_far.abs(), tol::LINEAR, curve.eval(far)) {
                 out.on_vertex = true;
                 break;
             }
