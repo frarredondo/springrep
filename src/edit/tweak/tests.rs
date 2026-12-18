@@ -748,13 +748,20 @@ fn a_ball_s_flat_closed_by_its_sphere_shrinking_through_it_is_taken_out() {
         NamedSegment::line(Vec2::new(r, cut), Vec2::new(0.0, cut), "top"),
         NamedSegment::line(Vec2::new(0.0, cut), Vec2::new(0.0, -5.0), "axis"),
     ]);
-    let plane = Frame::new(Point3::ZERO, -Vec3::Y, Vec3::X).unwrap();
-    let b = sweep::revolve(&half, &plane, Point3::ZERO, Vec3::Z, TAU, "box").unwrap();
-    let out = offset_faces(&b, &HashMap::from([(face(&b, "skin"), -1.0)])).unwrap();
-    assert!(check::check(&out).is_empty(), "{:?}", check::check(&out));
-    let want = 256.0 * PI / 3.0;
-    assert!((measure::volume(&out) - want).abs() < 1e-7 * want);
-    assert_eq!(out.face_count(), 1);
+    for angle in [0.0, 0.6, 1.2, 2.4] {
+        let f = Frame::WORLD.transformed(&Transform::rotation(
+            Vec3::new(2., -1., 4.),
+            Vec3::new(1., 2., 3.),
+            angle,
+        ));
+        let plane = Frame::new(f.origin, -f.y, f.x).unwrap();
+        let b = sweep::revolve(&half, &plane, f.origin, f.z, TAU, "box").unwrap();
+        let out = offset_faces(&b, &HashMap::from([(face(&b, "skin"), -1.0)])).unwrap();
+        assert!(check::check(&out).is_empty(), "{:?}", check::check(&out));
+        let want = 256.0 * PI / 3.0;
+        assert!((measure::volume(&out) - want).abs() < 1e-7 * want);
+        assert_eq!(out.face_count(), 1);
+    }
 }
 
 // A cylinder of radius 5 from z 0 to 10 capped by the half ball of radius 5 about (0, 0, 10), its
@@ -807,24 +814,26 @@ fn holes_widened_until_they_merge_leave_one_opening() {
 #[test]
 fn a_round_moved_further_than_its_radius_keeps_its_arcs() {
     use std::f64::consts::PI;
-    let body = crate::primitive::block(&Frame::WORLD, Vec3::new(40.0, 30.0, 10.0), "box").unwrap();
-    let b = crate::blend::fillet(&body, &[("box.end", "box.v_max")], 3.0, "round").unwrap();
-    let faces: Vec<FaceId> = b
-        .face_ids()
-        .filter(|&f| {
-            let names = &b.face(f).names;
-            names.contains(&FaceName::new("box", "end"))
-                || names.iter().any(|n| n.feature == "round")
-        })
-        .collect();
-    let out = move_faces_by(
-        &b,
-        &faces,
-        &Transform::translation(Vec3::new(0.0, 0.0, 6.0)),
-    )
-    .unwrap();
-    let want = 40.0 * 30.0 * 16.0 - (1.0 - PI / 4.0) * 9.0 * 40.0;
-    assert!((measure::volume(&out) - want).abs() < 1e-7 * want);
+    for angle in [0.0, 0.6, 1.2, 2.4] {
+        let frame = Frame::WORLD.transformed(&Transform::rotation(
+            Vec3::new(2., -1., 4.),
+            Vec3::new(1., 2., 3.),
+            angle,
+        ));
+        let body = crate::primitive::block(&frame, Vec3::new(40.0, 30.0, 10.0), "box").unwrap();
+        let b = crate::blend::fillet(&body, &[("box.end", "box.v_max")], 3.0, "round").unwrap();
+        let faces: Vec<FaceId> = b
+            .face_ids()
+            .filter(|&f| {
+                let names = &b.face(f).names;
+                names.contains(&FaceName::new("box", "end"))
+                    || names.iter().any(|n| n.feature == "round")
+            })
+            .collect();
+        let out = move_faces_by(&b, &faces, &Transform::translation(frame.z * 6.0)).unwrap();
+        let want = 40.0 * 30.0 * 16.0 - (1.0 - PI / 4.0) * 9.0 * 40.0;
+        assert!((measure::volume(&out) - want).abs() < 1e-7 * want);
+    }
 }
 
 // A plate of radius 8 from z −4 to 0 under a post of radius 3 up to z 8, the concave edge between

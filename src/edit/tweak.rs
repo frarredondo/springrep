@@ -1777,10 +1777,17 @@ fn move_faces_carried(
             continue;
         }
         let on: Vec<&Surface> = faces.iter().map(|&f| surface_of(f)).collect();
-        let pinned = pins.get(&v).or(poles.get(&v)).copied().filter(|&q| {
-            on.iter()
-                .all(|s| crate::boolean::csi::signed_distance(s, q).abs() <= 1e-2 * tol::LINEAR)
-        });
+        // A rigidly carried corner can still lie on all the fixed faces,
+        // notably where a moved round stays tangent to a stationary wall.
+        let pinned = pins
+            .get(&v)
+            .or(poles.get(&v))
+            .copied()
+            .or_else(|| motion.map(|m| m.point(p)))
+            .filter(|&q| {
+                on.iter()
+                    .all(|s| crate::boolean::csi::signed_distance(s, q).abs() <= 1e-2 * tol::LINEAR)
+            });
         let fixed: Vec<FaceId> = faces
             .iter()
             .copied()
