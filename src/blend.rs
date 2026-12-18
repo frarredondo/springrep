@@ -3591,8 +3591,7 @@ fn by_tools(
         && corners.is_empty()
         && crossed.is_empty()
         && ridges.is_empty()
-        && balls.is_empty()
-        && add_pieces.is_empty();
+        && balls.is_empty();
     let mut cuts = joined(joints, cut_pieces)?;
     let mut adds = joined(joints, add_pieces)?;
     // First: on the body as it is, the patch's point lies on the concave edge alone, where once
@@ -3626,7 +3625,7 @@ fn by_tools(
     };
     // Pieces cut alone commute. Where a straight piece cut after the arcs of its rim fails to
     // split the faces their rounds left, or to close the solid, the straight pieces are cut first.
-    if alone && rings.contains(&true) && rings.contains(&false) {
+    if alone && !rings.is_sorted() {
         return match cuts.iter().cloned().try_fold(out.clone(), cut) {
             Err(Error::Numerical(_) | Error::InvalidResult(_)) => {
                 let (straight, round): (Vec<_>, Vec<_>) =
