@@ -495,7 +495,7 @@ fn slabbed(ctx: &Ctx, b: &Brep, by: &HashMap<FaceId, f64>) -> Result<Brep> {
 /// of an edge between `f` and `g`, the moved surfaces meet at `p + α·n_f + β·n_g`, with
 /// `α + β·c = d_f` and `α·c + β = d_g` for `c = n_f·n_g`. That lies over the point
 /// `p + β·(n_g − c·n_f)` of `f`'s surface. Only points that move off the face across their edge
-/// are given, and none where the faces are tangent.
+/// are given, and none where the faces are tangent or the surface's parameters degenerate.
 fn edges_moved_onto(b: &Brep, f: FaceId, by: &HashMap<FaceId, f64>) -> Vec<(Vec2, Vec2)> {
     let outward = |g: FaceId, p: Point3| {
         let s = &b.face(g).surface;
@@ -524,7 +524,9 @@ fn edges_moved_onto(b: &Brep, f: FaceId, by: &HashMap<FaceId, f64>) -> Vec<(Vec2
             let ts = check::coedge_params(b, c, 4);
             for (&t, uv) in ts.iter().zip(b.coedge_uvs(c, &ts)) {
                 let (p, su, sv) = s.d1(uv.x, uv.y);
-                let (n_f, n_g) = (outward(f, p), outward(g, p));
+                let n_f = s.normal(uv.x, uv.y);
+                let n_f = if b.face(f).reversed { -n_f } else { n_f };
+                let n_g = outward(g, p);
                 let cos = n_f.dot(n_g);
                 let sin2 = 1.0 - cos * cos;
                 if sin2 <= tol::TANGENT * tol::TANGENT {
@@ -540,7 +542,7 @@ fn edges_moved_onto(b: &Brep, f: FaceId, by: &HashMap<FaceId, f64>) -> Vec<(Vec2
                 // `w` in the surface's parameters, through its first fundamental form.
                 let (uu, uv_, vv) = (su.dot(su), su.dot(sv), sv.dot(sv));
                 let det = uu * vv - uv_ * uv_;
-                if det <= 0.0 {
+                if det <= tol::LINEAR * tol::LINEAR {
                     continue;
                 }
                 let (wu, wv) = (su.dot(w), sv.dot(w));
@@ -594,8 +596,8 @@ fn offset_kept(b: &Brep, by: &HashMap<FaceId, f64>) -> Result<Brep> {
                     hi = Vec2::new(hi.x.max(h.x), hi.y.max(h.y));
                 }
                 // An edge where a face meets a neighbour at a slant moves across the face's
-                // surface, and can pass the room of a box held to a spline's domain: the box
-                // reaches a tenth past where each edge goes.
+                // surface, and can pass the room of a box held to a spline's domain: where an
+                // edge leaves the box, the box reaches a tenth past where it goes.
                 let whole = |(a, z): (f64, f64), period: Option<f64>| {
                     period.is_some_and(|p| z - a >= p - 1e-9 * p)
                 };
@@ -603,10 +605,10 @@ fn offset_kept(b: &Brep, by: &HashMap<FaceId, f64>) -> Result<Brep> {
                     (whole(u, surface.u_period()), whole(v, surface.v_period()));
                 for (from, to) in faces.iter().flat_map(|&f| edges_moved_onto(b, f, by)) {
                     let q = to + (to - from) * 0.1;
-                    if !whole_u {
+                    if !whole_u && (to.x < u.0 || to.x > u.1) {
                         u = (u.0.min(q.x), u.1.max(q.x));
                     }
-                    if !whole_v {
+                    if !whole_v && (to.y < v.0 || to.y > v.1) {
                         v = (v.0.min(q.y), v.1.max(q.y));
                     }
                 }
