@@ -1,13 +1,15 @@
 //! Several parts in one STEP file, each written once and placed by its instances, and what a read
-//! says of each body: its part's name, the uses that place it, and its colour.
+//! says of each body: its part's name, the uses that place it, its colour and its material.
 
 use std::f64::consts::{FRAC_PI_2, PI};
 
 use springrep::{
     Error, check,
-    math::{Frame, Transform, Vec3},
+    math::{Frame, Transform, Vec2, Vec3},
     measure, primitive,
+    profile::Profile,
     step::{self, Instance, Part},
+    sweep::extrude,
     topo::Brep,
 };
 
@@ -142,6 +144,223 @@ fn a_file_of_one_part_names_its_body_and_gives_it_no_use() {
     assert_eq!(import.bodies.len(), 1);
     assert_eq!(import.bodies[0].name.as_deref(), Some("lone"));
     assert!(import.bodies[0].instance.is_empty() && import.bodies[0].colour.is_none());
+}
+
+/// A shaft 40 long and 10 across, standing on the origin.
+fn shaft() -> Brep {
+    primitive::cylinder(&Frame::WORLD, 5.0, 40.0, "shaft").unwrap()
+}
+
+/// A sleeve 20 long and 16 across, its bore the shaft's size.
+fn sleeve() -> Brep {
+    let bore = Profile::circle(Vec2::ZERO, 10.0).loops;
+    let section = Profile::circle(Vec2::ZERO, 16.0).with_holes(bore);
+    extrude(&section, &Frame::WORLD, 20.0, "sleeve").unwrap()
+}
+
+/// The shaft, and the sleeve on it 10 up.
+fn drive() -> String {
+    let (shaft, sleeve) = (shaft(), sleeve());
+    let parts = [
+        Part::new("shaft", &shaft, None),
+        Part::new("sleeve", &sleeve, None),
+    ];
+    let instances = [
+        Instance::new("shaft-1", 0, Transform::IDENTITY),
+        Instance::new(
+            "sleeve-1",
+            1,
+            Transform::translation(Vec3::new(0.0, 0.0, 10.0)),
+        ),
+    ];
+    step::write_assembly("drive", &parts, &instances).unwrap()
+}
+
+/// The STEP ids of the definition of product `name` in `text`, a file this kernel wrote, and of
+/// that definition's shape.
+fn definition_of(text: &str, name: &str) -> (String, String) {
+    let id = |entity: String| {
+        let line = text.lines().find(|line| {
+            line.split_once('=')
+                .is_some_and(|(_, e)| e.starts_with(&entity))
+        });
+        let id = line.and_then(|line| line.split_once('=')).map(|(id, _)| id);
+        id.unwrap_or_else(|| panic!("no {entity}")).to_string()
+    };
+    let product = id(format!("PRODUCT('{name}',"));
+    let formation = id(format!("PRODUCT_DEFINITION_FORMATION('','',{product});"));
+    let definition = id(format!("PRODUCT_DEFINITION('design','',{formation},"));
+    let shape = id(format!("PRODUCT_DEFINITION_SHAPE('','',{definition});"));
+    (definition, shape)
+}
+
+/// `text` with a property of `definition` added as other systems write a part's material: a
+/// `PROPERTY_DEFINITION` named `property`, and a representation of it named `representation`
+/// that holds `DESCRIPTIVE_REPRESENTATION_ITEM(item)`. The new instances are numbered from `n`.
+fn with_property(
+    text: &str,
+    n: u64,
+    definition: &str,
+    property: &str,
+    representation: &str,
+    item: &str,
+) -> String {
+    let (context, rep, held, link) = (n + 1, n + 2, n + 3, n + 4);
+    let extra = format!(
+        "#{n}=PROPERTY_DEFINITION('{property}','',{definition});\n\
+         #{context}=REPRESENTATION_CONTEXT('','');\n\
+         #{rep}=REPRESENTATION('{representation}',(#{held}),#{context});\n\
+         #{held}=DESCRIPTIVE_REPRESENTATION_ITEM({item});\n\
+         #{link}=PROPERTY_DEFINITION_REPRESENTATION(#{n},#{rep});\n\
+         ENDSEC;\nEND-ISO-10303-21;\n"
+    );
+    text.replace("ENDSEC;\nEND-ISO-10303-21;\n", &extra)
+}
+
+/// `text` with `definition` made of a material, as [`with_property`] writes it: its descriptive
+/// item's name is `id` and its description `name`.
+fn with_material(text: &str, n: u64, definition: &str, id: &str, name: &str) -> String {
+    let item = format!("'{id}','{name}'");
+    with_property(
+        text,
+        n,
+        definition,
+        "material property",
+        "material name",
+        &item,
+    )
+}
+
+/// A body's product name, and its material's id and name.
+type Named<'a> = (Option<&'a str>, Option<(&'a str, &'a str)>);
+
+/// Each body's product name, and its material's id and name.
+fn names(import: &step::Import) -> Vec<Named<'_>> {
+    let named = import.bodies.iter().map(|b| {
+        let material = b.material.as_ref();
+        let material = material.map(|m| (m.id.as_str(), m.name.as_str()));
+        (b.name.as_deref(), material)
+    });
+    named.collect()
+}
+
+#[test]
+fn each_part_gives_its_bodies_its_material() {
+    let text = drive();
+    // Files give a part's material as a property of its definition, or of the definition's shape.
+    let (_, shaft_shape) = definition_of(&text, "shaft");
+    let (sleeve, _) = definition_of(&text, "sleeve");
+    let text = with_material(&text, 900100, &shaft_shape, "steel", "steel");
+    let text = with_material(&text, 900200, &sleeve, "copper", "copper");
+    let import = step::read(text.as_bytes(), "in").unwrap();
+    assert!(import.rejected.is_empty(), "{:?}", import.rejected);
+    assert_eq!(
+        names(&import),
+        [
+            (Some("shaft"), Some(("steel", "steel"))),
+            (Some("sleeve"), Some(("copper", "copper")))
+        ]
+    );
+}
+
+#[test]
+fn a_materials_id_is_its_items_name_and_its_name_the_items_description() {
+    let text = written();
+    let (block, _) = definition_of(&text, "block");
+    // Where one of the two is empty, both are the other; an item with neither gives no material.
+    let cases = [
+        (
+            ("MAT-001", "Stainless steel 1.4301"),
+            Some(("MAT-001", "Stainless steel 1.4301")),
+        ),
+        (("steel", ""), Some(("steel", "steel"))),
+        (("", "steel"), Some(("steel", "steel"))),
+        (("", ""), None),
+    ];
+    for ((id, name), want) in cases {
+        let text = with_material(&text, 900100, &block, id, name);
+        let import = step::read(text.as_bytes(), "in").unwrap();
+        assert!(import.rejected.is_empty(), "{:?}", import.rejected);
+        assert_eq!(names(&import)[0], (Some("block"), want));
+    }
+}
+
+#[test]
+fn every_solid_of_a_part_has_its_material() {
+    let mut pins = primitive::cylinder(&Frame::WORLD, 2.0, 10.0, "pin").unwrap();
+    let beside = Frame::WORLD.translated(Vec3::new(20.0, 0.0, 0.0));
+    pins.append(&primitive::cylinder(&beside, 2.0, 10.0, "pin").unwrap());
+    let parts = [Part::new("pins", &pins, None)];
+    let instances = [Instance::new("pins-1", 0, Transform::IDENTITY)];
+    let text = step::write_assembly("rack", &parts, &instances).unwrap();
+    let (definition, _) = definition_of(&text, "pins");
+    let text = with_material(&text, 900100, &definition, "brass", "brass");
+    let import = step::read(text.as_bytes(), "in").unwrap();
+    assert!(import.rejected.is_empty(), "{:?}", import.rejected);
+    assert_eq!(
+        names(&import),
+        [(Some("pins"), Some(("brass", "brass"))); 2]
+    );
+    assert_ne!(import.bodies[0].step_id, import.bodies[1].step_id);
+}
+
+#[test]
+fn a_part_without_a_material_gives_its_bodies_none() {
+    let text = written();
+    let import = step::read(text.as_bytes(), "in").unwrap();
+    assert!(import.bodies.iter().all(|b| b.material.is_none()));
+    // Another part's material is not the block's, and the block keeps its name and colour.
+    let (post, _) = definition_of(&text, "post");
+    let text = with_material(&text, 900100, &post, "steel", "steel");
+    let import = step::read(text.as_bytes(), "in").unwrap();
+    assert!(import.rejected.is_empty(), "{:?}", import.rejected);
+    let want = [
+        (Some("block"), None),
+        (Some("post"), Some(("steel", "steel"))),
+        (Some("post"), Some(("steel", "steel"))),
+    ];
+    assert_eq!(names(&import), want);
+    assert_eq!(import.bodies[0].colour, Some(RED));
+}
+
+#[test]
+fn only_a_representation_named_material_name_gives_a_material() {
+    let text = written();
+    let (block, _) = definition_of(&text, "block");
+    // A part number, and a density given as text, are properties of the part but do not give its
+    // material.
+    let text = with_property(
+        &text,
+        900100,
+        &block,
+        "part number",
+        "part number",
+        "'P-100','P-100'",
+    );
+    let text = with_property(
+        &text,
+        900200,
+        &block,
+        "material property",
+        "density",
+        "'density','7.85 g/cm3'",
+    );
+    let import = step::read(text.as_bytes(), "in").unwrap();
+    assert_eq!(import.bodies[0].material, None);
+    // The representation's name is matched in any case, and the first material the file gives
+    // the part is kept.
+    let text = with_property(
+        &text,
+        900300,
+        &block,
+        "material property",
+        "Material Name",
+        "'steel','steel'",
+    );
+    let text = with_material(&text, 900400, &block, "copper", "copper");
+    let import = step::read(text.as_bytes(), "in").unwrap();
+    assert!(import.rejected.is_empty(), "{:?}", import.rejected);
+    assert_eq!(names(&import)[0], (Some("block"), Some(("steel", "steel"))));
 }
 
 #[test]

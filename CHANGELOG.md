@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+`step::Body` has `material`, a `step::Material` with an `id` and a `name`: the
+material of the product whose shape holds the solid. It is read from a
+representation named `material name` of a property of the product's definition
+or of its shape. The descriptive item's name is the `id` and its description the
+`name`; where one of the two is empty, both are the other (#562).
+
 ## 2.5.0
 
 `boolean::imprint` takes `Glue::Partial` and `Glue::Full`, the caller's promise
