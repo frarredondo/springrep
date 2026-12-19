@@ -6,6 +6,10 @@
 //! `q ≤ h` it takes nothing. A blend of both arcs that cuts `t(q)` deep at radius `q` takes the
 //! integral of `t(q)·q·(2π − 2·acos(min(1, h₀/q)) − 2·acos(min(1, h₁/q)))` over the radii it
 //! reaches.
+//!
+//! A pocket cut to such an outline has the same arcs round its floor (issues #779 and #780). A
+//! fill of them stands as high at each radius as the blend of the shaft's rim cuts deep there, so
+//! it adds what that takes.
 
 use std::f64::consts::PI;
 
@@ -49,6 +53,50 @@ fn d_shaft(r: f64, h: f64) -> Brep {
     extrude(&outline, &Frame::WORLD, TOP, "d").unwrap()
 }
 
+/// A shaft of radius `r` and height [`TOP`] with three flats `h` from its axis, evenly spaced, the
+/// first at x = `h`.
+fn three_flats(r: f64, h: f64) -> Brep {
+    let a = (h / r).acos();
+    let step = 2.0 * PI / 3.0;
+    let p = |t: f64| Vec2::new(r * t.cos(), r * t.sin());
+    let mut sides = Vec::new();
+    for t in [0.0, step, 2.0 * step] {
+        sides.push(NamedSegment::line(p(t - a), p(t + a), "flat"));
+        sides.push(NamedSegment::arc(
+            Vec2::ZERO,
+            r,
+            t + a,
+            step - 2.0 * a,
+            "arc",
+        ));
+    }
+    extrude(&Profile::outline(sides), &Frame::WORLD, TOP, "t").unwrap()
+}
+
+/// A plate from z = −2 to 6 with `shaft` cut from it: a pocket whose floor at z = 0 has the
+/// shaft's outline.
+fn pocket(shaft: &Brep) -> Brep {
+    let at = Frame::WORLD.translated(Vec3::new(-20.0, -20.0, -2.0));
+    let plate = block(&at, Vec3::new(40.0, 40.0, 8.0), "plate").unwrap();
+    difference(&plate, shaft).unwrap()
+}
+
+/// `body` as built, and turned and moved off the axes, each with its edges through `on`.
+fn placed(body: Brep, on: &[Vec3]) -> [(Brep, Vec<EdgeId>); 2] {
+    let z = Vec3::new(0.27, -0.43, 0.86);
+    let f = Frame::new(Vec3::new(3.1, -7.2, 11.5), z, Vec3::new(0.4, 0.9, 0.13)).unwrap();
+    let mut moved = body.clone();
+    let turn = [0, 1, 2].map(|i| [f.x, f.y, f.z].map(|a| [a.x, a.y, a.z][i]));
+    moved.transform_similar(turn, f.origin).unwrap();
+    [(body, Frame::WORLD), (moved, f)].map(|(b, f)| {
+        let edges = on
+            .iter()
+            .map(|&p| edge_at(&b, f.to_world(p)).unwrap().0)
+            .collect();
+        (b, edges)
+    })
+}
+
 fn arcs(body: &Brep, r: f64) -> [EdgeId; 2] {
     [r, -r].map(|y| edge_at(body, Vec3::new(0.0, y, TOP)).unwrap().0)
 }
@@ -56,7 +104,7 @@ fn arcs(body: &Brep, r: f64) -> [EdgeId; 2] {
 /// What a chamfer `d` wide of both arcs takes: it cuts `q − a` deep, where `a = R − d`. With
 /// `s = √(q² − h²)`, `∫ q·acos(h/q) = q²/2·acos(h/q) − h·s/2` and
 /// `∫ q²·acos(h/q) = q³/3·acos(h/q) − h/6·(q·s + h²·ln(q + s))`.
-fn chamfer_takes(r: f64, h: [f64; 2], d: f64) -> f64 {
+fn chamfer_takes<const N: usize>(r: f64, h: [f64; N], d: f64) -> f64 {
     let a = r - d;
     let poly = |q: f64| q.powi(3) / 3.0 - a * q * q / 2.0;
     let acos = |h: f64, q: f64| {
@@ -69,7 +117,7 @@ fn chamfer_takes(r: f64, h: [f64; 2], d: f64) -> f64 {
 
 /// What a fillet of radius `f` of both arcs takes: it cuts `f − √(f² − (q − a)²)` deep, where
 /// `a = R − f`, integrated by the midpoint rule.
-fn fillet_takes(r: f64, h: [f64; 2], f: f64) -> f64 {
+fn fillet_takes<const N: usize>(r: f64, h: [f64; N], f: f64) -> f64 {
     const STEPS: usize = 200_000;
     let a = r - f;
     let dq = f / STEPS as f64;
@@ -90,6 +138,13 @@ fn took(body: &Brep, out: &Brep, want: f64) {
     assert!((got - want).abs() <= 1e-6 * want, "{got} vs {want}");
 }
 
+fn added(body: &Brep, out: &Brep, want: f64) {
+    let issues = check::check(out);
+    assert!(issues.is_empty(), "{issues:?}");
+    let got = volume(out) - volume(body);
+    assert!((got - want).abs() <= 1e-6 * want, "{got} vs {want}");
+}
+
 fn under_its_end(out: springrep::Result<Brep>) {
     let Err(Error::InvalidInput(why)) = out else {
         panic!("{:?}", out.map(|b| volume(&b)));
@@ -100,13 +155,14 @@ fn under_its_end(out: springrep::Result<Brep>) {
     );
 }
 
-// Blended nearer the axis than a flat, both arcs make one ring, and each half of it ends on the
-// other along the plane through the axis square to that flat. The section nearer the axis than
-// the flat never reaches it, and the two arcs were refused together.
+// Blended as near the axis as a flat or nearer, both arcs make one ring, and each half of it ends
+// on the other along the plane through the axis square to that flat. The section nearer the axis
+// than the flat never reaches it, and the two arcs were refused together.
 #[test]
 fn a_chamfer_of_both_arcs_meets_inside_the_flats() {
     assert!((chamfer_takes(10.0, [9.75; 2], 1.5) - 65.072015).abs() <= 1e-6);
     for (h, d) in [
+        ([9.75; 2], 0.25),
         ([9.75; 2], 0.5),
         ([9.75; 2], 1.5),
         ([9.75; 2], 3.0),
@@ -121,8 +177,10 @@ fn a_chamfer_of_both_arcs_meets_inside_the_flats() {
 #[test]
 fn a_fillet_of_both_arcs_meets_inside_the_flats() {
     let body = double_d(10.0, [9.75; 2]);
-    let out = fillet_edges(&body, &arcs(&body, 10.0), 1.5, "f").unwrap();
-    took(&body, &out, fillet_takes(10.0, [9.75; 2], 1.5));
+    for f in [0.25, 1.5] {
+        let out = fillet_edges(&body, &arcs(&body, 10.0), f, "f").unwrap();
+        took(&body, &out, fillet_takes(10.0, [9.75; 2], f));
+    }
 }
 
 // With one arc picked, the other stays sharp and nothing ends the chamfer inside the flats. A
@@ -242,9 +300,9 @@ fn a_shoulder_past_a_flat_beside_a_wall_on_its_plane_is_refused() {
     under_its_end(chamfer_edges(&body, &arcs(&body, 10.0), 1.5, "c"));
 }
 
-// One flat takes 0.5 off a shaft of radius 5, and a blend of the one arc left reaches nearer the
-// axis than the flat. Its two ends make one ring, which runs round under the flat to meet itself.
-// The arc was refused, since part of its section never reaches the flat it ends on.
+// One flat takes 0.5 off a shaft of radius 5, and a blend of the one arc left reaches as near the
+// axis as the flat or nearer. Its two ends make one ring, which runs round under the flat to meet
+// itself. The arc was refused, since part of its section never reaches the flat it ends on.
 #[test]
 fn one_arc_meets_itself_across_a_d_shafts_flat() {
     let h = [4.5, 5.0];
@@ -252,12 +310,14 @@ fn one_arc_meets_itself_across_a_d_shafts_flat() {
     assert!((fillet_takes(5.0, h, 1.0) - 5.776570).abs() <= 1e-6);
     let body = d_shaft(5.0, 4.5);
     let arc = edge_at(&body, Vec3::new(-5.0, 0.0, TOP)).unwrap().0;
-    for d in [1.0, 2.5] {
+    for d in [0.5, 1.0, 2.5] {
         let out = chamfer_edges(&body, &[arc], d, "c").unwrap();
         took(&body, &out, chamfer_takes(5.0, h, d));
     }
-    let out = fillet_edges(&body, &[arc], 1.0, "f").unwrap();
-    took(&body, &out, fillet_takes(5.0, h, 1.0));
+    for f in [0.5, 1.0] {
+        let out = fillet_edges(&body, &[arc], f, "f").unwrap();
+        took(&body, &out, fillet_takes(5.0, h, f));
+    }
 }
 
 // A flat milled 1 down leaves a shoulder under it within the chamfer's 1.5, which the ring would
@@ -288,5 +348,67 @@ fn one_arc_reaching_the_axis_is_unsupported() {
             why,
             "a blend reaching its circular edge's axis that ends on another face"
         );
+    }
+}
+
+// A flat takes 1 off a pocket of radius 5, and a fill of the floor's one arc ends on it at both
+// ends. Exactly 1 wide, the fill's contact touches the middle of the flat, where its ends meet; 1.5
+// wide, its two ends make one ring that runs round past the flat into the body to meet itself. It
+// was refused at both, since part of its section never reaches the flat it ends on.
+#[test]
+fn a_pocket_floor_fill_meets_itself_across_its_flat() {
+    let h = [4.0, 5.0];
+    for (d, [chamfer, fillet]) in [
+        (0.9, [9.876154, 4.269142]),
+        (1.0, [12.172924, 5.262582]),
+        (1.5, [27.277020, 11.781985]),
+    ] {
+        assert!((chamfer_takes(5.0, h, d) - chamfer).abs() <= 1e-6);
+        assert!((fillet_takes(5.0, h, d) - fillet).abs() <= 1e-6);
+    }
+    for (body, arc) in placed(pocket(&d_shaft(5.0, 4.0)), &[Vec3::new(-5.0, 0.0, 0.0)]) {
+        for d in [0.9, 1.0, 1.5] {
+            let out = chamfer_edges(&body, &arc, d, "c").unwrap();
+            added(&body, &out, chamfer_takes(5.0, h, d));
+            let out = fillet_edges(&body, &arc, d, "f").unwrap();
+            added(&body, &out, fillet_takes(5.0, h, d));
+        }
+    }
+}
+
+// Three flats each take 0.5 off a pocket of radius 5, and fills 1 wide of all three floor arcs
+// reach nearer the axis than the flats, where they make one ring. They were refused together.
+#[test]
+fn three_pocket_floor_fills_meet_across_their_flats() {
+    let h = [4.5; 3];
+    for (d, [chamfer, fillet]) in [(0.4, [1.540955, 0.644399]), (1.0, [11.128064, 4.448249])] {
+        assert!((chamfer_takes(5.0, h, d) - chamfer).abs() <= 1e-6);
+        assert!((fillet_takes(5.0, h, d) - fillet).abs() <= 1e-6);
+    }
+    let step = 2.0 * PI / 3.0;
+    let on =
+        [0.5, 1.5, 2.5].map(|i| Vec3::new(5.0 * (i * step).cos(), 5.0 * (i * step).sin(), 0.0));
+    for (body, arcs) in placed(pocket(&three_flats(5.0, 4.5)), &on) {
+        for d in [0.4, 1.0] {
+            let out = chamfer_edges(&body, &arcs, d, "c").unwrap();
+            added(&body, &out, chamfer_takes(5.0, h, d));
+            let out = fillet_edges(&body, &arcs, d, "f").unwrap();
+            added(&body, &out, fillet_takes(5.0, h, d));
+        }
+    }
+}
+
+// A window 0.2 high through the pocket's flat, 0.2 above the floor, leaves bare the end of a 1.5
+// chamfer that the ring past the flat would trim there. A 1.5 fillet stands under 0.1 high where it
+// meets the window, and adds what it adds without it.
+#[test]
+fn a_pocket_floor_fill_bared_by_a_window_in_its_flat_is_refused() {
+    let at = Frame::WORLD.translated(Vec3::new(3.9, -0.5, 0.2));
+    let window = block(&at, Vec3::new(0.6, 1.0, 0.2), "window").unwrap();
+    let body = difference(&pocket(&d_shaft(5.0, 4.0)), &window).unwrap();
+    for (body, arc) in placed(body, &[Vec3::new(-5.0, 0.0, 0.0)]) {
+        under_its_end(chamfer_edges(&body, &arc, 1.5, "c"));
+        let out = fillet_edges(&body, &arc, 1.5, "f").unwrap();
+        added(&body, &out, fillet_takes(5.0, [4.0, 5.0], 1.5));
     }
 }
