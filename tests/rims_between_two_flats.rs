@@ -455,3 +455,34 @@ fn a_fillet_of_the_whole_rim_of_a_turned_shaft_meets_beside_a_filled_edge() {
     let takes = rim_takes(3.0, h, [true; 2], 1.5, |u| round(1.5, u));
     took(&body, &out, takes - fills);
 }
+
+// A blend 0.2 wide of one arc stays outside the flats, and its contact on the top, at radius 9.8,
+// runs on past each end of the arc at 12.839° to the flat at acos(9.75/9.8) = 5.790°. It takes
+// half what both arcs take and adds one face, and the points 0.0001 under the top at 6.50° and
+// 6.56° lie within its cut. It stopped short of each flat, leaving a cap there.
+#[test]
+fn one_arc_blended_short_of_the_flats_reaches_both() {
+    let h = [9.75; 2];
+    assert!((chamfer_takes(10.0, h, 0.2) / 2.0 - 0.548369).abs() <= 1e-6);
+    assert!((fillet_takes(10.0, h, 0.2) / 2.0 - 0.233858).abs() <= 1e-6);
+    let body = double_d(10.0, h);
+    let arc = arcs(&body, 10.0)[0];
+    for (out, takes) in [
+        (
+            chamfer_edges(&body, &[arc], 0.2, "c"),
+            chamfer_takes(10.0, h, 0.2),
+        ),
+        (
+            fillet_edges(&body, &[arc], 0.2, "f"),
+            fillet_takes(10.0, h, 0.2),
+        ),
+    ] {
+        let out = out.unwrap();
+        assert_eq!(out.face_count(), 7);
+        took(&body, &out, takes / 2.0);
+        let rays = Rays::new(&out).unwrap();
+        for p in [[9.746, 1.11], [9.746, 1.12], [-9.746, 1.11], [-9.746, 1.12]] {
+            assert_eq!(rays.holds(Vec3::new(p[0], p[1], TOP - 1e-4)), Some(false));
+        }
+    }
+}
