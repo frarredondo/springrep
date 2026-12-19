@@ -1612,7 +1612,9 @@ Where the chain run on along its end edges' curves refuses (a curve carried on p
 curl too sharply, within the reach of the trim, for the sections to fit), the fillet is made again
 running on straight along the tangent at each end, the ends cut, as it was made before it followed
 the curves: that run is the earlier one step for step, so such a chain gives exactly what it gave
-then, a blend with a face of its own past each end, or the same refusal.
+then, a blend with a face of its own past each end, or the same refusal. Only a ball of one radius
+is made again so: it rolls between the same two surfaces however its sections are taken, where any
+other section, measured from the chain's point, would sweep another surface past the end.
 Forced onto a circular rim, the rolling ball gives the exact torus's volume and area to 1e-9. A
 design that picks several such chains has them filleted one after another.
 
