@@ -3249,9 +3249,22 @@ fn sew_raw(ctx: &Ctx, mut raw: Raw, tolerance: f64) -> Result<Brep> {
                 None => vec![e.curve.eval(param_of(&e.curve, s.lerp(z, 0.5)))],
             }
         };
-        let on = |ps: &[Point3], e: &RawEdge| {
-            ps.iter()
-                .all(|&p| e.curve.eval(param_of(&e.curve, p)).dist(p) <= tolerance)
+        // On the edge, not only on its curve: the two arcs one circle makes between two of its
+        // points both lie on it. An edge that closes is all of its curve.
+        let on = |ps: &[Point3], e: &RawEdge, closed: bool| {
+            let (s, z) = (raw.points[e.start], raw.points[e.end]);
+            let range = if closed {
+                None
+            } else {
+                edge_range(&e.curve, s, z, false)
+            };
+            ps.iter().all(|&p| {
+                let t = match range {
+                    Some((t0, t1)) => e.curve.project(p, t0, t1),
+                    None => param_of(&e.curve, p),
+                };
+                e.curve.eval(t).dist(p) <= tolerance
+            })
         };
         let mi = inside(&raw.edges[i], a == b);
         for j in i + 1..raw.edges.len() {
@@ -3261,8 +3274,8 @@ fn sew_raw(ctx: &Ctx, mut raw: Raw, tolerance: f64) -> Result<Brep> {
             let (c, d) = ends(&raw.edges[j], &mut rep);
             let same = (a, b) == (c, d);
             if !(same || (a, b) == (d, c))
-                || !on(&mi, &raw.edges[j])
-                || !on(&inside(&raw.edges[j], c == d), &raw.edges[i])
+                || !on(&mi, &raw.edges[j], c == d)
+                || !on(&inside(&raw.edges[j], c == d), &raw.edges[i], a == b)
             {
                 continue;
             }
