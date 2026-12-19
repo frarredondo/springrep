@@ -173,3 +173,14 @@ fn rim_blends_on_a_wide_keyway_floored_at_their_side_contact_build_in_any_pose()
     let (parts, rim) = wide_keyway(wide());
     wide_blends_take_their_integrals(&parts, rim);
 }
+
+// One tolerance above the side's contact, the floor's corner is where that contact ends, to the
+// tolerance. Upright, the blend's end there came within the tolerance of the corner as rounded, so
+// sewing landed it without growing the corner's tolerance, and an edge of the blend ended a few
+// ulps more than the tolerance from the corner; the tools failed the same way. Turned, a corner the
+// walk finds a contact ending on is not where sewing lands an end, and the blends are refused.
+#[test]
+fn rim_blends_on_a_wide_keyway_floored_one_tolerance_above_their_side_contact_build() {
+    let (parts, rim) = wide_keyway(wide() - tol::LINEAR);
+    wide_blends_take_their_integrals(&parts[..2], rim);
+}
