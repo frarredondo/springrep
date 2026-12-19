@@ -2259,8 +2259,8 @@ fn blend_settled(
         vec![[Ok(run::Beyond::default()), Ok(run::Beyond::default())]; picked.len()];
     let mut cornered = false;
     let mut flats: Vec<flat_corner::Flat> = Vec::new();
-    // The ends of rings that meet the end of another across a flat or a cut, with the plane of
-    // the flat that still trims each, facing the way [`facing`] must not find more of.
+    // The ends of rings that meet the end of another across a flat or a cut, with the planes and
+    // the ways [`facing`] must find no more of there, none where nothing past a cut trims them.
     let mut across = Vec::new();
     let mut vertices: Vec<&VertexId> = by_vertex.keys().collect();
     vertices.sort();
@@ -2313,11 +2313,15 @@ fn blend_settled(
                     // also where its section reaches just to a wall, past which a trim there as
                     // across a flat would leave a step.
                     ends[*i][end] = End::Trim(clip);
-                    across.push(((*i, end), (j, end_index(body, picked[j].edge, far)), None));
+                    across.push((
+                        (*i, end),
+                        (j, end_index(body, picked[j].edge, far)),
+                        Vec::new(),
+                    ));
                     continue;
                 }
                 if let End::Trim(flat @ Clip::Plane { origin, keep }) = ends[*i][end]
-                    && let Some((clip, j, far)) = meets_across_flat(
+                    && let Some((clip, j, far, up)) = meets_across_flat(
                         body,
                         &picked,
                         (&sections, &outlines),
@@ -2334,11 +2338,14 @@ fn blend_settled(
                         run: body.vertex(v).point.dist(body.vertex(far).point),
                         ..Default::default()
                     });
-                    across.push((
-                        (*i, end),
-                        (j, end_index(body, picked[j].edge, far)),
-                        Some((origin, if sections[*i].convex { keep } else { -keep })),
-                    ));
+                    // A fill's ring must leave its end bare at no gap in the flat, nor its foot over
+                    // a gap in the face it rolls on, there past the flat.
+                    let walls = if sections[*i].convex {
+                        vec![(origin, keep)]
+                    } else {
+                        vec![(origin, -keep), (body.vertex(v).point, -up)]
+                    };
+                    across.push(((*i, end), (j, end_index(body, picked[j].edge, far)), walls));
                     continue;
                 }
                 beyonds[*i][end] = run::beyond(body, &picked, &picked[*i], s, o, v);
@@ -2497,7 +2504,7 @@ fn blend_settled(
                             else {
                                 return None;
                             };
-                            let (clip, met, far) = meets_across_flat(
+                            let (clip, met, far, _) = meets_across_flat(
                                 body,
                                 &picked,
                                 (&sections, &outlines),
@@ -2522,7 +2529,7 @@ fn blend_settled(
                     across.push((
                         (a, ea),
                         (met, end_index(body, picked[met].edge, far)),
-                        Some((origin, keep)),
+                        vec![(origin, keep)],
                     ));
                     ends[b][eb] = tb;
                     continue;
@@ -2805,7 +2812,7 @@ fn blend_settled(
     // too.
     if across
         .iter()
-        .any(|&(a, b, _)| !across.iter().any(|&(c, d, _)| (c, d) == (b, a)))
+        .any(|(a, b, _)| !across.iter().any(|(c, d, _)| (c, d) == (b, a)))
     {
         return Err(Error::InvalidInput(UNDER_END.into()));
     }
@@ -3222,8 +3229,8 @@ fn blend_settled(
             tooled(tools)
         }
     }?;
-    if across.iter().filter_map(|&(_, _, flat)| flat).any(|flat| {
-        let ((n, a), (m, b)) = (facing(&out, flat), facing(body, flat));
+    if across.iter().flat_map(|(_, _, walls)| walls).any(|&wall| {
+        let ((n, a), (m, b)) = (facing(&out, wall), facing(body, wall));
         n > m || a > b + tol::LINEAR * (1.0 + b)
     }) {
         return Err(Error::InvalidInput(UNDER_END.into()));
@@ -6333,8 +6340,8 @@ fn bends_away(body: &Brep, f: FaceId, at: Point3, n: Vec3, along: Vec3, o: &Outl
 /// ring's plane face runs to the vertex `far` of picked arc `j` of the same circle with the same
 /// section, as across a flat of a double-D shaft, or to the far end of the ring's own arc, as
 /// across the one flat of a D shaft or a D pocket (`j` is then `i`). The pieces make one ring, and
-/// each end lies on the plane through the axis square to the flat, where they meet. None at any
-/// other end.
+/// each end lies on the plane through the axis square to the flat, where they meet. With the
+/// outward normal of the ring's plane face. None at any other end.
 fn meets_across_flat(
     body: &Brep,
     picked: &[Picked],
@@ -6342,7 +6349,7 @@ fn meets_across_flat(
     i: usize,
     v: VertexId,
     (origin, keep): (Point3, Vec3),
-) -> Option<(Clip, usize, VertexId)> {
+) -> Option<(Clip, usize, VertexId, Vec3)> {
     let (s, o) = (&sections[i], &outlines[i]);
     let Path::Ring { circle, .. } = s.path else {
         return None;
@@ -6383,7 +6390,7 @@ fn meets_across_flat(
                     origin: circle.origin,
                     keep: (near - body.vertex(far).point).unit()?,
                 };
-                return Some((clip, j, far));
+                return Some((clip, j, far, outward(body, face, near)));
             }
         }
     }
@@ -6641,7 +6648,9 @@ fn span_along(body: &Brep, f: FaceId, origin: Point3, d: Vec3) -> (f64, f64) {
 /// past the flat, so the faces a cut leaves facing the ring, or a fill facing away from it, only
 /// grow: where the flat stops short of the section, as over a shoulder, a cut's trim leaves a step
 /// that is a new such face or widens one it joins, and material past the flat stays; where it has
-/// a gap, a fill's trim leaves its end bare there.
+/// a gap, a fill's trim leaves its end bare there. A fill adds nothing behind the face it rolls on
+/// either, so the faces facing away from the fill on that face's plane only grow where the ring
+/// runs over a gap in it.
 fn facing(b: &Brep, (origin, keep): (Point3, Vec3)) -> (usize, f64) {
     b.face_ids()
         .filter(|&f| {
