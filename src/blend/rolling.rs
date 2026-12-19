@@ -7455,14 +7455,19 @@ fn rolled(
     // where its parameter runs much slower than length: where the section at its end folds back
     // or does not settle, the margin is taken as that length along the curve, at the chain's
     // speed there, where that is shorter, and halved until the section at its end settles
-    // without folding.
+    // without folding, its contacts where their faces' feet find them again, as the fit
+    // measures them.
     let margin = |s: f64, link: usize, way: f64| {
         let settles = |m: f64| {
             let at = roll.place_in(link, s + way * m);
-            let folds = roll
-                .section_at(at, None)
-                .and_then(|sec| roll.folds(at, &sec));
-            matches!(folds, Ok(false))
+            let Ok(sec) = roll.section_at(at, None) else {
+                return false;
+            };
+            let on = (0..2).all(|k| {
+                let c = sec.contact[k];
+                roll.foot_on(sec.face[k], c).0.dist(c) <= FIT * tol::LINEAR
+            });
+            on && matches!(roll.folds(at, &sec), Ok(false))
         };
         let mut m = 0.25 * roll.radius;
         if roll.past == Past::Straight || settles(m) {
