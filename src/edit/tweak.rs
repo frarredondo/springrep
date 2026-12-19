@@ -490,6 +490,68 @@ fn slabbed(ctx: &Ctx, b: &Brep, by: &HashMap<FaceId, f64>) -> Result<Brep> {
     crate::boolean::twins::difference_in(ctx, &grown, &cut)
 }
 
+/// Where points of `f`'s edges go in its surface's parameters, to first order, as each face moves
+/// `by` it along its outward normal: each point's parameters, then where it goes. At a point `p`
+/// of an edge between `f` and `g`, the moved surfaces meet at `p + α·n_f + β·n_g`, with
+/// `α + β·c = d_f` and `α·c + β = d_g` for `c = n_f·n_g`. That lies over the point
+/// `p + β·(n_g − c·n_f)` of `f`'s surface. Only points that move off the face across their edge
+/// are given, and none where the faces are tangent.
+fn edges_moved_onto(b: &Brep, f: FaceId, by: &HashMap<FaceId, f64>) -> Vec<(Vec2, Vec2)> {
+    let outward = |g: FaceId, p: Point3| {
+        let s = &b.face(g).surface;
+        let uv = crate::measure::face_params(b, g, p);
+        let n = s.normal(uv.x, uv.y);
+        if b.face(g).reversed { -n } else { n }
+    };
+    let s = &b.face(f).surface;
+    let d_f = by.get(&f).copied().unwrap_or(0.0);
+    let mut out = Vec::new();
+    for &lp in &b.face(f).loops {
+        for &c in &b.lp(lp).coedges {
+            let e = b.coedge(c).edge;
+            let Some(curve) = &b.edge(e).curve else {
+                continue;
+            };
+            let Some(g) = b
+                .edge_uses(e)
+                .iter()
+                .map(|&k| b.coedge_face(k))
+                .find(|&g| g != f)
+            else {
+                continue;
+            };
+            let d_g = by.get(&g).copied().unwrap_or(0.0);
+            let ts = check::coedge_params(b, c, 4);
+            for (&t, uv) in ts.iter().zip(b.coedge_uvs(c, &ts)) {
+                let (p, su, sv) = s.d1(uv.x, uv.y);
+                let (n_f, n_g) = (outward(f, p), outward(g, p));
+                let cos = n_f.dot(n_g);
+                let sin2 = 1.0 - cos * cos;
+                if sin2 <= tol::TANGENT * tol::TANGENT {
+                    continue;
+                }
+                let w = (n_g - n_f * cos) * ((d_g - cos * d_f) / sin2);
+                // The loop keeps the face on its left, seen from outside: off it is `T × n_f`.
+                let along = curve.d1(t).1;
+                let along = if b.coedge(c).reversed { -along } else { along };
+                if w.dot(along.cross(n_f)) <= 0.0 {
+                    continue;
+                }
+                // `w` in the surface's parameters, through its first fundamental form.
+                let (uu, uv_, vv) = (su.dot(su), su.dot(sv), sv.dot(sv));
+                let det = uu * vv - uv_ * uv_;
+                if det <= 0.0 {
+                    continue;
+                }
+                let (wu, wv) = (su.dot(w), sv.dot(w));
+                let step = Vec2::new(vv * wu - uv_ * wv, uu * wv - uv_ * wu) / det;
+                out.push((uv, uv + step));
+            }
+        }
+    }
+    out
+}
+
 /// [`offset_faces`] with the solid's topology kept.
 fn offset_kept(b: &Brep, by: &HashMap<FaceId, f64>) -> Result<Brep> {
     let mut planes = HashMap::default();
@@ -530,6 +592,23 @@ fn offset_kept(b: &Brep, by: &HashMap<FaceId, f64>) -> Result<Brep> {
                     let (l, h) = face_params(b, f);
                     lo = Vec2::new(lo.x.min(l.x), lo.y.min(l.y));
                     hi = Vec2::new(hi.x.max(h.x), hi.y.max(h.y));
+                }
+                // An edge where a face meets a neighbour at a slant moves across the face's
+                // surface, and can pass the room of a box held to a spline's domain: the box
+                // reaches a tenth past where each edge goes.
+                let whole = |(a, z): (f64, f64), period: Option<f64>| {
+                    period.is_some_and(|p| z - a >= p - 1e-9 * p)
+                };
+                let (whole_u, whole_v) =
+                    (whole(u, surface.u_period()), whole(v, surface.v_period()));
+                for (from, to) in faces.iter().flat_map(|&f| edges_moved_onto(b, f, by)) {
+                    let q = to + (to - from) * 0.1;
+                    if !whole_u {
+                        u = (u.0.min(q.x), u.1.max(q.x));
+                    }
+                    if !whole_v {
+                        v = (v.0.min(q.y), v.1.max(q.y));
+                    }
                 }
                 // The faces' own stretch of the curve they bend along, short of a whole period
                 // (round which [`offset_fitted`] looks itself): its offset must not cross itself.
