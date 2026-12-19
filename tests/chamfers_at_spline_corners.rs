@@ -2,13 +2,14 @@ use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2, PI, SQRT_2};
 
 use springrep::{
     Error,
-    blend::{chamfer, chamfer_edges, chamfer_two_edges, fillet, fillet_edges},
+    blend::{EdgeName, chamfer, chamfer_edges, chamfer_two_edges, fillet, fillet_edges},
     boolean::{difference, intersection, union},
     check,
     geom::{BSpline, Surface},
     loft::{Section, loft},
     math::{Frame, Vec2, Vec3},
     measure,
+    pick::edges_named,
     primitive::{block, cylinder, sphere},
     profile::{NamedSegment, Profile, Segment},
     sweep::extrude,
@@ -488,9 +489,11 @@ fn inset_breaks(curve: &BSpline, s: f64) -> Vec<f64> {
         (start, end)
     } else {
         let above_chord = |t| inset_at(curve, s, t)[0].y - s;
+        // A single span is split at its middle, which stands above the chord.
+        let mid = start.midpoint(end);
         (
-            crossing(start, knots[0], above_chord),
-            crossing(knots[knots.len() - 1], end, above_chord),
+            crossing(start, *knots.first().unwrap_or(&mid), above_chord),
+            crossing(*knots.last().unwrap_or(&mid), end, above_chord),
         )
     };
     [lo].into_iter().chain(knots).chain([hi]).collect()
@@ -555,15 +558,7 @@ fn chamfers_follow_the_whole_top_rim_of_natural_cubic_prisms() {
     }
 }
 
-#[test]
-fn a_fillet_rounds_every_edge_of_a_natural_cubic_prism() {
-    let curve = natural_cubic(&[
-        (0.0, 0.0),
-        (7.0, 9.0),
-        (15.0, 5.0),
-        (22.0, 11.0),
-        (30.0, 0.0),
-    ]);
+fn assert_every_edge_rounds(curve: BSpline, radii: &[f64], case: &str) {
     let profile = Profile::outline(vec![
         NamedSegment::new(
             Segment::Spline {
@@ -579,9 +574,9 @@ fn a_fillet_rounds_every_edge_of_a_natural_cubic_prism() {
     // The ball's centres fill the prism moved in by r: the profile's inset of area A and perimeter
     // P, over the height less 2r. The rounded prism is that grown back by r, the core, the slabs on
     // its faces, the cylinders on its edges and the balls at its corners: Steiner's formula, which
-    // holds as the inset bends inward no tighter than r (Federer 1959). Its turns sum to 2π, the
+    // holds as the inset bends inward no tighter than r (Federer 1959). Its turns sum to 2π, any
     // inward bend included.
-    for r in [0.3, 0.8, 1.5, 1.79] {
+    for &r in radii {
         let (a, p, h) = (
             inset_area(&curve, r),
             inset_perimeter(&curve, r),
@@ -589,11 +584,82 @@ fn a_fillet_rounds_every_edge_of_a_natural_cubic_prism() {
         );
         let want =
             a * h + (2.0 * a + p * h) * r + PI * (p / 2.0 + h) * r * r + 4.0 * PI * r.powi(3) / 3.0;
-        let case = format!("radius {r}");
+        let case = format!("{case}, radius {r}");
         let body =
             fillet_edges(&prism, &edges, r, "round").unwrap_or_else(|e| panic!("{case}: {e:?}"));
         assert_eq!(body.face_count(), 14, "{case}");
         assert_volume(&body, want, 1e-7, &case);
+    }
+}
+
+#[test]
+fn a_fillet_rounds_every_edge_of_a_natural_cubic_prism() {
+    let five = [
+        (0.0, 0.0),
+        (7.0, 9.0),
+        (15.0, 5.0),
+        (22.0, 11.0),
+        (30.0, 0.0),
+    ];
+    let four = [(0.0, 0.0), (10.0, 6.0), (20.0, 7.0), (30.0, 0.0)];
+    assert_every_edge_rounds(natural_cubic(&five), &[0.3, 0.8, 1.5, 1.79], "5 fit points");
+    assert_every_edge_rounds(natural_cubic(&four), &[1.5, 2.0], "4 fit points");
+}
+
+#[test]
+fn a_fillet_rounds_every_edge_of_an_arch_prism_square_to_its_chord_at_one_end() {
+    let poles = [(0.0, 0.0), (0.0, 12.0), (22.0, 12.0), (30.0, 0.0)];
+    let knots = vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
+    let curve = BSpline::new(3, knots, poles.map(|(x, y)| Vec3::new(x, y, 0.0)).to_vec()).unwrap();
+    assert_every_edge_rounds(curve, &[0.3, 0.8, 1.5, 1.79], "arch");
+}
+
+#[test]
+fn a_fillet_on_every_edge_but_one_of_a_spline_prism_leaves_that_one_sharp() {
+    let curve = natural_cubic(&[
+        (0.0, 5.0),
+        (7.0, 14.0),
+        (15.0, 10.0),
+        (22.0, 16.0),
+        (30.0, 5.0),
+    ]);
+    // Ends square to the base, and ends that lean in toward it.
+    for (lean, case) in [(0.0, "square ends"), (2.0, "leaning ends")] {
+        let profile = Profile::outline(vec![
+            NamedSegment::new(
+                Segment::Spline {
+                    curve: curve.clone(),
+                    reversed: true,
+                },
+                "spline",
+            ),
+            NamedSegment::line(Vec2::new(0.0, 5.0), Vec2::new(lean, 0.0), "left"),
+            NamedSegment::line(Vec2::new(lean, 0.0), Vec2::new(30.0 - lean, 0.0), "base"),
+            NamedSegment::line(Vec2::new(30.0 - lean, 0.0), Vec2::new(30.0, 5.0), "right"),
+        ]);
+        let prism = extrude(&profile, &Frame::WORLD, PRISM_HEIGHT, "prism").unwrap();
+        let sharp = EdgeName {
+            a: "prism.end",
+            b: "prism.base",
+            exact: true,
+        };
+        let kept = edges_named(&prism, &sharp).unwrap();
+        let edges: Vec<_> = prism.edge_ids().filter(|e| !kept.contains(e)).collect();
+        // Rounded round the ends' rounds, the top's rim would run on into the edge left out.
+        match fillet_edges(&prism, &edges, 0.8, "round") {
+            Ok(body) => {
+                let problems = check::check(&body);
+                assert!(problems.is_empty(), "{case}: {problems:?}");
+                assert!(
+                    edges_named(&body, &sharp).is_ok(),
+                    "{case}: rounded the edge left out"
+                );
+            }
+            Err(e) => assert!(
+                lean > 0.0 && matches!(e, Error::Unsupported(_)),
+                "{case}: {e:?}"
+            ),
+        }
     }
 }
 
