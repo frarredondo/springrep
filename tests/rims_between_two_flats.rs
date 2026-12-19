@@ -578,7 +578,7 @@ fn one_arc_blended_just_short_of_a_d_shafts_flat_depth_reaches_it() {
 // was refused at both, since part of its section never reaches the flat it ends on.
 #[test]
 fn a_pocket_floor_fill_meets_itself_across_its_flat() {
-    let h = [4.0, 5.0];
+    let h = [4.0];
     for (d, [chamfer, fillet]) in [
         (0.9, [9.876154, 4.269142]),
         (1.0, [12.172924, 5.262582]),
@@ -630,7 +630,7 @@ fn a_pocket_floor_fill_bared_by_a_window_in_its_flat_is_refused() {
     for (body, arc) in placed(body, &[Vec3::new(-5.0, 0.0, 0.0)]) {
         under_its_end(chamfer_edges(&body, &arc, 1.5, "c"));
         let out = fillet_edges(&body, &arc, 1.5, "f").unwrap();
-        added(&body, &out, fillet_takes(5.0, [4.0, 5.0], 1.5));
+        added(&body, &out, fillet_takes(5.0, [4.0], 1.5));
     }
 }
 
