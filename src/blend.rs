@@ -2383,6 +2383,48 @@ fn blend_settled(
                 // At a convex corner each edge runs on past the vertex into air, so each piece runs
                 // on through the other's wall.
                 let into_air = leaves_into_air(body, &picked, &sections, (*i, *j), v);
+                // A ring that would run on under a flat, toward the arc across it, where the other
+                // piece is the flat's top edge and meets only that arc at the flat's far end, meets
+                // that arc on the plane between them as it would with the flat left sharp. The
+                // flat's piece still runs on through the ring's wall and takes what lies under it.
+                if into_air
+                    && let Some((a, ea, clip, met, far, (origin, keep))) =
+                        [(*i, ei), (*j, ej)].into_iter().find_map(|(a, ea)| {
+                            let Ok(End::Trim(Clip::Plane { origin, keep })) =
+                                free_end(body, &picked[a], &outlines[a], v)
+                            else {
+                                return None;
+                            };
+                            let (clip, met, far) = meets_across_flat(
+                                body,
+                                &picked,
+                                (&sections, &outlines),
+                                a,
+                                v,
+                                (origin, keep),
+                            )?;
+                            Some((a, ea, clip, met, far, (origin, keep)))
+                        })
+                    && let (b, eb) = if a == *i { (*j, ej) } else { (*i, ei) }
+                    && let edge = body.edge(picked[b].edge)
+                    && (edge.start == far || edge.end == far)
+                    && by_vertex.get(&far).is_some_and(|at| at.len() == 2)
+                    && let Ok(tb) = through(body, &picked[b], &outlines[b], v)
+                {
+                    ends[a][ea] = End::Trim(clip);
+                    beyonds[a][ea] = Ok(run::Beyond {
+                        extra: vec![Clip::Plane { origin, keep }],
+                        run: body.vertex(v).point.dist(body.vertex(far).point),
+                        ..Default::default()
+                    });
+                    across.push((
+                        (a, ea),
+                        (met, end_index(body, picked[met].edge, far)),
+                        (origin, keep),
+                    ));
+                    ends[b][eb] = tb;
+                    continue;
+                }
                 if into_air
                     && let (Ok(ti), Ok(tj)) = (
                         through(body, &picked[*i], &outlines[*i], v),
@@ -3541,6 +3583,15 @@ fn by_tools(
         let facts = shared_edges(&pieces[pi].1, corner);
         pieces[pi].1 = boolean::boolean_in(ctx, &pieces[pi].1, corner, boolean::Op::Union, &facts)?;
     }
+    let rings: Vec<bool> = cut_pieces
+        .iter()
+        .map(|(i, _)| matches!(sections[*i].path, Path::Ring { .. }))
+        .collect();
+    let alone = joints.is_empty()
+        && corners.is_empty()
+        && crossed.is_empty()
+        && ridges.is_empty()
+        && balls.is_empty();
     let mut cuts = joined(joints, cut_pieces)?;
     let mut adds = joined(joints, add_pieces)?;
     // First: on the body as it is, the patch's point lies on the concave edge alone, where once
@@ -3568,11 +3619,27 @@ fn by_tools(
         let (tool, facts) = sides_on_body(tool, body, picked, &out);
         out = boolean::boolean_in(ctx, &out, &tool, boolean::Op::Union, &facts)?;
     }
-    for tool in cuts {
+    let cut = |out: Brep, tool: Brep| {
         let (tool, facts) = sides_on_body(tool, body, picked, &out);
-        out = boolean::boolean_in(ctx, &out, &tool, boolean::Op::Difference, &facts)?;
+        boolean::boolean_in(ctx, &out, &tool, boolean::Op::Difference, &facts)
+    };
+    // Pieces cut alone commute. Where a straight piece cut after the arcs of its rim fails to
+    // split the faces their rounds left, or to close the solid, the straight pieces are cut first.
+    if alone && !rings.is_sorted() {
+        return match cuts.iter().cloned().try_fold(out.clone(), cut) {
+            Err(Error::Numerical(_) | Error::InvalidResult(_)) => {
+                let (straight, round): (Vec<_>, Vec<_>) =
+                    cuts.into_iter().zip(rings).partition(|&(_, ring)| !ring);
+                straight
+                    .into_iter()
+                    .chain(round)
+                    .map(|(tool, _)| tool)
+                    .try_fold(out, cut)
+            }
+            result => result,
+        };
     }
-    Ok(out)
+    cuts.into_iter().try_fold(out, cut)
 }
 
 /// The face cuts ([`boolean::FaceCut`]) for every pair of a face of `a` and one of `b` whose

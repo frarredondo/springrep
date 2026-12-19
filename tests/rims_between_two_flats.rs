@@ -6,6 +6,10 @@
 //! `q ≤ h` it takes nothing. A blend of both arcs that cuts `t(q)` deep at radius `q` takes the
 //! integral of `t(q)·q·(2π − 2·acos(min(1, h₀/q)) − 2·acos(min(1, h₁/q)))` over the radii it
 //! reaches.
+//!
+//! Where a flat's top edge is blended too (issue #681), the flat moves in with the arcs: `u` in from
+//! the rim it lies at `h − u` and adds its chord `2·√(q² − (h − u)²)` across the circle of radius
+//! `q = R − u`.
 
 use std::f64::consts::PI;
 
@@ -81,6 +85,59 @@ fn fillet_takes(r: f64, h: [f64; 2], f: f64) -> f64 {
             (f - (f * f - x * x).sqrt()) * q * (2.0 * PI - flats) * dq
         })
         .sum()
+}
+
+/// What a blend `d` wide of both arcs and the flats `cut` takes, cutting `t(u)` deep `u` in from
+/// the rim, integrated by the midpoint rule.
+fn rim_takes(r: f64, h: [f64; 2], cut: [bool; 2], d: f64, t: impl Fn(f64) -> f64) -> f64 {
+    const STEPS: usize = 200_000;
+    let du = d / STEPS as f64;
+    (0..STEPS)
+        .map(|i| {
+            let u = (i as f64 + 0.5) * du;
+            let q = r - u;
+            let flats: f64 = (0..2)
+                .map(|k| {
+                    let h = if cut[k] { h[k] - u } else { h[k] };
+                    let chord = if cut[k] { (q * q - h * h).sqrt() } else { 0.0 };
+                    2.0 * (q * (h / q).min(1.0).acos() - chord)
+                })
+                .sum();
+            t(u) * (2.0 * PI * q - flats) * du
+        })
+        .sum()
+}
+
+/// The four edges of a double-D shaft's top rim: its arcs, then the flats at x = `h[0]` and
+/// x = −`h[1]`.
+fn rim(body: &Brep, r: f64, h: [f64; 2]) -> [EdgeId; 4] {
+    let [north, south] = arcs(body, r);
+    let [right, left] = [h[0], -h[1]].map(|x| edge_at(body, Vec3::new(x, 0.0, TOP)).unwrap().0);
+    [north, south, right, left]
+}
+
+/// `body` tilted by `tilt` about x, then turned by `turn` about z, and moved off the origin.
+fn turned(mut body: Brep, turn: f64, tilt: f64) -> Brep {
+    let (s, c) = turn.sin_cos();
+    let (u, v) = tilt.sin_cos();
+    let m = [[c, -s * v, s * u], [s, c * v, -c * u], [0.0, u, v]];
+    body.transform_similar(m, Vec3::new(13.7, -41.3, 27.1))
+        .unwrap();
+    body
+}
+
+/// Chamfers and fillets `edges` `d` wide, each taking what [`rim_takes`] gives for a shaft of
+/// radius `r` with flats `h`, those `cut` blended too.
+fn blends_take(body: &Brep, edges: &[EdgeId], (r, h, cut): (f64, [f64; 2], [bool; 2]), d: f64) {
+    let out = chamfer_edges(body, edges, d, "c").unwrap();
+    took(body, &out, rim_takes(r, h, cut, d, |u| d - u));
+    let out = fillet_edges(body, edges, d, "f").unwrap();
+    took(body, &out, rim_takes(r, h, cut, d, |u| round(d, u)));
+}
+
+/// How deep a fillet of radius `f` cuts `u` in from its edge.
+fn round(f: f64, u: f64) -> f64 {
+    f - (2.0 * f * u - u * u).sqrt()
 }
 
 fn took(body: &Brep, out: &Brep, want: f64) {
@@ -289,4 +346,112 @@ fn one_arc_reaching_the_axis_is_unsupported() {
             "a blend reaching its circular edge's axis that ends on another face"
         );
     }
+}
+
+// With the flats' top edges blended too, each flat moves in as the arcs do and still crosses their
+// circle at every depth, so the arcs make one ring as with the flats left sharp, and each flat's
+// own piece takes what lies under it. Blended nearer the axis than the flats, the arcs were refused.
+#[test]
+fn a_blend_of_the_whole_rim_meets_inside_the_flats() {
+    let h = [2.75; 2];
+    for (f, want) in [(0.2, 0.158204), (1.5, 8.014008)] {
+        assert!((rim_takes(3.0, h, [true; 2], f, |u| round(f, u)) - want).abs() <= 1e-6);
+    }
+    let body = double_d(3.0, h);
+    let edges = rim(&body, 3.0, h);
+    for d in [0.2, 1.5] {
+        blends_take(&body, &edges, (3.0, h, [true; 2]), d);
+    }
+    blends_take(&body, &edges[..3], (3.0, h, [true, false]), 1.5);
+    let h = [9.75, 9.0];
+    let body = double_d(10.0, h);
+    blends_take(&body, &rim(&body, 10.0, h), (10.0, h, [true; 2]), 2.5);
+}
+
+// The one arc of a D shaft and its flat: the arc meets itself across the flat as with the flat left
+// sharp. The 1 mm blends were built a little short of what they take.
+#[test]
+fn one_arc_and_its_flat_meet_across_a_d_shafts_flat() {
+    let body = d_shaft(5.0, 4.5);
+    let edges =
+        [(-5.0, 0.0), (4.5, 0.0)].map(|(x, y)| edge_at(&body, Vec3::new(x, y, TOP)).unwrap().0);
+    for d in [1.0, 2.5] {
+        blends_take(&body, &edges, (5.0, [4.5, 5.0], [true, false]), d);
+    }
+}
+
+// A wall standing 0.1 clear of a flat keeps all its material; it lost some of it to the arcs' run
+// on past the flat.
+#[test]
+fn a_blend_of_the_whole_rim_leaves_what_stands_past_the_flats() {
+    let shaft = double_d(10.0, [9.75; 2]);
+    let at = Frame::WORLD.translated(Vec3::new(-15.0, -15.0, -2.0));
+    let base = block(&at, Vec3::new(30.0, 30.0, 2.0), "base").unwrap();
+    let at = Frame::WORLD.translated(Vec3::new(9.85, -5.0, -2.0));
+    let wall = block(&at, Vec3::new(3.0, 10.0, TOP + 2.0), "wall").unwrap();
+    let body = union(&union(&shaft, &base).unwrap(), &wall).unwrap();
+    let edges = rim(&body, 10.0, [9.75; 2]);
+    blends_take(&body, &edges, (10.0, [9.75; 2], [true; 2]), 1.5);
+    let out = chamfer_edges(&body, &edges, 1.5, "c").unwrap();
+    let rays = Rays::new(&out).unwrap();
+    assert_eq!(rays.holds(Vec3::new(9.92, 0.0, TOP - 0.5)), Some(true));
+}
+
+// Flats milled 1 down leave a shoulder under each within the chamfer's 1.5, which the arcs' ring
+// would cut, as it would with the flats left sharp. It was built with part of each shoulder cut.
+#[test]
+fn the_whole_rim_past_a_shoulder_under_its_flats_is_refused() {
+    let mut body = cylinder(&Frame::WORLD, 10.0, TOP, "s").unwrap();
+    for x in [9.75, -29.75] {
+        let at = Frame::WORLD.translated(Vec3::new(x, -20.0, TOP - 1.0));
+        let cut = block(&at, Vec3::new(20.0, 40.0, 2.0), "flat").unwrap();
+        body = difference(&body, &cut).unwrap();
+    }
+    under_its_end(chamfer_edges(&body, &rim(&body, 10.0, [9.75; 2]), 1.5, "c"));
+}
+
+// The issue's shaft turned and moved off the origin. Cut after the arcs' ring, the flats' pieces
+// failed to split the faces it left there, and the fillet was refused.
+#[test]
+fn a_blend_of_the_whole_rim_of_a_turned_shaft_meets_inside_the_flats() {
+    let h = [2.75; 2];
+    let body = double_d(3.0, h);
+    let edges = rim(&body, 3.0, h);
+    let body = turned(body, 3.6251865886418173, 0.2841776662357715);
+    blends_take(&body, &edges, (3.0, h, [true; 2]), 1.5);
+}
+
+// Picked round the rim, or the arcs and then the left flat before the right, a flat's piece cut
+// after an arc's left a solid with open edges, and the fillet was refused.
+#[test]
+fn a_blend_of_the_whole_rim_of_a_turned_shaft_takes_the_same_however_it_is_picked() {
+    let h = [2.75; 2];
+    for (turn, tilt, order) in [
+        (0.5, 0.3, [0, 3, 1, 2]),
+        (3.6251865886418173, 0.2841776662357715, [0, 1, 3, 2]),
+    ] {
+        let body = double_d(3.0, h);
+        let edges = rim(&body, 3.0, h);
+        let body = turned(body, turn, tilt);
+        blends_take(&body, &order.map(|k| edges[k]), (3.0, h, [true; 2]), 1.5);
+    }
+}
+
+// A wall's foot filleted with the rim adds its piece before the rim's are cut, and takes off what
+// a fillet fills along its 8 mm. The rim's fillet was refused as it was on the shaft alone.
+#[test]
+fn a_fillet_of_the_whole_rim_of_a_turned_shaft_meets_beside_a_filled_edge() {
+    let h = [2.75; 2];
+    let at = Frame::WORLD.translated(Vec3::new(-4.0, -4.0, -2.0));
+    let base = block(&at, Vec3::new(12.0, 8.0, 2.0), "base").unwrap();
+    let at = Frame::WORLD.translated(Vec3::new(7.0, -4.0, -2.0));
+    let wall = block(&at, Vec3::new(1.0, 8.0, 5.0), "wall").unwrap();
+    let body = union(&union(&double_d(3.0, h), &base).unwrap(), &wall).unwrap();
+    let foot = edge_at(&body, Vec3::new(7.0, 0.0, 0.0)).unwrap().0;
+    let edges = [&rim(&body, 3.0, h)[..], &[foot]].concat();
+    let body = turned(body, 3.6251865886418173, 0.2841776662357715);
+    let out = fillet_edges(&body, &edges, 1.5, "f").unwrap();
+    let fills = (1.0 - PI / 4.0) * 1.5 * 1.5 * 8.0;
+    let takes = rim_takes(3.0, h, [true; 2], 1.5, |u| round(1.5, u));
+    took(&body, &out, takes - fills);
 }
