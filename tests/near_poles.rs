@@ -2,12 +2,13 @@
 //! hair's breadth away, or through it, against closed forms worked by hand: past a pole the
 //! longitude turns half a turn along a stretch of edge as short as the gap.
 
-use std::f64::consts::PI;
+use std::f64::consts::{FRAC_1_SQRT_2, PI};
 
 use springrep::{
     boolean::{difference, intersection, union},
     check,
-    geom::{BSpline, Surface},
+    edit::offset_faces,
+    geom::{BSpline, NurbsCurve, Surface},
     math::{Frame, Vec2, Vec3},
     measure,
     primitive::{block, cone, sphere, spindle_torus},
@@ -294,6 +295,55 @@ fn turned(profile: Vec<NamedSegment>) -> Brep {
         "turned",
     )
     .unwrap()
+}
+
+// A ball of radius 10 whose skin is a surface of revolution, a rational quadratic semicircle turned
+// about the axis, cut at z = 0 and a hair below its pole at z = 9.95. Its skin moved out 25 and its
+// top up 25.04 leave the ball of radius 35 between z = 0 and h = 34.99, 0.01 below its pole:
+// π(35²·h − h³/3). The top's edge moves up the skin toward that pole, past which the skin's
+// offset turns over.
+#[test]
+fn a_ball_cut_a_hair_from_its_pole_moves_its_skin_and_top_up_to_the_moved_pole() {
+    let ctrl = [(0.0, -1.0), (1.0, -1.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)]
+        .map(|(x, z)| Vec3::new(10.0 * x, 10.0 * z, 0.0));
+    let weights = vec![1.0, FRAC_1_SQRT_2, 1.0, FRAC_1_SQRT_2, 1.0];
+    let knots = vec![0.0, 0.0, 0.0, 0.5, 0.5, 1.0, 1.0, 1.0];
+    let curve = NurbsCurve::new(2, knots, ctrl.to_vec(), Some(weights)).unwrap();
+    let ball = turned(vec![
+        NamedSegment::new(
+            Segment::Nurbs {
+                curve,
+                reversed: false,
+            },
+            "skin",
+        ),
+        NamedSegment::line(Vec2::new(0.0, 10.0), Vec2::new(0.0, -10.0), "axis"),
+    ]);
+    let below = block(
+        &Frame::WORLD.translated(Vec3::new(-15.0, -15.0, -12.0)),
+        Vec3::new(30.0, 30.0, 12.0),
+        "below",
+    )
+    .unwrap();
+    let above = block(
+        &Frame::WORLD.translated(Vec3::new(-15.0, -15.0, 9.95)),
+        Vec3::new(30.0, 30.0, 12.0),
+        "above",
+    )
+    .unwrap();
+    let cap = difference(&difference(&ball, &below).unwrap(), &above).unwrap();
+    let (top, _) = measure::face_at(&cap, Vec3::new(0.0, 0.0, 9.95)).unwrap();
+    let skin = cap
+        .face_ids()
+        .find(|&f| matches!(cap.face(f).surface, Surface::Revolution(_)))
+        .unwrap();
+    let moved = offset_faces(&cap, &[(skin, 25.0), (top, 25.04)].into()).unwrap();
+    let issues = check::check(&moved);
+    assert!(issues.is_empty(), "{issues:?}");
+    let h = 34.99;
+    let want = PI * (35.0 * 35.0 * h - h * h * h / 3.0);
+    let got = measure::volume(&moved);
+    assert!((got - want).abs() <= 1e-8 * want, "{got} vs {want}");
 }
 
 #[test]
