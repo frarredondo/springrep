@@ -10,6 +10,7 @@ use springrep::{
     draw::{Drawing, Kind, Piece, Source, hidden_lines, scene},
     geom::{BSpline, Surface},
     math::{Frame, Point3, Vec2, Vec3},
+    measure::edge_at,
     pick::{edges_named, faces_named},
     primitive::{block, cone, cylinder, sphere, torus},
     profile::{NamedSegment, Profile, Segment},
@@ -1370,5 +1371,28 @@ fn a_scene_refuses_a_zero_direction_and_a_tolerance_not_finite_and_above_zero() 
     ));
     for t in [0.0, -1.0, f64::INFINITY, f64::NAN] {
         assert!(refused(-Vec3::Z, t), "{t}");
+    }
+}
+
+#[test]
+fn a_scene_hides_a_plates_bottom_edge_from_a_view_that_nearly_grazes_its_side() {
+    // Looking along (0, −s, −1), the sightline from (x, 0, 0) on the bottom edge of the side at
+    // y = 0 runs through (x, s·t, t): inside the plate for 0 < t < 1, it leaves through the top at
+    // y = s however long the plate is. The top edge of that side faces the view.
+    for length in [100.0, 500.0] {
+        let plate = block(&Frame::WORLD, Vec3::new(length, 10.0, 1.0), "plate").unwrap();
+        let at = |z| Point3::new(length / 2.0, 0.0, z);
+        let [bottom, top] = [0.0, 1.0].map(|z| edge_at(&plate, at(z)).unwrap().0);
+        for slope in [1e-4, 2e-5] {
+            let pieces = scene(&[&plate], Vec3::new(0.0, -slope, -1.0), CHORD, false).unwrap();
+            for (edge, visible) in [(bottom, false), (top, true)] {
+                let seen: Vec<bool> = pieces
+                    .iter()
+                    .filter(|p| p.source == Source::Edge(edge))
+                    .map(|p| p.visible)
+                    .collect();
+                assert_eq!(seen, [visible], "{length} {slope} {edge:?}");
+            }
+        }
     }
 }
