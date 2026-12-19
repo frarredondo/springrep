@@ -623,20 +623,47 @@ fn a_fillet_on_every_edge_but_one_of_a_spline_prism_leaves_that_one_sharp() {
         (22.0, 16.0),
         (30.0, 5.0),
     ]);
-    // Ends square to the base, and ends that lean in toward it.
-    for (lean, case) in [(0.0, "square ends"), (2.0, "leaning ends")] {
-        let profile = Profile::outline(vec![
-            NamedSegment::new(
-                Segment::Spline {
-                    curve: curve.clone(),
-                    reversed: true,
-                },
-                "spline",
-            ),
-            NamedSegment::line(Vec2::new(0.0, 5.0), Vec2::new(lean, 0.0), "left"),
-            NamedSegment::line(Vec2::new(lean, 0.0), Vec2::new(30.0 - lean, 0.0), "base"),
-            NamedSegment::line(Vec2::new(30.0 - lean, 0.0), Vec2::new(30.0, 5.0), "right"),
-        ]);
+    // Ends square to the base, ends that lean in toward it, and a base bent down in the middle.
+    for (corners, case) in [
+        (
+            &[(0.0, 5.0), (0.0, 0.0), (30.0, 0.0), (30.0, 5.0)][..],
+            "square ends",
+        ),
+        (
+            &[(0.0, 5.0), (2.0, 0.0), (28.0, 0.0), (30.0, 5.0)][..],
+            "leaning ends",
+        ),
+        (
+            &[
+                (0.0, 5.0),
+                (2.0, 0.0),
+                (15.0, -4.0),
+                (28.0, 0.0),
+                (30.0, 5.0),
+            ][..],
+            "bent base",
+        ),
+    ] {
+        let mut segments = vec![NamedSegment::new(
+            Segment::Spline {
+                curve: curve.clone(),
+                reversed: true,
+            },
+            "spline",
+        )];
+        for (i, w) in corners.windows(2).enumerate() {
+            let name = if i == 1 {
+                "base".to_string()
+            } else {
+                format!("side{i}")
+            };
+            segments.push(NamedSegment::line(
+                Vec2::new(w[0].0, w[0].1),
+                Vec2::new(w[1].0, w[1].1),
+                &name,
+            ));
+        }
+        let profile = Profile::outline(segments);
         let prism = extrude(&profile, &Frame::WORLD, PRISM_HEIGHT, "prism").unwrap();
         let sharp = EdgeName {
             a: "prism.end",
@@ -656,7 +683,7 @@ fn a_fillet_on_every_edge_but_one_of_a_spline_prism_leaves_that_one_sharp() {
                 );
             }
             Err(e) => assert!(
-                lean > 0.0 && matches!(e, Error::Unsupported(_)),
+                case != "square ends" && matches!(e, Error::Unsupported(_)),
                 "{case}: {e:?}"
             ),
         }
