@@ -8175,9 +8175,15 @@ fn piece(s: &Section, o: &Outline, ends: [End; 2], runs: [f64; 2], feature: &str
                             turn[k] = turn[k].min(on);
                         }
                         // A plane set past the vertex, in the air, need not be reached.
-                        Some([need, on, _]) if turn[k] > 0.0 && turn[k] < need && !clear => {
-                            turn[k] = on;
-                            ext[k] = ext[k].max(on * s.p.x);
+                        Some([need, on, out]) if turn[k] > 0.0 && turn[k] < need && !clear => {
+                            // Where the plane crosses the ring again, the mirror between its two
+                            // crossings lies half way from `need` to `out`, and `on` may reach it.
+                            turn[k] = if crossed[k].is_some() {
+                                on.min(0.75 * need + 0.25 * out)
+                            } else {
+                                on
+                            };
+                            ext[k] = ext[k].max(turn[k] * s.p.x);
                         }
                         None if matches!(clip, Clip::Plane { .. }) => {
                             return Err(Error::InvalidInput(UNDER_END.into()));
