@@ -412,3 +412,16 @@ fn a_pocket_floor_fill_bared_by_a_window_in_its_flat_is_refused() {
         added(&body, &out, fillet_takes(5.0, [4.0, 5.0], 1.5));
     }
 }
+
+// A hole 0.3 across drilled through the floor 0.2 inside the pocket's flat lies under a 1.5 fill's
+// ring past the flat, which would close over it.
+#[test]
+fn a_pocket_floor_fill_over_a_hole_inside_its_flat_is_refused() {
+    let at = Frame::WORLD.translated(Vec3::new(3.8, 0.0, -3.0));
+    let hole = cylinder(&at, 0.15, 5.0, "hole").unwrap();
+    let body = difference(&pocket(&d_shaft(5.0, 4.0)), &hole).unwrap();
+    for (body, arc) in placed(body, &[Vec3::new(-5.0, 0.0, 0.0)]) {
+        under_its_end(chamfer_edges(&body, &arc, 1.5, "c"));
+        under_its_end(fillet_edges(&body, &arc, 1.5, "f"));
+    }
+}
