@@ -420,6 +420,7 @@ impl<'a> Assembly<'a> {
                 {
                     let child = child.filter(|&c| file.get(c).is_some());
                     a.related.extend(child);
+                    a.reps.remove(&id);
                     a.broken.push((id, why, child));
                     continue;
                 }
