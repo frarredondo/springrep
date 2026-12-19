@@ -292,6 +292,7 @@ fn sewn_parts(
         &parts,
         hosts,
         &picked_of,
+        &ends_on,
         &mut gone,
         &mut near,
         &mut dropped,
@@ -1684,7 +1685,9 @@ fn at_shared_vertex(out: &Brep, a: EdgeId, b: EdgeId, p: Point3) -> bool {
 /// vertex of the blend lies past its far end. That stretch of the plane's cut of the face, from
 /// `v` to the blend's vertex, is the section's own foot on the face, so the edge, its far vertex
 /// and a pole there go with the blend (a ball's seam from a wall's foot to the pole, where the
-/// round reaches over the pole).
+/// round reaches over the pole). An edge whose far vertex is one of `ends_on`, a vertex a contact
+/// ends on, stays with it however near the tolerance the blend's vertex lies past it: sewing lands
+/// the blend's end there.
 #[allow(clippy::too_many_arguments)]
 fn swallow(
     body: &Brep,
@@ -1693,6 +1696,7 @@ fn swallow(
     parts: &[Parts],
     hosts: &[usize],
     picked_of: &HashMap<EdgeId, usize>,
+    ends_on: &BTreeSet<VertexId>,
     gone: &mut BTreeSet<VertexId>,
     near: &mut HashMap<VertexId, BTreeSet<usize>>,
     dropped: &mut BTreeSet<EdgeId>,
@@ -1719,6 +1723,9 @@ fn swallow(
             (false, true) => (1, edge.end, edge.start),
             _ => continue,
         };
+        if ends_on.contains(&far) {
+            continue;
+        }
         let span = edge.range.1 - edge.range.0;
         // Past the far end, and nearer it than the end at `v` round a circle.
         let more = match curve {
