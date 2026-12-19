@@ -297,13 +297,11 @@ fn turned(profile: Vec<NamedSegment>) -> Brep {
     .unwrap()
 }
 
-// A ball of radius 10 whose skin is a surface of revolution, a rational quadratic semicircle turned
-// about the axis, cut at z = 0 and a hair below its pole at z = 9.95. Its skin moved out 25 and its
-// top up 25.04 leave the ball of radius 35 between z = 0 and h = 34.99, 0.01 below its pole:
-// π(35²·h − h³/3). The top's edge moves up the skin toward that pole, past which the skin's
-// offset turns over.
-#[test]
-fn a_ball_cut_a_hair_from_its_pole_moves_its_skin_and_top_up_to_the_moved_pole() {
+/// A ball of radius 10 whose skin is a surface of revolution, a rational quadratic semicircle
+/// turned about the axis, cut at z = 0 and z = `cut`, with its skin moved out `d` and its top up to
+/// `gap` below the pole of the ball of radius 10 + `d` its skin moves onto. It leaves that ball
+/// between z = 0 and h: π((10 + d)²·h − h³/3).
+fn ball_skin_and_top_moved(cut: f64, d: f64, gap: f64) {
     let ctrl = [(0.0, -1.0), (1.0, -1.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)]
         .map(|(x, z)| Vec3::new(10.0 * x, 10.0 * z, 0.0));
     let weights = vec![1.0, FRAC_1_SQRT_2, 1.0, FRAC_1_SQRT_2, 1.0];
@@ -326,24 +324,44 @@ fn a_ball_cut_a_hair_from_its_pole_moves_its_skin_and_top_up_to_the_moved_pole()
     )
     .unwrap();
     let above = block(
-        &Frame::WORLD.translated(Vec3::new(-15.0, -15.0, 9.95)),
+        &Frame::WORLD.translated(Vec3::new(-15.0, -15.0, cut)),
         Vec3::new(30.0, 30.0, 12.0),
         "above",
     )
     .unwrap();
     let cap = difference(&difference(&ball, &below).unwrap(), &above).unwrap();
-    let (top, _) = measure::face_at(&cap, Vec3::new(0.0, 0.0, 9.95)).unwrap();
+    let (top, _) = measure::face_at(&cap, Vec3::new(0.0, 0.0, cut)).unwrap();
     let skin = cap
         .face_ids()
         .find(|&f| matches!(cap.face(f).surface, Surface::Revolution(_)))
         .unwrap();
-    let moved = offset_faces(&cap, &[(skin, 25.0), (top, 25.04)].into()).unwrap();
+    let (r, h) = (10.0 + d, 10.0 + d - gap);
+    let moved = offset_faces(&cap, &[(skin, d), (top, h - cut)].into())
+        .unwrap_or_else(|e| panic!("{cut} {d}: {e}"));
     let issues = check::check(&moved);
-    assert!(issues.is_empty(), "{issues:?}");
-    let h = 34.99;
-    let want = PI * (35.0 * 35.0 * h - h * h * h / 3.0);
+    assert!(issues.is_empty(), "{cut} {d}: {issues:?}");
+    let want = PI * (r * r * h - h * h * h / 3.0);
     let got = measure::volume(&moved);
-    assert!((got - want).abs() <= 1e-8 * want, "{got} vs {want}");
+    assert!(
+        (got - want).abs() <= 1e-8 * want,
+        "{cut} {d}: {got} vs {want}"
+    );
+}
+
+// Cut a hair below its pole, at z = 9.95, the ball's skin moved out 25 and its top up 25.04 leave
+// the ball of radius 35 up to 0.01 below its pole. The top's edge moves up the skin toward that
+// pole, past which the skin's offset turns over.
+#[test]
+fn a_ball_cut_a_hair_from_its_pole_moves_its_skin_and_top_up_to_the_moved_pole() {
+    ball_skin_and_top_moved(9.95, 25.0, 0.01);
+}
+
+// Cut at z = 6, the ball's skin moved out 20 and its top up to 0.2 below the pole of the ball of
+// radius 30: the top's edge, and the seam's end with it, move up the skin further than the seam is
+// long.
+#[test]
+fn a_ball_cut_well_below_its_pole_moves_its_seam_up_to_the_moved_top() {
+    ball_skin_and_top_moved(6.0, 20.0, 0.2);
 }
 
 #[test]
