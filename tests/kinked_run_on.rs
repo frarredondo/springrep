@@ -1153,6 +1153,51 @@ fn a_bevel_on_a_rational_quadratic_rim_ends_where_its_contact_crosses_a_hole_twi
     }
 }
 
+#[test]
+fn a_bevel_on_a_rational_quadratic_rim_whose_contact_clears_a_hole_is_exact_or_refused() {
+    // The disc of radius 10, 5 high, less an upright hole of radius ρ just under 1 about (10, 0).
+    // Bevelled by 1 along its top rim, the top contact, the circle of radius 9, passes 1 − ρ clear
+    // of the hole and runs on round to the flat side y = 0. At radius q the bevel is q − 9 deep,
+    // and it runs from where the circle of q leaves the hole, at the angle θ with
+    // cos θ = (q² + 100 − ρ²)/(20q), to π/2; inside 10 − ρ the hole takes nothing. That is
+    // `π/2·∫ q·(q − 9) dq` over 9 to 10 − ρ, and the integral over 10 − ρ to 10 in
+    // q = 10 − ρ + ρ·t², which eases the square root where the circle of q first meets the hole.
+    // The arc and the rational quadratic of the same circle take that, or are refused.
+    let mid = FRAC_1_SQRT_2 * 10.0;
+    let at = Point3::new(mid, mid, 5.0);
+    let allowed = 0.1 * tol::LINEAR * 2f64.sqrt() * PI / 2.0 * 9.5;
+    for rho in [1.0 - 5e-9, 0.99f64] {
+        let lo = 10.0 - rho;
+        let clear = PI / 2.0 * ((lo.powi(3) - 729.0) / 3.0 - 9.0 * (lo * lo - 81.0) / 2.0);
+        let past = |t: f64| {
+            let q = lo + rho * t * t;
+            let cos = ((q * q + 100.0 - rho * rho) / (20.0 * q)).min(1.0);
+            q * (PI / 2.0 - cos.acos()) * (q - 9.0) * 2.0 * rho * t
+        };
+        let want = clear + adaptive_simpson(&past, 0.0, 1.0, 1e-13);
+        let frame = Frame::WORLD.translated(-Vec3::Z);
+        let circle = Profile::circle(Vec2::new(10.0, 0.0), 2.0 * rho);
+        let hole = extrude(&circle, &frame, 7.0, "h").unwrap();
+        for spline in [false, true] {
+            let body = boolean::difference(&quarter_disc(10.0, 5.0, spline), &hole).unwrap();
+            let rim = measure::edge_at(&body, at).unwrap().0;
+            let what = format!("spline {spline} ρ {rho}");
+            match chamfer_edges(&body, &[rim], 1.0, "c") {
+                Ok(out) => {
+                    assert!(check::check(&out).is_empty(), "{what}");
+                    let got = measure::volume(&body) - measure::volume(&out);
+                    assert!(
+                        (got - want).abs() < allowed,
+                        "{what}: removed {got}, want {want}"
+                    );
+                }
+                Err(Error::Unsupported(_)) => {}
+                Err(e) => panic!("{what}: {e}"),
+            }
+        }
+    }
+}
+
 /// A quarter disc of radius 10, 6 high, its rim the circle's arc or the rational quadratic,
 /// standing on a 4 high slab, less an upright hole of radius `rho` about (10, 0).
 fn boss_by_a_hole(spline: bool, rho: f64) -> Brep {
