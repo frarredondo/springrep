@@ -230,6 +230,81 @@ fn two_arcs_between_one_pair_of_points_stay_two_edges() {
 }
 
 #[test]
+fn two_arcs_of_one_circle_stay_two_edges() {
+    use crate::geom::Cylinder;
+    let up = Vec3::Z * 10.;
+    let arc = |frame, t0, t1| Span::new(Curve::Circle(Circle { frame, radius: 5. }), t0, t1);
+    let top = arc(Frame::WORLD.translated(up), TAU, 0.);
+    let p = Vec3::X * 5.;
+    for cut in [PI, PI / 2.] {
+        let bottom = vec![arc(Frame::WORLD, 0., cut), arc(Frame::WORLD, cut, TAU)];
+        let mut side = bottom.clone();
+        side.extend([
+            Span::line(p, p + up).unwrap(),
+            top.clone(),
+            Span::line(p + up, p).unwrap(),
+        ]);
+        let wall = Surface::Cylinder(Cylinder {
+            frame: Frame::WORLD,
+            radius: 5.,
+        });
+        let pieces = [
+            Piece::bounded(wall, vec![side], "side"),
+            Piece::planar(vec![bottom], "base").unwrap(),
+            Piece::planar(vec![vec![top.clone()]], "lid").unwrap(),
+        ];
+        let can = sew(&pieces, 1e-7, "can").unwrap();
+        // The two bottom arcs, the seam and the top rim.
+        assert_eq!(can.edge_ids().count(), 4, "cut at {cut}");
+        close(measure::volume(&can), 250.0 * PI, 1e-9);
+    }
+}
+
+#[test]
+fn two_arcs_of_one_ellipse_stay_two_edges() {
+    use crate::geom::{Cylinder, Ellipse};
+    // The lid z = 10 + x / 2 meets the cylinder of radius 5 in an ellipse of semi-axes
+    // 5 √1.25 and 5.
+    let frame = Frame::new(v3(0., 0., 10.), v3(-0.5, 0., 1.), Vec3::X).unwrap();
+    let ellipse = Curve::Ellipse(Ellipse {
+        frame,
+        major: 5. * 1.25f64.sqrt(),
+        minor: 5.,
+    });
+    let bottom = Span::new(
+        Curve::Circle(Circle {
+            frame: Frame::WORLD,
+            radius: 5.,
+        }),
+        0.,
+        TAU,
+    );
+    let (p, q) = (v3(5., 0., 0.), v3(5., 0., 12.5));
+    for cut in [PI, PI / 2.] {
+        let rim = vec![
+            Span::new(ellipse.clone(), TAU, cut),
+            Span::new(ellipse.clone(), cut, 0.),
+        ];
+        let mut side = vec![bottom.clone(), Span::line(p, q).unwrap()];
+        side.extend(rim.clone());
+        side.push(Span::line(q, p).unwrap());
+        let wall = Surface::Cylinder(Cylinder {
+            frame: Frame::WORLD,
+            radius: 5.,
+        });
+        let pieces = [
+            Piece::bounded(wall, vec![side], "side"),
+            Piece::planar(vec![vec![bottom.clone()]], "base").unwrap(),
+            Piece::planar(vec![rim], "lid").unwrap(),
+        ];
+        let can = sew(&pieces, 1e-7, "can").unwrap();
+        assert_eq!(can.edge_ids().count(), 4, "cut at {cut}");
+        // The lid's rise over x > 0 cancels its fall over x < 0: the mean height is 10.
+        close(measure::volume(&can), 250.0 * PI, 1e-9);
+    }
+}
+
+#[test]
 fn a_nurbs_cylinders_boundary_lines_are_circles_and_a_line() {
     let mut ctrl = Vec::new();
     let mut weights = Vec::new();
