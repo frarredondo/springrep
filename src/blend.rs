@@ -1882,19 +1882,30 @@ fn blend_settled(
         if let Some(group) = rolled {
             // Edges that are no one chain, three meeting at a vertex: the corners there first,
             // then the rest, run on round them ([`mixed`]).
-            if let Kind::Fillet { .. } = kind
-                && let Some(first) = mixed::first(body, &picked, group, |i| {
-                    !(swept(&picked[i]) && slides(&picked[i]).is_none())
-                })
-            {
-                let corners: Vec<Picked> = first.iter().map(|&i| picked[i].clone()).collect();
-                let out = blend_picked(ctx, body, pairs, skip, corners, kind, feature, spines)?;
-                let rest = pick(&out, pairs, skip, false)?;
-                return if rest.is_empty() {
-                    Ok(out)
-                } else {
-                    blend_picked(ctx, &out, pairs, skip, rest, kind, feature, spines)
+            if let Kind::Fillet { .. } = kind {
+                let in_turn = |first: Vec<usize>| -> Result<Brep> {
+                    let corners: Vec<Picked> = first.iter().map(|&i| picked[i].clone()).collect();
+                    let out = blend_picked(ctx, body, pairs, skip, corners, kind, feature, spines)?;
+                    let rest = pick(&out, pairs, skip, false)?;
+                    if rest.is_empty() {
+                        Ok(out)
+                    } else {
+                        blend_picked(ctx, &out, pairs, skip, rest, kind, feature, spines)
+                    }
                 };
+                if let Some(first) = mixed::first(body, &picked, group, |i| {
+                    !(swept(&picked[i]) && slides(&picked[i]).is_none())
+                }) {
+                    return in_turn(first);
+                }
+                // Where that finds none, a prism's uprights first; should that not come out, the
+                // pick goes on as though they were not found.
+                if let Some(first) = mixed::uprights(body, &picked, group) {
+                    match in_turn(first) {
+                        Err(e) if e != Error::Canceled => {}
+                        made => return made,
+                    }
+                }
             }
             let refusal = if !rolling_forced() && group.iter().all(|&i| swept(&picked[i])) {
                 group.iter().find_map(|&i| slides(&picked[i]))
