@@ -652,3 +652,91 @@ fn lens_pocket_chamfer_ends_on_the_other_wall_continued() {
     assert_volume(&out, want, 1e-7, "pocket");
     assert_eq!(out.face_count(), 10);
 }
+
+// The section where the rim's bevel has moved the spline in by s, closed against the chord and
+// cut by both upright bevels. Each of those runs from the point on the chord d from its corner to
+// the point on the spline d from it, and cuts the inset only where it meets it above the chord.
+// Green's theorem along the top from left to right, the straight pieces included.
+fn inset_between_uprights_area(curve: &BSpline, s: f64, d: f64) -> f64 {
+    let inset = |t| {
+        let [p, v, a] = curve.eval_ders(t, 2);
+        let left = Vec3::Z.cross(v) / v.norm();
+        (p - left * s, v * (1.0 + s * left.dot(a) / v.dot(v)))
+    };
+    let (start, end) = curve.domain();
+    let knots = curve.breakpoints(start, end);
+    // Where the inset leaves the chord or the bevel at the corner at t = from, whichever is
+    // nearer the middle.
+    let enter = |from: f64, to: f64, foot: Vec3| {
+        let corner = curve.eval(from);
+        let on_spline = curve.eval(crossing(from, to, |t| curve.eval(t).dist(corner) - d));
+        let chord = crossing(from, to, |t| inset(t).0.y);
+        let bevel = crossing(from, to, |t| (on_spline - foot).cross(inset(t).0 - foot).z);
+        if (bevel - from).abs() > (chord - from).abs() {
+            bevel
+        } else {
+            chord
+        }
+    };
+    let left_foot = Vec3::X * d;
+    let right_foot = curve.eval(end) - Vec3::X * d;
+    let lo = enter(start, knots[0], left_foot);
+    let hi = enter(end, knots[knots.len() - 1], right_foot);
+    let straight = |a: Vec3, b: Vec3| 0.5 * (a.y + b.y) * (b.x - a.x);
+    let breaks: Vec<_> = [lo].into_iter().chain(knots).chain([hi]).collect();
+    let along: f64 = breaks
+        .windows(2)
+        .map(|w| {
+            integral(w[0], w[1], |t| {
+                let (p, v) = inset(t);
+                p.y * v.x
+            })
+        })
+        .sum();
+    straight(left_foot, inset(lo).0) + along + straight(inset(hi).0, right_foot)
+}
+
+#[test]
+fn a_chamfer_runs_along_the_spline_rims_and_both_uprights_of_natural_cubic_prisms() {
+    let fits: [&[(f64, f64)]; 2] = [
+        &[
+            (0.0, 0.0),
+            (7.0, 9.0),
+            (15.0, 5.0),
+            (22.0, 11.0),
+            (30.0, 0.0),
+        ],
+        &[(0.0, 0.0), (10.0, 6.0), (20.0, 7.0), (30.0, 0.0)],
+    ];
+    let d = 0.7;
+    for fit in fits {
+        let curve = natural_cubic(fit);
+        // Within d of a picked rim its bevel has moved the spline in by d less the distance.
+        let whole = inset_between_uprights_area(&curve, 0.0, d);
+        let bevelled = integral(0.0, d, |s| inset_between_uprights_area(&curve, s, d));
+        let profile = Profile::outline(vec![
+            NamedSegment::new(
+                Segment::Spline {
+                    curve,
+                    reversed: true,
+                },
+                "wall",
+            ),
+            NamedSegment::line(Vec2::ZERO, Vec2::new(30.0, 0.0), "chord"),
+        ]);
+        let prism = extrude(&profile, &Frame::WORLD, PRISM_HEIGHT, "prism").unwrap();
+        let edge = |x, y, z| measure::edge_at(&prism, Vec3::new(x, y, z)).unwrap().0;
+        let uprights = [edge(0.0, 0.0, 5.0), edge(30.0, 0.0, 5.0)];
+        let rims = [0.0, PRISM_HEIGHT].map(|z| edge(fit[2].0, fit[2].1, z));
+        for (picked_rims, faces) in [(&rims[..1], 7), (&rims[1..], 7), (&rims[..], 8)] {
+            let n = picked_rims.len() as f64;
+            let want = whole * (PRISM_HEIGHT - n * d) + n * bevelled;
+            let edges = [&uprights[..], picked_rims].concat();
+            let case = format!("{} fit points, {} rims", fit.len(), picked_rims.len());
+            let body = chamfer_edges(&prism, &edges, d, "bevel")
+                .unwrap_or_else(|e| panic!("{case}: {e:?}"));
+            assert_volume(&body, want, 1e-7, &case);
+            assert_eq!(body.face_count(), faces, "{case}");
+        }
+    }
+}
