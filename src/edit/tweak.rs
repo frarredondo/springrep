@@ -610,6 +610,9 @@ fn offset_kept(b: &Brep, by: &HashMap<FaceId, f64>) -> Result<Brep> {
                         v = (v.0.min(q.y), v.1.max(q.y));
                     }
                 }
+                if let Surface::Revolution(r) = surface {
+                    v = short_of_poles(r, (lo.y, hi.y), v);
+                }
                 // The faces' own stretch of the curve they bend along, short of a whole period
                 // (round which [`offset_fitted`] looks itself): its offset must not cross itself.
                 let along = match surface {
@@ -1327,28 +1330,35 @@ pub(crate) fn face_box(b: &Brep, f: FaceId) -> ((f64, f64), (f64, f64)) {
         side(lo.x, hi.x, s.u_period(), du),
         side(lo.y, hi.y, s.v_period(), dv),
     );
-    // A revolution's meridian is not carried past a pole, where it crosses the axis: beyond it the
-    // meridian turns round the axis's other side, where the surface's normal turns over and its
-    // offset jumps, which no spline follows. No edge of the face lies past a pole to need room.
     if let Surface::Revolution(r) = s {
-        let span = (hi.y - lo.y).abs().max(1e-12);
-        let near = 1e-9 * span;
-        for pole in revolution_poles(r) {
-            let copies = match s.v_period() {
-                Some(p) => (-2..=2).map(|k| pole + k as f64 * p).collect(),
-                None => vec![pole],
-            };
-            for q in copies {
-                if q <= lo.y + near && q > v.0 {
-                    v.0 = q;
-                }
-                if q >= hi.y - near && q < v.1 {
-                    v.1 = q;
-                }
+        v = short_of_poles(r, (lo.y, hi.y), v);
+    }
+    (u, v)
+}
+
+/// `v`, a box along `r`'s meridian round faces that span `lo..hi` of it, held short of the poles
+/// beyond them. A revolution's meridian is not carried past a pole, where it crosses the axis:
+/// beyond it the meridian turns round the axis's other side, where the surface's normal turns over
+/// and its offset jumps, which no spline follows. No edge of the face lies past a pole to need
+/// room.
+fn short_of_poles(r: &Revolution, (lo, hi): (f64, f64), mut v: (f64, f64)) -> (f64, f64) {
+    let span = (hi - lo).abs().max(1e-12);
+    let near = 1e-9 * span;
+    for pole in revolution_poles(r) {
+        let copies = match r.curve.period() {
+            Some(p) => (-2..=2).map(|k| pole + k as f64 * p).collect(),
+            None => vec![pole],
+        };
+        for q in copies {
+            if q <= lo + near && q > v.0 {
+                v.0 = q;
+            }
+            if q >= hi - near && q < v.1 {
+                v.1 = q;
             }
         }
     }
-    (u, v)
+    v
 }
 
 /// `s` moved `d` along its natural normal: for planes and the analytic surfaces of revolution the
