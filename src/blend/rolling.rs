@@ -171,6 +171,10 @@ const KNOT_EPS: f64 = 1e-10;
 /// side of it would be faces of their own: a face that narrow would be a sliver.
 const KNOT_MERGE: f64 = 100.0 * tol::LINEAR;
 
+/// Why a blend is refused whose end face never crosses a point of its section run on past the
+/// chain's end ([`Roll::trim_at`]).
+const NEVER_CROSSES: &str = "whose end face never crosses it";
+
 fn unsupported<T>(why: &str) -> Result<T> {
     Err(Error::Unsupported(format!("a rolling-ball fillet {why}")))
 }
@@ -3912,7 +3916,7 @@ impl Roll<'_> {
                 }
             }
         }
-        unsupported("whose end face never crosses it")
+        unsupported(NEVER_CROSSES)
     }
 
     /// Where side `k`'s contact crosses the edge `e.edges[k]` between its face and end `e`'s face,
@@ -4015,7 +4019,7 @@ impl Roll<'_> {
                 return Ok(s);
             }
         }
-        unsupported("whose end face never crosses it")
+        unsupported(NEVER_CROSSES)
     }
 
     /// How far a point `q` of the fitted trim at `v` lies from the true one, `s` its true `s*`
@@ -6053,7 +6057,8 @@ fn chain(body: &Brep, picked: &[Picked]) -> Option<(Vec<Link>, bool)> {
 /// ([`Past::Straight`]), and that result or refusal is the answer. The usual cause is an end edge's
 /// curve that, carried on past its range, curls too sharply within the trim's reach for the
 /// sections to fit; but any refusal falls back, since a curve carried on can as well keep a ball
-/// from settling or a trim from fitting.
+/// from settling or a trim from fitting. All but one: an end face that never crosses a point of the
+/// section run on along the curve ([`NEVER_CROSSES`]), which the strip runs on beside.
 ///
 /// The straight run is the whole of how the fillet was made before the chain ran on along its
 /// curves: [`Past`] is read only in [`Roll::chain_at`], in the segment cuts and in whether the
@@ -6113,6 +6118,10 @@ fn swept_either(
         );
     }
     let open = chain(body, picked).is_some_and(|(_, closed)| !closed);
+    // Run on along its end edge's curve, a point of the section that never meets the end face
+    // passes beside it, and the strip runs on past the face there. Run on straight, the point
+    // leaves that path and may meet the face, which would end the strip short.
+    let beside = |e: &Error| matches!(e, Error::Unsupported(m) if m.contains(NEVER_CROSSES));
     match swept_past(
         ctx,
         body,
@@ -6125,7 +6134,7 @@ fn swept_either(
         None,
         rim,
     ) {
-        Err(e) if e != Error::Canceled && open => swept_past(
+        Err(e) if e != Error::Canceled && open && !beside(&e) => swept_past(
             ctx,
             body,
             picked,
