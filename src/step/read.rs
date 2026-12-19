@@ -346,6 +346,9 @@ struct Assembly<'a> {
     /// Each assembly use's own shape representations, which lie in its parent's space.
     use_reps: HashMap<u64, Vec<u64>>,
     related: HashSet<u64>,
+    /// Each use with a placing relationship whose parent or child is unset or missing, why, and
+    /// its child if present, which is then no root.
+    broken: Vec<(u64, String, Option<u64>)>,
 }
 
 impl<'a> Assembly<'a> {
@@ -357,6 +360,7 @@ impl<'a> Assembly<'a> {
             children: HashMap::default(),
             use_reps: HashMap::default(),
             related: HashSet::default(),
+            broken: Vec::new(),
         };
         let mut nauo_place: HashMap<u64, Rels> = HashMap::default();
         for (&id, e) in file.ids.iter().zip(&file.entities) {
@@ -401,13 +405,28 @@ impl<'a> Assembly<'a> {
         for (i, e) in file.entities.iter().enumerate() {
             if let Some(p) = e.part("NEXT_ASSEMBLY_USAGE_OCCURRENCE") {
                 let id = file.ids[i];
-                let (Some(parent), Some(child)) = (
+                let rel = nauo_place.remove(&id).unwrap_or_default();
+                let (parent, child) = (
                     p.get(3).and_then(Param::as_ref),
                     p.get(4).and_then(Param::as_ref),
-                ) else {
+                );
+                let lost = |end: &str, at: Option<u64>| match at {
+                    None => Some(format!("unset {end}")),
+                    Some(at) if file.get(at).is_none() => Some(format!("missing {end} #{at}")),
+                    Some(_) => None,
+                };
+                if !rel.is_empty()
+                    && let Some(why) = lost("parent", parent).or_else(|| lost("child", child))
+                {
+                    let child = child.filter(|&c| file.get(c).is_some());
+                    a.related.extend(child);
+                    a.reps.remove(&id);
+                    a.broken.push((id, why, child));
+                    continue;
+                }
+                let (Some(parent), Some(child)) = (parent, child) else {
                     continue;
                 };
-                let rel = nauo_place.remove(&id).unwrap_or_default();
                 a.children.entry(parent).or_default().push((child, rel, id));
                 a.related.insert(child);
                 if let Some(reps) = a.reps.remove(&id) {
@@ -846,6 +865,14 @@ impl<'a> Assembly<'a> {
             )?;
             for p in &mut out.solids[first..] {
                 p.path.insert(0, pd);
+            }
+        }
+        // A broken use's child is still checked for cycles, though nothing places it.
+        for &(used, ref why, child) in &self.broken {
+            let e = Error::InvalidInput(format!("STEP #{used}: {why}"));
+            out.rejected.push(format!("#{used}: {e}"));
+            if let Some(child) = child {
+                self.walk(geo, child, None, &mut Vec::new(), &mut seen, &mut out)?;
             }
         }
         // A product no root reaches sits on a cycle of assembly uses.
