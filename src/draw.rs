@@ -344,6 +344,15 @@ fn draw(
         let body = scene.map_or(0, |scene| scene.source(s.source).0);
         let eps = 1e-9 * scene.map_or(scale, |scene| scene.scales[body]);
         let advance = 100.0 * eps;
+        // Seen from behind all its faces, an edge looks out through the solid they bound.
+        let into_solid = s.kind != Kind::Outline
+            && !s.faces.is_empty()
+            && s.faces
+                .iter()
+                .all(|&f| !on_sheet(f) && outward(b, f, p).dot(d) > tol::TANGENT);
+        if into_solid {
+            return Some(true);
+        }
         let off = s
             .faces
             .iter()
