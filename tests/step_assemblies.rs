@@ -491,6 +491,37 @@ fn a_use_with_inconsistent_placement_links_is_rejected() {
 }
 
 #[test]
+fn a_use_without_its_parent_or_child_is_rejected() {
+    let text = written();
+    let entity = "=NEXT_ASSEMBLY_USAGE_OCCURRENCE('2','post-a','',";
+    let upright = text.lines().find(|line| line.contains(entity)).unwrap();
+    let (used, ends) = upright.split_once(entity).unwrap();
+    let (parent, rest) = ends.split_once(',').unwrap();
+    let (child, rest) = rest.split_once(',').unwrap();
+    for broken in [
+        format!("$,{child}"),
+        format!("{parent},$"),
+        format!("#999999,{child}"),
+        format!("{parent},#999999"),
+    ] {
+        let input = text.replacen(upright, &format!("{used}{entity}{broken},{rest}"), 1);
+        let import = step::read(input.as_bytes(), "in").unwrap();
+        let rejected = &import.rejected;
+        let instances: Vec<_> = import.bodies.iter().map(|b| b.instance.clone()).collect();
+        assert_eq!(instances, [["base"], ["post-b"]], "{broken}: {rejected:?}");
+        assert_eq!(rejected.len(), 1, "{broken}: {rejected:?}");
+        assert!(
+            rejected[0].contains(&format!("STEP {used}:")),
+            "{rejected:?}"
+        );
+        // post-b still lies along −y at x = 50.
+        let laid = measure::solid_bbox(&import.brep, import.bodies[1].solid);
+        let near = |a: Vec3, e: [f64; 3]| (a - Vec3::new(e[0], e[1], e[2])).norm() < 1e-9;
+        assert!(near(laid.min, [45.0, -10.0, -5.0]) && near(laid.max, [55.0, 0.0, 5.0]));
+    }
+}
+
+#[test]
 fn duplicate_placements_must_agree_within_the_parent_contexts_uncertainty() {
     let text = written();
     let parent_uncertainty = text

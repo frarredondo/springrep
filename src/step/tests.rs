@@ -745,9 +745,9 @@ fn assemblies_place_each_instance_in_file_units() {
     assert_eq!(b.name_counts().len(), 12);
 }
 
-#[test]
-fn a_subassembly_without_a_shape_definition_representation_is_placed() {
-    let text = assembly_text(false).replace(
+/// [`assembly_text`] used once, 10 mm along x, by a root that gives it no shape definition.
+fn subassembly_text() -> String {
+    assembly_text(false).replace(
         "#9015=SHAPE_DEFINITION_REPRESENTATION(#9013,#9014);",
         "#9200=PRODUCT('root','root','',(#3));
 #9201=PRODUCT_DEFINITION_FORMATION('','',#9200);
@@ -761,8 +761,12 @@ fn a_subassembly_without_a_shape_definition_representation_is_placed() {
 #9209=(REPRESENTATION_RELATIONSHIP('','',#9014,#9204) \
        REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION(#9208) SHAPE_REPRESENTATION_RELATIONSHIP());
 #9210=CONTEXT_DEPENDENT_SHAPE_REPRESENTATION(#9209,#9207);",
-    );
-    let import = read(text.as_bytes(), "imp").unwrap();
+    )
+}
+
+#[test]
+fn a_subassembly_without_a_shape_definition_representation_is_placed() {
+    let import = read(subassembly_text().as_bytes(), "imp").unwrap();
     assert!(import.rejected.is_empty(), "{:?}", import.rejected);
     assert_eq!(import.bodies.len(), 2);
     assert!((measure::bbox(&import.brep).min.x - 10.0).abs() < crate::tol::LINEAR);
@@ -836,6 +840,19 @@ ENDSEC;\nEND-ISO-10303-21;\n"
     }
     // The block in the second subassembly lies where that subassembly puts it.
     assert_eq!(import.bodies[2].placement.t, Vec3::new(0.0, 50.0, 0.0));
+}
+
+#[test]
+fn a_subassembly_whose_use_has_no_parent_is_not_read_as_a_root() {
+    let text = subassembly_text().replace("'subassembly','',#9202,", "'subassembly','',$,");
+    let import = read(text.as_bytes(), "imp").unwrap();
+    assert!(import.bodies.is_empty());
+    assert_eq!(import.rejected.len(), 1, "{:?}", import.rejected);
+    assert!(
+        import.rejected[0].contains("STEP #9206:"),
+        "{:?}",
+        import.rejected
+    );
 }
 
 /// The text of `b` written as STEP with the point of its first vertex moved by `d`.
