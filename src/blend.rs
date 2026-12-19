@@ -2217,14 +2217,8 @@ fn blend_settled(
                 let spline = matches!(s.path, Path::Prism { .. });
                 ends[*i][end] = wall_end(body, &picked[*i], o, v, spline)?;
                 if let End::Trim(flat @ Clip::Plane { origin, keep }) = ends[*i][end]
-                    && let Some((clip, j, far, up)) = meets_across_flat(
-                        body,
-                        &picked,
-                        (&sections, &outlines),
-                        *i,
-                        v,
-                        (origin, keep),
-                    )
+                    && let Some((clip, j, far, up)) =
+                        meets_across_flat(body, &picked, (&sections, &outlines), *i, v, keep)
                 {
                     // The flat still trims the ring, which runs on past it only into air, or a
                     // fill into the body.
@@ -6163,28 +6157,29 @@ fn bends_away(body: &Brep, f: FaceId, at: Point3, n: Vec3, along: Vec3, o: &Outl
     }
 }
 
-/// The end at `v` of ring `i` on a flat parallel to its axis, its plane through `origin` keeping
-/// the side `keep`, that its section reaches or passes nearer the axis than, with air past the
-/// flat for a cut and the body past it for a fill, where the flat's straight edge across the
-/// ring's plane face runs to the vertex `far` of picked arc `j` of the same circle with the same
-/// section, as across a flat of a double-D shaft, or to the far end of the ring's own arc, as
-/// across the one flat of a D shaft or a D pocket (`j` is then `i`). The pieces make one ring, and
-/// each end lies on the plane through the axis square to the flat, where they meet. With the
-/// outward normal of the ring's plane face. None at any other end.
+/// The end at `v` of ring `i` on a flat parallel to its axis, its plane keeping the side `keep`,
+/// that its section reaches or passes nearer the axis than, with air past the flat for a cut and
+/// the body past it for a fill, where the flat's straight edge across the ring's plane face runs to
+/// the vertex `far` of picked arc `j` of the same circle with the same section, as across a flat of
+/// a double-D shaft, or to the far end of the ring's own arc, as across the one flat of a D shaft
+/// or a D pocket (`j` is then `i`). The pieces make one ring, and each end lies on the plane
+/// through the axis square to the flat, where they meet. With the outward normal of the ring's
+/// plane face. None at any other end.
 fn meets_across_flat(
     body: &Brep,
     picked: &[Picked],
     (sections, outlines): (&[Section], &[Outline]),
     i: usize,
     v: VertexId,
-    (origin, keep): (Point3, Vec3),
+    keep: Vec3,
 ) -> Option<(Clip, usize, VertexId, Vec3)> {
     let (s, o) = (&sections[i], &outlines[i]);
     let Path::Ring { circle, .. } = s.path else {
         return None;
     };
-    let short = nearest_axis(&o.profile.loops[0].segments) - (circle.origin - origin).dot(keep);
-    if keep.dot(circle.z).abs() > tol::ANGULAR || !tol::within(short, 0.0, origin) {
+    let near = body.vertex(v).point;
+    let short = nearest_axis(&o.profile.loops[0].segments) - (circle.origin - near).dot(keep);
+    if keep.dot(circle.z).abs() > tol::ANGULAR || !tol::within(short, 0.0, near) {
         return None;
     }
     let mine = cap_points(o);
@@ -6206,7 +6201,6 @@ fn meets_across_flat(
             && within(&mine, &theirs)
             && within(&theirs, &mine)
     };
-    let near = body.vertex(v).point;
     let pk = &picked[i];
     for &face in &pk.faces {
         if !matches!(body.face(face).surface, Surface::Plane(_)) {
