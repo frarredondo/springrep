@@ -6053,7 +6053,11 @@ fn chain(body: &Brep, picked: &[Picked]) -> Option<(Vec<Link>, bool)> {
 /// ([`Past::Straight`]), and that result or refusal is the answer. The usual cause is an end edge's
 /// curve that, carried on past its range, curls too sharply within the trim's reach for the
 /// sections to fit; but any refusal falls back, since a curve carried on can as well keep a ball
-/// from settling or a trim from fitting.
+/// from settling or a trim from fitting. Only a ball of one radius falls back: it rolls between
+/// the same two surfaces however its sections are taken, so run on straight it sweeps the same
+/// blend past the end. Any other section is measured from the chain's point, which run on straight
+/// leaves the end edge's curve, and the blend past the end would be another surface: the first
+/// refusal stands.
 ///
 /// The straight run is the whole of how the fillet was made before the chain ran on along its
 /// curves: [`Past`] is read only in [`Roll::chain_at`], in the segment cuts and in whether the
@@ -6065,9 +6069,10 @@ fn chain(body: &Brep, picked: &[Picked]) -> Option<(Vec<Link>, bool)> {
 /// within the tolerance and passes the checker, or that. A closed chain has no end, [`Past`]
 /// changes nothing for it, and it is made once.
 ///
-/// Any other `shape` is swept the same way, its sizes that vary starting at the chain's end
-/// nearest `from`. Only a ball's sections may stand square to the centres' path or run on through
-/// tangent chain vertices: a circle's or a bevel's stand square to the chain, cut at each vertex.
+/// Any other `shape` is swept the same way but for that fallback, its sizes that vary starting at
+/// the chain's end nearest `from`. Only a ball's sections may stand square to the centres' path or
+/// run on through tangent chain vertices: a circle's or a bevel's stand square to the chain, cut at
+/// each vertex.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn swept(
     ctx: &Ctx,
@@ -6125,7 +6130,7 @@ fn swept_either(
         None,
         rim,
     ) {
-        Err(e) if e != Error::Canceled && open => swept_past(
+        Err(e) if e != Error::Canceled && open && shape.steady_ball() => swept_past(
             ctx,
             body,
             picked,

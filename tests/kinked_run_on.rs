@@ -1153,6 +1153,109 @@ fn a_bevel_on_a_rational_quadratic_rim_ends_where_its_contact_crosses_a_hole_twi
     }
 }
 
+#[test]
+fn a_bevel_on_a_rational_quadratic_rim_whose_contact_clears_a_hole_is_exact_or_refused() {
+    // The disc of radius 10, 5 high, less an upright hole of radius ρ just under 1 about (10, 0).
+    // Bevelled by 1 along its top rim, the top contact, the circle of radius 9, passes 1 − ρ clear
+    // of the hole and runs on round to the flat side y = 0. At radius q the bevel is q − 9 deep,
+    // and it runs from where the circle of q leaves the hole, at the angle θ with
+    // cos θ = (q² + 100 − ρ²)/(20q), to π/2; inside 10 − ρ the hole takes nothing. That is
+    // `π/2·∫ q·(q − 9) dq` over 9 to 10 − ρ, and the integral over 10 − ρ to 10 in
+    // q = 10 − ρ + ρ·t², which eases the square root where the circle of q first meets the hole.
+    // The arc and the rational quadratic of the same circle take that, or are refused.
+    let mid = FRAC_1_SQRT_2 * 10.0;
+    let at = Point3::new(mid, mid, 5.0);
+    let allowed = 0.1 * tol::LINEAR * 2f64.sqrt() * PI / 2.0 * 9.5;
+    for rho in [1.0 - 5e-9, 0.99f64] {
+        let lo = 10.0 - rho;
+        let clear = PI / 2.0 * ((lo.powi(3) - 729.0) / 3.0 - 9.0 * (lo * lo - 81.0) / 2.0);
+        let past = |t: f64| {
+            let q = lo + rho * t * t;
+            let cos = ((q * q + 100.0 - rho * rho) / (20.0 * q)).min(1.0);
+            q * (PI / 2.0 - cos.acos()) * (q - 9.0) * 2.0 * rho * t
+        };
+        let want = clear + adaptive_simpson(&past, 0.0, 1.0, 1e-13);
+        let frame = Frame::WORLD.translated(-Vec3::Z);
+        let circle = Profile::circle(Vec2::new(10.0, 0.0), 2.0 * rho);
+        let hole = extrude(&circle, &frame, 7.0, "h").unwrap();
+        for spline in [false, true] {
+            let body = boolean::difference(&quarter_disc(10.0, 5.0, spline), &hole).unwrap();
+            let rim = measure::edge_at(&body, at).unwrap().0;
+            let what = format!("spline {spline} ρ {rho}");
+            match chamfer_edges(&body, &[rim], 1.0, "c") {
+                Ok(out) => {
+                    assert!(check::check(&out).is_empty(), "{what}");
+                    let got = measure::volume(&body) - measure::volume(&out);
+                    assert!(
+                        (got - want).abs() < allowed,
+                        "{what}: removed {got}, want {want}"
+                    );
+                }
+                Err(Error::Unsupported(_)) => {}
+                Err(e) => panic!("{what}: {e}"),
+            }
+        }
+    }
+}
+
+#[test]
+fn a_bevel_on_a_spline_rim_just_clear_of_a_hole_takes_what_touching_takes_or_is_refused() {
+    // A quarter disc 5 high whose rim runs from (10, 0) to (0, 10) along a rational quadratic of
+    // middle weight 0.5, 1 or 1.2 (an ellipse, a parabola, a hyperbola) or along the cubic that
+    // stands in for the quarter circle, each leaving (10, 0) along y. Less an upright hole of
+    // radius 1 about (10, 0) and bevelled by 1, the top contact starts from (9, 0), where it
+    // touches the hole. With the hole 5e-9 narrower the contact passes it that far clear, and the
+    // bevel takes more only from the hole's wall within it, under 5e-9 times that wall's area of
+    // 2π, or is refused.
+    let k = 4.0 / 3.0 * (2f64.sqrt() - 1.0);
+    let (x, y) = (Vec2::new(10.0, 0.0), Vec2::new(0.0, 10.0));
+    let allowed = 0.1 * tol::LINEAR * 2f64.sqrt() * PI / 2.0 * 9.5;
+    for (what, ctrl, weights) in [
+        ("w 0.5", vec![x, x + y, y], vec![1.0, 0.5, 1.0]),
+        ("w 1", vec![x, x + y, y], vec![1.0, 1.0, 1.0]),
+        ("w 1.2", vec![x, x + y, y], vec![1.0, 1.2, 1.0]),
+        ("cubic", vec![x, x + y * k, x * k + y, y], vec![1.0; 4]),
+    ] {
+        // The rim's point halfway along its parameter, by its Bernstein weights.
+        let n = ctrl.len() - 1;
+        let b: Vec<f64> = (0..=n)
+            .map(|i| weights[i] * if i == 0 || i == n { 1.0 } else { n as f64 })
+            .collect();
+        let half = ctrl
+            .iter()
+            .zip(&b)
+            .fold(Vec2::ZERO, |s, (&c, &w)| s + c * w)
+            / b.iter().sum::<f64>();
+        let outline = vec![
+            NamedSegment::line(Vec2::ZERO, x, "x"),
+            NamedSegment::new(Segment::Bezier { ctrl, weights }, "rim"),
+            NamedSegment::line(y, Vec2::ZERO, "y"),
+        ];
+        let disc = extrude(&Profile::outline(outline), &Frame::WORLD, 5.0, "p").unwrap();
+        let at = Point3::new(half.x, half.y, 5.0);
+        let took = |rho: f64| {
+            let frame = Frame::WORLD.translated(-Vec3::Z);
+            let circle = Profile::circle(x, 2.0 * rho);
+            let hole = extrude(&circle, &frame, 7.0, "h").unwrap();
+            let body = boolean::difference(&disc, &hole).unwrap();
+            let rim = measure::edge_at(&body, at).unwrap().0;
+            chamfer_edges(&body, &[rim], 1.0, "c").map(|out| {
+                assert!(check::check(&out).is_empty(), "{what} ρ {rho}");
+                measure::volume(&body) - measure::volume(&out)
+            })
+        };
+        let touching = took(1.0).unwrap_or_else(|e| panic!("{what} touching: {e}"));
+        match took(1.0 - 5e-9) {
+            Ok(got) => assert!(
+                (got - touching).abs() < allowed,
+                "{what}: removed {got}, touching {touching}"
+            ),
+            Err(Error::Unsupported(_)) => {}
+            Err(e) => panic!("{what}: {e}"),
+        }
+    }
+}
+
 /// A quarter disc of radius 10, 6 high, its rim the circle's arc or the rational quadratic,
 /// standing on a 4 high slab, less an upright hole of radius `rho` about (10, 0).
 fn boss_by_a_hole(spline: bool, rho: f64) -> Brep {
