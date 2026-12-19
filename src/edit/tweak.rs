@@ -1058,13 +1058,17 @@ pub(crate) fn offset_fitted(
         }
         _ => {
             if let Surface::Nurbs(n) = s {
-                let covered = |(a, b): (f64, f64), (lo, hi): (f64, f64), period: Option<f64>| {
-                    a >= lo && b <= hi || period.is_some_and(|p| b >= a + p)
-                };
+                // Along a period the fit runs over the domain, which the box must lie in or wrap;
+                // along any other parameter over the domain carried on to take in the box.
+                let reach =
+                    |(a, b): (f64, f64), (lo, hi): (f64, f64), period: Option<f64>| match period {
+                        Some(p) => (a >= lo && b <= hi || b >= a + p).then_some((lo, hi)),
+                        None => Some((lo.min(a), hi.max(b))),
+                    };
                 let (du, dv) = n.domain();
-                if covered(u, du, n.u_period())
-                    && covered(v, dv, n.v_period())
-                    && let Some(fit) = n.offset_in_own_basis(&at, OFFSET_FIT)
+                if let (Some(ru), Some(rv)) =
+                    (reach(u, du, n.u_period()), reach(v, dv, n.v_period()))
+                    && let Some(fit) = n.offset_in_own_basis(&at, OFFSET_FIT, (ru, rv))
                 {
                     return Ok(Surface::Nurbs(Box::new(fit)));
                 }
