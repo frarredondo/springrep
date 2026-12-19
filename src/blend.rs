@@ -1773,15 +1773,18 @@ fn uprights_first(
     match made {
         Err(Error::Canceled) => Err(Error::Canceled),
         Err(_) => Ok(None),
-        Ok(out) => {
-            let kept = body.edge_ids().all(|e| {
-                picked.iter().any(|pk| pk.edge == e)
-                    || body.edge(e).curve.is_none()
-                    || remains(body, e, &out).is_some()
-            });
-            Ok(kept.then_some(out))
-        }
+        Ok(out) => Ok(taken_unpicked(body, picked, &out).is_none().then_some(out)),
     }
+}
+
+/// A curved edge of `body` not among its `picked` edges of which `out`, the fillet of those,
+/// leaves no part ([`remains`]).
+fn taken_unpicked(body: &Brep, picked: &[Picked], out: &Brep) -> Option<EdgeId> {
+    body.edge_ids().find(|&e| {
+        !picked.iter().any(|pk| pk.edge == e)
+            && body.edge(e).curve.is_some()
+            && remains(body, e, out).is_none()
+    })
 }
 
 /// [`blend_picked`]; `settled` once a fillet's radius has been moved, within the tolerance, to the
@@ -1949,10 +1952,26 @@ fn blend_settled(
                 let corners: Vec<Picked> = first.iter().map(|&i| picked[i].clone()).collect();
                 let out = blend_picked(ctx, body, pairs, skip, corners, kind, feature, spines)?;
                 let rest = pick(&out, pairs, skip, false)?;
-                return if rest.is_empty() {
-                    Ok(out)
+                let out = if rest.is_empty() {
+                    out
                 } else {
-                    blend_picked(ctx, &out, pairs, skip, rest, kind, feature, spines)
+                    blend_picked(ctx, &out, pairs, skip, rest, kind, feature, spines)?
+                };
+                // The rest, run on round the corners' rounds, may run on into an edge not picked.
+                return match taken_unpicked(body, &picked, &out) {
+                    None => Ok(out),
+                    Some(e) => {
+                        let faces: Vec<String> = body
+                            .edge_uses(e)
+                            .iter()
+                            .map(|&c| face_label(body, body.coedge_face(c)))
+                            .collect();
+                        Err(Error::Unsupported(format!(
+                            "a fillet made a chain at a time that runs on into the edge between \
+                             faces {}, which was not picked",
+                            faces.join(" and ")
+                        )))
+                    }
                 };
             }
             let refusal = if !rolling_forced() && group.iter().all(|&i| swept(&picked[i])) {
