@@ -2,7 +2,7 @@ use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2, PI, SQRT_2};
 
 use springrep::{
     Error,
-    blend::{chamfer, chamfer_edges, chamfer_two_edges, fillet},
+    blend::{chamfer, chamfer_edges, chamfer_two_edges, fillet, fillet_edges},
     boolean::{difference, intersection, union},
     check,
     geom::{BSpline, Surface},
@@ -468,38 +468,55 @@ fn crossing(mut a: f64, mut b: f64, f: impl Fn(f64) -> f64) -> f64 {
     a.midpoint(b)
 }
 
-fn inset_area(curve: &BSpline, s: f64) -> f64 {
-    let inset = |t| {
-        let [p, v, a] = curve.eval_ders(t, 2);
-        let speed = v.norm();
-        let tangent = v / speed;
-        let turn = (a - tangent * tangent.dot(a)) / speed;
-        let y = p.y - s * tangent.x;
-        let dx = v.x + s * turn.y;
-        (y, dx)
-    };
+// The natural cubic moved in by s at t, and its derivative there.
+fn inset_at(curve: &BSpline, s: f64, t: f64) -> [Vec3; 2] {
+    let [p, v, a] = curve.eval_ders(t, 2);
+    let speed = v.norm();
+    let tangent = v / speed;
+    let turn = (a - tangent * tangent.dot(a)) / speed;
+    [
+        p + Vec3::new(tangent.y, -tangent.x, 0.0) * s,
+        v + Vec3::new(turn.y, -turn.x, 0.0) * s,
+    ]
+}
+
+// Where the inset leaves and rejoins the chord moved up by s, with the knots between.
+fn inset_breaks(curve: &BSpline, s: f64) -> Vec<f64> {
     let (start, end) = curve.domain();
     let knots = curve.breakpoints(start, end);
     let (lo, hi) = if s == 0.0 {
         (start, end)
     } else {
-        let above_chord = |t| inset(t).0 - s;
+        let above_chord = |t| inset_at(curve, s, t)[0].y - s;
         (
             crossing(start, knots[0], above_chord),
             crossing(knots[knots.len() - 1], end, above_chord),
         )
     };
-    let breaks: Vec<_> = [lo].into_iter().chain(knots).chain([hi]).collect();
+    [lo].into_iter().chain(knots).chain([hi]).collect()
+}
+
+fn inset_area(curve: &BSpline, s: f64) -> f64 {
     // Green's theorem along the offset from left to right. The return chord at y = s contributes zero.
-    breaks
+    inset_breaks(curve, s)
         .windows(2)
         .map(|w| {
             integral(w[0], w[1], |t| {
-                let (y, dx) = inset(t);
-                (y - s) * dx
+                let [q, d] = inset_at(curve, s, t);
+                (q.y - s) * d.x
             })
         })
         .sum()
+}
+
+fn inset_perimeter(curve: &BSpline, s: f64) -> f64 {
+    let breaks = inset_breaks(curve, s);
+    let along: f64 = breaks
+        .windows(2)
+        .map(|w| integral(w[0], w[1], |t| inset_at(curve, s, t)[1].norm()))
+        .sum();
+    let ends = [breaks[0], breaks[breaks.len() - 1]].map(|t| inset_at(curve, s, t)[0]);
+    along + ends[0].dist(ends[1])
 }
 
 #[test]
@@ -534,6 +551,48 @@ fn chamfers_follow_the_whole_top_rim_of_natural_cubic_prisms() {
         let rim = [("prism.end", "prism.spline"), ("prism.end", "prism.chord")];
         let case = format!("{} fit points", fit.len());
         let body = chamfer(&prism, &rim, d, "bevel").unwrap_or_else(|e| panic!("{case}: {e:?}"));
+        assert_volume(&body, want, 1e-7, &case);
+    }
+}
+
+#[test]
+fn a_fillet_rounds_every_edge_of_a_natural_cubic_prism() {
+    let curve = natural_cubic(&[
+        (0.0, 0.0),
+        (7.0, 9.0),
+        (15.0, 5.0),
+        (22.0, 11.0),
+        (30.0, 0.0),
+    ]);
+    let profile = Profile::outline(vec![
+        NamedSegment::new(
+            Segment::Spline {
+                curve: curve.clone(),
+                reversed: true,
+            },
+            "spline",
+        ),
+        NamedSegment::line(Vec2::ZERO, Vec2::new(30.0, 0.0), "chord"),
+    ]);
+    let prism = extrude(&profile, &Frame::WORLD, PRISM_HEIGHT, "prism").unwrap();
+    let edges: Vec<_> = prism.edge_ids().collect();
+    // The ball's centres fill the prism moved in by r: the profile's inset of area A and perimeter
+    // P, over the height less 2r. The rounded prism is that grown back by r, the core, the slabs on
+    // its faces, the cylinders on its edges and the balls at its corners: Steiner's formula, which
+    // holds as the inset bends inward no tighter than r (Federer 1959). Its turns sum to 2π, the
+    // inward bend included.
+    for r in [0.3, 0.8, 1.5, 1.79] {
+        let (a, p, h) = (
+            inset_area(&curve, r),
+            inset_perimeter(&curve, r),
+            PRISM_HEIGHT - 2.0 * r,
+        );
+        let want =
+            a * h + (2.0 * a + p * h) * r + PI * (p / 2.0 + h) * r * r + 4.0 * PI * r.powi(3) / 3.0;
+        let case = format!("radius {r}");
+        let body =
+            fillet_edges(&prism, &edges, r, "round").unwrap_or_else(|e| panic!("{case}: {e:?}"));
+        assert_eq!(body.face_count(), 14, "{case}");
         assert_volume(&body, want, 1e-7, &case);
     }
 }
