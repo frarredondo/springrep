@@ -1976,9 +1976,14 @@ fn move_faces_carried(
                 // grown, its corner moving down the groove): the run is taken between them.
                 let (lo, hi) = c.domain();
                 let span = (v1 - v0).abs();
-                let near = |p: Point3, v: f64| {
-                    let w = c.project(p, (v - span).max(lo), (v + span).min(hi));
+                let on = |p: Point3, (from, to): (f64, f64)| {
+                    let w = c.project(p, from, to);
                     (c.eval(w).dist(p) <= tol::LINEAR).then_some(w)
+                };
+                // Near its old parameter first, else anywhere on the meridian, as far as a face
+                // moved past where its edges go can carry a vertex up it.
+                let near = |p: Point3, v: f64| {
+                    on(p, ((v - span).max(lo), (v + span).min(hi))).or_else(|| on(p, (lo, hi)))
                 };
                 let range = match (near(a, v0), near(z, v1)) {
                     (Some(w0), Some(w1)) if w0 < w1 => (w0, w1),
