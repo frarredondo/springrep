@@ -804,3 +804,186 @@ fn lens_pocket_chamfer_ends_on_the_other_wall_continued() {
     assert_volume(&out, want, 1e-7, "pocket");
     assert_eq!(out.face_count(), 10);
 }
+
+// The section where the rim's bevel has moved the spline in by s, cut by both upright bevels.
+// `sides` are the directions of the straight edges that leave the spline's two ends. Each upright
+// bevel runs from the point on its side d from the corner to the point on the spline d from it,
+// and the inset runs on past the spline's ends along their spans' own polynomials until it meets
+// that side or that bevel, whichever it meets nearer the middle. The rest of the profile lies along
+// y = 0 or square to it. Green's theorem along the top from left to right, the straight pieces
+// included.
+fn inset_between_uprights_area(curve: &BSpline, s: f64, d: f64, sides: [Vec3; 2]) -> f64 {
+    let inset = |t| {
+        let [p, v, a] = curve.eval_ders(t, 2);
+        let left = Vec3::Z.cross(v) / v.norm();
+        (p - left * s, v * (1.0 + s * left.dot(a) / v.dot(v)))
+    };
+    let (start, end) = curve.domain();
+    let knots = curve.breakpoints(start, end);
+    // Where the inset enters the section at the corner at t = from, and the bevel's foot there.
+    let enter = |from: f64, to: f64, side: Vec3| {
+        let corner = curve.eval(from);
+        let foot = corner + side * d;
+        let on_spline = curve.eval(crossing(from, to, |t| curve.eval(t).dist(corner) - d));
+        let kept = curve.eval(to);
+        let within = |a: Vec3, b: Vec3, p: Vec3| (b - a).cross(p - a).z * (b - a).cross(kept - a).z;
+        let past = from - 4.0 * d * (to - from).signum();
+        let t = crossing(past, to, |t| {
+            let p = inset(t).0;
+            within(corner, foot, p).min(within(foot, on_spline, p))
+        });
+        (t, foot)
+    };
+    let (lo, left_foot) = enter(start, knots[0], sides[0]);
+    let (hi, right_foot) = enter(end, knots[knots.len() - 1], sides[1]);
+    let straight = |a: Vec3, b: Vec3| 0.5 * (a.y + b.y) * (b.x - a.x);
+    let breaks: Vec<_> = [lo].into_iter().chain(knots).chain([hi]).collect();
+    let along: f64 = breaks
+        .windows(2)
+        .map(|w| {
+            integral(w[0], w[1], |t| {
+                let (p, v) = inset(t);
+                p.y * v.x
+            })
+        })
+        .sum();
+    straight(left_foot, inset(lo).0) + along + straight(inset(hi).0, right_foot)
+}
+
+#[test]
+fn a_chamfer_runs_along_the_spline_rims_and_both_uprights_of_natural_cubic_prisms() {
+    let five = [
+        (0.0, 0.0),
+        (7.0, 9.0),
+        (15.0, 5.0),
+        (22.0, 11.0),
+        (30.0, 0.0),
+    ];
+    let raised = five.map(|(x, y)| (x, y + 5.0));
+    let four = [(0.0, 0.0), (10.0, 6.0), (20.0, 7.0), (30.0, 0.0)];
+    // Over a chord, or over straight ends and a base.
+    let prisms: [(&[(f64, f64)], bool); 3] = [(&five, false), (&four, false), (&raised, true)];
+    let d = 0.7;
+    for (fit, ends) in prisms {
+        let curve = natural_cubic(fit);
+        let (start, end) = curve.domain();
+        let (left, right) = (curve.eval(start), curve.eval(end));
+        let mut outline = vec![NamedSegment::new(
+            Segment::Spline {
+                curve: curve.clone(),
+                reversed: true,
+            },
+            "wall",
+        )];
+        let sides = if ends {
+            let (a, b) = (Vec2::new(left.x, 0.0), Vec2::new(right.x, 0.0));
+            outline.extend([
+                NamedSegment::line(Vec2::new(left.x, left.y), a, "left"),
+                NamedSegment::line(a, b, "base"),
+                NamedSegment::line(b, Vec2::new(right.x, right.y), "right"),
+            ]);
+            [-Vec3::Y; 2]
+        } else {
+            outline.push(NamedSegment::line(
+                Vec2::ZERO,
+                Vec2::new(30.0, 0.0),
+                "chord",
+            ));
+            [Vec3::X, -Vec3::X]
+        };
+        // Within d of a picked rim its bevel has moved the spline in by d less the distance.
+        let whole = inset_between_uprights_area(&curve, 0.0, d, sides);
+        let bevelled = integral(0.0, d, |s| inset_between_uprights_area(&curve, s, d, sides));
+        let prism = extrude(
+            &Profile::outline(outline),
+            &Frame::WORLD,
+            PRISM_HEIGHT,
+            "prism",
+        )
+        .unwrap();
+        let edge = |p: Vec3, z| measure::edge_at(&prism, p + Vec3::Z * z).unwrap().0;
+        let uprights = [edge(left, 5.0), edge(right, 5.0)];
+        let middle = Vec3::new(fit[2].0, fit[2].1, 0.0);
+        let rims = [0.0, PRISM_HEIGHT].map(|z| edge(middle, z));
+        for (picked, which) in [
+            (&rims[..1], "bottom"),
+            (&rims[1..], "top"),
+            (&rims[..], "both"),
+        ] {
+            let n = picked.len() as f64;
+            let want = whole * (PRISM_HEIGHT - n * d) + n * bevelled;
+            let edges = [&uprights[..], picked].concat();
+            let case = format!("{} fit points, ends {ends}, {which} rims", fit.len());
+            let body = chamfer_edges(&prism, &edges, d, "bevel")
+                .unwrap_or_else(|e| panic!("{case}: {e:?}"));
+            assert_volume(&body, want, 1e-7, &case);
+            // A bevel for each edge.
+            assert_eq!(
+                body.face_count(),
+                prism.face_count() + edges.len(),
+                "{case}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_chamfer_closes_round_the_rims_of_a_prism_of_three_arcs() {
+    // Each side is a 60° arc about the opposite corner, its radius the triangle's side.
+    let side = 12.0;
+    let sqrt3 = 3.0_f64.sqrt();
+    let corners = [
+        Vec2::ZERO,
+        Vec2::new(side, 0.0),
+        Vec2::new(side / 2.0, side * sqrt3 / 2.0),
+    ];
+    let mut outline = Vec::new();
+    let mut middles = Vec::new();
+    for k in 0..3 {
+        let (a, b, centre) = (corners[k], corners[(k + 1) % 3], corners[(k + 2) % 3]);
+        let out = (a + b) * 0.5 - centre;
+        let arc = Segment::Bezier {
+            ctrl: vec![a, centre + out * (4.0 / 3.0), b],
+            weights: vec![1.0, sqrt3 / 2.0, 1.0],
+        };
+        outline.push(NamedSegment::new(arc, ["a", "b", "c"][k]));
+        let middle = centre + out * (side / out.norm());
+        middles.push(Vec3::new(middle.x, middle.y, 0.0));
+    }
+    // Moved in by s, each arc keeps its centre and meets the next a distance ρ from the middle.
+    // The section is the triangle through those three points and the arcs' segments over it.
+    let area = |s: f64| {
+        let r = side - s;
+        let rho = (r * r - side * side / 4.0).sqrt() - side / (2.0 * sqrt3);
+        let half = (sqrt3 * rho / (2.0 * r)).asin();
+        3.0 * sqrt3 / 4.0 * rho * rho + 3.0 * r * r * (half - half.sin() * half.cos())
+    };
+    let d = 0.7;
+    let prism = extrude(
+        &Profile::outline(outline),
+        &Frame::WORLD,
+        PRISM_HEIGHT,
+        "prism",
+    )
+    .unwrap();
+    let rim = |z: f64| -> Vec<_> {
+        middles
+            .iter()
+            .map(|&p| measure::edge_at(&prism, p + Vec3::Z * z).unwrap().0)
+            .collect()
+    };
+    for (edges, n, which) in [
+        (rim(PRISM_HEIGHT), 1.0, "top"),
+        ([rim(0.0), rim(PRISM_HEIGHT)].concat(), 2.0, "both"),
+    ] {
+        let want = area(0.0) * (PRISM_HEIGHT - n * d) + n * integral(0.0, d, area);
+        let body =
+            chamfer_edges(&prism, &edges, d, "bevel").unwrap_or_else(|e| panic!("{which}: {e:?}"));
+        assert_volume(&body, want, 1e-7, which);
+        assert_eq!(
+            body.face_count(),
+            prism.face_count() + edges.len(),
+            "{which}"
+        );
+    }
+}

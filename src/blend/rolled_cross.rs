@@ -149,11 +149,9 @@ pub(super) fn blend(
             .collect()
     };
     let Kind::Fillet { radius } = kind else {
-        // Intersecting the two results keeps both cuts, but would lose a concave bevel's fill.
-        let [a, b] = &runs[..] else {
-            return Ok(None);
-        };
-        if concave
+        // Intersecting the runs' results keeps every cut, but would lose a concave bevel's fill.
+        if runs.len() < 2
+            || concave
             || sharp.iter().any(|&(v, [i, j])| {
                 faces_at(body, v).len() != 3 || bend_between(body, picked, (i, j), v) != Some(true)
             })
@@ -165,7 +163,11 @@ pub(super) fn blend(
             let names: Vec<_> = members.iter().copied().map(names_of).collect();
             rolling::swept(ctx, body, &chain, shape, None, &names, &[], rim)
         };
-        return boolean::twins::intersection_in(ctx, &bevel(a)?, &bevel(b)?).map(Some);
+        let mut out = bevel(&runs[0])?;
+        for members in &runs[1..] {
+            out = boolean::twins::intersection_in(ctx, &out, &bevel(members)?)?;
+        }
+        return Ok(Some(out));
     };
     // Each corner: two runs sharing one face, their walls planes meeting at a convex edge there.
     let mut corners: Vec<Corner> = Vec::new();
