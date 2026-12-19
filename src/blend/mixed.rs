@@ -19,9 +19,10 @@
 //!
 //! Round a prism whose wall no constant section sweeps, every edge picked, the ball is needed along
 //! the wall's rims and uprights both, and every edge at a corner touches a face of a rolled edge.
-//! There the uprights are made first, each square at both ends to the cap across from it: its round
-//! ends on the cap in its own section, a circular arc, and the rim, picked whole round that corner,
-//! runs on round that arc into one chain along the cap.
+//! Where nothing else makes such a pick, the uprights are made first, one at a time, each square at
+//! both ends to the cap across from it: its round ends on the cap in its own section, a circular
+//! arc, and the rim, picked whole round that corner, runs on round that arc into one chain along
+//! the cap.
 
 use std::collections::{BTreeMap, BTreeSet};
 

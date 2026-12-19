@@ -1725,6 +1725,65 @@ fn none_left_sharp(body: &Brep, picked: &[Picked], out: Brep) -> Result<Brep> {
     )))
 }
 
+/// The fillet of the `picked` edges of `body` made with the uprights of `group` first
+/// ([`mixed::uprights`]), each alone, then the rest picked again from the result, where they run
+/// on round the uprights' rounds. None where there are no such uprights, where that does not come
+/// out, or where it leaves no part of an edge of `body` that was not picked ([`remains`]): the rim
+/// it runs on round an upright's round may run on into an edge no one picked. Only a cancellation
+/// is an error.
+#[allow(clippy::too_many_arguments)]
+fn uprights_first(
+    ctx: &Ctx,
+    body: &Brep,
+    pairs: Pairs,
+    skip: &Skip,
+    picked: &[Picked],
+    group: &[usize],
+    kind: Kind,
+    feature: &str,
+) -> Result<Option<Brep>> {
+    let Some(first) = mixed::uprights(body, picked, group) else {
+        return Ok(None);
+    };
+    let made = first
+        .iter()
+        .try_fold(body.clone(), |out, &i| {
+            let upright: Vec<Picked> = match carried(body, picked[i].edge, &out) {
+                Some(edge) => pick(&out, pairs, skip, false)?
+                    .into_iter()
+                    .filter(|pk| pk.edge == edge)
+                    .collect(),
+                None => Vec::new(),
+            };
+            if upright.is_empty() {
+                return Err(Error::Unsupported(
+                    "an upright the rounds made before it reached".to_string(),
+                ));
+            }
+            blend_picked(ctx, &out, pairs, skip, upright, kind, feature, &[])
+        })
+        .and_then(|out| {
+            let rest = pick(&out, pairs, skip, false)?;
+            if rest.is_empty() {
+                Ok(out)
+            } else {
+                blend_picked(ctx, &out, pairs, skip, rest, kind, feature, &[])
+            }
+        });
+    match made {
+        Err(Error::Canceled) => Err(Error::Canceled),
+        Err(_) => Ok(None),
+        Ok(out) => {
+            let kept = body.edge_ids().all(|e| {
+                picked.iter().any(|pk| pk.edge == e)
+                    || body.edge(e).curve.is_none()
+                    || remains(body, e, &out).is_some()
+            });
+            Ok(kept.then_some(out))
+        }
+    }
+}
+
 /// [`blend_picked`]; `settled` once a fillet's radius has been moved, within the tolerance, to the
 /// one at which its corner balls take an edge whole ([`whole_edge`]); `balls` while a swing round
 /// a sharp edge on a sphere may be built as its patch ([`corner::sharp`]).
@@ -1882,30 +1941,19 @@ fn blend_settled(
         if let Some(group) = rolled {
             // Edges that are no one chain, three meeting at a vertex: the corners there first,
             // then the rest, run on round them ([`mixed`]).
-            if let Kind::Fillet { .. } = kind {
-                let in_turn = |first: Vec<usize>| -> Result<Brep> {
-                    let corners: Vec<Picked> = first.iter().map(|&i| picked[i].clone()).collect();
-                    let out = blend_picked(ctx, body, pairs, skip, corners, kind, feature, spines)?;
-                    let rest = pick(&out, pairs, skip, false)?;
-                    if rest.is_empty() {
-                        Ok(out)
-                    } else {
-                        blend_picked(ctx, &out, pairs, skip, rest, kind, feature, spines)
-                    }
-                };
-                if let Some(first) = mixed::first(body, &picked, group, |i| {
+            if let Kind::Fillet { .. } = kind
+                && let Some(first) = mixed::first(body, &picked, group, |i| {
                     !(swept(&picked[i]) && slides(&picked[i]).is_none())
-                }) {
-                    return in_turn(first);
-                }
-                // Where that finds none, a prism's uprights first; should that not come out, the
-                // pick goes on as though they were not found.
-                if let Some(first) = mixed::uprights(body, &picked, group) {
-                    match in_turn(first) {
-                        Err(e) if e != Error::Canceled => {}
-                        made => return made,
-                    }
-                }
+                })
+            {
+                let corners: Vec<Picked> = first.iter().map(|&i| picked[i].clone()).collect();
+                let out = blend_picked(ctx, body, pairs, skip, corners, kind, feature, spines)?;
+                let rest = pick(&out, pairs, skip, false)?;
+                return if rest.is_empty() {
+                    Ok(out)
+                } else {
+                    blend_picked(ctx, &out, pairs, skip, rest, kind, feature, spines)
+                };
             }
             let refusal = if !rolling_forced() && group.iter().all(|&i| swept(&picked[i])) {
                 group.iter().find_map(|&i| slides(&picked[i]))
@@ -2053,6 +2101,17 @@ fn blend_settled(
                             Err(Error::Canceled) => return Err(Error::Canceled),
                             _ => Err(e),
                         }
+                    }
+                }
+                (made, _) => made,
+            };
+            // Where all that refuses, a prism's uprights are made first ([`mixed::uprights`]).
+            let made = match (made, kind) {
+                (Err(e), Kind::Fillet { .. }) if e != Error::Canceled && spines.is_empty() => {
+                    match uprights_first(ctx, body, pairs, skip, &picked, group, kind, feature) {
+                        Ok(Some(out)) => Ok(out),
+                        Ok(None) => Err(e),
+                        Err(also) => Err(also),
                     }
                 }
                 (made, _) => made,
