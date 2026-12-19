@@ -279,12 +279,28 @@ fn a_use_without_its_parent_or_child_is_rejected() {
     let (used, ends) = upright.split_once(entity).unwrap();
     let (parent, rest) = ends.split_once(',').unwrap();
     let (child, rest) = rest.split_once(',').unwrap();
-    for broken in [
+    let post = "=ADVANCED_BREP_SHAPE_REPRESENTATION('post'";
+    let (post_shape, _) = text.lines().find_map(|l| l.split_once(post)).unwrap();
+    let use_shape = format!("=PRODUCT_DEFINITION_SHAPE('','',{used});");
+    let (shape, _) = text.lines().find_map(|l| l.split_once(&use_shape)).unwrap();
+    // The use also gives the post's shape as its own.
+    let shaped = text.replacen(
+        &format!("{shape}{use_shape}"),
+        &format!(
+            "{shape}{use_shape}\n#900001=SHAPE_DEFINITION_REPRESENTATION({shape},{post_shape});"
+        ),
+        1,
+    );
+    let ends = [
         format!("$,{child}"),
         format!("{parent},$"),
         format!("#999999,{child}"),
         format!("{parent},#999999"),
-    ] {
+    ];
+    for (text, broken) in [&text, &shaped]
+        .into_iter()
+        .flat_map(|t| ends.iter().map(move |e| (t, e)))
+    {
         let input = text.replacen(upright, &format!("{used}{entity}{broken},{rest}"), 1);
         let import = step::read(input.as_bytes(), "in").unwrap();
         let rejected = &import.rejected;

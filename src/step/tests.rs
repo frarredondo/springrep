@@ -774,15 +774,20 @@ fn a_subassembly_without_a_shape_definition_representation_is_placed() {
 
 #[test]
 fn a_subassembly_whose_use_has_no_parent_is_not_read_as_a_root() {
-    let text = subassembly_text().replace("'subassembly','',#9202,", "'subassembly','',$,");
-    let import = read(text.as_bytes(), "imp").unwrap();
-    assert!(import.bodies.is_empty());
-    assert_eq!(import.rejected.len(), 1, "{:?}", import.rejected);
-    assert!(
-        import.rejected[0].contains("STEP #9206:"),
-        "{:?}",
-        import.rejected
-    );
+    for parent in ["$", "#999999"] {
+        let text = subassembly_text().replace(
+            "'subassembly','',#9202,",
+            &format!("'subassembly','',{parent},"),
+        );
+        let import = read(text.as_bytes(), "imp").unwrap();
+        assert!(import.bodies.is_empty(), "{parent}");
+        assert_eq!(import.rejected.len(), 1, "{:?}", import.rejected);
+        assert!(
+            import.rejected[0].contains("STEP #9206:"),
+            "{:?}",
+            import.rejected
+        );
+    }
 }
 
 /// The text of `b` written as STEP with the point of its first vertex moved by `d`.
