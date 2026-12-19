@@ -124,30 +124,49 @@ fn a_frustum_shelled_past_its_apex_is_left_whole() {
 }
 
 // A loft from the circle of radius 8 at z = 0 to that of radius 10 at z = 4, open at its base and
-// shelled `t` (issue #799). Its spline wall lies on 2r − z = 16 in a section through the axis, and
-// moved `t` in along its normal (2, −1)/√5 on 2r − z = 16 − t√5. The cavity is the frustum from
-// radius a = 8 − t√5/2 at the base to a + h/2 at the lid moved in, h = 4 − t. Moved 1 mm or more,
-// the wall's base edge moves along the wall past the spline's run on below the base.
+// shelled `t` (issue #799), and the same ten times the size. Its spline wall lies on 2r − z = 16
+// in a section through the axis, and moved `t` in along its normal (2, −1)/√5 on
+// 2r − z = 16 − t√5. The cavity is the frustum from radius a = 8 − t√5/2 at the base to a + h/2
+// at the lid moved in, h = 4 − t. Moved 1 mm or more, the wall's base edge moves along the wall
+// past the spline's run on below the base. The moved wall keeps the wall's spans.
 #[test]
 fn a_lofted_frustum_shelled_open_at_its_base_is_a_frustum_less_its_cavity() {
     let frustum = |h: f64, a: f64, b: f64| PI * h * (a * a + a * b + b * b) / 3.0;
-    let taper = springrep::loft::loft(
-        &[
-            springrep::loft::Section::new(Profile::circle(Vec2::ZERO, 16.0), up(0.0)),
-            springrep::loft::Section::new(Profile::circle(Vec2::ZERO, 20.0), up(4.0)),
-        ],
-        false,
-        "taper",
-    )
-    .unwrap();
-    let (base, _) = measure::face_at(&taper, Vec3::ZERO).unwrap();
-    for t in [0.5, 1.0, 2.0] {
-        let out = edit::shell(&taper, &[base], t, Wall::Inward, "hollow").unwrap();
-        assert!(check::check(&out).is_empty());
-        let (h, a) = (4.0 - t, 8.0 - t * 5f64.sqrt() / 2.0);
-        let want = frustum(4.0, 8.0, 10.0) - frustum(h, a, a + h / 2.0);
-        let got = measure::volume(&out);
-        assert!((got - want).abs() < 1e-9 * want, "{t}: {got} vs {want}");
+    let spans = |b: &Brep| -> Vec<(usize, usize)> {
+        b.face_ids()
+            .filter_map(|f| match &b.face(f).surface {
+                Surface::Nurbs(n) => Some(n.span_counts()),
+                _ => None,
+            })
+            .collect()
+    };
+    for k in [1.0, 10.0] {
+        let taper = springrep::loft::loft(
+            &[
+                springrep::loft::Section::new(Profile::circle(Vec2::ZERO, 16.0 * k), up(0.0)),
+                springrep::loft::Section::new(Profile::circle(Vec2::ZERO, 20.0 * k), up(4.0 * k)),
+            ],
+            false,
+            "taper",
+        )
+        .unwrap();
+        let wall = spans(&taper);
+        assert_eq!(wall.len(), 1);
+        let (base, _) = measure::face_at(&taper, Vec3::ZERO).unwrap();
+        for t in [0.5 * k, k, 2.0 * k] {
+            let out = edit::shell(&taper, &[base], t, Wall::Inward, "hollow")
+                .unwrap_or_else(|e| panic!("{t}: {e}"));
+            assert!(check::check(&out).is_empty());
+            let (h, a) = (4.0 * k - t, 8.0 * k - t * 5f64.sqrt() / 2.0);
+            let want = frustum(4.0 * k, 8.0 * k, 10.0 * k) - frustum(h, a, a + h / 2.0);
+            let got = measure::volume(&out);
+            assert!((got - want).abs() < 1e-9 * want, "{t}: {got} vs {want}");
+            assert!(
+                spans(&out).iter().all(|s| *s == wall[0]),
+                "{t}: {:?}",
+                spans(&out)
+            );
+        }
     }
 }
 
