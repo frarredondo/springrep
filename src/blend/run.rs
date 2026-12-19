@@ -46,8 +46,9 @@ pub(super) struct Beyond {
     /// Whether `overhung` is so because the face past the short edge sinks behind the end face:
     /// the piece ends on that face, open where it is clear of it.
     pub sunk: bool,
-    /// The vertex past the edge that a contact curve ends on, where sewing lands the piece's end.
-    pub on_vertex: Option<VertexId>,
+    /// The vertices past the edges that the contact curves end on, where sewing lands the piece's
+    /// end.
+    pub on_vertex: Vec<VertexId>,
     /// What lies past the walls that end a pocket's fill turned on into them by `run`, cut from the
     /// piece: a prism on the frame's plane over the outline, as high as given.
     pub behind: Option<(Frame, Profile, f64)>,
@@ -60,7 +61,7 @@ impl Beyond {
             && self.dropped.is_empty()
             && self.extra.is_empty()
             && !self.overhung
-            && self.on_vertex.is_none()
+            && self.on_vertex.is_empty()
     }
 }
 
@@ -555,7 +556,7 @@ pub(super) fn beyond(
             // contact; the trims are the same, but sewing has no point to cut the edge back to,
             // and lands the piece's end on the vertex instead.
             if tol::within(f_far.abs(), tol::LINEAR, curve.eval(far)) {
-                out.on_vertex = Some(w);
+                out.on_vertex.push(w);
                 break;
             }
             if crosses {
@@ -593,7 +594,7 @@ pub(super) fn beyond(
             }
         }
     }
-    if out.gone.is_empty() && out.on_vertex.is_none() {
+    if out.gone.is_empty() && out.on_vertex.is_empty() {
         return Ok(Beyond::default());
     }
     for &c in &joints {

@@ -282,7 +282,7 @@ fn sewn_parts(
     let ends_on: BTreeSet<VertexId> = beyond
         .iter()
         .flatten()
-        .filter_map(|bk| bk.on_vertex)
+        .flat_map(|bk| bk.on_vertex.iter().copied())
         .collect();
 
     swallow(
