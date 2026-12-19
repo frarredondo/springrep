@@ -8167,7 +8167,11 @@ fn piece(s: &Section, o: &Outline, ends: [End; 2], runs: [f64; 2], feature: &str
                         _ => continue,
                     };
                     match ring_turn(&circle, (t0, span), k, &o.profile, &clip, 0.0) {
-                        Some([_, on, out]) if wide || turn[k] >= out || crossed[k].is_some() => {
+                        Some([need, on, out])
+                            if wide
+                                || turn[k] >= out
+                                || (crossed[k].is_some() && turn[k] >= need) =>
+                        {
                             turn[k] = turn[k].min(on);
                         }
                         // A plane set past the vertex, in the air, need not be reached.
