@@ -279,6 +279,11 @@ fn sewn_parts(
             dropped.extend(bk.dropped.iter().copied());
         }
     }
+    let ends_on: BTreeSet<VertexId> = beyond
+        .iter()
+        .flatten()
+        .flat_map(|bk| bk.on_vertex.iter().copied())
+        .collect();
 
     swallow(
         body,
@@ -287,6 +292,7 @@ fn sewn_parts(
         &parts,
         hosts,
         &picked_of,
+        &ends_on,
         &mut gone,
         &mut near,
         &mut dropped,
@@ -365,12 +371,26 @@ fn sewn_parts(
                 )
                 .norm()
             };
-            if let Some(v) = vmap
+            // A contact that ends on a vertex past its edge, to the tolerance, meets the end
+            // section a little short of it. Nearer than the checker's reach, that end is the
+            // vertex, which grows to hold it with its own tolerance round it (Jackson 1995),
+            // however near the tolerance the gap rounds.
+            let landing = vmap
                 .iter()
                 .flatten()
                 .copied()
                 .find(|&v| spread(out.vertex(v).point) <= tol::LINEAR)
-            {
+                .or_else(|| {
+                    ends_on
+                        .iter()
+                        .filter_map(|w| vmap[w.index()])
+                        .find(|&v| spread(out.vertex(v).point) <= check::REACH * tol::LINEAR)
+                });
+            if let Some(v) = landing {
+                if ends_on.iter().any(|w| vmap[w.index()] == Some(v)) {
+                    let held = spread(out.vertex(v).point) + tol::LINEAR;
+                    out.set_vertex_tolerance(v, out.vertex_tolerance(v).max(held));
+                }
                 landed.insert(v);
                 return v;
             }
@@ -381,6 +401,12 @@ fn sewn_parts(
             v
         })
         .collect();
+    if ends_on
+        .iter()
+        .any(|w| vmap[w.index()].is_none_or(|v| !landed.contains(&v)))
+    {
+        return Err("a blend whose contact ends on a vertex past its edge".into());
+    }
     let tvmap: Vec<HashMap<VertexId, VertexId>> = tvfound
         .into_iter()
         .map(|m| m.into_iter().map(|(v, k)| (v, pool[k])).collect())
@@ -1659,7 +1685,9 @@ fn at_shared_vertex(out: &Brep, a: EdgeId, b: EdgeId, p: Point3) -> bool {
 /// vertex of the blend lies past its far end. That stretch of the plane's cut of the face, from
 /// `v` to the blend's vertex, is the section's own foot on the face, so the edge, its far vertex
 /// and a pole there go with the blend (a ball's seam from a wall's foot to the pole, where the
-/// round reaches over the pole).
+/// round reaches over the pole). An edge whose far vertex is one of `ends_on`, a vertex a contact
+/// ends on, stays with it however near the tolerance the blend's vertex lies past it: sewing lands
+/// the blend's end there.
 #[allow(clippy::too_many_arguments)]
 fn swallow(
     body: &Brep,
@@ -1668,6 +1696,7 @@ fn swallow(
     parts: &[Parts],
     hosts: &[usize],
     picked_of: &HashMap<EdgeId, usize>,
+    ends_on: &BTreeSet<VertexId>,
     gone: &mut BTreeSet<VertexId>,
     near: &mut HashMap<VertexId, BTreeSet<usize>>,
     dropped: &mut BTreeSet<EdgeId>,
@@ -1694,6 +1723,9 @@ fn swallow(
             (false, true) => (1, edge.end, edge.start),
             _ => continue,
         };
+        if ends_on.contains(&far) {
+            continue;
+        }
         let span = edge.range.1 - edge.range.0;
         // Past the far end, and nearer it than the end at `v` round a circle.
         let more = match curve {
