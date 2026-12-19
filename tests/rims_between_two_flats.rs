@@ -486,3 +486,28 @@ fn one_arc_blended_short_of_the_flats_reaches_both() {
         }
     }
 }
+
+// Blended just short of a D shaft's flat depth, the one arc runs on from both ends nearly to the
+// plane through the axis square to the flat. It stops short of that plane, where its ends would
+// meet, and so is neither closed into a ring nor refused.
+#[test]
+fn one_arc_blended_just_short_of_a_d_shafts_flat_depth_reaches_it() {
+    for (r, h, d) in [(5.0, 4.5, 0.499), (10.0, 9.75, 0.249)] {
+        let body = d_shaft(r, h);
+        let arc = edge_at(&body, Vec3::new(-r, 0.0, TOP)).unwrap().0;
+        for (out, takes) in [
+            (
+                chamfer_edges(&body, &[arc], d, "c"),
+                chamfer_takes(r, [h, r], d),
+            ),
+            (
+                fillet_edges(&body, &[arc], d, "f"),
+                fillet_takes(r, [h, r], d),
+            ),
+        ] {
+            let out = out.unwrap();
+            assert_eq!(out.face_count(), 5);
+            took(&body, &out, takes);
+        }
+    }
+}
