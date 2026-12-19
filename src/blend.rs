@@ -7530,9 +7530,6 @@ fn sewing_tools(
         if b.iter().any(|bk| bk.overhung) {
             return Err("a blend that runs on past a short edge under an overhang".into());
         }
-        if b.iter().any(|bk| bk.on_vertex) {
-            return Err("a blend whose contact ends on a vertex past its edge".into());
-        }
         let tool = if ends[i] == e.ends[i] {
             tool.clone()
         } else {

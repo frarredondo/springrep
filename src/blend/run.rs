@@ -46,8 +46,8 @@ pub(super) struct Beyond {
     /// Whether `overhung` is so because the face past the short edge sinks behind the end face:
     /// the piece ends on that face, open where it is clear of it.
     pub sunk: bool,
-    /// Whether a contact curve ends on a vertex past the edge, which sewing cannot place.
-    pub on_vertex: bool,
+    /// The vertex past the edge that a contact curve ends on, where sewing lands the piece's end.
+    pub on_vertex: Option<VertexId>,
     /// What lies past the walls that end a pocket's fill turned on into them by `run`, cut from the
     /// piece: a prism on the frame's plane over the outline, as high as given.
     pub behind: Option<(Frame, Profile, f64)>,
@@ -60,7 +60,7 @@ impl Beyond {
             && self.dropped.is_empty()
             && self.extra.is_empty()
             && !self.overhung
-            && !self.on_vertex
+            && self.on_vertex.is_none()
     }
 }
 
@@ -546,10 +546,16 @@ pub(super) fn beyond(
                 }
             }
             walked.push(c);
+            let w = if forward {
+                body.coedge_end(c)
+            } else {
+                body.coedge_start(c)
+            };
             // A contact that ends on the edge's far vertex leaves that vertex where it is, on the
-            // contact; the trims are the same, but sewing has no point to cut the edge back to.
+            // contact; the trims are the same, but sewing has no point to cut the edge back to,
+            // and lands the piece's end on the vertex instead.
             if tol::within(f_far.abs(), tol::LINEAR, curve.eval(far)) {
-                out.on_vertex = true;
+                out.on_vertex = Some(w);
                 break;
             }
             if crosses {
@@ -558,11 +564,6 @@ pub(super) fn beyond(
             if spills_over(body, s, c, step) && !round_hole {
                 break;
             }
-            let w = if forward {
-                body.coedge_end(c)
-            } else {
-                body.coedge_start(c)
-            };
             out.gone.push(w);
             out.dropped.push(e);
             if step == n - 1 {
@@ -592,7 +593,7 @@ pub(super) fn beyond(
             }
         }
     }
-    if out.gone.is_empty() && !out.on_vertex {
+    if out.gone.is_empty() && out.on_vertex.is_none() {
         return Ok(Beyond::default());
     }
     for &c in &joints {

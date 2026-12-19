@@ -279,6 +279,11 @@ fn sewn_parts(
             dropped.extend(bk.dropped.iter().copied());
         }
     }
+    let ends_on: BTreeSet<VertexId> = beyond
+        .iter()
+        .flatten()
+        .filter_map(|bk| bk.on_vertex)
+        .collect();
 
     swallow(
         body,
@@ -374,6 +379,19 @@ fn sewn_parts(
                 landed.insert(v);
                 return v;
             }
+            // A contact that ends on a vertex past its edge, to the tolerance, meets the end
+            // section a little short of it. Nearer than the checker's reach, that end is the
+            // vertex, whose tolerance grows to hold it.
+            if let Some(v) = ends_on
+                .iter()
+                .filter_map(|w| vmap[w.index()])
+                .find(|&v| spread(out.vertex(v).point) <= check::REACH * tol::LINEAR)
+            {
+                let held = spread(out.vertex(v).point) + tol::LINEAR;
+                out.set_vertex_tolerance(v, out.vertex_tolerance(v).max(held));
+                landed.insert(v);
+                return v;
+            }
             let v = out.add_vertex(p);
             if let Some(&t) = reach.get(k) {
                 out.set_vertex_tolerance(v, t);
@@ -381,6 +399,12 @@ fn sewn_parts(
             v
         })
         .collect();
+    if ends_on
+        .iter()
+        .any(|w| vmap[w.index()].is_none_or(|v| !landed.contains(&v)))
+    {
+        return Err("a blend whose contact ends on a vertex past its edge".into());
+    }
     let tvmap: Vec<HashMap<VertexId, VertexId>> = tvfound
         .into_iter()
         .map(|m| m.into_iter().map(|(v, k)| (v, pool[k])).collect())
