@@ -163,6 +163,29 @@ fn a_blend_of_both_arcs_closes_below_two_short_keyways() {
     took(&body, &out, fillet_takes(d, h, |q| 2.0 * key(q)));
 }
 
+// A wall through the axis ends the arc squarely, with no plane to trim it, and the ring closes past
+// it all the same. Half the keyway, from y = 0 to 2, has one such wall and takes half the keyway's
+// angle. A quarter cut away, x and y from 0, has two and takes a quarter turn at every radius.
+#[test]
+fn a_blend_closes_below_a_short_cut_with_a_wall_through_the_axis() {
+    let (d, h) = (1.2, 0.8);
+    let half = slab(5.0, 0.0, TOP - h, Vec3::new(7.0, 2.0, 2.0));
+    let body = difference(&shaft(), &half).unwrap();
+    let rim = [arc(&body, PI)];
+    let out = chamfer_edges(&body, &rim, d, "c").unwrap();
+    took(&body, &out, chamfer_takes(d, h, KEY, 0.5));
+    let out = fillet_edges(&body, &rim, d, "f").unwrap();
+    took(&body, &out, fillet_takes(d, h, |q| key(q) / 2.0));
+
+    let quarter = slab(0.0, 0.0, TOP - h, Vec3::new(12.0, 12.0, 2.0));
+    let body = difference(&shaft(), &quarter).unwrap();
+    let rim = [arc(&body, PI)];
+    let out = chamfer_edges(&body, &rim, d, "c").unwrap();
+    took(&body, &out, chamfer_takes(d, h, (0.0, true), 0.5));
+    let out = fillet_edges(&body, &rim, d, "f").unwrap();
+    took(&body, &out, fillet_takes(d, h, |_| PI / 2.0));
+}
+
 // A disc 3 thick, tilted in space, with the keyway: its base lies 1.8 below the rim, just under the
 // blend, and the ring closes below the keyway as it does upright.
 #[test]
