@@ -2329,15 +2329,9 @@ fn blend_settled(
                     ));
                     continue;
                 }
-                if let End::Trim(Clip::Plane { origin, keep }) = ends[*i][end]
-                    && let Some((clip, j, far)) = closes_under_cut(
-                        body,
-                        &picked,
-                        (&sections, &outlines),
-                        *i,
-                        v,
-                        (origin, keep),
-                    )
+                if let End::Exact | End::Trim(Clip::Plane { .. }) = ends[*i][end]
+                    && let Some((clip, j, far)) =
+                        closes_under_cut(body, &picked, (&sections, &outlines), *i, v)
                 {
                     // Nothing past the cut's walls trims the ring, which closes below its floor.
                     ends[*i][end] = End::Trim(clip);
@@ -6418,24 +6412,23 @@ fn same_ring((sections, outlines): (&[Section], &[Outline]), i: usize, j: usize)
         && within(&theirs, &mine)
 }
 
-/// The end at `v` of ring `i` on a wall parallel to its axis, its plane through `origin` keeping
-/// the side `keep`, that its section stays clear of, where the wall is one of a cut's into the
-/// ring's plane face that stops short of the section's depth, as a flat or keyway milled partway
-/// down a shaft does. The ring runs round the shaft: its plane face lies on the axis's side of it.
-/// The cut's straight edges across that face, each convex, run from `v` to the vertex `far` of
-/// picked arc `j` of the same circle with the same section, less than a half turn on, every vertex
-/// between them no farther from the axis than the section's nearest point, and from `v` to `far`
-/// the ring sweeps only air above the cut's floor and the shaft below it ([`sweeps_shaft`]). So
-/// the pieces make one ring, each end on the plane through the axis square to the chord from `v`
-/// to `far` as across a flat ([`meets_across_flat`]), with nothing past the walls trimming it. None
-/// at any other end, and so at both ends of a cut or at neither.
+/// The end at `v` of ring `i` on a wall of a cut into the ring's plane face that stops short of
+/// the section's depth, as a flat or keyway milled partway down a shaft does. The ring runs round
+/// the shaft: its plane face lies on the axis's side of it. The cut's straight edges across that
+/// face, each convex, each on a wall parallel to the axis whose plane the section stays clear of,
+/// run from `v` to the vertex `far` of picked arc `j` of the same circle with the same section,
+/// less than a half turn on, every vertex between them no farther from the axis than the
+/// section's nearest point, and from `v` to `far` the ring sweeps only air above the cut's floor
+/// and the shaft below it ([`sweeps_shaft`]). So the pieces make one ring, each end on the plane
+/// through the axis square to the chord from `v` to `far` as across a flat
+/// ([`meets_across_flat`]), with nothing past the walls trimming it. None at any other end. Every
+/// test reads the same from `far`, so the ring closes at both ends of a cut or at neither.
 fn closes_under_cut(
     body: &Brep,
     picked: &[Picked],
     rings: (&[Section], &[Outline]),
     i: usize,
     v: VertexId,
-    (origin, keep): (Point3, Vec3),
 ) -> Option<(Clip, usize, VertexId)> {
     let (s, o) = (&rings.0[i], &rings.1[i]);
     let Path::Ring { circle, .. } = s.path else {
@@ -6448,12 +6441,7 @@ fn closes_under_cut(
         .position(|&f| matches!(body.face(f).surface, Surface::Plane(_)))?;
     let face = pk.faces[k];
     let inner = nearest_axis(&o.profile.loops[0].segments);
-    if !s.convex
-        || s.m[k].x >= 0.0
-        || keep.dot(circle.z).abs() > tol::ANGULAR
-        || inner <= tol::LINEAR
-        || inner < (circle.origin - origin).dot(keep) - tol::LINEAR
-    {
+    if !s.convex || s.m[k].x >= 0.0 || inner <= tol::LINEAR {
         return None;
     }
     let off_axis = |p: Point3| {
@@ -6478,9 +6466,12 @@ fn closes_under_cut(
         let Surface::Plane(p) = &body.face(wall).surface else {
             return None;
         };
+        // How far behind the wall the axis lies, where a section nearer the axis passes it.
+        let behind = (p.frame.origin - circle.origin).dot(outward(body, wall, p.frame.origin));
         if !matches!(e.curve, Some(Curve::Line(_)))
             || p.frame.z.dot(circle.z).abs() > tol::ANGULAR
             || run::convex(body, c) != Some(true)
+            || inner < behind - tol::LINEAR
         {
             return None;
         }
