@@ -1,6 +1,7 @@
 //! Contacts between parts. Split in one pool, as for a boolean, but keep both copies of a
 //! contact and sew each part to its own plan, without merging neighbours on one surface.
 
+mod coincide;
 mod partial;
 mod rim;
 mod seam;
@@ -17,7 +18,7 @@ use crate::{
     ctx::{Ctx, Stage},
     geom::{Curve, Surface},
     hash::{HashMap, HashSet},
-    math::Vec2,
+    math::{Point3, Vec2},
     measure,
     mesh::bvh::Bvh,
     tol,
@@ -83,7 +84,12 @@ pub struct Imprinted {
 /// take a common meridian. Seams held at different angles and a ball meeting an open
 /// socket with a different polar axis can give [`Error::Unsupported`].
 ///
-/// Coincidence on swept and spline surfaces is tested by sampling. Faces that lie on each other
+/// Coincidence on swept and spline surfaces is proven before a contact is made: two sweeps about
+/// one axis or along one direction by their profiles, two forms of one spline, sweep or ruled
+/// surface by their control points, and such a face against a plane, a cylinder, a cone, a sphere
+/// or a torus by bounds over its patches. Any other pair, such as two spline surfaces of
+/// different definitions, and a contact that cannot be proven within a fixed amount of work, are
+/// refused with [`Error::Unsupported`]; samples are used only to refuse. Faces that lie on each other
 /// wherever either covers the other meet over what they share, though neither lies wholly on the
 /// other's surface, as patches cut from one spline surface with staggered windows. A detected
 /// disagreement within a common outline, or faces that lie on each other over part of what they
@@ -572,9 +578,9 @@ fn samples(lo: f64, hi: f64, knots: Vec<f64>, degree: usize) -> Vec<f64> {
 }
 
 impl Work<'_> {
-    /// Check both parameterisations before giving a patch its mate's surface.
-    /// A short span of a swept profile can hide a recess or a protrusion between
-    /// the samples that first put the faces on one surface.
+    /// Check both parameterisations before giving a patch its mate's surface. The patch must be
+    /// proven to lie on the mate's surface ([`coincide::lies_on`]): samples between which a short
+    /// span of a swept profile can hide a recess or a protrusion only refuse.
     fn check_patch(&self, a: &OutFace, b: &OutFace) -> Result<()> {
         if a.surface == b.surface {
             return Ok(());
@@ -591,7 +597,13 @@ impl Work<'_> {
             Surface::Ruled(s) => (degree(&s.a).max(degree(&s.b)), 1),
             _ => return Ok(()),
         };
-        let dom = Domain::new(a.surface.clone(), a.reversed, a.loops.clone());
+        let face = coincide::Face::new(&a.surface, a.reversed, &a.loops);
+        let found = coincide::lies_on(self.ctx, &face, &b.surface)?;
+        if found == coincide::Verdict::On {
+            return Ok(());
+        }
+        let dom = face.dom();
+        // The same refusals as the samples gave before anything was proven.
         let (lo, hi) = (dom.lo, dom.hi);
         let us = samples(lo.x, hi.x, a.surface.u_breakpoints(lo.x, hi.x), du);
         let vs = samples(lo.y, hi.y, a.surface.v_breakpoints(lo.y, hi.y), dv);
@@ -604,30 +616,38 @@ impl Work<'_> {
                 {
                     continue;
                 }
-                // A boundary point strictly inside the other part proves shared
-                // material even when the regularized intersection missed it.
-                let i = a.side.expect("input part");
-                let j = b.side.expect("input part");
-                let faces: Vec<_> = self
-                    .faces
-                    .iter()
-                    .filter(|f| f.side == j)
-                    .map(|f| (&f.dom, f.bbox))
-                    .collect();
-                if faces.iter().all(|(d, _)| d.locate(p) == Where::Outside)
-                    && classify::contains(&faces, p) == Some(true)
-                {
-                    return Err(Error::InvalidInput(format!(
-                        "parts {} and {} share material",
-                        i.min(j),
-                        i.max(j)
-                    )));
-                }
-                return Err(Error::Unsupported(
-                    "contact faces disagree inside their common boundary".into(),
-                ));
+                return Err(self.disagreement(a, b, p));
             }
         }
-        Ok(())
+        Err(match found {
+            coincide::Verdict::Off(uv) => self.disagreement(a, b, a.surface.eval(uv.x, uv.y)),
+            _ => {
+                Error::Unsupported("contact faces could not be proven to lie on each other".into())
+            }
+        })
+    }
+
+    /// The error for a point `p` of `a`, inside it, that lies off `b`'s surface.
+    fn disagreement(&self, a: &OutFace, b: &OutFace, p: Point3) -> Error {
+        // A boundary point strictly inside the other part proves shared
+        // material even when the regularized intersection missed it.
+        let i = a.side.expect("input part");
+        let j = b.side.expect("input part");
+        let faces: Vec<_> = self
+            .faces
+            .iter()
+            .filter(|f| f.side == j)
+            .map(|f| (&f.dom, f.bbox))
+            .collect();
+        if faces.iter().all(|(d, _)| d.locate(p) == Where::Outside)
+            && classify::contains(&faces, p) == Some(true)
+        {
+            return Error::InvalidInput(format!(
+                "parts {} and {} share material",
+                i.min(j),
+                i.max(j)
+            ));
+        }
+        Error::Unsupported("contact faces disagree inside their common boundary".into())
     }
 }

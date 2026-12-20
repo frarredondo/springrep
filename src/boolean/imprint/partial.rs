@@ -15,7 +15,7 @@ pub(super) struct Overlap {
 /// The two are the same point set there if they share some area and never part where either
 /// covers the other: then the share is a contact, or shared material, as on one surface.
 pub(super) fn overlap(a: &Domain, b: &Domain) -> Option<Overlap> {
-    let (mut at, mut parted) = (None, false);
+    let (mut at, mut parted, mut off) = (None, false, false);
     for (from, to, swap) in [(a, b, false), (b, a, true)] {
         if !matches!(
             from.surface,
@@ -23,18 +23,25 @@ pub(super) fn overlap(a: &Domain, b: &Domain) -> Option<Overlap> {
         ) {
             continue;
         }
-        let (cell, apart) = scan(from, to);
+        let (cell, apart, covered_off) = scan(from, to);
         parted |= apart;
+        off |= covered_off;
         at = at.or(cell.map(|(p, q)| if swap { (q, p) } else { (p, q) }));
     }
-    at.map(|at| Overlap { at, parted })
+    // A sample one face covers but lies off counts once either direction found a shared cell:
+    // one scan can find the cell and the other the samples apart.
+    at.map(|at| Overlap {
+        at,
+        parted: parted || off,
+    })
 }
 
 /// Samples `from` across the window of `to` projected onto it, so that even a narrow strip
 /// between two staggered ends gets samples across its width. A sample counts where `to` covers it,
 /// away from both boundaries. Gives a corner of a cell of four samples on `to` with the same
-/// normal line, as parameters on both, and whether any sample `to` covers lies off it.
-fn scan(from: &Domain, to: &Domain) -> (Option<(Vec2, Vec2)>, bool) {
+/// normal line, as parameters on both; whether the normals part at a sample both share; and
+/// whether any sample `to` covers, away from both boundaries, lies off it.
+fn scan(from: &Domain, to: &Domain) -> (Option<(Vec2, Vec2)>, bool, bool) {
     let (mut lo, mut hi) = (from.hi, from.lo);
     let mid = (to.lo + to.hi) * 0.5;
     for u in [to.lo.x, mid.x, to.hi.x] {
@@ -48,7 +55,7 @@ fn scan(from: &Domain, to: &Domain) -> (Option<(Vec2, Vec2)>, bool) {
     }
     let (mut cell, mut apart, mut off) = (None, false, Vec::new());
     if lo.x >= hi.x || lo.y >= hi.y {
-        return (cell, apart);
+        return (cell, apart, false);
     }
     // A row of points on a tangent line is not a cell.
     let mut above = [false; 5];
@@ -91,13 +98,13 @@ fn scan(from: &Domain, to: &Domain) -> (Option<(Vec2, Vec2)>, bool) {
         }
         above = row;
     }
-    // Whether `to` covers a sample off it matters only where the faces share a cell.
-    apart |= cell.is_some()
-        && off.into_iter().any(|(p, q)| {
-            !from.on_boundary(p)
-                && to
-                    .inside_point(p, q)
-                    .is_some_and(|q| !to.on_boundary(to.surface.eval(q.x, q.y)))
-        });
-    (cell, apart)
+    // Whether `to` covers a sample off it matters only where the faces share a cell, which the
+    // other direction may find: the caller decides.
+    let covered_off = off.into_iter().any(|(p, q)| {
+        !from.on_boundary(p)
+            && to
+                .inside_point(p, q)
+                .is_some_and(|q| !to.on_boundary(to.surface.eval(q.x, q.y)))
+    });
+    (cell, apart, covered_off)
 }

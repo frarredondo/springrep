@@ -582,6 +582,25 @@ pub(crate) struct Bezier {
 }
 
 impl Bezier {
+    /// The patch over `lo..hi` with control points `net` in homogeneous coordinates, `rows`
+    /// along u of `cols` along v.
+    pub(crate) fn from_net(
+        lo: Vec2,
+        hi: Vec2,
+        rows: usize,
+        cols: usize,
+        net: Vec<[f64; 4]>,
+    ) -> Bezier {
+        debug_assert_eq!(net.len(), rows * cols);
+        Bezier {
+            lo,
+            hi,
+            rows,
+            cols,
+            net,
+        }
+    }
+
     /// The box of the control points, which holds the patch.
     pub(crate) fn bbox(&self) -> Aabb {
         let mut bb = Aabb::EMPTY;
@@ -805,6 +824,46 @@ pub(crate) fn piece(
     out.extend_from_slice(&knots[k + 1 - p..j + p]);
     out.push(t1);
     (out, pts[k - p..j].to_vec())
+}
+
+/// A curve of homogeneous control points cut at `splits`, increasing values inside its domain
+/// that include every knot strictly between the first and the last, into one Bézier curve
+/// between each two: each split is inserted until it is `p` times a knot (Boehm's algorithm;
+/// Piegl and Tiller, *The NURBS Book*, 2nd ed., 1997, §5.2-5.3). Also how many knots it
+/// inserted, each a step of convex combinations that adds its rounding. `None` where a knot lies
+/// between two splits.
+pub(crate) fn bezier_runs(
+    p: usize,
+    knots: &[f64],
+    pts: &[[f64; 4]],
+    splits: &[f64],
+) -> Option<(Vec<Vec<[f64; 4]>>, usize)> {
+    let (lo, hi) = (knots[p], knots[knots.len() - 1 - p]);
+    if splits.len() < 2
+        || splits.windows(2).any(|w| w[0] >= w[1])
+        || splits[0] < lo
+        || splits[splits.len() - 1] > hi
+    {
+        return None;
+    }
+    let (mut knots, mut pts) = (knots.to_vec(), pts.to_vec());
+    let mut inserted = 0;
+    for &t in splits {
+        let have = knots.iter().filter(|&&k| k == t).count();
+        for _ in have..p {
+            insert_knot(&mut knots, p, &mut pts, t);
+            inserted += 1;
+        }
+    }
+    let mut runs = Vec::with_capacity(splits.len() - 1);
+    for w in splits.windows(2) {
+        let k = knots.iter().rposition(|&x| x == w[0])?;
+        if knots.get(k + 1) != Some(&w[1]) || k < p {
+            return None;
+        }
+        runs.push(pts[k - p..=k].to_vec());
+    }
+    Some((runs, inserted))
 }
 
 /// A rational (or, without weights, polynomial) B-spline curve.
