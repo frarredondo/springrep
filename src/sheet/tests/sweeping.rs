@@ -124,6 +124,41 @@ fn half_circle_swept_to_half_scale_is_half_a_frustum() {
 }
 
 #[test]
+fn run_swept_with_the_sketch_facing_back_keeps_its_front() {
+    let back = Frame::new(Vec3::ZERO, -Vec3::Z, Vec3::X).unwrap();
+    let half = [NamedSegment::arc(Vec2::ZERO, 2.0, 0.0, PI, "half")];
+    let options = SweepOptions::default().scale(0.5);
+    let s = sheet::sweep(&half, &back, &along(Vec3::Z), (0.0, 10.0), &options, "s").unwrap();
+    close(measure::area(&s), 1.5 * PI * 101.0_f64.sqrt());
+    let n = Vec3::new(0.0, -1.0, 0.1) * (1.0 / 1.01_f64.sqrt());
+    leans(&s, Vec3::new(0.0, -1.5, 5.0), n);
+
+    let line = [NamedSegment::line(
+        Vec2::new(1.0, 0.0),
+        Vec2::new(3.0, 0.0),
+        "l",
+    )];
+    let options = SweepOptions::default().twist(FRAC_PI_2);
+    let s = sheet::sweep(&line, &back, &along(Vec3::Z), (0.0, 10.0), &options, "s").unwrap();
+    let k = PI / 20.0;
+    let strip = |r: f64| r * (1.0 + k * k * r * r).sqrt() / 2.0 + (k * r).asinh() / (2.0 * k);
+    close(measure::area(&s), 10.0 * (strip(3.0) - strip(1.0)));
+    let (c, n) = (FRAC_1_SQRT_2, (1.0 + 4.0 * k * k).sqrt());
+    let normal = Vec3::new(-c, c, -2.0 * k) * (1.0 / n);
+    leans(&s, Vec3::new(2.0 * c, 2.0 * c, 5.0), normal);
+
+    // Any point a quarter off the parabola square to its plane lies on the tube.
+    let circle = Profile::circle(Vec2::ZERO, 0.5);
+    let back = Frame::new(Vec3::ZERO, -Vec3::X, Vec3::Y).unwrap();
+    let options = SweepOptions::default();
+    let run = &circle.loops[0].segments;
+    let s = sheet::sweep(run, &back, &parabola(), (0.0, 1.0), &options, "s").unwrap();
+    let length = 17.0_f64.sqrt() + 4.0_f64.asinh() / 4.0;
+    close(measure::area(&s), 0.5 * PI * length);
+    leans(&s, Vec3::new(1.0, 0.25, 1.0), Vec3::Y);
+}
+
+#[test]
 fn run_swept_round_an_axis_in_its_plane_is_its_revolve() {
     let run = [NamedSegment::line(
         Vec2::new(-1.0, 0.0),
