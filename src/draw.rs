@@ -1820,6 +1820,38 @@ mod tests {
     }
 
     #[test]
+    fn a_rolling_ball_round_draws_its_outline_without_a_runaway_search() {
+        let post = primitive::cylinder(&Frame::WORLD, 5.0, 20.0, "post").unwrap();
+        let across = Frame::new(Point3::new(-10.0, 0.0, 10.0), Vec3::X, Vec3::Y).unwrap();
+        let bar = primitive::cylinder(&across, 3.0, 20.0, "bar").unwrap();
+        let joined = crate::boolean::union(&post, &bar).unwrap();
+        let round = crate::blend::fillet(&joined, &[("post.side", "bar.side")], 1.0, "round");
+        let round = round.unwrap();
+        // Along the axis of the post the round is tangent to it all along their edge, where the
+        // view grazes the spline face within rounding.
+        for direction in [
+            -Vec3::Z,
+            Vec3::Y,
+            Vec3::new(-1.0, 1.0, -1.0),
+            Vec3::new(1.0, 2.0, -0.5),
+        ] {
+            let d = direction.unit().unwrap();
+            let ctx = Ctx::canceling_at(40_000);
+            let pieces = scene_in(&ctx, &[&round], d, 0.01, false).unwrap();
+            for piece in pieces {
+                let Source::Outline(f) = piece.source else {
+                    continue;
+                };
+                if matches!(round.face(f).surface, Surface::Nurbs(_)) {
+                    for p in piece.points {
+                        assert!(outward(&round, f, p).dot(d).abs() <= 1e-6, "{p:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn distant_blocks_do_not_add_cross_body_chord_work() {
         let size = Vec3::new(20.0, 20.0, 20.0);
         let a = primitive::block(&Frame::WORLD, size, "a").unwrap();
