@@ -401,6 +401,7 @@ fn returns(
             let m_max = (reach / TAU).ceil() + 1.0;
             let mut m = -m_max;
             while m <= m_max {
+                ctx.poll()?;
                 for u in [-delta + w + TAU * m, -delta - w + TAU * m] {
                     let t = sigma * u;
                     if t.abs() < reach && t != 0.0 {
@@ -411,6 +412,7 @@ fn returns(
             }
             nodes.sort_by(f64::total_cmp);
             for win in nodes.windows(2) {
+                ctx.poll()?;
                 let (mut lo, mut hi) = (win[0], win[1]);
                 // The piece beside 0 is monotone from h(0) = 0.
                 if lo == 0.0 || hi == 0.0 || h(lo) * h(hi) > 0.0 {
@@ -481,7 +483,7 @@ pub(crate) fn helix_in(
     if square && screw.rise.abs() <= tol::LINEAR {
         return invalid("a twisted extrusion must rise");
     }
-    let mut profile = profile.normalized_apart()?;
+    let mut profile = profile.normalized_apart_in(ctx)?;
     if through {
         self_contact(ctx, &profile, frame, &screw, angle)?;
     } else if !square {
@@ -642,8 +644,11 @@ pub(crate) fn assemble(
         // Each corner's vertex at every cut, and its helix in a piece between each two.
         let verts: Vec<Vec<VertexId>> = corners
             .iter()
-            .map(|&p| (0..=pieces).map(|c| b.add_vertex(at(p, c))).collect())
-            .collect();
+            .map(|&p| {
+                ctx.poll()?;
+                Ok((0..=pieces).map(|c| b.add_vertex(at(p, c))).collect())
+            })
+            .collect::<Result<_>>()?;
         let rings: Vec<Vec<EdgeId>> = (0..k)
             .map(|i| {
                 ctx.poll()?;

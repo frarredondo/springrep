@@ -16,6 +16,7 @@ use super::{
 };
 use crate::{
     Result,
+    ctx::Ctx,
     error::invalid,
     geom::{
         Curve, plane_meets,
@@ -30,12 +31,31 @@ use crate::{
 /// yet or of more than one pass of the loops through them. `oriented` is `profile` with its
 /// outline counter-clockwise and its holes clockwise, which the arms at a point are read from.
 pub(super) fn refuse_crossings(profile: &Profile, oriented: &Profile) -> Result<Vec<Vec2>> {
-    check(profile, true, Some(oriented))
+    refuse_crossings_in(&Ctx::NONE, profile, oriented)
+}
+
+/// [`refuse_crossings`], polling `ctx` as it goes.
+pub(super) fn refuse_crossings_in(
+    ctx: &Ctx,
+    profile: &Profile,
+    oriented: &Profile,
+) -> Result<Vec<Vec2>> {
+    check_in(ctx, profile, true, Some(oriented))
 }
 
 /// [`refuse_crossings`] of loops that close only when `closed`. With no `oriented` profile every
 /// touch is refused, as a sheet swept through it would use an edge more than twice.
 pub(super) fn check(
+    profile: &Profile,
+    closed: bool,
+    oriented: Option<&Profile>,
+) -> Result<Vec<Vec2>> {
+    check_in(&Ctx::NONE, profile, closed, oriented)
+}
+
+/// [`check`], polling `ctx` as it goes.
+pub(super) fn check_in(
+    ctx: &Ctx,
     profile: &Profile,
     closed: bool,
     oriented: Option<&Profile>,
@@ -47,6 +67,7 @@ pub(super) fn check(
         .flat_map(|(l, lp)| lp.segments.iter().enumerate().map(move |(i, s)| (l, i, s)))
         .collect();
     for (_, _, s) in &segments {
+        ctx.poll()?;
         if let Some(p) = self_crossing(&s.segment) {
             let name = s.label();
             return invalid(format!(
@@ -64,8 +85,13 @@ pub(super) fn check(
     };
     // Where two segments meet off a vertex they share: each such point, and the two.
     let mut met: Vec<(Vec2, usize, usize)> = Vec::new();
-    let boxes: Vec<Aabb> = segments.iter().map(|s| segment_box(&s.2.segment)).collect();
-    for (i, j) in pairs_of_meeting_boxes(&boxes) {
+    let mut boxes = Vec::with_capacity(segments.len());
+    for s in &segments {
+        ctx.poll()?;
+        boxes.push(segment_box(&s.2.segment));
+    }
+    for (i, j) in pairs_of_meeting_boxes_in(ctx, &boxes)? {
+        ctx.poll()?;
         let ((la, ia, a), (lb, ib, b)) = (segments[i], segments[j]);
         let corners = profile.loops[la].segments.len() + usize::from(!closed);
         let (a_then_b, b_then_a) = (
@@ -92,6 +118,7 @@ pub(super) fn check(
     // Each point the arms of the loops through it show they only touch at.
     let mut touches: Vec<Vec2> = Vec::new();
     for (p, i, j) in met {
+        ctx.poll()?;
         if touches.iter().any(|q| q.dist(p) <= 2.0 * touch::REACH) {
             continue;
         }
@@ -127,23 +154,28 @@ fn segment_box(segment: &Segment) -> Aabb {
 }
 
 /// The pairs `(i, j)`, `i < j`, of `boxes` that meet, sorted.
-fn pairs_of_meeting_boxes(boxes: &[Aabb]) -> Vec<(usize, usize)> {
+fn pairs_of_meeting_boxes_in(ctx: &Ctx, boxes: &[Aabb]) -> Result<Vec<(usize, usize)>> {
     let mut by_left: Vec<usize> = (0..boxes.len()).collect();
     by_left.sort_by(|&i, &j| boxes[i].min.x.total_cmp(&boxes[j].min.x));
     let mut out = Vec::new();
     for (k, &i) in by_left.iter().enumerate() {
+        ctx.poll()?;
         let reach = boxes[i].max.x + tol::LINEAR;
-        for &j in by_left[k + 1..]
+        for (m, &j) in by_left[k + 1..]
             .iter()
             .take_while(|&&j| boxes[j].min.x <= reach)
+            .enumerate()
         {
+            if (m & 4095) == 4095 {
+                ctx.poll()?;
+            }
             if boxes_meet(&boxes[i], &boxes[j]) {
                 out.push((i.min(j), i.max(j)));
             }
         }
     }
     out.sort_unstable();
-    out
+    Ok(out)
 }
 
 /// Where two segments meet: points that may be touches or crossings, or a crossing proven.

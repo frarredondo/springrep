@@ -12,6 +12,7 @@ use std::f64::consts::TAU;
 
 use crate::{
     Result,
+    ctx::Ctx,
     error::invalid,
     geom::{BSpline, Circle, Curve, Ellipse, Line, MAX_NURBS_DEGREE, NurbsCurve},
     math::{Frame, Vec2, Vec3},
@@ -502,7 +503,12 @@ impl ProfileLoop {
     }
 
     fn check_segments(&self, require_closed: bool) -> Result<bool> {
+        self.check_segments_in(&Ctx::NONE, require_closed)
+    }
+
+    fn check_segments_in(&self, ctx: &Ctx, require_closed: bool) -> Result<bool> {
         for seg in &self.segments {
+            ctx.poll()?;
             if let Segment::Bezier { ctrl, weights } = &seg.segment {
                 if !(2..=MAX_NURBS_DEGREE + 1).contains(&ctrl.len()) {
                     return invalid(format!(
@@ -537,6 +543,7 @@ impl ProfileLoop {
             return invalid("a profile loop has no segments");
         }
         for i in 0..n {
+            ctx.poll()?;
             let a = &self.segments[i].segment;
             let b = &self.segments[(i + 1) % n].segment;
             if require_closed && n == 1 && !a.is_closed() {
@@ -810,8 +817,13 @@ impl Profile {
     /// [`Profile::normalized`], refused where its loops touch: for a sweep that builds only a
     /// solid that does not touch itself.
     pub(crate) fn normalized_apart(&self) -> Result<Profile> {
-        let out = self.oriented()?;
-        if let Some(p) = crossing::refuse_crossings(self, &out)?.first() {
+        self.normalized_apart_in(&Ctx::NONE)
+    }
+
+    /// [`Profile::normalized_apart`], polling `ctx` as it goes.
+    pub(crate) fn normalized_apart_in(&self, ctx: &Ctx) -> Result<Profile> {
+        let out = self.oriented_in(ctx)?;
+        if let Some(p) = crossing::refuse_crossings_in(ctx, self, &out)?.first() {
             return Err(crate::Error::Unsupported(format!(
                 "this sweep of a profile whose loops touch, as they do at ({:.6}, {:.6})",
                 p.x, p.y
@@ -841,16 +853,26 @@ impl Profile {
 
     /// Checks every loop is closed and orients them, as [`Profile::normalized`].
     fn oriented(&self) -> Result<Profile> {
+        self.oriented_in(&Ctx::NONE)
+    }
+
+    /// [`Profile::oriented`], polling `ctx` as it goes.
+    fn oriented_in(&self, ctx: &Ctx) -> Result<Profile> {
         if self.loops.is_empty() {
             return invalid("a profile needs a loop");
         }
         let mut out = self.clone();
-        let areas: Vec<f64> = out.loops.iter().map(|l| l.signed_area2().abs()).collect();
+        let mut areas = Vec::with_capacity(out.loops.len());
+        for l in &out.loops {
+            ctx.poll()?;
+            areas.push(l.signed_area2().abs());
+        }
         let outer = (1..areas.len()).fold(0, |m, k| if areas[k] > areas[m] { k } else { m });
         let lp = out.loops.remove(outer);
         out.loops.insert(0, lp);
         for (i, lp) in out.loops.iter_mut().enumerate() {
-            lp.check_segments(true)?;
+            ctx.poll()?;
+            lp.check_segments_in(ctx, true)?;
             let a = lp.signed_area2();
             if a.abs() <= tol::LINEAR * tol::LINEAR {
                 return invalid("a profile loop encloses no area");
