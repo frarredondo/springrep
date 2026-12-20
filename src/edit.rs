@@ -67,12 +67,147 @@ pub fn shell(s: &Brep, open: &[FaceId], thickness: f64, wall: Wall, feature: &st
             "a shell's wall must be thicker than the tolerance".into(),
         ));
     }
+    let direct = wall == Wall::Inward
+        && local::direct_allowed()
+        && inward_rounded_plane_opening(s, open, thickness);
+    if direct && let Ok(out) = opened(s, open, thickness, wall, feature) {
+        #[cfg(test)]
+        local::count_direct();
+        return Ok(out);
+    }
     followed(s, open, thickness, wall, feature).or_else(|e| match e {
-        Error::Unsupported(_) if rounded_into(s, open) => {
+        Error::Unsupported(_) if !direct && rounded_into(s, open) => {
             opened(s, open, thickness, wall, feature).map_err(|_| e)
         }
         _ => Err(e),
     })
+}
+
+/// Whether the opening plane `(o, nf)` is a supporting plane of convex analytic wall `g`
+/// (cylinder, sphere or torus), so moving `g` inward by `thickness` keeps its entire offset
+/// surface strictly on the solid's side of the plane and cannot intersect the opening anywhere.
+fn wall_pulls_below_plane(
+    s: &Brep,
+    g: FaceId,
+    o: Point3,
+    nf: Vec3,
+    at: Point3,
+    thickness: f64,
+    reach: &mut Option<f64>,
+) -> bool {
+    let wall = s.face(g);
+    if wall.reversed {
+        return false;
+    }
+    match &wall.surface {
+        Surface::Cylinder(c) => {
+            if c.radius <= thickness + tol::LINEAR {
+                return false;
+            }
+            let tilt = c.frame.z.dot(nf).abs();
+            if tilt > tol::ANGULAR {
+                return false;
+            }
+            let axis_pt = c.frame.origin + c.frame.z * (at - c.frame.origin).dot(c.frame.z);
+            let max_h = (axis_pt - o).dot(nf) + c.radius;
+            let span = if tilt == 0.0 {
+                0.0
+            } else {
+                *reach.get_or_insert_with(|| {
+                    let bx = measure::bbox(s);
+                    2.0 * bx.min.dist(bx.max) + 1.0
+                })
+            };
+            max_h <= tol::LINEAR && max_h + tilt * span < thickness - tol::LINEAR
+        }
+        Surface::Sphere(sph) => {
+            let max_h = (sph.frame.origin - o).dot(nf) + sph.radius;
+            sph.radius > thickness + tol::LINEAR
+                && max_h <= tol::LINEAR
+                && max_h < thickness - tol::LINEAR
+        }
+        Surface::Torus(tor) => {
+            let max_h = (tor.frame.origin - o).dot(nf)
+                + tor.major * tor.frame.z.cross(nf).norm()
+                + tor.minor;
+            tor.minor > thickness + tol::LINEAR
+                && max_h <= tol::LINEAR
+                && max_h < thickness - tol::LINEAR
+        }
+        _ => false,
+    }
+}
+
+/// Whether every face of `open` is planar and every boundary edge meets a convex analytic wall
+/// (cylinder, sphere or torus) tangentially with the opening plane as a supporting plane (and any
+/// edge between two open faces is also tangent). Moving those walls inward by `thickness` pulls
+/// every wall globally below its opening plane and leaves no perpendicular wall-opening edge that
+/// [`followed`] could treat differently, so [`opened`] can run before [`followed`].
+fn inward_rounded_plane_opening(s: &Brep, open: &[FaceId], thickness: f64) -> bool {
+    if open.is_empty() || open.iter().any(|f| f.index() >= s.face_count()) {
+        return false;
+    }
+    let plane_of_face = |f: FaceId| match &s.face(f).surface {
+        Surface::Plane(p) => Some((
+            p.frame.origin,
+            if s.face(f).reversed {
+                -p.frame.z
+            } else {
+                p.frame.z
+            },
+        )),
+        _ => None,
+    };
+    let mut has_wall = false;
+    let mut reach = None;
+    for &f in open {
+        let Some((of, nf)) = plane_of_face(f) else {
+            return false;
+        };
+        for &lp in &s.face(f).loops {
+            for &co in &s.lp(lp).coedges {
+                let e = s.coedge(co).edge;
+                let &[a, b] = s.edge_uses(e) else {
+                    return false;
+                };
+                let (fa, fb) = (s.coedge_face(a), s.coedge_face(b));
+                let g = if fa == f { fb } else { fa };
+                if g == f {
+                    continue;
+                }
+                if open.contains(&g) {
+                    let Some((_, ng)) = plane_of_face(g) else {
+                        return false;
+                    };
+                    if !(nf.dot(ng) > 0.0 && nf.cross(ng).norm() <= tol::TANGENT) {
+                        return false;
+                    }
+                    continue;
+                }
+                let x = s.edge(e);
+                let Some(c) = &x.curve else {
+                    return false;
+                };
+                has_wall = true;
+                let p_mid = c.eval(0.5 * (x.range.0 + x.range.1));
+                if !wall_pulls_below_plane(s, g, of, nf, p_mid, thickness, &mut reach) {
+                    return false;
+                }
+                let wall = s.face(g);
+                let tangent = [0.25, 0.5, 0.75].iter().all(|&k| {
+                    let p = c.eval(x.range.0 + (x.range.1 - x.range.0) * k);
+                    let uv = measure::face_params(s, g, p);
+                    let n = wall.surface.normal(uv.x, uv.y);
+                    let ng = if wall.reversed { -n } else { n };
+                    nf.dot(ng) > 0.0 && nf.cross(ng).norm() <= tol::TANGENT
+                });
+                if !tangent {
+                    return false;
+                }
+            }
+        }
+    }
+    has_wall
 }
 
 /// Whether [`opened`] builds the shell open at `open`: a wall runs into an opening tangentially,
@@ -335,6 +470,9 @@ fn hollowed(s: &Brep, open: &[FaceId], t: f64, feature: &str) -> Result<Brep> {
                 .into(),
         ))
     };
+    if rounded::square_openings(s, open).is_err() {
+        return refuse();
+    }
     let by: HashMap<FaceId, f64> = s
         .face_ids()
         .filter(|f| !open.contains(f))
@@ -350,9 +488,6 @@ fn hollowed(s: &Brep, open: &[FaceId], t: f64, feature: &str) -> Result<Brep> {
         if open.contains(&f) || open.contains(&g) || !(closed.contains(&f) || closed.contains(&g)) {
             return refuse();
         }
-    }
-    if rounded::square_openings(s, open).is_err() {
-        return refuse();
     }
     let mut cavity = rounded::near_inside(&Ctx::NONE, s, open, t, feature)?;
     let inner = FaceName::new(feature, FaceName::INNER);
@@ -1673,5 +1808,241 @@ mod tests {
             measure::volume(&out),
             PI * r * r * (10.0 - 2.0 * d) - 5.0 * segment + k,
         );
+    }
+
+    #[test]
+    fn a_filleted_box_shelled_open_at_a_tangent_face_opens_directly() {
+        // A 20 mm cube with 2 mm fillets on all 12 edges is a 16 mm cube grown by a ball of radius
+        // R = 2: volume 16³ + 6·16²·R + 3π·16·R² + (4/3)π·R³. Moving every face 1 mm inward leaves
+        // R = 1, and taking out the 16 × 16 × 1 top opening prism leaves 1280 + 460π/3.
+        let raw =
+            crate::primitive::block(&Frame::WORLD, Vec3::new(20.0, 20.0, 20.0), "box").unwrap();
+        let all_edges: Vec<_> = raw.edge_ids().collect();
+        let filleted = blend::fillet_edges(&raw, &all_edges, 2.0, "fillet").unwrap();
+        let top = measure::face_at(&filleted, Vec3::new(10.0, 10.0, 20.0))
+            .unwrap()
+            .0;
+
+        assert!(inward_rounded_plane_opening(&filleted, &[top], 1.0));
+        let (fast, direct) =
+            local::counted(|| shell(&filleted, &[top], 1.0, Wall::Inward, "s").unwrap());
+        assert_eq!(direct, 1, "should open directly without following");
+        let (slow, skipped) = local::counted(|| {
+            local::general(|| shell(&filleted, &[top], 1.0, Wall::Inward, "s").unwrap())
+        });
+        assert_eq!(skipped, 0);
+        local::assert_same(&fast, &slow);
+        assert_eq!(fast.face_count(), 54);
+        let grown = |r: f64| {
+            let a = 16.0;
+            a * a * a + 6.0 * a * a * r + 3.0 * PI * a * r * r + 4.0 / 3.0 * PI * r.powi(3)
+        };
+        close(measure::volume(&filleted), grown(2.0));
+        let inset = offset(&filleted, -1.0, "o").unwrap();
+        assert_eq!(inset.face_count(), 26);
+        close(measure::volume(&inset), grown(1.0));
+        close(measure::volume(&fast), grown(2.0) - grown(1.0) - 256.0);
+
+        // Past the fillet radius the cylinders close, so the shell is still refused as invalid
+        // input, matching the general path.
+        let fast_err = shell(&filleted, &[top], 2.5, Wall::Inward, "s").unwrap_err();
+        let slow_err =
+            local::general(|| shell(&filleted, &[top], 2.5, Wall::Inward, "s")).unwrap_err();
+        assert!(matches!(fast_err, Error::InvalidInput(_)), "{fast_err:?}");
+        assert_eq!(fast_err.to_string(), slow_err.to_string());
+    }
+
+    #[test]
+    fn tangent_openings_only_skip_following_when_walls_pull_away() {
+        let same_as_general =
+            |s: &Brep, open: &[FaceId], t: f64, wall: Wall, expect_direct: bool| {
+                let will_skip = wall == Wall::Inward && inward_rounded_plane_opening(s, open, t);
+                assert_eq!(
+                    will_skip, expect_direct,
+                    "unexpected direct-opening routing for {wall:?}"
+                );
+                let (fast, direct) = local::counted(|| shell(s, open, t, wall, "s").unwrap());
+                let slow = local::general(|| shell(s, open, t, wall, "s").unwrap());
+                local::assert_same(&fast, &slow);
+                if expect_direct {
+                    assert_eq!(direct, 1, "expected direct opening for {wall:?}");
+                }
+                fast
+            };
+
+        // A cylinder R5 × 10 capped by a hemisphere R5, open at the dome: curved opening stays on
+        // the followed-first path both ways (124π inward via followed, 146π outward via fallback).
+        let half = Profile::outline(vec![
+            NamedSegment::line(Vec2::new(0.0, 0.0), Vec2::new(5.0, 0.0), "base"),
+            NamedSegment::line(Vec2::new(5.0, 0.0), Vec2::new(5.0, 10.0), "side"),
+            NamedSegment::arc(Vec2::new(0.0, 10.0), 5.0, 0.0, PI / 2.0, "dome"),
+            NamedSegment::line(Vec2::new(0.0, 15.0), Vec2::new(0.0, 0.0), "axis"),
+        ]);
+        let plane = Frame::new(Point3::ZERO, -Vec3::Y, Vec3::X).unwrap();
+        let capsule = revolve(&half, &plane, Point3::ZERO, Vec3::Z, TAU, "cap").unwrap();
+        let dome: Vec<FaceId> = crate::pick::faces_named(&capsule, "cap.dome")
+            .into_iter()
+            .collect();
+        let cap_in = same_as_general(&capsule, &dome, 1.0, Wall::Inward, false);
+        close(measure::volume(&cap_in), 124.0 * PI);
+        let cap_out = same_as_general(&capsule, &dome, 1.0, Wall::Outward, false);
+        close(measure::volume(&cap_out), 146.0 * PI);
+
+        // A can R10 × 10 with its top rim filleted R2, open at the flat top: inward, the convex
+        // rim surrounds the planar top and opens directly; outward, the rim grows into the
+        // stationary top and is followed to it.
+        let can = crate::primitive::cylinder(&Frame::WORLD, 10.0, 10.0, "can").unwrap();
+        let rounded_can = blend::fillet(&can, &[("can.end", "can.side")], 2.0, "rim").unwrap();
+        let can_top: Vec<FaceId> = crate::pick::faces_named(&rounded_can, "can.end")
+            .into_iter()
+            .collect();
+        let can_vol = |d: f64| {
+            let (big, h, r) = (10.0 - d, 10.0 - 2.0 * d, 2.0 - d);
+            PI * big * big * (h - r)
+                + PI * 64.0 * r
+                + TAU * (8.0 + 4.0 * r / (3.0 * PI)) * (PI * r * r / 4.0)
+        };
+        let can_in = same_as_general(&rounded_can, &can_top, 0.5, Wall::Inward, true);
+        close(
+            measure::volume(&can_in),
+            can_vol(0.0) - can_vol(0.5) - PI * 64.0 * 0.5,
+        );
+        let can_out = same_as_general(&rounded_can, &can_top, 0.5, Wall::Outward, false);
+        assert!(measure::volume(&can_out) > can_vol(-0.5) - can_vol(0.0) - PI * 64.0 * 0.5 + 1.0);
+
+        // A plate with a boss joined by a concave R1 root fillet, open at the plate's top: inward,
+        // the concave fillet grows into the stationary top and is followed; outward stays on the
+        // original fallback.
+        let boss_half = Profile::outline(vec![
+            NamedSegment::line(Vec2::new(0.0, 0.0), Vec2::new(10.0, 0.0), "base"),
+            NamedSegment::line(Vec2::new(10.0, 0.0), Vec2::new(10.0, 4.0), "rim"),
+            NamedSegment::line(Vec2::new(10.0, 4.0), Vec2::new(5.0, 4.0), "top"),
+            NamedSegment::arc(Vec2::new(5.0, 5.0), 1.0, -PI / 2.0, -PI / 2.0, "root"),
+            NamedSegment::line(Vec2::new(4.0, 5.0), Vec2::new(4.0, 10.0), "wall"),
+            NamedSegment::line(Vec2::new(4.0, 10.0), Vec2::new(0.0, 10.0), "cap"),
+            NamedSegment::line(Vec2::new(0.0, 10.0), Vec2::new(0.0, 0.0), "axis"),
+        ]);
+        let boss = revolve(&boss_half, &plane, Point3::ZERO, Vec3::Z, TAU, "p").unwrap();
+        let boss_top: Vec<FaceId> = crate::pick::faces_named(&boss, "p.top")
+            .into_iter()
+            .collect();
+        let boss_vol = |d: f64| {
+            let (big, rb, r) = (10.0 - d, 4.0 - d, 1.0 + d);
+            PI * big * big * (4.0 - 2.0 * d) + PI * rb * rb * 6.0 + TAU * (5.0 - 0.5 * r) * r * r
+                - TAU * (5.0 - 4.0 * r / (3.0 * PI)) * (PI * r * r / 4.0)
+        };
+        let boss_in = same_as_general(&boss, &boss_top, 0.5, Wall::Inward, false);
+        assert!(
+            measure::volume(&boss_in)
+                > boss_vol(0.0) - boss_vol(0.5) - PI * (9.5 * 9.5 - 25.0) * 0.5 + 1.0
+        );
+        let boss_out = same_as_general(&boss, &boss_top, 0.5, Wall::Outward, false);
+        close(
+            measure::volume(&boss_out),
+            boss_vol(-0.5) - boss_vol(0.0) - PI * (10.5 * 10.5 - 25.0) * 0.5,
+        );
+
+        // Opening the boss's cylindrical wall outward still hits the refusal where the moved cap
+        // passes the wall it meets, rather than opening early past that check.
+        let boss_wall: Vec<FaceId> = crate::pick::faces_named(&boss, "p.wall")
+            .into_iter()
+            .collect();
+        assert!(!inward_rounded_plane_opening(&boss, &boss_wall, 0.5));
+        let err = shell(&boss, &boss_wall, 0.5, Wall::Outward, "s").unwrap_err();
+        let slow_err =
+            local::general(|| shell(&boss, &boss_wall, 0.5, Wall::Outward, "s")).unwrap_err();
+        assert!(matches!(err, Error::InvalidInput(_)), "{err:?}");
+        assert_eq!(err.to_string(), slow_err.to_string());
+
+        // Inward counterpart: a cylinder R10 × 10 with a R4 recess down to z = 4 and a R1 round at
+        // its mouth, opened on the recess's cylindrical wall 0.5 mm inward.
+        let recess_half = Profile::outline(vec![
+            NamedSegment::line(Vec2::new(0.0, 0.0), Vec2::new(10.0, 0.0), "base"),
+            NamedSegment::line(Vec2::new(10.0, 0.0), Vec2::new(10.0, 10.0), "outer"),
+            NamedSegment::line(Vec2::new(10.0, 10.0), Vec2::new(5.0, 10.0), "top"),
+            NamedSegment::arc(Vec2::new(5.0, 9.0), 1.0, PI / 2.0, PI / 2.0, "mouth"),
+            NamedSegment::line(Vec2::new(4.0, 9.0), Vec2::new(4.0, 4.0), "recess"),
+            NamedSegment::line(Vec2::new(4.0, 4.0), Vec2::new(0.0, 4.0), "floor"),
+            NamedSegment::line(Vec2::new(0.0, 4.0), Vec2::new(0.0, 0.0), "axis"),
+        ]);
+        let recess = revolve(&recess_half, &plane, Point3::ZERO, Vec3::Z, TAU, "r").unwrap();
+        let recess_wall: Vec<FaceId> = crate::pick::faces_named(&recess, "r.recess")
+            .into_iter()
+            .collect();
+        assert!(!inward_rounded_plane_opening(&recess, &recess_wall, 0.5));
+        let err = shell(&recess, &recess_wall, 0.5, Wall::Inward, "s").unwrap_err();
+        let slow_err =
+            local::general(|| shell(&recess, &recess_wall, 0.5, Wall::Inward, "s")).unwrap_err();
+        assert!(matches!(err, Error::InvalidInput(_)), "{err:?}");
+        assert_eq!(err.to_string(), slow_err.to_string());
+    }
+
+    #[test]
+    fn a_revolved_spline_returning_through_its_tangent_disk_follows_to_the_plane() {
+        // The cubic Bezier (10,13), (10,7), (5,10), (4,10) has z - 10 = 3(1 - u)²(1 - 4u) and
+        // r = 10 - 15u² + 9u³. At u = 1 it meets the disk z = 10 tangentially with convex
+        // transverse curvature, then dips below z = 10 and crosses back through z = 10 at u = 1/4,
+        // where r = 9.203125. Followed inward by 0.2 mm, the cavity's top plane z = 10 cuts the
+        // original wall at that exact circle rather than at r = 4.
+        let bezier = Segment::Bezier {
+            ctrl: vec![
+                Vec2::new(10.0, 13.0),
+                Vec2::new(10.0, 7.0),
+                Vec2::new(5.0, 10.0),
+                Vec2::new(4.0, 10.0),
+            ],
+            weights: vec![1.0; 4],
+        };
+        let half = Profile::outline(vec![
+            NamedSegment::line(Vec2::new(0.0, 0.0), Vec2::new(14.0, 0.0), "base"),
+            NamedSegment::line(Vec2::new(14.0, 0.0), Vec2::new(14.0, 13.0), "outer"),
+            NamedSegment::line(Vec2::new(14.0, 13.0), Vec2::new(10.0, 13.0), "top"),
+            NamedSegment::new(bezier, "wall"),
+            NamedSegment::line(Vec2::new(4.0, 10.0), Vec2::new(0.0, 10.0), "disk"),
+            NamedSegment::line(Vec2::new(0.0, 10.0), Vec2::new(0.0, 0.0), "axis"),
+        ]);
+        let plane = Frame::new(Point3::ZERO, -Vec3::Y, Vec3::X).unwrap();
+        let solid = revolve(&half, &plane, Point3::ZERO, Vec3::Z, TAU, "d").unwrap();
+        assert!(crate::check::check(&solid).is_empty());
+        let disk: Vec<FaceId> = crate::pick::faces_named(&solid, "d.disk")
+            .into_iter()
+            .collect();
+
+        assert!(!inward_rounded_plane_opening(&solid, &disk, 0.2));
+        let fast = shell(&solid, &disk, 0.2, Wall::Inward, "s").unwrap();
+        let slow = local::general(|| shell(&solid, &disk, 0.2, Wall::Inward, "s").unwrap());
+        local::assert_same(&fast, &slow);
+
+        let u = 0.25_f64;
+        let rim_radius = 10.0 - 15.0 * u * u + 9.0 * u * u * u;
+        let has_rim = fast.edge_ids().any(|e| {
+            let Some(Curve::Circle(c)) = &fast.edge(e).curve else {
+                return false;
+            };
+            (c.frame.origin.z - 10.0).abs() <= tol::LINEAR && (c.radius - rim_radius).abs() <= 1e-6
+        });
+        assert!(
+            has_rim,
+            "expected opening rim circle at z=10 with r={rim_radius}"
+        );
+    }
+
+    #[test]
+    fn an_out_of_range_open_face_id_does_not_panic() {
+        let cube =
+            crate::primitive::block(&Frame::WORLD, Vec3::new(10.0, 10.0, 10.0), "b").unwrap();
+        let stale = cube.face_ids().last().unwrap();
+        let cyl = crate::primitive::cylinder(&Frame::WORLD, 10.0, 10.0, "c").unwrap();
+        let top = *crate::pick::faces_named(&cyl, "c.end").first().unwrap();
+        assert!(stale.index() >= cyl.face_count());
+
+        for open in [vec![stale], vec![stale, top], vec![top, stale]] {
+            assert!(!inward_rounded_plane_opening(&cyl, &open, 1.0));
+            let fast = shell(&cyl, &open, 1.0, Wall::Inward, "s").unwrap();
+            let slow = local::general(|| shell(&cyl, &open, 1.0, Wall::Inward, "s").unwrap());
+            local::assert_same(&fast, &slow);
+        }
+        let closed = shell(&cyl, &[stale], 1.0, Wall::Inward, "s").unwrap();
+        assert_eq!(closed.face_count(), 6);
     }
 }
