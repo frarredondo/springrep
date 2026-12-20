@@ -228,6 +228,27 @@ fn a_pocket_floor_fill_stays_apart_across_a_narrow_gap_on_the_flat() {
 }
 
 #[test]
+fn a_pocket_floor_fill_a_hair_short_of_meeting_itself_is_refused_as_a_blend() {
+    // Fills a hair under 0.6 wide leave their ends under 1e-6 apart on the flat, too close for each
+    // to turn on past where it meets it.
+    let body = pocket(8.0, 0.4, &[(7.4, -2.9), (7.4, 2.9)]);
+    for (b, arc) in placed(body, 8.0) {
+        for d in [0.6 - 1e-14, 0.6 - 5e-15] {
+            for out in [
+                chamfer_edges(&b, &[arc], d, "fill"),
+                fillet_edges(&b, &[arc], d, "fill"),
+            ] {
+                let err = out.expect_err("ends too close to turn on past the flat");
+                assert!(
+                    err.to_string().contains("a blend on a circle"),
+                    "{d}: {err}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn a_pocket_floor_fill_meets_a_flat_through_or_past_the_axis() {
     // The bevels' feet lie 7.75 from the axis, and each fill 0.6 wide meets the flat x = `flat` on
     // the arc's side of the axis, or through it, as on a pocket under half round.
