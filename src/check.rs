@@ -6262,6 +6262,17 @@ mod tests {
         raw
     }
 
+    fn spline_only_cluster(offset: Point3) -> Brep {
+        let mut b = wavy_slab(offset, [8.0, 6.0], false, "a");
+        b.append(&wavy_slab(
+            offset + Vec3::new(1.0, 1.0, 2.1),
+            [6.0, 4.0],
+            false,
+            "b",
+        ));
+        b
+    }
+
     #[test]
     fn parallel_crossings_match_single_thread_on_sound_and_crossing_spline_solids() {
         let memo_sets = |b: &Brep| -> (Vec<Vec<usize>>, Vec<Vec<usize>>) {
@@ -6303,11 +6314,13 @@ mod tests {
             false,
             "b",
         ));
-        let crossing_raw = crossing_slabs(0.0);
+        let crossing_spline_raw = spline_only_cluster(Point3::ZERO);
+        let crossing_below_cutoff = crossing_slabs(0.0);
 
         for (label, raw, expect_crossing) in [
             ("sound", &sound_raw, false),
-            ("crossing", &crossing_raw, true),
+            ("crossing_spline", &crossing_spline_raw, true),
+            ("crossing_below_cutoff", &crossing_below_cutoff, true),
         ] {
             for stop_early in [false, true] {
                 let mut baseline = None;
@@ -6384,19 +6397,10 @@ mod tests {
 
         // 3. Two disjoint spline-only crossing clusters (planar faces are all clear of each
         // other, so the first crossing requires spline work): stopping in the first cluster runs
-        // a parallel batch for the first cluster while skipping the second cluster completely.
-        let spline_only_cluster = |offset_x: f64| {
-            let mut b = wavy_slab(Point3::new(offset_x, 0.0, 0.0), [8.0, 6.0], false, "a");
-            b.append(&wavy_slab(
-                Point3::new(offset_x + 1.0, 1.0, 2.1),
-                [6.0, 4.0],
-                false,
-                "b",
-            ));
-            b
-        };
-        let mut two_spline_only = spline_only_cluster(0.0);
-        two_spline_only.append(&spline_only_cluster(20.0));
+        // a parallel batch for the first cluster when workers are available while skipping the
+        // second cluster completely.
+        let mut two_spline_only = spline_only_cluster(Point3::ZERO);
+        two_spline_only.append(&spline_only_cluster(Point3::new(20.0, 0.0, 0.0)));
         let cold_1 = rebuilt(&two_spline_only, |_| false, false);
         let mut cache_1 = PairCache::default();
         let found_1 =
@@ -6421,21 +6425,63 @@ mod tests {
             .keys()
             .filter(|&&(_, f)| PairCache::default().face_box(&cold_4, f).min.x >= 15.0)
             .count();
-        assert!(
-            first_cluster_spline > cache_1.meetings.len(),
-            "first spline-only cluster should dispatch parallel batch: par={first_cluster_spline} single={}",
-            cache_1.meetings.len()
-        );
+        let multi_worker = std::thread::available_parallelism().map_or(1, |n| n.get()) > 1;
+        if multi_worker {
+            assert!(
+                first_cluster_spline > cache_1.meetings.len(),
+                "first spline-only cluster should dispatch parallel batch: par={first_cluster_spline} single={}",
+                cache_1.meetings.len()
+            );
+        }
         assert_eq!(
             second_cluster_meetings, 0,
             "second spline cluster should not be evaluated on early stop: got {second_cluster_meetings}"
+        );
+
+        // 4. Same x cluster padded with many non-spline blocks before a second spline cluster at
+        // larger y: candidate lookahead must stop at the pair budget instead of scanning every
+        // block face pair and reaching the distant spline cluster.
+        let mut y_padded = spline_only_cluster(Point3::ZERO);
+        for i in 0..200 {
+            y_padded.append(&block([3.0, 12.0 + 2.0 * i as f64, 0.0], [1.0, 1.0, 1.0]));
+        }
+        y_padded.append(&spline_only_cluster(Point3::new(3.5, 500.0, 0.0)));
+        let cold_y1 = rebuilt(&y_padded, |_| false, false);
+        let found_y1 = crossings_on(
+            &Ctx::NONE,
+            1,
+            &cold_y1,
+            false,
+            &mut PairCache::default(),
+            None,
+            &|_| true,
+        )
+        .unwrap();
+        let cold_y4 = rebuilt(&y_padded, |_| false, false);
+        let mut cache_y4 = PairCache::default();
+        let found_y4 = crossings_on(&Ctx::NONE, 4, &cold_y4, false, &mut cache_y4, None, &|_| {
+            true
+        })
+        .unwrap();
+        assert_eq!(crossing_sigs(&found_y4), crossing_sigs(&found_y1));
+        let far_y_meetings = cache_y4
+            .meetings
+            .keys()
+            .filter(|&&(_, f)| PairCache::default().face_box(&cold_y4, f).min.y >= 400.0)
+            .count();
+        assert_eq!(
+            far_y_meetings, 0,
+            "collector scanned past non-spline blocks into distant y cluster: {far_y_meetings} cached"
         );
     }
 
     #[test]
     fn parallel_crossings_poll_and_cancel_cleanly_on_spline_solids() {
-        let raw = crossing_slabs(0.0);
+        let multi_worker = std::thread::available_parallelism().map_or(1, |n| n.get()) > 1;
 
+        // 1. Above-cutoff spline-only cluster (8 tasks x 2304 = 18432 >= PARALLEL_SPLINE_WORK):
+        // verifies cancellation both inside a real parallel worker batch and across the full scan.
+        let raw = spline_only_cluster(Point3::ZERO);
         let plain = crossings_on(
             &Ctx::NONE,
             1,
@@ -6449,9 +6495,48 @@ mod tests {
         assert!(!plain.is_empty());
         let plain_sig = crossing_sigs(&plain);
 
-        let counting_par = Ctx::canceling_at(u64::MAX);
+        let counting_early_1 = Ctx::canceling_at(u64::MAX);
+        let mut cache_early_1 = PairCache::default();
+        crossings_on(
+            &counting_early_1,
+            1,
+            &rebuilt(&raw, |_| false, false),
+            false,
+            &mut cache_early_1,
+            None,
+            &|_| true,
+        )
+        .unwrap();
+        let counting_early_4 = Ctx::canceling_at(u64::MAX);
+        let mut cache_early_4 = PairCache::default();
+        crossings_on(
+            &counting_early_4,
+            4,
+            &rebuilt(&raw, |_| false, false),
+            false,
+            &mut cache_early_4,
+            None,
+            &|_| true,
+        )
+        .unwrap();
+        let polls_early = counting_early_4.polls();
+        if multi_worker {
+            assert!(
+                cache_early_4.meetings.len() > cache_early_1.meetings.len(),
+                "expected parallel batch dispatch on spline-only cluster: par={} single={}",
+                cache_early_4.meetings.len(),
+                cache_early_1.meetings.len()
+            );
+            assert!(
+                polls_early > counting_early_1.polls(),
+                "expected collector and worker polls ({polls_early}) > single-thread ({})",
+                counting_early_1.polls()
+            );
+        }
+
+        let counting_full = Ctx::canceling_at(u64::MAX);
         let par_out = crossings_on(
-            &counting_par,
+            &counting_full,
             4,
             &rebuilt(&raw, |_| false, false),
             false,
@@ -6461,22 +6546,35 @@ mod tests {
         )
         .unwrap();
         assert_eq!(crossing_sigs(&par_out), plain_sig);
-        let polls = counting_par.polls();
+        let polls_full = counting_full.polls();
         let faces = raw.face_count() as u64;
-        assert!(
-            polls > 3 * faces,
-            "expected pair and spline worker polls (> {}), got {polls}",
-            3 * faces
-        );
+        let in_batch = polls_early.saturating_sub(4).max(1);
 
-        for n in [
-            1,
-            faces,
-            2 * faces + 1,
-            3 * faces + 1,
-            (3 * faces + polls) / 2,
-            polls,
-        ] {
+        // Cancel squarely inside the dispatched worker batch on early-stop and verify no partial
+        // worker results were inserted into `cache.meetings`.
+        let cold_batch = rebuilt(&raw, |_| false, false);
+        let mut cancel_cache = PairCache::default();
+        assert!(matches!(
+            crossings_on(
+                &Ctx::canceling_at(in_batch),
+                4,
+                &cold_batch,
+                false,
+                &mut cancel_cache,
+                None,
+                &|_| true,
+            ),
+            Err(Error::Canceled)
+        ));
+        if multi_worker {
+            assert!(
+                cancel_cache.meetings.is_empty(),
+                "canceled parallel batch should not insert partial meetings, got {}",
+                cancel_cache.meetings.len()
+            );
+        }
+
+        for n in [1, faces, 2 * faces + 1, in_batch, polls_early, polls_full] {
             let cold = rebuilt(&raw, |_| false, false);
             assert!(
                 matches!(
@@ -6491,7 +6589,7 @@ mod tests {
                     ),
                     Err(Error::Canceled)
                 ),
-                "poll {n} of {polls}"
+                "poll {n} of {polls_full}"
             );
             let after = crossings_on(
                 &Ctx::NONE,
@@ -6508,6 +6606,62 @@ mod tests {
                 plain_sig,
                 "mismatch after cancel at poll {n}"
             );
+        }
+
+        // 2. Below-cutoff serial fallback (6 tasks x 2304 = 13824 < PARALLEL_SPLINE_WORK).
+        let serial_raw = crossing_slabs(0.0);
+        let serial_plain = crossing_sigs(
+            &crossings_on(
+                &Ctx::NONE,
+                1,
+                &rebuilt(&serial_raw, |_| false, false),
+                false,
+                &mut PairCache::default(),
+                None,
+                &|_| false,
+            )
+            .unwrap(),
+        );
+        let counting_serial = Ctx::canceling_at(u64::MAX);
+        crossings_on(
+            &counting_serial,
+            4,
+            &rebuilt(&serial_raw, |_| false, false),
+            false,
+            &mut PairCache::default(),
+            None,
+            &|_| false,
+        )
+        .unwrap();
+        let sp = counting_serial.polls();
+        for n in [1, sp / 2, sp] {
+            let cold = rebuilt(&serial_raw, |_| false, false);
+            assert!(
+                matches!(
+                    crossings_on(
+                        &Ctx::canceling_at(n),
+                        4,
+                        &cold,
+                        false,
+                        &mut PairCache::default(),
+                        None,
+                        &|_| false,
+                    ),
+                    Err(Error::Canceled)
+                ),
+                "serial fallback poll {n} of {sp}"
+            );
+            let after = crossings_on(
+                &Ctx::NONE,
+                4,
+                &cold,
+                false,
+                &mut PairCache::default(),
+                None,
+                &|_| false,
+            )
+            .unwrap();
+            assert_eq!(crossing_sigs(&after), serial_plain);
         }
     }
 }
