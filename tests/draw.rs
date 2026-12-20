@@ -1273,6 +1273,39 @@ fn a_ruled_half_cylinder_draws_its_grazing_ruling_as_a_line() {
 }
 
 #[test]
+fn a_spline_hypar_draws_its_outline_through_the_corners_of_its_pieces() {
+    // (1 − v)(10u, 0, 0) + v(10u, 10, 10u) as a bilinear patch and raised to biquadratic: along
+    // (1, −1, 0) its outline is the parabola (x, x, x²/10), which runs from corner to corner of
+    // the patch and of every piece the search halves it into.
+    let hypar = |u: f64, v: f64| Point3::new(10.0 * u, 10.0 * v, 10.0 * u * v);
+    let corners = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)].map(|(u, v)| hypar(u, v));
+    for degree in [1, 2] {
+        let step = 1.0 / degree as f64;
+        let ctrl = (0..=degree)
+            .flat_map(|i| (0..=degree).map(move |j| hypar(i as f64 * step, j as f64 * step)))
+            .collect();
+        let knots = [vec![0.0; degree + 1], vec![1.0; degree + 1]].concat();
+        let counts = (degree + 1, degree + 1);
+        let patch = NurbsSurface::new((degree, degree), (knots.clone(), knots), counts, ctrl, None)
+            .unwrap();
+        let body = under(SewPiece::whole(patch, "top").unwrap(), corners, "hypar");
+        let lines = outline_lines(&body, Vec3::new(1.0, -1.0, 0.0));
+        for p in lines.iter().flatten() {
+            assert!((p.x - p.y).abs() <= 1e-9, "{p:?}");
+            assert!((p.z - p.x * p.x / 10.0).abs() <= 1e-9, "{p:?}");
+        }
+        for k in 0..=20 {
+            let x = 0.5 * f64::from(k);
+            let p = Point3::new(x, x, x * x / 10.0);
+            assert!(
+                distance(&lines, p) <= CHORD,
+                "degree {degree}: {p:?} is not drawn"
+            );
+        }
+    }
+}
+
+#[test]
 fn a_flat_spline_face_draws_no_outline_along_its_normal_or_edge_on() {
     // A rational biquadratic patch, flat on z = 10 over [0, 10]².
     let ctrl = (0..3)
