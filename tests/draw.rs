@@ -1306,6 +1306,68 @@ fn a_spline_hypar_draws_its_outline_through_the_corners_of_its_pieces() {
 }
 
 #[test]
+fn a_ruled_cone_draws_its_grazing_ruling_up_to_its_apex() {
+    // A quarter circle of radius 5 ruled to the apex (0, 0, 10): along (1, −1, 0) the view
+    // grazes the ruling at 45°, from (5/√2, 5/√2, 0) to the apex.
+    let rim = Curve::Circle(Circle {
+        frame: Frame::WORLD,
+        radius: 5.0,
+    });
+    let apex = Point3::new(0.0, 0.0, 10.0);
+    let tip = BSpline::new(1, vec![0.0, 0.0, 1.0, 1.0], vec![apex; 2]).unwrap();
+    let side = Surface::Ruled(Box::new(Ruled {
+        a: rim.clone(),
+        a_range: (0.0, FRAC_PI_2),
+        b: Curve::BSpline(tip),
+        b_range: (0.0, 1.0),
+    }));
+    let (x, y) = (Point3::new(5.0, 0.0, 0.0), Point3::new(0.0, 5.0, 0.0));
+    let line = |a, b| Span::line(a, b).unwrap();
+    let arc = Span::new(rim, 0.0, FRAC_PI_2);
+    let pieces = [
+        SewPiece::bounded(
+            side,
+            vec![vec![arc.clone(), line(y, apex), line(apex, x)]],
+            "side",
+        ),
+        SewPiece::planar(
+            vec![vec![arc, line(y, Point3::ZERO), line(Point3::ZERO, x)]],
+            "bottom",
+        )
+        .unwrap(),
+        SewPiece::planar(
+            vec![vec![
+                line(Point3::ZERO, x),
+                line(x, apex),
+                line(apex, Point3::ZERO),
+            ]],
+            "xz",
+        )
+        .unwrap(),
+        SewPiece::planar(
+            vec![vec![
+                line(Point3::ZERO, y),
+                line(y, apex),
+                line(apex, Point3::ZERO),
+            ]],
+            "yz",
+        )
+        .unwrap(),
+    ];
+    let body = sew(&pieces, tol::LINEAR, "cone").unwrap();
+    assert!(check(&body).is_empty());
+    let lines = outline_lines(&body, Vec3::new(1.0, -1.0, 0.0));
+    let foot = Point3::new(5.0, 5.0, 0.0) / 2.0_f64.sqrt();
+    for p in lines.iter().flatten() {
+        assert!((*p - foot).cross(apex - foot).norm() <= 1e-9, "{p:?}");
+    }
+    for k in 0..=10 {
+        let p = foot.lerp(apex, f64::from(k) / 10.0);
+        assert!(distance(&lines, p) <= CHORD, "{p:?} is not drawn");
+    }
+}
+
+#[test]
 fn a_flat_spline_face_draws_no_outline_along_its_normal_or_edge_on() {
     // A rational biquadratic patch, flat on z = 10 over [0, 10]².
     let ctrl = (0..3)
