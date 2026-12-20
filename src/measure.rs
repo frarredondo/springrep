@@ -4639,4 +4639,91 @@ mod tests {
             assert_eq!(got, want, "case {k}: {p:?}");
         }
     }
+
+    #[test]
+    fn in_face_selects_smallest_period_shift_with_negative_tie_break() {
+        use crate::geom::{Cylinder, Plane, Torus};
+        use std::f64::consts::TAU;
+
+        let rect = |u0: f64, u1: f64, v0: f64, v1: f64| {
+            vec![
+                Vec2::new(u0, v0),
+                Vec2::new(u1, v0),
+                Vec2::new(u1, v1),
+                Vec2::new(u0, v1),
+            ]
+        };
+        let to_bits = |q: Option<Vec2>| q.map(|v| (v.x.to_bits(), v.y.to_bits()));
+
+        // Non-periodic plane: no period shifts, empty polygons and non-finite queries miss.
+        let plane = Surface::Plane(Plane {
+            frame: Frame::WORLD,
+        });
+        let square = vec![rect(1.0, 3.0, 2.0, 4.0)];
+        assert_eq!(
+            to_bits(in_face(&plane, &square, Vec2::new(2.0, 3.0))),
+            to_bits(Some(Vec2::new(2.0, 3.0)))
+        );
+        assert_eq!(in_face(&plane, &square, Vec2::new(0.5, 3.0)), None);
+        assert_eq!(in_face(&plane, &square, Vec2::new(2.0, 4.5)), None);
+        assert_eq!(in_face(&plane, &[], Vec2::new(2.0, 3.0)), None);
+        assert_eq!(in_face(&plane, &square, Vec2::new(f64::NAN, 3.0)), None);
+        assert_eq!(
+            in_face(&plane, &square, Vec2::new(f64::INFINITY, 3.0)),
+            None
+        );
+
+        // Periodic cylinder: tie between -1 and +1 shifts picks -1; distant positive and
+        // negative shift ranges both pick the shift of smallest magnitude.
+        let cyl = Surface::Cylinder(Cylinder {
+            frame: Frame::WORLD,
+            radius: 5.0,
+        });
+        let twin_bands = vec![
+            rect(-1.25 * TAU, -0.75 * TAU, 0.0, 2.0),
+            rect(0.75 * TAU, 1.25 * TAU, 0.0, 2.0),
+        ];
+        assert_eq!(
+            to_bits(in_face(&cyl, &twin_bands, Vec2::new(0.0, 1.0))),
+            to_bits(Some(Vec2::new(-TAU, 1.0)))
+        );
+        assert_eq!(
+            to_bits(in_face(&cyl, &twin_bands, Vec2::new(-5.0 * TAU, 1.0))),
+            to_bits(Some(Vec2::new(-TAU, 1.0)))
+        );
+        assert_eq!(
+            to_bits(in_face(&cyl, &twin_bands, Vec2::new(5.0 * TAU, 1.0))),
+            to_bits(Some(Vec2::new(TAU, 1.0)))
+        );
+        assert_eq!(in_face(&cyl, &twin_bands, Vec2::new(0.5 * TAU, 1.0)), None);
+        assert_eq!(in_face(&cyl, &twin_bands, Vec2::new(0.0, 3.0)), None);
+        assert_eq!(
+            in_face(&cyl, &twin_bands, Vec2::new(f64::INFINITY, 1.0)),
+            None
+        );
+
+        // Two-periodic torus: smallest |k| on both axes, negative before positive on ties.
+        let tor = Surface::Torus(Torus {
+            frame: Frame::WORLD,
+            major: 10.0,
+            minor: 3.0,
+        });
+        let tor_patches = vec![
+            rect(-1.2 * TAU, -0.8 * TAU, -1.2 * TAU, -0.8 * TAU),
+            rect(0.8 * TAU, 1.2 * TAU, 0.8 * TAU, 1.2 * TAU),
+            rect(-1.2 * TAU, -0.8 * TAU, 0.8 * TAU, 1.2 * TAU),
+        ];
+        assert_eq!(
+            to_bits(in_face(&tor, &tor_patches, Vec2::new(0.0, 0.0))),
+            to_bits(Some(Vec2::new(-TAU, -TAU)))
+        );
+        assert_eq!(
+            to_bits(in_face(&tor, &tor_patches, Vec2::new(3.0 * TAU, 4.0 * TAU))),
+            to_bits(Some(Vec2::new(TAU, TAU)))
+        );
+        assert_eq!(
+            in_face(&tor, &tor_patches, Vec2::new(0.5 * TAU, 0.5 * TAU)),
+            None
+        );
+    }
 }
