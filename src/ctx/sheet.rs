@@ -84,3 +84,9 @@ pub fn sweep(
         run, sketch, path, range, options, feature,
     ))
 }
+
+/// [`crate::sheet::loft`], under `ctx`.
+pub fn loft(ctx: &Ctx, runs: &[&[Span]], ruled: bool, feature: &str) -> Result<Brep> {
+    ctx.poll()?;
+    ctx.finish(crate::sheet::loft(runs, ruled, feature))
+}

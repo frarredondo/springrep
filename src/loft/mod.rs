@@ -38,6 +38,7 @@ use crate::{
     },
     math::{Frame, Point3, Vec2, Vec3},
     profile::{Names, Profile, ProfileLoop},
+    sew::Span,
     tol,
     topo::{Brep, CoedgeSpec, EdgeId, FaceId, FaceName, PCurve},
 };
@@ -551,6 +552,37 @@ fn across(columns: &[Vec<Rail>], params: &[f64]) -> Result<Across> {
 /// has as many holes, and each hole is lofted with the one at its place in the next section.
 pub fn loft(sections: &[Section], ruled: bool, feature: &str) -> Result<Brep> {
     lofted(sections, None, ruled, &LoftOptions::default(), feature)
+}
+
+/// The side faces lofted through `runs` of spans, all `closed` or all open and each as many,
+/// paired span to span and built as [`loft`] builds its sides, added to `b`. Each is named `side`.
+pub(crate) fn run_sides(
+    b: &mut Brep,
+    runs: &[&[Span]],
+    closed: bool,
+    ruled: bool,
+    feature: &str,
+) -> Result<Vec<FaceId>> {
+    let pieces: Vec<Vec<Piece>> = runs
+        .iter()
+        .map(|run| {
+            run.iter()
+                .map(|s| Piece {
+                    curve: s.curve.clone(),
+                    t0: s.t0,
+                    t1: s.t1,
+                    straight: matches!(s.curve, Curve::Line(_)),
+                    point: false,
+                    names: Names::new(),
+                })
+                .collect()
+        })
+        .collect();
+    let columns = columns_of(&pieces)?;
+    let bands = plain_bands(&pieces, &columns, closed, ruled, None)?;
+    let names = vec![Names::new(); columns.len()];
+    let sides = skin::add_sides(b, &pieces, &columns, &bands, &names, closed, feature)?;
+    Ok(sides.faces)
 }
 
 /// Lofts through `sections` in order and on to the point `apex`, which lies beyond the last

@@ -9,7 +9,7 @@ use crate::{
     topo::{Brep, FaceId},
 };
 
-fn finish(mut b: Brep, faces: &[FaceId]) -> Result<Brep> {
+pub(super) fn finish(mut b: Brep, faces: &[FaceId]) -> Result<Brep> {
     for shell in sweep::sheets(&b, faces) {
         b.add_shell(shell);
     }

@@ -96,6 +96,13 @@ is checked and named as in `sheet::extrude`, and each face fronts along its
 segment's tangent crossed with the sketch normal, carried along the path. On a
 straight untwisted path square to the sketch it is `sheet::extrude` (#771).
 
+`sheet::loft` lofts a sheet between runs of 3D spans, as `sheet::fill` takes
+them, ruled or smooth as `loft::loft` builds its sides. The runs are all open or
+all closed, pair span to span from their first span, and span `i` gives face `i`,
+named `side`. Each span is followed as given, nothing is turned, and each face
+fronts along its run's direction crossed with the direction across the runs.
+Runs of different counts are refused as unsupported (#771).
+
 ## 2.5.0
 
 `boolean::imprint` takes `Glue::Partial` and `Glue::Full`, the caller's promise
