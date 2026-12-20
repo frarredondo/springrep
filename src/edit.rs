@@ -1778,6 +1778,10 @@ mod tests {
             let a = 16.0;
             a * a * a + 6.0 * a * a * r + 3.0 * PI * a * r * r + 4.0 / 3.0 * PI * r.powi(3)
         };
+        close(measure::volume(&filleted), grown(2.0));
+        let inset = offset(&filleted, -1.0, "o").unwrap();
+        assert_eq!(inset.face_count(), 26);
+        close(measure::volume(&inset), grown(1.0));
         close(measure::volume(&fast), grown(2.0) - grown(1.0) - 256.0);
 
         // Past the fillet radius the cylinders close, so the shell is still refused as invalid
@@ -1874,5 +1878,31 @@ mod tests {
             measure::volume(&boss_out),
             boss_vol(-0.5) - boss_vol(0.0) - PI * (10.5 * 10.5 - 25.0) * 0.5,
         );
+
+        // Opening the boss's cylindrical wall outward still hits the refusal where the moved cap
+        // passes the wall it meets, rather than opening early past that check.
+        let boss_wall: Vec<FaceId> = crate::pick::faces_named(&boss, "p.wall")
+            .into_iter()
+            .collect();
+        let err = shell(&boss, &boss_wall, 0.5, Wall::Outward, "s").unwrap_err();
+        assert!(matches!(err, Error::InvalidInput(_)), "{err:?}");
+
+        // Inward counterpart: a cylinder R10 × 10 with a R4 recess down to z = 4 and a R1 round at
+        // its mouth, opened on the recess's cylindrical wall 0.5 mm inward.
+        let recess_half = Profile::outline(vec![
+            NamedSegment::line(Vec2::new(0.0, 0.0), Vec2::new(10.0, 0.0), "base"),
+            NamedSegment::line(Vec2::new(10.0, 0.0), Vec2::new(10.0, 10.0), "outer"),
+            NamedSegment::line(Vec2::new(10.0, 10.0), Vec2::new(5.0, 10.0), "top"),
+            NamedSegment::arc(Vec2::new(5.0, 9.0), 1.0, PI / 2.0, PI / 2.0, "mouth"),
+            NamedSegment::line(Vec2::new(4.0, 9.0), Vec2::new(4.0, 4.0), "recess"),
+            NamedSegment::line(Vec2::new(4.0, 4.0), Vec2::new(0.0, 4.0), "floor"),
+            NamedSegment::line(Vec2::new(0.0, 4.0), Vec2::new(0.0, 0.0), "axis"),
+        ]);
+        let recess = revolve(&recess_half, &plane, Point3::ZERO, Vec3::Z, TAU, "r").unwrap();
+        let recess_wall: Vec<FaceId> = crate::pick::faces_named(&recess, "r.recess")
+            .into_iter()
+            .collect();
+        let err = shell(&recess, &recess_wall, 0.5, Wall::Inward, "s").unwrap_err();
+        assert!(matches!(err, Error::InvalidInput(_)), "{err:?}");
     }
 }
