@@ -7729,6 +7729,30 @@ fn fill_past_short_edge(
         .map(|sg| sg.segment.start().y - s.p.y)
         .max_by(|a, b| a.abs().total_cmp(&b.abs()))?;
     let (top, up) = (off.abs(), off.signum());
+    // How far the section stands off the floor at `x` from the axis.
+    let rise = |x: f64| {
+        const STEPS: usize = 64;
+        let mut most = 0.0_f64;
+        for sg in segments {
+            let past = |t: f64| sg.segment.at(t).x - x;
+            for i in 0..STEPS {
+                let (mut lo, mut hi) = (i as f64 / STEPS as f64, (i + 1) as f64 / STEPS as f64);
+                if past(lo) * past(hi) > 0.0 {
+                    continue;
+                }
+                for _ in 0..60 {
+                    let mid = 0.5 * (lo + hi);
+                    if past(lo) * past(mid) <= 0.0 {
+                        hi = mid;
+                    } else {
+                        lo = mid;
+                    }
+                }
+                most = most.max((sg.segment.at(lo).y - s.p.y).abs());
+            }
+        }
+        most
+    };
     let height = |w: VertexId| ((body.vertex(w).point - circle.origin).dot(circle.z) - s.p.y) * up;
     let flat = |p: Point3| {
         let d = p - circle.origin;
@@ -7825,8 +7849,11 @@ fn fill_past_short_edge(
             }
             // Where the edge comes back out of the notch to the circle through its mouth.
             let p = a + u * (-a.dot(u) - (r * r - a.cross(u).powi(2)).max(0.0).sqrt());
+            // The way round the mouth's circle, and the step the section leaves on it, must
+            // stand clear of the tolerance.
             let mouth = path[path.len() - 1];
-            if r * way * mouth.cross(p).atan2(mouth.dot(p)) <= tol::LINEAR {
+            let round = r * way * mouth.cross(p).atan2(mouth.dot(p));
+            if round <= tol::LINEAR || rise(r) <= tol::LINEAR {
                 return None;
             }
             arcs.push(path.len() - 1);
