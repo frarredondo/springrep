@@ -1136,7 +1136,7 @@ impl Brep {
                     // and the step's image moved by the whole periods it lost.
                     let uv = match (&edge.curve, i.checked_sub(1)) {
                         (Some(curve), Some(k)) => {
-                            pcurve::lift_onto(surface, curve, (ts[k], out[k]), t, uv).unwrap_or(uv)
+                            pcurve::lift_onto_or_keep(surface, curve, (ts[k], out[k]), t, uv)
                         }
                         _ => uv,
                     };
