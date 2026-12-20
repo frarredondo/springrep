@@ -7826,12 +7826,21 @@ fn fill_past_short_edge(
             // Where the edge comes back out of the notch to the circle through its mouth.
             let p = a + u * (-a.dot(u) - (r * r - a.cross(u).powi(2)).max(0.0).sqrt());
             let mouth = path[path.len() - 1];
-            if way * mouth.cross(p).atan2(mouth.dot(p)) <= tol::ANGULAR {
+            if r * way * mouth.cross(p).atan2(mouth.dot(p)) <= tol::LINEAR {
                 return None;
             }
             arcs.push(path.len() - 1);
             path.push(p);
             notch = None;
+            // An edge that leaves the notch on the circle through its mouth goes on from there;
+            // one the nearest circle meets within the tolerance of that leaves no step between.
+            if p.dist(e) <= tol::LINEAR {
+                if meets.is_some() {
+                    return None;
+                }
+                a = b;
+                continue;
+            }
         }
         path.push(e);
         if let Some(t) = meets {
