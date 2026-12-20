@@ -13,6 +13,7 @@ use std::{
 use super::steady::Swept;
 use crate::{
     Result,
+    ctx::Ctx,
     error::invalid,
     geom::bernstein::{Net, mul, scalar_casteljau},
     math::{Aabb, Point3, Transform, Vec2, Vec3},
@@ -2312,37 +2313,49 @@ impl NurbsSurface {
     /// its ends, where the end spans' polynomials continue.
     pub(crate) fn offset_in_own_basis(
         &self,
+        ctx: &Ctx,
         at: &dyn Fn(f64, f64) -> Point3,
         accuracy: f64,
         reach: ((f64, f64), (f64, f64)),
-    ) -> Option<Self> {
-        self.offset_fit(at, accuracy, self.degrees(), reach)
+    ) -> Result<Option<Self>> {
+        self.offset_fit(ctx, at, accuracy, self.degrees(), reach)
     }
 
     fn offset_fit(
         &self,
+        ctx: &Ctx,
         at: &dyn Fn(f64, f64) -> Point3,
         accuracy: f64,
         (pu, pv): (usize, usize),
         (ru, rv): ((f64, f64), (f64, f64)),
-    ) -> Option<Self> {
+    ) -> Result<Option<Self>> {
         let elevated = (pu, pv) != self.degrees();
         let mut try_higher = !elevated && self.weights.is_none() && (pu == 3 || pv == 3);
         let (mut ku, mut kv) = (self.bu.offset_knots(pu, ru), self.bv.offset_knots(pv, rv));
         for pass in 0..=12 {
+            ctx.poll()?;
             let (nu, nv) = (ku.len() - pu - 1, kv.len() - pv - 1);
             // Allow a few more local splits at tight bends, within the
             // block fitter's grid budget. Keep the original eight passes
             // available even to surfaces with many knots to begin with.
             if pass > 8 && nu * nv > 512 * 512 {
-                return None;
+                return Ok(None);
             }
-            let bu = Basis::new(pu, ku, nu).ok()?;
-            let bv = Basis::new(pv, kv, nv).ok()?;
-            let (us, along_u) = bu.collocation().ok()?;
-            let (vs, along_v) = bv.collocation().ok()?;
+            let Ok(bu) = Basis::new(pu, ku, nu) else {
+                return Ok(None);
+            };
+            let Ok(bv) = Basis::new(pv, kv, nv) else {
+                return Ok(None);
+            };
+            let Ok((us, along_u)) = bu.collocation() else {
+                return Ok(None);
+            };
+            let Ok((vs, along_v)) = bv.collocation() else {
+                return Ok(None);
+            };
             let mut net = Vec::with_capacity(nu * nv);
             for (i, &u) in us.iter().enumerate() {
+                ctx.poll()?;
                 for &v in &vs {
                     let w = self
                         .weights
@@ -2355,6 +2368,7 @@ impl NurbsSurface {
             }
             let mut column = vec![[0.0; 4]; nu];
             for j in 0..nv {
+                ctx.poll()?;
                 for (x, row) in column.iter_mut().zip(net.chunks_exact(nv)) {
                     *x = row[j];
                 }
@@ -2371,7 +2385,9 @@ impl NurbsSurface {
                 .weights
                 .as_ref()
                 .map(|_| net.iter().map(|h| h[3]).collect());
-            let fit = Self::new((pu, pv), (bu.knots, bv.knots), (nu, nv), ctrl, weights).ok()?;
+            let Ok(fit) = Self::new((pu, pv), (bu.knots, bv.knots), (nu, nv), ctrl, weights) else {
+                return Ok(None);
+            };
 
             // A quadratic's middle can itself be a collocation point. Test at the quarters.
             let (u, v) = (fit.bu.spans(), fit.bv.spans());
@@ -2385,12 +2401,14 @@ impl NurbsSurface {
             // Hold that axis at a collocation site to isolate each error.
             let (mut finer_u, mut finer_v) = (vec![false; u.len() - 1], vec![false; v.len() - 1]);
             for (i, a) in u.windows(2).enumerate() {
+                ctx.poll()?;
                 let xs = samples(a);
                 finer_u[i] = vs
                     .iter()
                     .any(|&y| xs[..steps].iter().any(|&x| miss(x, y) > accuracy));
             }
             for (j, b) in v.windows(2).enumerate() {
+                ctx.poll()?;
                 let ys = samples(b);
                 finer_v[j] = us
                     .iter()
@@ -2399,6 +2417,7 @@ impl NurbsSurface {
             // Where only the combined error is too large, split both
             // spans. A cell already due to split is tested on the next fit.
             for (i, a) in u.windows(2).enumerate() {
+                ctx.poll()?;
                 for (j, b) in v.windows(2).enumerate() {
                     if finer_u[i] || finer_v[j] {
                         continue;
@@ -2414,7 +2433,7 @@ impl NurbsSurface {
                 }
             }
             if !finer_u.contains(&true) && !finer_v.contains(&true) {
-                return Some(fit);
+                return Ok(Some(fit));
             }
             // Keep exact and small fits in their original basis. If splitting
             // a polynomial cubic again would cost more than raising its degree,
@@ -2438,8 +2457,8 @@ impl NurbsSurface {
                 );
                 if raised != (pu, pv) {
                     try_higher = false;
-                    if let Some(smaller) = self.offset_fit(at, accuracy, raised, (ru, rv)) {
-                        return Some(smaller);
+                    if let Some(smaller) = self.offset_fit(ctx, at, accuracy, raised, (ru, rv))? {
+                        return Ok(Some(smaller));
                     }
                 }
             }
@@ -2453,7 +2472,7 @@ impl NurbsSurface {
                 knots.sort_unstable_by(f64::total_cmp);
             }
         }
-        None
+        Ok(None)
     }
 
     /// The surface at `(u, v)` in homogeneous coordinates: the weighted sum of its control points

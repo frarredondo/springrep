@@ -3,27 +3,39 @@
 
 use super::{face_area, face_box, reached_patches, stationary, uv_polygons};
 use crate::{
+    Result,
     boolean::face_domain,
+    ctx::Ctx,
     geom::Surface,
     math::{Aabb, Point3, Vec2, Vec3},
-    numeric::integrate,
+    numeric::integrate_in,
     topo::{Brep, EdgeId, FaceId, SolidId},
 };
 
 /// The length of edge `e`, from its exact curve.
 pub fn edge_length(b: &Brep, e: EdgeId) -> f64 {
+    edge_length_in(&Ctx::NONE, b, e).expect("a context never canceled")
+}
+
+/// [`edge_length`], polling `ctx` as it goes.
+pub(crate) fn edge_length_in(ctx: &Ctx, b: &Brep, e: EdgeId) -> Result<f64> {
+    ctx.poll()?;
     let edge = b.edge(e);
-    let Some(c) = &edge.curve else { return 0.0 };
+    let Some(c) = &edge.curve else {
+        return Ok(0.0);
+    };
     let (t0, t1) = edge.range;
     let mut cuts = vec![t0];
     cuts.extend(c.breakpoints(t0.min(t1), t0.max(t1)));
     cuts.push(t1);
     cuts.sort_by(f64::total_cmp);
     let mut speed = |t: f64| c.d1(t).1.norm();
-    let pieces = cuts.windows(2);
-    pieces
-        .map(|w| integrate(&mut speed, w[0], w[1], 1e-10))
-        .sum()
+    let mut total = 0.0;
+    for w in cuts.windows(2) {
+        ctx.poll()?;
+        total += integrate_in(ctx, &mut speed, w[0], w[1], 1e-10)?;
+    }
+    Ok(total)
 }
 
 /// The box of face `f`'s parameters: the least and greatest `(u, v)` its outline reaches.
@@ -316,5 +328,63 @@ mod tests {
         }
         let (lo, hi) = extent(&barrel, Vec3::Z);
         assert!(lo.abs() < 1e-9 && (hi - 10.0).abs() < 1e-9, "{lo} {hi}");
+    }
+
+    #[test]
+    fn edge_length_in_polls_during_long_adaptive_subdivision() {
+        use crate::{
+            Error,
+            geom::{Curve, NurbsCurve},
+        };
+        let a = 34_359_738_368.0_f64;
+        let b_knot = a + 1.1;
+        let nurbs = NurbsCurve::new(
+            2,
+            vec![a, a, a, b_knot, b_knot, b_knot],
+            vec![
+                Point3::new(0.0, 0.0, 0.0),
+                Point3::new(1.0, 2.0, 0.0),
+                Point3::new(3.0, 1.0, 0.0),
+            ],
+            None,
+        )
+        .unwrap();
+        let mut brep = Brep::new();
+        let v0 = brep.add_vertex(Point3::new(0.0, 0.0, 0.0));
+        let v1 = brep.add_vertex(Point3::new(3.0, 1.0, 0.0));
+        let e = brep.add_edge(Curve::Nurbs(Box::new(nurbs)), (a, b_knot), v0, v1);
+
+        let plain = edge_length(&brep, e);
+        assert_eq!(
+            edge_length_in(&Ctx::NONE, &brep, e).unwrap().to_bits(),
+            plain.to_bits()
+        );
+        let counting = Ctx::canceling_at(u64::MAX);
+        assert_eq!(
+            edge_length_in(&counting, &brep, e).unwrap().to_bits(),
+            plain.to_bits()
+        );
+        let polls = counting.polls();
+        // Entry + span + `integrate_in` entry + root call take 4 polls; requiring > 4 proves
+        // recursive adaptive subdivisions poll inside the span.
+        assert!(
+            polls > 4,
+            "expected recursive adaptive subdivision polls (> 4), got {polls}"
+        );
+        for n in [5, polls / 2, polls] {
+            assert!(
+                matches!(
+                    edge_length_in(&Ctx::canceling_at(n), &brep, e),
+                    Err(Error::Canceled)
+                ),
+                "poll {n} of {polls}"
+            );
+        }
+        assert_eq!(
+            edge_length_in(&Ctx::canceling_at(polls + 1), &brep, e)
+                .unwrap()
+                .to_bits(),
+            plain.to_bits()
+        );
     }
 }

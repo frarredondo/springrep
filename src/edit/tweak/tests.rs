@@ -1279,3 +1279,147 @@ fn faces_a_move_leaves_as_they_were_keep_their_memos_and_change_nothing() {
     assert!(made >= 20 && refused >= 5, "{made} made, {refused} refused");
     assert!(kept >= 20, "{kept} faces kept their memos");
 }
+
+#[test]
+fn offset_kept_polls_bounds_and_edge_reach_scans_before_crossing_refusal() {
+    use crate::{
+        Error,
+        ctx::Ctx,
+        profile::{NamedSegment, ProfileLoop, Segment},
+    };
+    let prof = Profile {
+        loops: vec![ProfileLoop {
+            segments: vec![
+                NamedSegment::new(
+                    Segment::Line {
+                        a: Vec2::new(-1.0, 0.0),
+                        b: Vec2::new(1.0, 0.0),
+                    },
+                    "foot",
+                ),
+                NamedSegment::new(
+                    Segment::Bezier {
+                        ctrl: vec![
+                            Vec2::new(1.0, 0.0),
+                            Vec2::new(10.0, 12.0),
+                            Vec2::new(-10.0, 12.0),
+                            Vec2::new(-1.0, 0.0),
+                        ],
+                        weights: vec![1.0; 4],
+                    },
+                    "arch",
+                ),
+            ],
+        }],
+    };
+    let solid = sweep::extrude(&prof, &Frame::WORLD, 10.0, "base").unwrap();
+    let wall = solid
+        .face_ids()
+        .find(|&f| matches!(solid.face(f).surface, Surface::Extrusion(_)))
+        .unwrap();
+    let coedges: u64 = solid
+        .face(wall)
+        .loops
+        .iter()
+        .map(|&lp| solid.lp(lp).coedges.len() as u64)
+        .sum();
+    assert!(coedges >= 4, "expected >= 4 coedges on arch wall");
+
+    // Inward offset by 2.5 keeps radius of curvature (> 3.03) clear of folding, so it exits at
+    // `parallel_crosses` right after the bounds and `edges_moved_onto` scans before
+    // `offset_fitted_in` runs.
+    let by = crate::hash::HashMap::from_iter([(wall, -2.5)]);
+    let counting = Ctx::canceling_at(u64::MAX);
+    let plain = offset_kept(&counting, &solid, &by);
+    assert!(
+        matches!(&plain, Err(Error::Unsupported(why)) if why == CROSSED),
+        "expected CROSSED refusal, got {plain:?}"
+    );
+    let polls = counting.polls();
+    // 2 outer polls (face grouping + surface group), 2 per-face polls (bounds + reach), and
+    // 3 coedge walks (`face_box_in` -> `face_params_in`, `face_params_in`, `edges_moved_onto_in`).
+    let min_polls = 4 + 3 * coedges;
+    assert!(
+        polls >= min_polls,
+        "expected bounds and edge-reach polls (>= {min_polls}), got {polls}"
+    );
+    for n in [3, 4 + 2 * coedges, 4 + 2 * coedges + 1, polls] {
+        assert!(
+            matches!(
+                offset_kept(&Ctx::canceling_at(n), &solid, &by),
+                Err(Error::Canceled)
+            ),
+            "poll {n} of {polls}"
+        );
+    }
+}
+
+#[test]
+fn edges_moved_onto_in_polls_once_per_coedge() {
+    use crate::{
+        Error,
+        ctx::Ctx,
+        profile::{NamedSegment, ProfileLoop, Segment},
+    };
+    let prof = Profile {
+        loops: vec![ProfileLoop {
+            segments: vec![
+                NamedSegment::new(
+                    Segment::Line {
+                        a: Vec2::new(-1.0, 0.0),
+                        b: Vec2::new(1.0, 0.0),
+                    },
+                    "foot",
+                ),
+                NamedSegment::new(
+                    Segment::Bezier {
+                        ctrl: vec![
+                            Vec2::new(1.0, 0.0),
+                            Vec2::new(10.0, 12.0),
+                            Vec2::new(-10.0, 12.0),
+                            Vec2::new(-1.0, 0.0),
+                        ],
+                        weights: vec![1.0; 4],
+                    },
+                    "arch",
+                ),
+            ],
+        }],
+    };
+    let solid = sweep::extrude(&prof, &Frame::WORLD, 10.0, "base").unwrap();
+    let wall = solid
+        .face_ids()
+        .find(|&f| matches!(solid.face(f).surface, Surface::Extrusion(_)))
+        .unwrap();
+    let coedges: u64 = solid
+        .face(wall)
+        .loops
+        .iter()
+        .map(|&lp| solid.lp(lp).coedges.len() as u64)
+        .sum();
+    assert!(coedges >= 4, "expected >= 4 coedges on arch wall");
+
+    let by = crate::hash::HashMap::from_iter([(wall, -2.5)]);
+    let plain = edges_moved_onto_in(&Ctx::NONE, &solid, wall, &by).unwrap();
+    let counting = Ctx::canceling_at(u64::MAX);
+    assert_eq!(
+        edges_moved_onto_in(&counting, &solid, wall, &by).unwrap(),
+        plain
+    );
+    assert_eq!(counting.polls(), coedges);
+    for n in 1..=coedges {
+        let ctx = Ctx::canceling_at(n);
+        assert!(
+            matches!(
+                edges_moved_onto_in(&ctx, &solid, wall, &by),
+                Err(Error::Canceled)
+            ),
+            "poll {n} of {coedges}"
+        );
+        assert_eq!(ctx.polls(), n);
+    }
+    assert_eq!(
+        edges_moved_onto_in(&Ctx::canceling_at(coedges + 1), &solid, wall, &by).unwrap(),
+        plain
+    );
+}

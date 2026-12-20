@@ -14,6 +14,7 @@ use super::{
 use crate::{
     Result,
     check::coedge_params,
+    ctx::Ctx,
     math::{Point3, Vec2},
     topo::{Brep, CoedgeId, PCurve, SolidId},
 };
@@ -22,15 +23,22 @@ use crate::{
 /// result passes the checker or is an error. Faces merge only within a solid, so the solids of
 /// several are unified one by one: they may touch, as an import's parts seated on a board do.
 pub fn unify(b: &Brep) -> Result<Brep> {
+    unify_in(&Ctx::NONE, b)
+}
+
+/// [`unify`], polling `ctx` as it goes.
+pub(crate) fn unify_in(ctx: &Ctx, b: &Brep) -> Result<Brep> {
+    ctx.poll()?;
     let solids: Vec<SolidId> = b.solid_ids().collect();
     if solids.len() < 2 {
-        return Ok(unify_solid(b)?.unwrap_or_else(|| b.clone()));
+        return Ok(unify_solid(ctx, b)?.unwrap_or_else(|| b.clone()));
     }
     let mut out = Brep::new();
     let mut merged = false;
     for s in solids {
+        ctx.poll()?;
         let one = solids_of(b, &[s]);
-        match unify_solid(&one)? {
+        match unify_solid(ctx, &one)? {
             Some(u) => {
                 merged = true;
                 out.append(&u);
@@ -46,20 +54,26 @@ pub fn unify(b: &Brep) -> Result<Brep> {
 /// One solid with its same-domain neighbours merged; `None` where no two faces merge. Faces merge
 /// on exact surfaces, so an imported solid's local tolerances only follow the edges and vertices
 /// that remain.
-fn unify_solid(b: &Brep) -> Result<Option<Brep>> {
-    let (faces, pool, vtol, pieces) = sewing_parts(b);
+fn unify_solid(ctx: &Ctx, b: &Brep) -> Result<Option<Brep>> {
+    let (faces, pool, vtol, pieces) = sewing_parts(ctx, b)?;
     let n = faces.len();
     let partners = sew::pair_uses(&faces, &pieces)?;
-    let merged = sew::merge_same_domain(faces, &pieces, &vtol, &partners, &Sampler::default());
+    let merged =
+        sew::merge_same_domain(ctx, faces, &pieces, &vtol, &partners, &Sampler::default())?;
     if merged.len() == n {
+        ctx.poll()?;
         return Ok(None);
     }
-    sew::assemble(merged, &pool, &vtol, &pieces).map(Some)
+    sew::assemble_in(ctx, merged, &pool, &vtol, &pieces).map(Some)
 }
 
 /// The faces of `b` as a boolean keeps them, with the vertices, their tolerances and the edges
 /// they are sewn from: each edge is its own piece.
-fn sewing_parts(b: &Brep) -> (Vec<OutFace>, Vec<Point3>, Vec<f64>, Vec<PieceGeom>) {
+#[allow(clippy::type_complexity)]
+fn sewing_parts(
+    ctx: &Ctx,
+    b: &Brep,
+) -> Result<(Vec<OutFace>, Vec<Point3>, Vec<f64>, Vec<PieceGeom>)> {
     let pool: Vec<Point3> = b.vertex_ids().map(|v| b.vertex(v).point).collect();
     let vtol: Vec<f64> = b.vertex_ids().map(|v| b.vertex_tolerance(v)).collect();
     let curves: Vec<_> = b
@@ -82,6 +96,7 @@ fn sewing_parts(b: &Brep) -> (Vec<OutFace>, Vec<Point3>, Vec<f64>, Vec<PieceGeom
     let mut faces: Vec<OutFace> = Vec::with_capacity(b.face_count());
     for s in b.solid_ids() {
         for f in b.solid_faces(s) {
+            ctx.poll()?;
             let face = b.face(f);
             let loops = face
                 .loops
@@ -104,7 +119,7 @@ fn sewing_parts(b: &Brep) -> (Vec<OutFace>, Vec<Point3>, Vec<f64>, Vec<PieceGeom
             });
         }
     }
-    (faces, pool, vtol, pieces)
+    Ok((faces, pool, vtol, pieces))
 }
 
 /// A coedge as a whole trim of its own edge, the edge's index its piece.
@@ -202,7 +217,7 @@ mod tests {
             boolean::union(&cube(0.0), &ball).unwrap(),
         ];
         for r in &results {
-            let (mut faces, pool, vtol, pieces) = sewing_parts(r);
+            let (mut faces, pool, vtol, pieces) = sewing_parts(&Ctx::NONE, r).unwrap();
             let sewn = sew::assemble(faces.clone(), &pool, &vtol, &pieces).unwrap();
             assert_eq!(sewn.face_count(), r.face_count());
             // Every face turned over: the sheet still closes, each edge used twice in opposite
@@ -228,7 +243,7 @@ mod tests {
         };
         let mut both = cube(0.0, 10.0);
         both.append(&cube(20.0, 0.5));
-        let (mut faces, pool, vtol, pieces) = sewing_parts(&both);
+        let (mut faces, pool, vtol, pieces) = sewing_parts(&Ctx::NONE, &both).unwrap();
         // The small cube's faces each turned against their loops: every face's area is negative,
         // though it is far wider than the tolerance and its edges still pair.
         for f in &mut faces[6..] {
@@ -237,6 +252,143 @@ mod tests {
         }
         assert!(matches!(
             sew::assemble(faces, &pool, &vtol, &pieces),
+            Err(Error::InvalidResult(_))
+        ));
+    }
+
+    #[test]
+    fn unify_in_polls_even_when_no_faces_merge() {
+        use crate::{Error, math::Vec3, primitive};
+        let b = primitive::block(&Frame::WORLD, Vec3::new(10.0, 8.0, 6.0), "b").unwrap();
+        assert!(matches!(
+            unify_in(&Ctx::canceling_at(1), &b),
+            Err(Error::Canceled)
+        ));
+        let counting = Ctx::canceling_at(u64::MAX);
+        assert_eq!(unify_in(&counting, &b).unwrap(), b);
+        let polls = counting.polls();
+        assert!(
+            polls >= b.face_count() as u64,
+            "expected at least one poll per face (>= {}), got {polls}",
+            b.face_count()
+        );
+        for n in [1, polls / 2, polls] {
+            assert!(
+                matches!(unify_in(&Ctx::canceling_at(n), &b), Err(Error::Canceled)),
+                "poll {n} of {polls}"
+            );
+        }
+    }
+
+    #[test]
+    fn assemble_in_polls_during_exact_thin_sheet_measurement() {
+        use crate::{Error, math::Vec3, primitive, profile::Profile, sweep::extrude};
+        use std::f64::consts::TAU;
+        let build = |scale: f64| {
+            let sides = 16usize;
+            let pts: Vec<Vec2> = (0..sides)
+                .map(|k| {
+                    let a = TAU * k as f64 / sides as f64;
+                    Vec2::new(0.3 * scale * a.cos(), 0.3 * scale * a.sin())
+                })
+                .collect();
+            let names: Vec<String> = (0..sides).map(|k| format!("s{k}")).collect();
+            let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+            let mut both =
+                extrude(&Profile::polygon(&pts, &refs), &Frame::WORLD, scale, "p").unwrap();
+            let cube = primitive::block(
+                &Frame::WORLD.translated(Vec3::new(5.0 * scale, 0.0, 0.0)),
+                Vec3::new(0.5 * scale, 0.5 * scale, 0.5 * scale),
+                "c",
+            )
+            .unwrap();
+            both.append(&cube);
+            let (mut faces, pool, vtol, pieces) = sewing_parts(&Ctx::NONE, &both).unwrap();
+            let split = sides + 2;
+            // Turn the second sheet inside out so `assemble_checked` exits on stray void placement
+            // right after the thin-sheet pass, before the final checker runs.
+            for f in &mut faces[split..] {
+                f.reversed = !f.reversed;
+                f.memo = None;
+            }
+            (faces, pool, vtol, pieces)
+        };
+        // Scale 10.0 has volumes > 10 (skips exact thin-sheet measurement); scale 1.0 has volumes
+        // < 1 (runs exact volume, area, and rim measurements on both sheets).
+        let (big_faces, big_pool, big_vtol, big_pieces) = build(10.0);
+        let big_ctx = Ctx::canceling_at(u64::MAX);
+        assert!(matches!(
+            sew::assemble_in(&big_ctx, big_faces, &big_pool, &big_vtol, &big_pieces),
+            Err(Error::InvalidResult(_))
+        ));
+        let big_polls = big_ctx.polls();
+
+        let (small_faces, small_pool, small_vtol, small_pieces) = build(1.0);
+        let face_count = small_faces.len() as u64;
+        let small_ctx = Ctx::canceling_at(u64::MAX);
+        assert!(matches!(
+            sew::assemble_in(
+                &small_ctx,
+                small_faces.clone(),
+                &small_pool,
+                &small_vtol,
+                &small_pieces
+            ),
+            Err(Error::InvalidResult(_))
+        ));
+        let small_polls = small_ctx.polls();
+        assert!(
+            small_polls >= big_polls + 2 * face_count,
+            "expected exact thin-sheet measurement polls (>= {}), got {small_polls} (big={big_polls})",
+            big_polls + 2 * face_count
+        );
+        for n in [big_polls + 1, (big_polls + small_polls) / 2, small_polls] {
+            let (f, p, vt, pc) = build(1.0);
+            assert!(
+                matches!(
+                    sew::assemble_in(&Ctx::canceling_at(n), f, &p, &vt, &pc),
+                    Err(Error::Canceled)
+                ),
+                "poll {n} of {small_polls}"
+            );
+        }
+    }
+
+    #[test]
+    fn assemble_in_refuses_sheet_with_nan_face_frame() {
+        use crate::{Error, geom::Surface, math::Vec3, primitive};
+        let cube = |x: f64, size: f64| {
+            let at = Frame::WORLD.translated(Vec3::new(x, 0.0, 0.0));
+            primitive::block(&at, Vec3::new(size, size, size), "b").unwrap()
+        };
+        let mut both = cube(0.0, 10.0);
+        both.append(&cube(20.0, 0.5));
+
+        // Finite control retains both cubes (12 faces, 2 solids).
+        let (ctrl_faces, ctrl_pool, ctrl_vtol, ctrl_pieces) =
+            sewing_parts(&Ctx::NONE, &both).unwrap();
+        let ctrl = sew::assemble_in(
+            &Ctx::new(),
+            ctrl_faces,
+            &ctrl_pool,
+            &ctrl_vtol,
+            &ctrl_pieces,
+        )
+        .unwrap();
+        assert_eq!(ctrl.face_count(), 12);
+        assert_eq!(ctrl.solid_ids().count(), 2);
+
+        // Corrupting the small sheet's face frames with NaN must still fail assembly rather than
+        // dropping the sheet as narrow.
+        let (mut faces, pool, vtol, pieces) = sewing_parts(&Ctx::NONE, &both).unwrap();
+        for f in &mut faces[6..] {
+            f.memo = None;
+            if let Surface::Plane(p) = &mut f.surface {
+                p.frame.x.x = f64::NAN;
+            }
+        }
+        assert!(matches!(
+            sew::assemble_in(&Ctx::new(), faces, &pool, &vtol, &pieces),
             Err(Error::InvalidResult(_))
         ));
     }

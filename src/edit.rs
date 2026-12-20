@@ -14,7 +14,7 @@ use crate::{
     geom::{Curve, Surface},
     math::{Aabb, Frame, Point3, Vec2, Vec3},
     measure,
-    pick::{concave_edges, convex_edges},
+    pick::{concave_edges_in, convex_edges, convex_edges_in},
     profile::{NamedSegment, Profile, ProfileLoop, Segment},
     sheet,
     sweep::revolve,
@@ -62,6 +62,18 @@ pub enum Wall {
 /// outward wall's outside is new and carries no name, and each face of `s` is the wall's inside,
 /// keeping its names beside `inner`.
 pub fn shell(s: &Brep, open: &[FaceId], thickness: f64, wall: Wall, feature: &str) -> Result<Brep> {
+    shell_in(&Ctx::NONE, s, open, thickness, wall, feature)
+}
+
+/// [`shell`] under `ctx`, polling as it goes; it records no progress.
+pub(crate) fn shell_in(
+    ctx: &Ctx,
+    s: &Brep,
+    open: &[FaceId],
+    thickness: f64,
+    wall: Wall,
+    feature: &str,
+) -> Result<Brep> {
     if thickness.is_nan() || thickness <= tol::LINEAR {
         return Err(Error::InvalidInput(
             "a shell's wall must be thicker than the tolerance".into(),
@@ -69,15 +81,26 @@ pub fn shell(s: &Brep, open: &[FaceId], thickness: f64, wall: Wall, feature: &st
     }
     let direct = wall == Wall::Inward
         && local::direct_allowed()
-        && inward_rounded_plane_opening(s, open, thickness);
-    if direct && let Ok(out) = opened(s, open, thickness, wall, feature) {
-        #[cfg(test)]
-        local::count_direct();
-        return Ok(out);
+        && inward_rounded_plane_opening(ctx, s, open, thickness)?;
+    if direct {
+        match opened(ctx, s, open, thickness, wall, feature) {
+            Ok(out) => {
+                #[cfg(test)]
+                local::count_direct();
+                return Ok(out);
+            }
+            Err(Error::Canceled) => return Err(Error::Canceled),
+            Err(_) => {}
+        }
     }
-    followed(s, open, thickness, wall, feature).or_else(|e| match e {
-        Error::Unsupported(_) if !direct && rounded_into(s, open) => {
-            opened(s, open, thickness, wall, feature).map_err(|_| e)
+    followed(ctx, s, open, thickness, wall, feature).or_else(|e| match e {
+        Error::Unsupported(_) if !direct => {
+            if rounded_into(ctx, s, open)? {
+                opened(ctx, s, open, thickness, wall, feature)
+                    .map_err(crate::error::unless_canceled(e))
+            } else {
+                Err(e)
+            }
         }
         _ => Err(e),
     })
@@ -143,9 +166,14 @@ fn wall_pulls_below_plane(
 /// edge between two open faces is also tangent). Moving those walls inward by `thickness` pulls
 /// every wall globally below its opening plane and leaves no perpendicular wall-opening edge that
 /// [`followed`] could treat differently, so [`opened`] can run before [`followed`].
-fn inward_rounded_plane_opening(s: &Brep, open: &[FaceId], thickness: f64) -> bool {
+fn inward_rounded_plane_opening(
+    ctx: &Ctx,
+    s: &Brep,
+    open: &[FaceId],
+    thickness: f64,
+) -> Result<bool> {
     if open.is_empty() || open.iter().any(|f| f.index() >= s.face_count()) {
-        return false;
+        return Ok(false);
     }
     let plane_of_face = |f: FaceId| match &s.face(f).surface {
         Surface::Plane(p) => Some((
@@ -161,14 +189,16 @@ fn inward_rounded_plane_opening(s: &Brep, open: &[FaceId], thickness: f64) -> bo
     let mut has_wall = false;
     let mut reach = None;
     for &f in open {
+        ctx.poll()?;
         let Some((of, nf)) = plane_of_face(f) else {
-            return false;
+            return Ok(false);
         };
         for &lp in &s.face(f).loops {
             for &co in &s.lp(lp).coedges {
+                ctx.poll()?;
                 let e = s.coedge(co).edge;
                 let &[a, b] = s.edge_uses(e) else {
-                    return false;
+                    return Ok(false);
                 };
                 let (fa, fb) = (s.coedge_face(a), s.coedge_face(b));
                 let g = if fa == f { fb } else { fa };
@@ -177,21 +207,21 @@ fn inward_rounded_plane_opening(s: &Brep, open: &[FaceId], thickness: f64) -> bo
                 }
                 if open.contains(&g) {
                     let Some((_, ng)) = plane_of_face(g) else {
-                        return false;
+                        return Ok(false);
                     };
                     if !(nf.dot(ng) > 0.0 && nf.cross(ng).norm() <= tol::TANGENT) {
-                        return false;
+                        return Ok(false);
                     }
                     continue;
                 }
                 let x = s.edge(e);
                 let Some(c) = &x.curve else {
-                    return false;
+                    return Ok(false);
                 };
                 has_wall = true;
                 let p_mid = c.eval(0.5 * (x.range.0 + x.range.1));
                 if !wall_pulls_below_plane(s, g, of, nf, p_mid, thickness, &mut reach) {
-                    return false;
+                    return Ok(false);
                 }
                 let wall = s.face(g);
                 let tangent = [0.25, 0.5, 0.75].iter().all(|&k| {
@@ -202,19 +232,19 @@ fn inward_rounded_plane_opening(s: &Brep, open: &[FaceId], thickness: f64) -> bo
                     nf.dot(ng) > 0.0 && nf.cross(ng).norm() <= tol::TANGENT
                 });
                 if !tangent {
-                    return false;
+                    return Ok(false);
                 }
             }
         }
     }
-    has_wall
+    Ok(has_wall)
 }
 
 /// Whether [`opened`] builds the shell open at `open`: a wall runs into an opening tangentially,
 /// and every other wall beside one does too or meets it square, where the wall followed to the
 /// opening ends along the opening's normal as well. Two openings may only meet tangentially: cut
 /// straight out, each leaves the corner between them standing.
-fn rounded_into(s: &Brep, open: &[FaceId]) -> bool {
+fn rounded_into(ctx: &Ctx, s: &Brep, open: &[FaceId]) -> Result<bool> {
     let outward = |f: FaceId, p: Point3| {
         let sf = &s.face(f).surface;
         let uv = measure::face_params(s, f, p);
@@ -223,6 +253,7 @@ fn rounded_into(s: &Brep, open: &[FaceId]) -> bool {
     };
     let mut tangent = false;
     for e in s.edge_ids() {
+        ctx.poll()?;
         let Some((f, g)) = edge_faces(s, e) else {
             continue;
         };
@@ -242,23 +273,23 @@ fn rounded_into(s: &Brep, open: &[FaceId]) -> bool {
         {
             tangent |= walls;
         } else if !walls || normals.iter().any(|(n, m)| n.dot(*m).abs() > tol::TANGENT) {
-            return false;
+            return Ok(false);
         }
     }
-    tangent
+    Ok(tangent)
 }
 
 /// A shell open at faces its walls run into through rounds, which the walls leave as they move:
 /// every face is moved through the wall, the open ones too, so the faces that were tangent still
 /// are, and each opening is cut straight through the wall from where it moved to. The wall ends
 /// there along its own normal.
-fn opened(s: &Brep, open: &[FaceId], t: f64, wall: Wall, feature: &str) -> Result<Brep> {
+fn opened(ctx: &Ctx, s: &Brep, open: &[FaceId], t: f64, wall: Wall, feature: &str) -> Result<Brep> {
     let (by, front, back) = match wall {
         Wall::Inward => (-t, t, 0.0),
         Wall::Outward => (t, 0.0, t),
     };
     let by: HashMap<FaceId, f64> = s.face_ids().map(|f| (f, by)).collect();
-    let (mut moved, _, kept) = tweak::offset_faces_traced(&Ctx::NONE, s, &by)?;
+    let (mut moved, _, kept) = tweak::offset_faces_traced(ctx, s, &by)?;
     if !kept {
         return Err(Error::Unsupported(
             "a shell open at a face that closes as the walls move".into(),
@@ -280,11 +311,12 @@ fn opened(s: &Brep, open: &[FaceId], t: f64, wall: Wall, feature: &str) -> Resul
     // keeps the opening's names. Thickened from a sheet with none, the cut names only its sides.
     let mut cuts = Vec::with_capacity(open.len());
     for &f in open {
+        ctx.poll()?;
         let mut face = sheet::from_faces(&moved, &[f])?;
         for g in face.face_ids().collect::<Vec<_>>() {
             face.set_face_names(g, Default::default());
         }
-        let mut cut = sheet::thicken(&face, front, back, sheet::Corners::Sharp, feature)?;
+        let mut cut = sheet::thicken_in(ctx, &face, front, back, sheet::Corners::Sharp, feature)?;
         for g in cut.face_ids().collect::<Vec<_>>() {
             let names = if wall == Wall::Outward && cut.face(g).names.is_empty() {
                 s.face(f).names.clone()
@@ -297,7 +329,7 @@ fn opened(s: &Brep, open: &[FaceId], t: f64, wall: Wall, feature: &str) -> Resul
     }
     let cut = |outer: &Brep, cavity: &Brep| {
         let tools: Vec<&Brep> = std::iter::once(cavity).chain(&cuts).collect();
-        boolean::difference_all(outer, &tools)
+        boolean::twins::difference_all_in(ctx, outer, &tools)
     };
     match wall {
         Wall::Inward => {
@@ -316,7 +348,14 @@ fn opened(s: &Brep, open: &[FaceId], t: f64, wall: Wall, feature: &str) -> Resul
 }
 
 /// [`shell`] with each wall followed to where the faces beside it move.
-fn followed(s: &Brep, open: &[FaceId], thickness: f64, wall: Wall, feature: &str) -> Result<Brep> {
+fn followed(
+    ctx: &Ctx,
+    s: &Brep,
+    open: &[FaceId],
+    thickness: f64,
+    wall: Wall,
+    feature: &str,
+) -> Result<Brep> {
     let inner = FaceName::new(feature, FaceName::INNER);
     // Every face moved `by` along its outward normal, the open ones `open_by`.
     // A wall that closes beside an edge turned the other way leaves no corner to meet sharp: the
@@ -327,7 +366,7 @@ fn followed(s: &Brep, open: &[FaceId], thickness: f64, wall: Wall, feature: &str
             .map(|f| (f, if open.contains(&f) { open_by } else { by }))
             .filter(|&(_, d)| d != 0.0)
             .collect();
-        let (out, closed, kept) = tweak::offset_faces_traced(&Ctx::NONE, s, &by)?;
+        let (out, closed, kept) = tweak::offset_faces_traced(ctx, s, &by)?;
         closed_beside(
             s,
             &turned,
@@ -341,34 +380,39 @@ fn followed(s: &Brep, open: &[FaceId], thickness: f64, wall: Wall, feature: &str
     match wall {
         Wall::Inward => {
             let sharp = || {
-                let (mut cavity, kept) = moved(-thickness, 0.0, concave_edges(s)?)?;
+                let (mut cavity, kept) = moved(-thickness, 0.0, concave_edges_in(ctx, s)?)?;
                 let paired = openings(s, &cavity, open, kept);
                 for f in cavity.face_ids().collect::<Vec<_>>() {
                     cavity.set_face_names(f, std::iter::once(inner.clone()).collect());
                 }
-                let wall = paired.and_then(|(own_big, own_small, same)| {
-                    between(&Pairing {
-                        big: s,
-                        small: &cavity,
-                        own_big,
-                        own_small,
-                        same,
-                        kept,
-                    })
-                });
+                let wall = match paired {
+                    Some((own_big, own_small, same)) => between(
+                        ctx,
+                        &Pairing {
+                            big: s,
+                            small: &cavity,
+                            own_big,
+                            own_small,
+                            same,
+                            kept,
+                        },
+                    )?,
+                    None => None,
+                };
                 match wall {
                     Some(out) => Ok(out),
-                    None => boolean::difference(s, &cavity),
+                    None => boolean::twins::difference_in(ctx, s, &cavity),
                 }
             };
             // Walls moved through each other leave no cavity: the shell is as thick as the part.
             sharp().or_else(|e| match e {
-                Error::InvalidInput(_) => Err(e),
-                _ => hollowed(s, open, thickness, feature).map_err(|_| e),
+                Error::Canceled | Error::InvalidInput(_) => Err(e),
+                _ => hollowed(ctx, s, open, thickness, feature)
+                    .map_err(crate::error::unless_canceled(e)),
             })
         }
         Wall::Outward => {
-            let (mut outer, kept) = moved(thickness, 0.0, convex_edges(s)?)?;
+            let (mut outer, kept) = moved(thickness, 0.0, convex_edges_in(ctx, s)?)?;
             // Where a face closed on the way the faces after it are renumbered: an opening is
             // then known by its surface, which no moved face is on.
             let stays = |outer: &Brep, f: FaceId| {
@@ -399,9 +443,13 @@ fn followed(s: &Brep, open: &[FaceId], thickness: f64, wall: Wall, feature: &str
                 same: open.iter().map(|&f| (f, f)).collect(),
                 kept,
             });
-            match wall.and_then(|p| between(&p)) {
+            let wall = match wall {
+                Some(p) => between(ctx, &p)?,
+                None => None,
+            };
+            match wall {
                 Some(out) => Ok(out),
-                None => boolean::difference(&outer, &cavity),
+                None => boolean::twins::difference_in(ctx, &outer, &cavity),
             }
         }
     }
@@ -463,25 +511,30 @@ fn edge_faces(s: &Brep, e: EdgeId) -> Option<(FaceId, FaceId)> {
 /// only where it rounds every concave edge, which it may only where a face beside the edge closes,
 /// and where each open face meets the walls at a right angle or less, so the walls' slabs reach it
 /// as the moved walls would; otherwise an error.
-fn hollowed(s: &Brep, open: &[FaceId], t: f64, feature: &str) -> Result<Brep> {
+fn hollowed(ctx: &Ctx, s: &Brep, open: &[FaceId], t: f64, feature: &str) -> Result<Brep> {
     let refuse = || {
         Err(Error::Unsupported(
             "a shell whose moved walls cannot be followed, and whose wall is not the points near them"
                 .into(),
         ))
     };
-    if rounded::square_openings(s, open).is_err() {
-        return refuse();
+    match rounded::square_openings(ctx, s, open) {
+        Ok(()) => {}
+        Err(Error::Canceled) => return Err(Error::Canceled),
+        Err(_) => return refuse(),
     }
     let by: HashMap<FaceId, f64> = s
         .face_ids()
         .filter(|f| !open.contains(f))
         .map(|f| (f, -t))
         .collect();
-    let closed = tweak::offset_faces_closing(&Ctx::NONE, s, &by)
-        .map(|(_, closed)| closed)
-        .unwrap_or_default();
-    for &e in &concave_edges(s)? {
+    let closed = match tweak::offset_faces_closing(ctx, s, &by) {
+        Ok((_, closed)) => closed,
+        Err(Error::Canceled) => return Err(Error::Canceled),
+        Err(_) => Vec::new(),
+    };
+    for &e in &concave_edges_in(ctx, s)? {
+        ctx.poll()?;
         let Some((f, g)) = edge_faces(s, e) else {
             return refuse();
         };
@@ -489,12 +542,12 @@ fn hollowed(s: &Brep, open: &[FaceId], t: f64, feature: &str) -> Result<Brep> {
             return refuse();
         }
     }
-    let mut cavity = rounded::near_inside(&Ctx::NONE, s, open, t, feature)?;
+    let mut cavity = rounded::near_inside(ctx, s, open, t, feature)?;
     let inner = FaceName::new(feature, FaceName::INNER);
     for f in cavity.face_ids().collect::<Vec<_>>() {
         cavity.set_face_names(f, std::iter::once(inner.clone()).collect());
     }
-    boolean::difference(s, &cavity)
+    boolean::twins::difference_in(ctx, s, &cavity)
 }
 
 /// The points within `distance` of `s`: every face moved out that far, a hole that closes on the
@@ -1091,7 +1144,11 @@ pub(crate) fn thicken_in(ctx: &Ctx, s: &Brep, faces: &[FaceId], thickness: f64) 
             .collect(),
         kept,
     });
-    match slab.and_then(|p| between(&p)) {
+    let out = match slab {
+        Some(p) => between(ctx, &p)?,
+        None => None,
+    };
+    match out {
         Some(out) => Ok(out),
         None => boolean::twins::difference_in(ctx, big, small),
     }
@@ -1823,7 +1880,7 @@ mod tests {
             .unwrap()
             .0;
 
-        assert!(inward_rounded_plane_opening(&filleted, &[top], 1.0));
+        assert!(inward_rounded_plane_opening(&Ctx::NONE, &filleted, &[top], 1.0).unwrap());
         let (fast, direct) =
             local::counted(|| shell(&filleted, &[top], 1.0, Wall::Inward, "s").unwrap());
         assert_eq!(direct, 1, "should open directly without following");
@@ -1856,7 +1913,8 @@ mod tests {
     fn tangent_openings_only_skip_following_when_walls_pull_away() {
         let same_as_general =
             |s: &Brep, open: &[FaceId], t: f64, wall: Wall, expect_direct: bool| {
-                let will_skip = wall == Wall::Inward && inward_rounded_plane_opening(s, open, t);
+                let will_skip = wall == Wall::Inward
+                    && inward_rounded_plane_opening(&Ctx::NONE, s, open, t).unwrap();
                 assert_eq!(
                     will_skip, expect_direct,
                     "unexpected direct-opening routing for {wall:?}"
@@ -1947,7 +2005,7 @@ mod tests {
         let boss_wall: Vec<FaceId> = crate::pick::faces_named(&boss, "p.wall")
             .into_iter()
             .collect();
-        assert!(!inward_rounded_plane_opening(&boss, &boss_wall, 0.5));
+        assert!(!inward_rounded_plane_opening(&Ctx::NONE, &boss, &boss_wall, 0.5).unwrap());
         let err = shell(&boss, &boss_wall, 0.5, Wall::Outward, "s").unwrap_err();
         let slow_err =
             local::general(|| shell(&boss, &boss_wall, 0.5, Wall::Outward, "s")).unwrap_err();
@@ -1969,7 +2027,7 @@ mod tests {
         let recess_wall: Vec<FaceId> = crate::pick::faces_named(&recess, "r.recess")
             .into_iter()
             .collect();
-        assert!(!inward_rounded_plane_opening(&recess, &recess_wall, 0.5));
+        assert!(!inward_rounded_plane_opening(&Ctx::NONE, &recess, &recess_wall, 0.5).unwrap());
         let err = shell(&recess, &recess_wall, 0.5, Wall::Inward, "s").unwrap_err();
         let slow_err =
             local::general(|| shell(&recess, &recess_wall, 0.5, Wall::Inward, "s")).unwrap_err();
@@ -2008,7 +2066,7 @@ mod tests {
             .into_iter()
             .collect();
 
-        assert!(!inward_rounded_plane_opening(&solid, &disk, 0.2));
+        assert!(!inward_rounded_plane_opening(&Ctx::NONE, &solid, &disk, 0.2).unwrap());
         let fast = shell(&solid, &disk, 0.2, Wall::Inward, "s").unwrap();
         let slow = local::general(|| shell(&solid, &disk, 0.2, Wall::Inward, "s").unwrap());
         local::assert_same(&fast, &slow);
@@ -2037,12 +2095,79 @@ mod tests {
         assert!(stale.index() >= cyl.face_count());
 
         for open in [vec![stale], vec![stale, top], vec![top, stale]] {
-            assert!(!inward_rounded_plane_opening(&cyl, &open, 1.0));
+            assert!(!inward_rounded_plane_opening(&Ctx::NONE, &cyl, &open, 1.0).unwrap());
             let fast = shell(&cyl, &open, 1.0, Wall::Inward, "s").unwrap();
             let slow = local::general(|| shell(&cyl, &open, 1.0, Wall::Inward, "s").unwrap());
             local::assert_same(&fast, &slow);
         }
         let closed = shell(&cyl, &[stale], 1.0, Wall::Inward, "s").unwrap();
         assert_eq!(closed.face_count(), 6);
+    }
+
+    #[test]
+    fn direct_shell_guard_polls_openings_and_cancels_before_opening() {
+        let cube =
+            crate::primitive::block(&Frame::WORLD, Vec3::new(20.0, 20.0, 20.0), "b").unwrap();
+        let all_edges: Vec<EdgeId> = cube.edge_ids().collect();
+        let rounded = blend::fillet_edges(&cube, &all_edges, 2.0, "r").unwrap();
+        let top = measure::face_at(&rounded, Vec3::new(10.0, 10.0, 20.0))
+            .unwrap()
+            .0;
+        let coedges: u64 = rounded
+            .face(top)
+            .loops
+            .iter()
+            .map(|&lp| rounded.lp(lp).coedges.len() as u64)
+            .sum();
+        assert!(coedges >= 4, "expected >= 4 boundary coedges on top");
+
+        // Warm shared memos on `rounded` first so poll counts compare identically.
+        let (plain_direct, count) =
+            local::counted(|| shell_in(&Ctx::NONE, &rounded, &[top], 1.0, Wall::Inward, "s"));
+        let plain_direct = plain_direct.unwrap();
+        assert_eq!(
+            count, 1,
+            "expected eligible rounded box to take direct path"
+        );
+
+        let ctx_opened = Ctx::canceling_at(u64::MAX);
+        let plain_opened = opened(&ctx_opened, &rounded, &[top], 1.0, Wall::Inward, "s").unwrap();
+        assert_eq!(plain_opened, plain_direct);
+        let opened_polls = ctx_opened.polls();
+
+        let ctx_direct = Ctx::canceling_at(u64::MAX);
+        let (got, got_count) =
+            local::counted(|| shell_in(&ctx_direct, &rounded, &[top], 1.0, Wall::Inward, "s"));
+        assert_eq!(got.unwrap(), plain_direct);
+        assert_eq!(got_count, 1);
+        let direct_polls = ctx_direct.polls();
+        let guard_polls = 1 + coedges;
+        assert!(
+            direct_polls >= opened_polls + guard_polls,
+            "expected direct-guard polls (>= {}), got {direct_polls} (opened={opened_polls})",
+            opened_polls + guard_polls
+        );
+        assert!(inward_rounded_plane_opening(&Ctx::NONE, &rounded, &[top], 1.0).unwrap());
+        for n in [1, 1 + coedges / 2, guard_polls] {
+            let guard_ctx = Ctx::canceling_at(n);
+            assert!(
+                matches!(
+                    inward_rounded_plane_opening(&guard_ctx, &rounded, &[top], 1.0),
+                    Err(Error::Canceled)
+                ),
+                "direct guard poll {n}"
+            );
+            assert_eq!(guard_ctx.polls(), n, "direct guard poll count {n}");
+            let shell_ctx = Ctx::canceling_at(n);
+            let (res, c) =
+                local::counted(|| shell_in(&shell_ctx, &rounded, &[top], 1.0, Wall::Inward, "s"));
+            assert!(matches!(res, Err(Error::Canceled)), "poll {n}");
+            assert_eq!(
+                shell_ctx.polls(),
+                n,
+                "canceled guard must stop immediately without falling back (poll {n})"
+            );
+            assert_eq!(c, 0, "canceled guard must not fall through to opened");
+        }
     }
 }

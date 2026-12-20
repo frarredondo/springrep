@@ -1,16 +1,16 @@
 //! The functions of [`crate::edit`], with a [`Ctx`] first, each marking its context done when it
 //! returns.
 //!
-//! Offsetting, moving faces and thickening report
+//! Offsetting, moving faces, thickening and shelling report
 //! [`Stage::Offsetting`](super::Stage::Offsetting), and deleting faces
-//! [`Stage::Deleting`](super::Stage::Deleting); they poll as they go, within the booleans they
-//! run. The other functions poll before they start.
+//! [`Stage::Deleting`](super::Stage::Deleting); they poll as they go, within the offsets and
+//! booleans they run. The other functions poll before they start.
 
 pub use crate::edit::twins::*;
 
 use crate::{
     Result,
-    ctx::Ctx,
+    ctx::{Ctx, Stage},
     edit::{Affine, Wall},
     geom::Surface,
     math::{Frame, Transform, Vec3},
@@ -27,7 +27,11 @@ pub fn shell(
     feature: &str,
 ) -> Result<Brep> {
     ctx.poll()?;
-    ctx.finish(crate::edit::shell(s, open, thickness, wall, feature))
+    ctx.enter(Stage::Offsetting, None);
+    let inner = ctx.clone_without_progress();
+    ctx.finish(crate::edit::shell_in(
+        &inner, s, open, thickness, wall, feature,
+    ))
 }
 
 /// [`crate::edit::affine`], under `ctx`.

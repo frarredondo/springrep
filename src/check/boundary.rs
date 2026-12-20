@@ -5,7 +5,9 @@ use std::f64::consts::TAU;
 
 use super::{IdMap, PairCache, boxes_meet, in_box, own_seams};
 use crate::{
+    Result,
     boolean::csi::{curve_curve, curve_distance, within},
+    ctx::Ctx,
     geom::{Circle, Curve, Line, plane_meets, spline_crossing, spline_piece, spline_plane_hits},
     math::{Aabb, Frame, Point3, Vec3},
     tol,
@@ -19,13 +21,15 @@ pub(super) struct BoundaryMeeting {
 }
 
 pub(super) fn boundary_meetings(
+    ctx: &Ctx,
     b: &Brep,
     cache: &mut PairCache,
     first: bool,
-) -> Vec<BoundaryMeeting> {
+) -> Result<Vec<BoundaryMeeting>> {
     let mut crossed_by_itself: IdMap<EdgeId, Option<Point3>> = IdMap::default();
     let mut out = Vec::new();
     for face in b.face_ids() {
+        ctx.poll()?;
         if let Some((edges, at)) = face_meeting(b, face, cache, &mut crossed_by_itself) {
             out.push(BoundaryMeeting { face, edges, at });
             if first {
@@ -33,7 +37,7 @@ pub(super) fn boundary_meetings(
             }
         }
     }
-    out
+    Ok(out)
 }
 
 /// The seams are left out: [`super::seam_crossing`] searches them in the structure check.

@@ -12,7 +12,8 @@ use crate::hash::HashMap;
 
 use super::local;
 use crate::{
-    check,
+    Result, check,
+    ctx::Ctx,
     topo::{Brep, CoedgeId, CoedgeSpec, EdgeId, FaceId, LoopId, PCurve, VertexId},
 };
 
@@ -147,29 +148,31 @@ fn root(p: &mut [usize], mut i: usize) -> usize {
 /// taken whole lies in `big`'s as a hole, or round `big`'s hole. Where `small` reached out of
 /// `big` instead, a strip or a shell would be turned inside out, which the checker refuses, as it
 /// does faces that meet away from their edges.
-pub(crate) fn between(p: &Pairing) -> Option<Brep> {
+pub(crate) fn between(ctx: &Ctx, p: &Pairing) -> Result<Option<Brep>> {
     if !local::direct_allowed() {
-        return None;
+        return Ok(None);
     }
     let (big, small) = (p.big, p.small);
     if [big, small]
         .iter()
         .any(|b| b.solid_ids().count() != 1 || b.shell_ids().count() != 1)
     {
-        return None;
+        return Ok(None);
     }
     let shared = |own: &[bool]| own.iter().filter(|&&o| !o).count();
     if shared(&p.own_big) != p.same.len() || shared(&p.own_small) != p.same.len() {
-        return None;
+        return Ok(None);
     }
     let mut out = Brep::new();
     let (mut bs, mut ss) = (Side::new(big), Side::new(small));
     let mut outer = Vec::new();
     for f in big.face_ids().filter(|f| p.own_big[f.index()]) {
+        ctx.poll()?;
         outer.push(bs.face(&mut out, f, false));
     }
     let mut inner = Vec::new();
     for f in small.face_ids().filter(|f| p.own_small[f.index()]) {
+        ctx.poll()?;
         inner.push(ss.face(&mut out, f, true));
     }
     // The stretch of each of `big`'s edges past `small`'s corner on it, by the edge and its end.
@@ -177,13 +180,14 @@ pub(crate) fn between(p: &Pairing) -> Option<Brep> {
     let mut strips = 0;
     let mut seen = (vec![false; p.own_big.len()], vec![false; p.own_small.len()]);
     for &(n, m) in &p.same {
+        ctx.poll()?;
         if p.own_big[n.index()] || p.own_small[m.index()] {
-            return None;
+            return Ok(None);
         }
         if std::mem::replace(&mut seen.0[n.index()], true)
             || std::mem::replace(&mut seen.1[m.index()], true)
         {
-            return None;
+            return Ok(None);
         }
         let (fb, fs) = (big.face(n), small.face(m));
         if fb.surface != fs.surface
@@ -191,7 +195,7 @@ pub(crate) fn between(p: &Pairing) -> Option<Brep> {
             || fb.loops.len() != fs.loops.len()
             || (!p.kept && fb.loops.len() != 1)
         {
-            return None;
+            return Ok(None);
         }
         for (k, (&lb, &ls)) in fb.loops.iter().zip(&fs.loops).enumerate() {
             let (cb, cs) = (&big.lp(lb).coedges, &small.lp(ls).coedges);
@@ -214,7 +218,7 @@ pub(crate) fn between(p: &Pairing) -> Option<Brep> {
                 continue;
             }
             if !p.kept || cut_b != cut_s {
-                return None;
+                return Ok(None);
             }
             let n = cb.len();
             // A corner no moved face is at stays where it was.
@@ -222,7 +226,7 @@ pub(crate) fn between(p: &Pairing) -> Option<Brep> {
                 let moves = cut_b[j] || cut_b[(j + n - 1) % n];
                 let (x, y) = (big.coedge_start(cb[j]), small.coedge_start(cs[j]));
                 if !moves && big.vertex(x).point != small.vertex(y).point {
-                    return None;
+                    return Ok(None);
                 }
             }
             for j0 in (0..n).filter(|&j| cut_b[j] && !cut_b[(j + n - 1) % n]) {
@@ -233,14 +237,17 @@ pub(crate) fn between(p: &Pairing) -> Option<Brep> {
                 let (before, after) = ((j0 + n - 1) % n, (j1 + 1) % n);
                 let mut specs = Vec::new();
                 let from = small.coedge_start(cs[j0]);
-                specs.push(piece(
+                let Some(first) = piece(
                     &mut out,
                     (&mut bs, &mut ss),
                     &mut pieces,
                     cb[before],
                     true,
                     from,
-                )?);
+                ) else {
+                    return Ok(None);
+                };
+                specs.push(first);
                 let mut j = j0;
                 loop {
                     specs.push(bs.spec(&mut out, cb[j], false));
@@ -250,14 +257,17 @@ pub(crate) fn between(p: &Pairing) -> Option<Brep> {
                     j = (j + 1) % n;
                 }
                 let to = small.coedge_end(cs[j1]);
-                specs.push(piece(
+                let Some(last) = piece(
                     &mut out,
                     (&mut bs, &mut ss),
                     &mut pieces,
                     cb[after],
                     false,
                     to,
-                )?);
+                ) else {
+                    return Ok(None);
+                };
+                specs.push(last);
                 let mut j = j1;
                 loop {
                     specs.push(ss.spec(&mut out, cs[j], true));
@@ -278,6 +288,7 @@ pub(crate) fn between(p: &Pairing) -> Option<Brep> {
     let count = out.face_count();
     let mut sheet: Vec<usize> = (0..count).collect();
     for e in out.edge_ids() {
+        ctx.poll()?;
         let us = out.edge_uses(e);
         for w in us.windows(2) {
             let (x, y) = (
@@ -293,7 +304,9 @@ pub(crate) fn between(p: &Pairing) -> Option<Brep> {
             .all(|g| root(&mut sheet, g.index()) == first)
             .then_some(first)
     };
-    let (a, c) = (together(&outer)?, together(&inner)?);
+    let (Some(a), Some(c)) = (together(&outer), together(&inner)) else {
+        return Ok(None);
+    };
     if a == c {
         outer.extend(inner);
         let sh = out.add_shell(outer);
@@ -302,15 +315,15 @@ pub(crate) fn between(p: &Pairing) -> Option<Brep> {
         let shells = vec![out.add_shell(outer), out.add_shell(inner)];
         out.add_solid(shells);
     } else {
-        return None;
+        return Ok(None);
     }
     out.pair_radial();
-    if !check::check(&out).is_empty() {
-        return None;
+    if !check::check_in(ctx, &out)?.is_empty() {
+        return Ok(None);
     }
     #[cfg(test)]
     local::count_direct();
-    Some(out)
+    Ok(Some(out))
 }
 
 /// The stretch of `big`'s coedge `c` between `small`'s corner `corner` on it and the end of it a

@@ -14,6 +14,7 @@ mod until;
 pub use curve::{FrameMode, SweepOptions, along_curve, along_curve_with};
 pub(crate) use curve::{Station, column_at, stations};
 pub(crate) use helix::SCREW_FIT;
+pub(crate) use helix::helix_in;
 #[cfg(test)]
 pub(crate) use helix::sheet as screw_sheet;
 pub use helix::{Helix, helix};

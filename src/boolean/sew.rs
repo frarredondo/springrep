@@ -15,10 +15,11 @@ use super::{
 };
 use crate::{
     Error, Result, check,
+    ctx::Ctx,
     geom::{Curve, Surface},
     math::{Aabb, Point3, Vec2, Vec3},
     measure, tol,
-    topo::{Brep, CoedgeId, CoedgeSpec, EdgeId, FaceId, FaceMemo, FaceName, VertexId, radial},
+    topo::{Brep, CoedgeId, CoedgeSpec, EdgeId, FaceMemo, FaceName, VertexId, radial},
 };
 
 /// An edge piece's geometry, by piece id.
@@ -495,12 +496,13 @@ fn on_surface(s: &Surface, t: &Trim, within: f64) -> bool {
 
 /// Faces on one surface, facing one way, that share an edge become one face.
 pub(super) fn merge_same_domain(
+    ctx: &Ctx,
     faces: Vec<OutFace>,
     pieces: &[PieceGeom],
     vtol: &[f64],
     partners: &HashMap<Use, Use>,
     sampler: &Sampler,
-) -> Vec<OutFace> {
+) -> Result<Vec<OutFace>> {
     let n = faces.len();
     let mut parent: Vec<usize> = (0..n).collect();
     let domains: Vec<std::cell::OnceCell<Domain>> = (0..n).map(|_| Default::default()).collect();
@@ -531,6 +533,7 @@ pub(super) fn merge_same_domain(
     let mut pairs: Vec<(usize, Use, Use)> = Vec::new();
     let mut contact: BTreeSet<usize> = BTreeSet::new();
     for (piece, us) in uses(&faces) {
+        ctx.poll()?;
         let one_surface = us.iter().all(|u| same(us[0].0, u.0));
         if us.len() > 2 && !one_surface {
             contact.insert(piece);
@@ -550,6 +553,7 @@ pub(super) fn merge_same_domain(
     }
     pairs.sort_unstable();
     for (piece, x, y) in pairs {
+        ctx.poll()?;
         let (f, g) = (x.0, y.0);
         if !same(f, g) || pieces[piece].curve.is_none() {
             continue;
@@ -583,6 +587,7 @@ pub(super) fn merge_same_domain(
     roots.sort_unstable();
     let mut out = Vec::new();
     for r in roots {
+        ctx.poll()?;
         let g = &groups[&r];
         if g.len() == 1 {
             out.push(faces[g[0]].clone());
@@ -593,7 +598,7 @@ pub(super) fn merge_same_domain(
             None => out.extend(g.iter().map(|&i| faces[i].clone())),
         }
     }
-    out
+    Ok(out)
 }
 
 /// Whether two faces on one surface use a piece at different parameters of it: where the surface
@@ -784,19 +789,31 @@ pub(crate) fn assemble(
     vtol: &[f64],
     pieces: &[PieceGeom],
 ) -> Result<Brep> {
-    assemble_checked(faces, pool, vtol, pieces, false, &Sampler::default())
+    assemble_in(&Ctx::NONE, faces, pool, vtol, pieces)
+}
+
+/// [`assemble`], polling `ctx` as it goes.
+pub(crate) fn assemble_in(
+    ctx: &Ctx,
+    faces: Vec<OutFace>,
+    pool: &[Point3],
+    vtol: &[f64],
+    pieces: &[PieceGeom],
+) -> Result<Brep> {
+    assemble_checked(ctx, faces, pool, vtol, pieces, false, &Sampler::default())
 }
 
 /// As [`assemble`], the faces' domains built with `sampler`, which built domains of the faces'
 /// trims before.
 pub(crate) fn assemble_sampled(
+    ctx: &Ctx,
     faces: Vec<OutFace>,
     pool: &[Point3],
     vtol: &[f64],
     pieces: &[PieceGeom],
     sampler: &Sampler,
 ) -> Result<Brep> {
-    assemble_checked(faces, pool, vtol, pieces, false, sampler)
+    assemble_checked(ctx, faces, pool, vtol, pieces, false, sampler)
 }
 
 /// As [`assemble`], for a caller that builds the solid another way where this one is refused: an
@@ -807,10 +824,19 @@ pub(crate) fn assemble_or_refuse(
     vtol: &[f64],
     pieces: &[PieceGeom],
 ) -> Result<Brep> {
-    assemble_checked(faces, pool, vtol, pieces, true, &Sampler::default())
+    assemble_checked(
+        &Ctx::NONE,
+        faces,
+        pool,
+        vtol,
+        pieces,
+        true,
+        &Sampler::default(),
+    )
 }
 
 fn assemble_checked(
+    ctx: &Ctx,
     faces: Vec<OutFace>,
     pool: &[Point3],
     vtol: &[f64],
@@ -826,7 +852,7 @@ fn assemble_checked(
     // Pair first: faces on one surface that meet only where pieces of the result touch must not
     // merge across the contact.
     let partners = pair_uses(&faces, pieces)?;
-    let mut faces = merge_same_domain(faces, pieces, vtol, &partners, sampler);
+    let mut faces = merge_same_domain(ctx, faces, pieces, vtol, &partners, sampler)?;
     let (partners, beside) = around_uses(&faces, pieces)?;
     check_uses(&faces, pieces, &partners)?;
     let n = faces.len();
@@ -868,10 +894,15 @@ fn assemble_checked(
     } else {
         let alone: Vec<SolidPlan> = sheets.iter().map(|s| (vec![s.clone()], 1)).collect();
         let trial = build(&faces, &alone, pool, vtol, pieces, false).0;
-        let volumes: Vec<f64> = trial
-            .solid_ids()
-            .map(|s| measure::solid_volume_sign(&trial, s))
-            .collect();
+        let mut volumes = Vec::with_capacity(sheets.len());
+        for s in trial.solid_ids() {
+            ctx.poll()?;
+            volumes.push(measure::enclosed_volume_sign_in(
+                ctx,
+                &trial,
+                &trial.solid_faces(s),
+            )?);
+        }
         // The trial's faces are the result's, laid out alike: what measuring them worked out
         // holds for the result's.
         let built = sheets.iter().flatten().zip(trial.face_ids());
@@ -884,31 +915,42 @@ fn assemble_checked(
         // that narrow, twice a face's area over its perimeter, is as thin, though its volume can
         // read far more: between two traces of one curve a little apart, each face's trims lie
         // within the tolerance of the other's, yet the area they differ by outweighs the volume.
-        let flat: Vec<bool> = trial
-            .solid_ids()
-            .zip(&volumes)
-            .map(|(s, v)| {
-                // No sheet of a model's size this thin holds more; most are ruled out unmeasured.
-                if v.abs() > THIN * tol::MODEL_SIZE * tol::MODEL_SIZE {
-                    return false;
+        let mut flat = Vec::with_capacity(sheets.len());
+        for (s, v) in trial.solid_ids().zip(&volumes) {
+            ctx.poll()?;
+            // No sheet of a model's size this thin holds more; most are ruled out unmeasured.
+            if v.abs() > THIN * tol::MODEL_SIZE * tol::MODEL_SIZE {
+                flat.push(false);
+                continue;
+            }
+            let faces = trial.solid_faces(s);
+            let vol = measure::solid_volume_in(ctx, &trial, s)?;
+            let mut total_area = 0.0;
+            for &f in &faces {
+                total_area += measure::face_area_in(ctx, &trial, f)?;
+            }
+            let is_flat = if 2.0 * vol.abs() <= THIN * total_area {
+                true
+            } else {
+                let mut all_narrow = true;
+                for &f in &faces {
+                    ctx.poll()?;
+                    let mut rim = 0.0;
+                    for &lp in &trial.face(f).loops {
+                        for &c in &trial.lp(lp).coedges {
+                            rim += measure::edge_length_in(ctx, &trial, trial.coedge(c).edge)?;
+                        }
+                    }
+                    let narrow = 2.0 * measure::face_area_in(ctx, &trial, f)?.abs() <= THIN * rim;
+                    if !narrow {
+                        all_narrow = false;
+                        break;
+                    }
                 }
-                let faces = trial.solid_faces(s);
-                let area = |&f: &FaceId| measure::face_area(&trial, f);
-                let narrow = |f: &FaceId| {
-                    let rim: f64 = trial
-                        .face(*f)
-                        .loops
-                        .iter()
-                        .flat_map(|&lp| &trial.lp(lp).coedges)
-                        .map(|&c| measure::edge_length(&trial, trial.coedge(c).edge))
-                        .sum();
-                    2.0 * area(f).abs() <= THIN * rim
-                };
-                2.0 * measure::solid_volume(&trial, s).abs()
-                    <= THIN * faces.iter().map(area).sum::<f64>()
-                    || faces.iter().all(narrow)
-            })
-            .collect();
+                all_narrow
+            };
+            flat.push(is_flat);
+        }
         if flat.iter().any(|&x| x) && !flat.iter().all(|&x| x) {
             let kept = faces
                 .into_iter()
@@ -916,7 +958,7 @@ fn assemble_checked(
                 .filter(|(i, _)| !flat[sheet_of[*i]])
                 .map(|(_, f)| f)
                 .collect();
-            return assemble_checked(kept, pool, vtol, pieces, false, sampler);
+            return assemble_checked(ctx, kept, pool, vtol, pieces, false, sampler);
         }
         volumes
     };
@@ -972,21 +1014,26 @@ fn assemble_checked(
             .sum()
     };
     for k in stray {
+        ctx.poll()?;
         let d = dom(sheets[k][0]);
         let probe = d
             .interior_point()
             .map(|uv| d.surface.eval(uv.x, uv.y))
             .ok_or_else(|| Error::Numerical("a void's face has no interior point".into()))?;
-        let host = (0..solids.len())
-            .filter(|&s| {
-                let shell: Vec<(&Domain, Aabb)> = solids[s].0[..solids[s].1]
-                    .iter()
-                    .flatten()
-                    .map(|&f| (dom(f), super::face_bbox(dom(f))))
-                    .collect();
-                classify::contains(&shell, probe) == Some(true)
-            })
-            .min_by(|&a, &b| size(&solids[a]).total_cmp(&size(&solids[b])));
+        let mut host: Option<usize> = None;
+        for s in 0..solids.len() {
+            ctx.poll()?;
+            let shell: Vec<(&Domain, Aabb)> = solids[s].0[..solids[s].1]
+                .iter()
+                .flatten()
+                .map(|&f| (dom(f), super::face_bbox(dom(f))))
+                .collect();
+            if classify::contains(&shell, probe) == Some(true)
+                && host.is_none_or(|best| size(&solids[s]).total_cmp(&size(&solids[best])).is_lt())
+            {
+                host = Some(s);
+            }
+        }
         match host {
             Some(s) => solids[s].0.push(sheets[k].clone()),
             None => {
@@ -1008,9 +1055,9 @@ fn assemble_checked(
         }
     }
     let issues = if to_first {
-        check::check_to_first(&b)
+        check::check_to_first_in(ctx, &b)?
     } else {
-        check::check(&b)
+        check::check_in(ctx, &b)?
     };
     if issues.is_empty() {
         Ok(b)

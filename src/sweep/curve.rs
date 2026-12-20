@@ -460,7 +460,7 @@ pub fn along_curve_with(
         },
         screw: None,
     };
-    assemble(&loops, frame, &motion, feature)
+    assemble(&crate::ctx::Ctx::NONE, &loops, frame, &motion, feature)
 }
 
 /// `across.eval(ctrl, t)`, the column through `ctrl` at `t`, from the basis functions of `t`'s
