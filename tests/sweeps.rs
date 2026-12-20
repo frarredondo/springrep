@@ -992,12 +992,219 @@ fn a_revolved_cubic_with_close_extremes_keeps_its_tight_box() {
     .unwrap();
     assert!(check::check(&offset).is_empty());
     let want_max_y = delta + r_max.hypot(delta);
-    let bb = measure::bbox(&offset);
+    for bb in [measure::bbox(&offset), measure::loose_bbox(&offset)] {
+        assert!(
+            (bb.max.y - want_max_y).abs() < tol::LINEAR,
+            "max.y {} vs {want_max_y}",
+            bb.max.y
+        );
+    }
+}
+
+#[test]
+fn revolved_box_handles_repeated_knots_narrow_spans_and_near_axial_queries() {
+    use springrep::geom::{BSpline, NurbsCurve};
+    use springrep::math::Transform;
+
+    let delta = 0.054;
+    let radius = 25.0;
+    let xz = Frame::new(Vec3::ZERO, -Vec3::Y, Vec3::X).unwrap();
+    let path = Curve::Circle(Circle {
+        frame: Frame::new(Vec3::Y * delta, Vec3::Z, Vec3::X).unwrap(),
+        radius,
+    });
+    let opts = SweepOptions::default();
+
+    // 1. Degree-2 B-spline with a repeated internal knot: first span has r(t) = 10 + 20t − 15t²,
+    // peaking at r = 50/3 at t = 2/3.
+    let join_pts = [
+        (10.0, -4.0),
+        (20.0, -2.0),
+        (15.0, 0.0),
+        (12.5, 1.0),
+        (10.0, 4.0),
+    ];
+    let join_curve = BSpline::new(
+        2,
+        vec![0.0, 0.0, 0.0, 1.0, 1.0, 2.0, 2.0, 2.0],
+        join_pts
+            .iter()
+            .map(|&(x, y)| Vec3::new(x, y, 0.0))
+            .collect(),
+    )
+    .unwrap();
+    let join_profile = |x_close: f64| {
+        let mut segments = vec![NamedSegment::new(
+            Segment::Spline {
+                curve: join_curve.clone(),
+                reversed: false,
+            },
+            "side",
+        )];
+        let corners = [
+            Vec2::new(10.0, 4.0),
+            Vec2::new(x_close, 4.0),
+            Vec2::new(x_close, -4.0),
+            Vec2::new(10.0, -4.0),
+        ];
+        for w in corners.windows(2) {
+            segments.push(NamedSegment::new(Segment::Line { a: w[0], b: w[1] }, "cap"));
+        }
+        Profile {
+            loops: vec![ProfileLoop { segments }],
+        }
+    };
+    let r_peak = 50.0 / 3.0;
+    let join_rev = revolve(&join_profile(0.0), &xz, Vec3::ZERO, Vec3::Z, TAU, "j").unwrap();
+    let side = join_rev
+        .face_ids()
+        .find(|&f| matches!(join_rev.face(f).surface, Surface::Revolution(_)))
+        .unwrap();
+    for bb in [
+        measure::bbox(&join_rev),
+        measure::loose_bbox(&join_rev),
+        measure::face_bbox(&join_rev, side),
+    ] {
+        assert!((bb.min.x + r_peak).abs() < tol::LINEAR, "{bb:?}");
+        assert!((bb.max.x - r_peak).abs() < tol::LINEAR, "{bb:?}");
+        assert!((bb.min.y + r_peak).abs() < tol::LINEAR, "{bb:?}");
+        assert!((bb.max.y - r_peak).abs() < tol::LINEAR, "{bb:?}");
+    }
+    let join_off = along_curve_with(&join_profile(5.0), &xz, &path, (0.0, PI), &opts, "j").unwrap();
+    assert!(check::check(&join_off).is_empty());
+    let want_join_y = delta + r_peak.hypot(delta);
+    for bb in [measure::bbox(&join_off), measure::loose_bbox(&join_off)] {
+        assert!(
+            (bb.max.y - want_join_y).abs() < tol::LINEAR,
+            "join_off max.y {} vs {want_join_y}",
+            bb.max.y
+        );
+    }
+
+    // 2. Narrow-span cubic NURBS (unit and rational weights) and tilted multi-span B-spline.
+    let knots = vec![
+        0.0, 0.0, 0.0, 0.0, 0.43, 0.445, 0.46, 0.475, 0.49, 1.0, 1.0, 1.0, 1.0,
+    ];
+    let peak_ctrl: Vec<Vec3> = (0..9)
+        .map(|i| {
+            let z = 8.0 * (knots[i + 1] + knots[i + 2] + knots[i + 3]) / 3.0 - 4.0;
+            let x = if i == 4 { 10.3 } else { 10.0 };
+            Vec3::new(x, z, 0.0)
+        })
+        .collect();
+    let close_at_5 = |seg: Segment| {
+        let mut segments = vec![NamedSegment::new(seg, "side")];
+        let corners = [
+            Vec2::new(10.0, 4.0),
+            Vec2::new(5.0, 4.0),
+            Vec2::new(5.0, -4.0),
+            Vec2::new(10.0, -4.0),
+        ];
+        for w in corners.windows(2) {
+            segments.push(NamedSegment::new(Segment::Line { a: w[0], b: w[1] }, "cap"));
+        }
+        Profile {
+            loops: vec![ProfileLoop { segments }],
+        }
+    };
+    for (w4, r_true) in [(1.0_f64, 10.2_f64), (2.0, 10.24)] {
+        let mut weights = vec![1.0; 9];
+        weights[4] = w4;
+        let nc = NurbsCurve::new(3, knots.clone(), peak_ctrl.clone(), Some(weights)).unwrap();
+        let prof = close_at_5(Segment::Nurbs {
+            curve: nc,
+            reversed: false,
+        });
+        let solid = along_curve_with(&prof, &xz, &path, (0.0, PI), &opts, "p").unwrap();
+        assert!(check::check(&solid).is_empty());
+        let want_y = delta + r_true.hypot(delta);
+        for bb in [measure::bbox(&solid), measure::loose_bbox(&solid)] {
+            assert!(
+                (bb.max.y - want_y).abs() < tol::LINEAR,
+                "w4={w4} max.y {} vs {want_y}",
+                bb.max.y
+            );
+        }
+    }
+
+    let bs = BSpline::new(3, knots, peak_ctrl).unwrap();
+    let peak_bs_prof = close_at_5(Segment::Spline {
+        curve: bs.clone(),
+        reversed: false,
+    });
+    let tilt = Transform::rotation(Vec3::ZERO, Vec3::X, -0.01);
+    let tilted_xz = xz.transformed(&tilt);
+    let tilted_path = Curve::Circle(Circle {
+        frame: Frame::new(Vec3::Y * delta, Vec3::Z, Vec3::X)
+            .unwrap()
+            .transformed(&tilt),
+        radius,
+    });
+    let tilted = along_curve_with(
+        &peak_bs_prof,
+        &tilted_xz,
+        &tilted_path,
+        (0.0, PI),
+        &opts,
+        "t",
+    )
+    .unwrap();
+    assert!(check::check(&tilted).is_empty());
+    let p_mid = bs.eval(0.46);
+    let world_mid = tilted_xz.at(p_mid.x, p_mid.y);
+    let axis_origin = tilt.point(Vec3::Y * delta);
+    let axis_dir = tilt.vector(Vec3::Z);
+    let mut best_y = f64::NEG_INFINITY;
+    for k in 0..=180 {
+        let ang = PI * k as f64 / 180.0;
+        let q = Transform::rotation(axis_origin, axis_dir, ang).point(world_mid);
+        best_y = best_y.max(q.y);
+    }
+    let bb = measure::bbox(&tilted);
     assert!(
-        (bb.max.y - want_max_y).abs() < tol::LINEAR,
-        "max.y {} vs {want_max_y}",
+        bb.max.y >= best_y - tol::LINEAR,
+        "tilted max.y {} below sample {best_y}",
         bb.max.y
     );
+
+    // 3. Near-axial revolution query at R = 5000 mm must not lose the true azimuth.
+    let a = Vec3::new(9e-11, 0.0, 1.0).unit().unwrap();
+    let sk = Frame::new(Vec3::ZERO, Vec3::Y.cross(a), Vec3::Y).unwrap();
+    let r_big = 5000.0;
+    let ell = Profile {
+        loops: vec![ProfileLoop {
+            segments: vec![NamedSegment::new(
+                Segment::Ellipse {
+                    center: Vec2::new(r_big, 0.0),
+                    rotation: 0.0,
+                    major: 2.0,
+                    minor: 1.0,
+                    start: 0.0,
+                    sweep: TAU,
+                },
+                "ell",
+            )],
+        }],
+    }
+    .normalized()
+    .unwrap();
+    let ring = revolve(&ell, &sk, Vec3::ZERO, a, TAU, "a").unwrap();
+    let face = ring
+        .face_ids()
+        .find(|&f| matches!(ring.face(f).surface, Surface::Revolution(_)))
+        .unwrap();
+    let actual_z = ring.face(face).surface.eval(FRAC_PI_2, FRAC_PI_2).z;
+    for bb in [
+        measure::bbox(&ring),
+        measure::loose_bbox(&ring),
+        measure::face_bbox(&ring, face),
+    ] {
+        assert!(
+            bb.max.z >= actual_z - 1e-12,
+            "near-axial max.z {} below {actual_z}",
+            bb.max.z
+        );
+    }
 }
 
 #[test]
