@@ -7819,7 +7819,7 @@ fn fill_past_short_edge(
         }
         farthest = farthest.max(turn);
         if let Some(r) = notch {
-            if away || b.norm() > r {
+            if away || e.norm() > r {
                 a = b;
                 continue;
             }
