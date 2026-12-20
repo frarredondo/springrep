@@ -1,8 +1,8 @@
 //! Tangent loft ends: the sides leave an end section along the faces beside it. Each column's
 //! derivative across the sections at its control points on the end row is set by collocation at
 //! the Greville points of its rail there (C. de Boor, "A Practical Guide to Splines", Springer,
-//! 1978), and the column is refined by knot insertion until the derivative lies in the tangent
-//! planes between those points too.
+//! 1978). Where the derivative leaves the tangent planes between those points, the column is
+//! raised to a cubic and its spans there halved by knot insertion until it lies in them.
 
 use super::{
     ColumnEnds,
@@ -20,6 +20,9 @@ use crate::{
 
 /// The most times a column's spans are halved for its derivative to lie in the tangent planes.
 const MAX_HALVINGS: usize = 16;
+
+/// The degree a column is raised to before its spans are halved.
+const CUBIC: usize = 3;
 
 /// A loop's tangent end on one row: the surface beside each column's piece there, the section
 /// plane's normal along the loft, and the derivative's length at each Greville point.
@@ -59,22 +62,41 @@ pub(super) fn derivatives(
                 out.push(fitted);
                 break;
             }
+            if columns[j][0].degree < CUBIC {
+                // Below a cubic the collocation holds the direction only to second order between
+                // Greville points, too slowly to halve down to the angular tolerance.
+                for rail in &mut columns[j] {
+                    *rail = rail.elevated(CUBIC);
+                }
+                continue;
+            }
             if halvings == MAX_HALVINGS {
                 return Err(Error::Numerical(
                     "a tangent loft end does not settle into the faces beside its section".into(),
                 ));
             }
             halvings += 1;
-            wanting.sort_by(f64::total_cmp);
-            wanting.dedup();
+            let cuts = halved_spans(&columns[j][0].knots, &wanting);
             for rail in &mut columns[j] {
-                for &t in &wanting {
+                for &t in &cuts {
                     rail.insert(t);
                 }
             }
         }
     }
     Ok(out)
+}
+
+/// The middle of every span of `knots` that holds one of `at`, of both spans either side of one
+/// that is a knot: never a knot already, so each span is halved evenly.
+fn halved_spans(knots: &[f64], at: &[f64]) -> Vec<f64> {
+    let mut breaks = knots.to_vec();
+    breaks.dedup();
+    breaks
+        .windows(2)
+        .filter(|w| at.iter().any(|&u| w[0] <= u && u <= w[1]))
+        .map(|w| 0.5 * (w[0] + w[1]))
+        .collect()
 }
 
 /// The derivative's direction at the vertex where each column starts on `end`'s row: along the
@@ -117,6 +139,20 @@ fn fit(
         .map(|m| rail.knots[m + 1..=m + p].iter().sum::<f64>() / p as f64)
         .collect();
     let weight = |b: &[f64]| b.iter().zip(&rail.pw).map(|(b, h)| b * h[3]).sum::<f64>();
+    // The tangent plane at `u`: the direction square to the rail, then the rail's own.
+    let plane = |u: f64| -> Result<(Vec3, Vec3)> {
+        let (at, tangent) = curve.d1(u);
+        let square = along_loft(normal_at(surface, at)?.cross(tangent), end.along)?;
+        let along = tangent
+            .unit()
+            .ok_or_else(|| Error::Numerical("a loft section stops along its edge".into()))?;
+        Ok((square, along))
+    };
+    let turn = |u: f64, corner: Vec3| -> Result<f64> {
+        let (square, along) = plane(u)?;
+        Ok(corner.dot(along).atan2(corner.dot(square)))
+    };
+    let turns = [turn(0.0, corners[0])?, turn(1.0, corners[1])?];
     let mut rows: Vec<SparseRow> = Vec::with_capacity(n);
     let mut x: Vec<Hom> = Vec::with_capacity(n);
     for (m, &u) in greville.iter().enumerate() {
@@ -124,8 +160,12 @@ fn fit(
             0 => corners[0],
             _ if m == n - 1 => corners[1],
             _ => {
-                let (at, tangent) = curve.d1(u);
-                along_loft(normal_at(surface, at)?.cross(tangent), end.along)?
+                // Turned from square in the tangent plane as far as the vertices are, by an angle
+                // running from one's to the other's: a direction that jumped at a vertex could
+                // not be followed to the angular tolerance.
+                let (square, along) = plane(u)?;
+                let angle = turns[0] + (turns[1] - turns[0]) * u;
+                square * angle.cos() + along * angle.sin()
             }
         };
         let b = basis(p, &rail.knots, u);
