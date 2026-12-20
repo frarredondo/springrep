@@ -1184,12 +1184,15 @@ fn ruled_outlines(s: &Surface, polys: &[Vec<Vec2>], d: Vec3) -> Vec<(StrokeCurve
     if lo.x >= hi.x {
         return Vec::new();
     }
-    // `n·d` at either end of the ruling at `u`.
+    // `n·d` at either end of the ruling at `u`, zero where an end has no normal, as at an apex.
     let cosines = |u: f64| {
         [0.0, 1.0].map(|v| {
             let (_, su, sv) = s.d1(u, v);
             let n = su.cross(sv);
-            n.dot(d) / n.norm()
+            match n.norm() {
+                0.0 => 0.0,
+                norm => n.dot(d) / norm,
+            }
         })
     };
     let mut ends = vec![lo.x];
@@ -1235,7 +1238,9 @@ fn ruled_outlines(s: &Surface, polys: &[Vec<Vec2>], d: Vec3) -> Vec<(StrokeCurve
         let ruling = |u: f64| rulings.contains(&u);
         let t0 = if ruling(w[0]) { w[0] + near } else { w[0] };
         let t1 = if ruling(w[1]) { w[1] - near } else { w[1] };
-        out.push((branch.clone(), t0, t1));
+        if t1 > t0 {
+            out.push((branch.clone(), t0, t1));
+        }
     }
     out
 }
