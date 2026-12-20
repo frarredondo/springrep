@@ -99,6 +99,13 @@ faces, and only those that may be the nearest are placed on the surface. A
 21-solid assembly of sectors cut from revolved spline profiles reads in 4.6 s
 instead of 21 s, and in 46 CPU seconds instead of 274 (#810).
 
+`draw::scene` and `draw::hidden_lines` draw the outlines of ruled and spline
+faces from any view, and of a face turned about an axis seen off that axis and
+off square to it. They drew none before. A ruling along which the line of sight
+grazes a ruled face is drawn as a line, and its piece gives that line as its
+`curve`. The other new outlines give none, as a ring torus's seen obliquely does
+(#773).
+
 ## 2.5.0
 
 `boolean::imprint` takes `Glue::Partial` and `Glue::Full`, the caller's promise
