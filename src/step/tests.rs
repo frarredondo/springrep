@@ -745,6 +745,255 @@ fn assemblies_place_each_instance_in_file_units() {
     assert_eq!(b.name_counts().len(), 12);
 }
 
+/// The `edge_start` and `edge_end` of `EDGE_CURVE` `id`.
+fn edge_curve_ends(file: &super::part21::File, id: u64) -> (u64, u64) {
+    let a = file.get(id).and_then(|e| e.part("EDGE_CURVE")).unwrap();
+    (a[1].as_ref().unwrap(), a[2].as_ref().unwrap())
+}
+
+/// The point of `VERTEX_POINT` `id`, in a file in millimetres.
+fn vertex_point_at(file: &super::part21::File, id: u64) -> Point3 {
+    let a = file.get(id).and_then(|e| e.part("VERTEX_POINT")).unwrap();
+    super::geometry::Geometry::new(file)
+        .point(a[1].as_ref().unwrap())
+        .unwrap()
+}
+
+/// The `VERTEX_POINT` an edge read from `EDGE_CURVE` `id` starts at, where it runs `along` it.
+fn first_vertex(file: &super::part21::File, (id, along): (u64, bool)) -> u64 {
+    let (start, end) = edge_curve_ends(file, id);
+    if along { start } else { end }
+}
+
+/// A block written and read back: each of its 12 edges is one of the file's 12 `EDGE_CURVE`s and
+/// starts where its sense says, and each of its 8 vertices one of the 8 `VERTEX_POINT`s, at its
+/// point.
+#[test]
+fn a_block_read_back_names_the_step_edge_and_vertex_of_each_edge_and_vertex() {
+    let text = write(&block("b", [0.0; 3], [10.0, 20.0, 30.0]), "part").unwrap();
+    let imp = read(text.as_bytes(), "imp").unwrap();
+    let file = super::part21::parse(text.as_bytes()).unwrap();
+    let c = &imp.brep;
+    assert_eq!(c.edge_ids().count(), 12);
+    assert_eq!(imp.edge_sources.len(), 12);
+    let mut ids = Vec::new();
+    for (e, sources) in c.edge_ids().zip(&imp.edge_sources) {
+        let &[source] = &sources[..] else {
+            panic!("edge {e:?} from {sources:?}");
+        };
+        ids.push(source.0);
+        let start = c.edge(e).start;
+        let first = first_vertex(&file, source);
+        assert_eq!(imp.vertex_sources[start.index()], first);
+        assert!(c.vertex(start).point.dist(vertex_point_at(&file, first)) < 1e-12);
+    }
+    ids.sort_unstable();
+    assert_eq!(ids, step_ids(&file, "EDGE_CURVE"));
+    assert_eq!(c.vertex_ids().count(), 8);
+    let mut vertices = imp.vertex_sources.clone();
+    vertices.sort_unstable();
+    assert_eq!(vertices, step_ids(&file, "VERTEX_POINT"));
+    for (v, &id) in c.vertex_ids().zip(&imp.vertex_sources) {
+        assert!(c.vertex(v).point.dist(vertex_point_at(&file, id)) < 1e-12);
+    }
+}
+
+/// An `EDGE_CURVE` written from its other end, with `same_sense` turned and each
+/// `ORIENTED_EDGE` of it turned, is the same edge used the same ways: the solid reads the same,
+/// and only that edge's sense differs.
+#[test]
+fn an_edge_curve_written_from_its_other_end_differs_only_in_its_sense() {
+    let text = write(&block("b", [0.0; 3], [10.0, 20.0, 30.0]), "part").unwrap();
+    let file = super::part21::parse(text.as_bytes()).unwrap();
+    let turned_id = step_ids(&file, "EDGE_CURVE")[0];
+    let (start, end) = edge_curve_ends(&file, turned_id);
+    let line = format!("#{turned_id}=EDGE_CURVE('',#{start},#{end},");
+    let rest = &text[text.find(&line).unwrap() + line.len()..];
+    let curve = &rest[..rest.find(',').unwrap()];
+    let mut turned_text = text.replace(
+        &format!("{line}{curve},.T.)"),
+        &format!("#{turned_id}=EDGE_CURVE('',#{end},#{start},{curve},.F.)"),
+    );
+    let [along, against] = ["T", "F"].map(|o| format!("ORIENTED_EDGE('',*,*,#{turned_id},.{o}.)"));
+    turned_text = turned_text
+        .replace(&along, "@")
+        .replace(&against, &along)
+        .replace('@', &against);
+    assert_eq!(
+        text.matches(&along).count() + text.matches(&against).count(),
+        2
+    );
+    assert_eq!(
+        text.matches(&along).count(),
+        turned_text.matches(&against).count()
+    );
+    let (imp, turned) = (
+        read(text.as_bytes(), "imp").unwrap(),
+        read(turned_text.as_bytes(), "imp").unwrap(),
+    );
+    assert!(turned.rejected.is_empty(), "{:?}", turned.rejected);
+    // The reader meets the turned edge's ends the other way round, so they are numbered so.
+    let (b, c) = (&imp.brep, &turned.brep);
+    let ends = |x: &Brep, e| [x.edge(e).start, x.edge(e).end].map(|v| x.vertex(v).point);
+    assert_eq!(b.edge_ids().count(), c.edge_ids().count());
+    for (e, f) in b.edge_ids().zip(c.edge_ids()) {
+        assert_eq!(ends(b, e), ends(c, f));
+        assert_eq!(b.edge(e).range, c.edge(f).range);
+    }
+    let source_at = |p: Point3| {
+        c.vertex_ids()
+            .find(|&w| c.vertex(w).point == p)
+            .map(|w| turned.vertex_sources[w.index()])
+    };
+    assert_eq!(b.vertex_ids().count(), c.vertex_ids().count());
+    for v in b.vertex_ids() {
+        assert_eq!(
+            source_at(b.vertex(v).point),
+            Some(imp.vertex_sources[v.index()])
+        );
+    }
+    assert_eq!(imp.face_sources, turned.face_sources);
+    let (vb, vc) = (measure::volume(b), measure::volume(c));
+    assert!((vb - vc).abs() <= 1e-12 * vb, "volume {vc} vs {vb}");
+    let mut changed = 0;
+    for (x, y) in imp.edge_sources.iter().zip(&turned.edge_sources) {
+        if x[0].0 == turned_id {
+            assert_eq!(y, &[(turned_id, !x[0].1)]);
+            changed += 1;
+        } else {
+            assert_eq!(x, y);
+        }
+    }
+    assert_eq!(changed, 1);
+}
+
+/// The block less a bore of [`a_solid_touching_itself_along_a_line_is_one_solid_read_back_joined`]:
+/// the edge read from the two `EDGE_CURVE`s along the contact lists both, each in its sense, and
+/// every other edge its one.
+#[test]
+fn a_contact_edge_lists_both_step_edges_it_was_joined_from() {
+    let a = block("a", [0.0, 0.0, 0.0], [12.0, 10.0, 8.0]);
+    let frame = Frame::new(Vec3::new(-1.0, 5.0, 5.0), Vec3::X, Vec3::Y).unwrap();
+    let bore = extrude(&Profile::circle(Vec2::ZERO, 6.0), &frame, 14.0, "c").unwrap();
+    let text = write(&boolean::difference(&a, &bore).unwrap(), "part").unwrap();
+    let imp = read(text.as_bytes(), "imp").unwrap();
+    assert!(imp.rejected.is_empty(), "{:?}", imp.rejected);
+    let file = super::part21::parse(text.as_bytes()).unwrap();
+    let c = &imp.brep;
+    let contact: Vec<_> = c.radial_edges().collect();
+    assert_eq!(contact.len(), 1);
+    let mut listed = Vec::new();
+    for e in c.edge_ids().filter(|&e| !c.edge(e).is_degenerate()) {
+        let sources = &imp.edge_sources[e.index()];
+        listed.extend(sources.iter().map(|s| s.0));
+        if e != contact[0] {
+            assert_eq!(sources.len(), 1, "edge {e:?} from {sources:?}");
+            continue;
+        }
+        assert_eq!(sources.len(), 2, "{sources:?}");
+        let edge = c.edge(e);
+        let (p, q) = (c.vertex(edge.start).point, c.vertex(edge.end).point);
+        for &(id, along) in sources {
+            let (start, end) = edge_curve_ends(&file, id);
+            let (s, t) = (vertex_point_at(&file, start), vertex_point_at(&file, end));
+            let at = |a: Point3, b: Point3| a.dist(b) < 1e-9;
+            assert!(at(s, p) && at(t, q) || at(s, q) && at(t, p));
+            assert_eq!(along, at(s, p), "#{id}");
+        }
+    }
+    listed.sort_unstable();
+    assert_eq!(listed, step_ids(&file, "EDGE_CURVE"));
+    for (v, &id) in c.vertex_ids().zip(&imp.vertex_sources) {
+        assert!(c.vertex(v).point.dist(vertex_point_at(&file, id)) < 1e-9);
+    }
+}
+
+/// A band of a linear extrusion read from `extrusion-band.step`, whose four closed `EDGE_CURVE`s
+/// all have `same_sense` true. The read splits two of them at a vertex of its own each, from which
+/// it runs the seams of the two curved faces: those vertices and seams come from nothing in the
+/// file, and the halves of each split edge both come from it, in its sense.
+#[test]
+fn the_vertices_and_seams_a_read_makes_name_no_step_instance() {
+    let text = include_bytes!("fixtures/extrusion-band.step");
+    let imp = read(text, "tube").unwrap();
+    assert!(imp.rejected.is_empty(), "{:?}", imp.rejected);
+    let c = &imp.brep;
+    assert_eq!(c.edge_ids().count(), 8);
+    let mut vertices = imp.vertex_sources.clone();
+    vertices.sort_unstable();
+    assert_eq!(vertices, [0, 0, 15, 23, 31, 39]);
+    let mut seams = 0;
+    let mut pieces: std::collections::BTreeMap<u64, Vec<bool>> = Default::default();
+    for e in c.edge_ids() {
+        let sources = &imp.edge_sources[e.index()];
+        match &sources[..] {
+            [] => {
+                let faces: Vec<_> = c.edge_uses(e).iter().map(|&u| c.coedge_face(u)).collect();
+                assert!(
+                    faces.len() == 2 && faces[0] == faces[1],
+                    "{e:?} in {faces:?}"
+                );
+                seams += 1;
+            }
+            &[(id, along)] => pieces.entry(id).or_default().push(along),
+            _ => panic!("edge {e:?} from {sources:?}"),
+        }
+    }
+    assert_eq!(seams, 2);
+    assert_eq!(pieces.keys().copied().collect::<Vec<_>>(), [21, 29, 37, 45]);
+    assert_eq!(
+        pieces.values().filter(|halves| halves.len() == 2).count(),
+        2
+    );
+    assert!(pieces.values().flatten().all(|&along| along));
+}
+
+/// Each instance of a two-instance assembly copied on its own: its faces, edges and vertices carry
+/// the sources the import gives those it copies.
+#[test]
+fn a_body_copied_on_its_own_keeps_its_sources() {
+    let text = assembly_text(false);
+    let imp = read(text.as_bytes(), "imp").unwrap();
+    assert!(imp.rejected.is_empty(), "{:?}", imp.rejected);
+    let b = &imp.brep;
+    assert_eq!(imp.edge_sources.len(), b.edge_ids().count());
+    assert_eq!(imp.vertex_sources.len(), b.vertex_ids().count());
+    // No two vertices of the two placed blocks coincide, so a copied vertex is the import's at its
+    // point, and a copied edge the import's between its ends.
+    let vertex_at = |p: Point3| {
+        b.vertex_ids()
+            .find(|&v| b.vertex(v).point.dist(p) < 1e-9)
+            .unwrap()
+    };
+    for i in 0..2 {
+        let (copy, sources) = imp.body_sources(i);
+        assert_eq!(sources.faces, imp.body(i).1);
+        assert_eq!(sources.edges.len(), copy.edge_ids().count());
+        assert_eq!(sources.vertices.len(), copy.vertex_ids().count());
+        for v in copy.vertex_ids() {
+            let from = vertex_at(copy.vertex(v).point);
+            assert_ne!(sources.vertices[v.index()], 0);
+            assert_eq!(
+                sources.vertices[v.index()],
+                imp.vertex_sources[from.index()]
+            );
+        }
+        for e in copy.edge_ids() {
+            let ends = |x: &Brep, e| [x.edge(e).start, x.edge(e).end].map(|v| x.vertex(v).point);
+            let [p, q] = ends(&copy, e);
+            let from = b
+                .edge_ids()
+                .find(|&f| {
+                    let [s, t] = ends(b, f);
+                    s.dist(p) < 1e-9 && t.dist(q) < 1e-9
+                })
+                .unwrap();
+            assert_eq!(sources.edges[e.index()].len(), 1);
+            assert_eq!(sources.edges[e.index()], imp.edge_sources[from.index()]);
+        }
+    }
+}
+
 /// [`assembly_text`] used once, 10 mm along x, by a root that gives it no shape definition.
 fn subassembly_text() -> String {
     assembly_text(false).replace(
@@ -1426,6 +1675,12 @@ fn faceted_solids_read_their_polygons() {
         imp.face_sources,
         (0..6).rev().map(|i| 107 + 10 * i).collect::<Vec<_>>()
     );
+    // Its polygons' sides and corners are no `EDGE_CURVE` or `VERTEX_POINT`.
+    assert_eq!(
+        imp.edge_sources,
+        vec![Vec::new(); imp.brep.edge_ids().count()]
+    );
+    assert_eq!(imp.vertex_sources, vec![0; imp.brep.vertex_ids().count()]);
     assert!((measure::volume(&imp.brep) - 24.0).abs() < 1e-12);
 }
 
@@ -4192,6 +4447,8 @@ END-ISO-10303-21;
     assert!((measure::volume(&imp.brep) - 1.0 / 6.0).abs() < 1e-12);
     assert_eq!(imp.brep.face_count(), 4);
     assert_eq!(imp.face_sources, [0; 4]);
+    assert_eq!(imp.edge_sources, vec![Vec::new(); 6]);
+    assert_eq!(imp.vertex_sources, [0; 4]);
 }
 
 #[test]
