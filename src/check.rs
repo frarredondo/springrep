@@ -605,6 +605,7 @@ fn checked(
     };
 
     for e in b.edge_ids() {
+        ctx.poll()?;
         let edge = b.edge(e);
         if edge.range.0.partial_cmp(&edge.range.1) != Some(std::cmp::Ordering::Less) {
             issue(format!("edge {} has an empty range", e.index()));
@@ -646,7 +647,10 @@ fn checked(
             .as_ref()
             .is_some_and(|m| m.get(&v).is_some() && m.get(&v) != m.get(&w))
     };
-    for (v, w) in coincident_vertices(b) {
+    for (k, (v, w)) in coincident_vertices(ctx, b)?.into_iter().enumerate() {
+        if k.is_multiple_of(COINCIDENT_POLL_INTERVAL) {
+            ctx.poll()?;
+        }
         if apart(v, w) {
             continue;
         }
@@ -657,6 +661,7 @@ fn checked(
         ));
     }
     for e in b.edge_ids() {
+        ctx.poll()?;
         let edge = b.edge(e);
         let Some(c) = &edge.curve else { continue };
         let len = chords_length(c, edge.range);
@@ -670,6 +675,7 @@ fn checked(
 
     // Several fans of faces may meet at a vertex: pieces of the solid touch there.
     for e in b.edge_ids() {
+        ctx.poll()?;
         let u = b.edge_uses(e);
         if b.edge(e).is_degenerate() {
             if u.len() != 1 {
@@ -3156,12 +3162,17 @@ fn crossing_from_shared_vertex(
     None
 }
 
+/// How many inner candidate checks or coincident pairs pass between periodic cancellation polls.
+const COINCIDENT_POLL_INTERVAL: usize = 4096;
+
 /// Pairs of distinct vertices closer than the linear tolerance.
-fn coincident_vertices(b: &Brep) -> Vec<(VertexId, VertexId)> {
+fn coincident_vertices(ctx: &Ctx, b: &Brep) -> Result<Vec<(VertexId, VertexId)>> {
     let cell = |x: f64| (x / (4.0 * tol::LINEAR)).floor() as i64;
     let mut grid: IdMap<[i64; 3], Vec<VertexId>> = IdMap::default();
     let mut out = Vec::new();
+    let mut checks = 0usize;
     for v in b.vertex_ids() {
+        ctx.poll()?;
         let p = b.vertex(v).point;
         if !(p.x.is_finite() && p.y.is_finite() && p.z.is_finite()) {
             continue;
@@ -3175,6 +3186,10 @@ fn coincident_vertices(b: &Brep) -> Vec<(VertexId, VertexId)> {
                         .into_iter()
                         .flatten()
                     {
+                        checks += 1;
+                        if checks.is_multiple_of(COINCIDENT_POLL_INTERVAL) {
+                            ctx.poll()?;
+                        }
                         if b.vertex(w).point.dist(p) <= tol::LINEAR {
                             out.push((w, v));
                         }
@@ -3188,7 +3203,7 @@ fn coincident_vertices(b: &Brep) -> Vec<(VertexId, VertexId)> {
     // cells are too small to find: a sweep along x finds those pairs.
     let (tolerant, _) = b.tolerant();
     if tolerant.is_empty() {
-        return out;
+        return Ok(out);
     }
     let widest = tolerant.iter().map(|&(_, t)| t).fold(tol::LINEAR, f64::max);
     let mut by_x: Vec<(f64, VertexId)> = b
@@ -3198,10 +3213,14 @@ fn coincident_vertices(b: &Brep) -> Vec<(VertexId, VertexId)> {
         .collect();
     by_x.sort_by(|a, b| a.0.total_cmp(&b.0));
     for &(v, tv) in &tolerant {
+        ctx.poll()?;
         let p = b.vertex(v).point;
         let reach = tol::between(tv, widest);
         let from = by_x.partition_point(|&(x, _)| x < p.x - reach);
-        for &(x, w) in &by_x[from..] {
+        for (m, &(x, w)) in by_x[from..].iter().enumerate() {
+            if (m + 1).is_multiple_of(COINCIDENT_POLL_INTERVAL) {
+                ctx.poll()?;
+            }
             if x > p.x + reach {
                 break;
             }
@@ -3214,7 +3233,7 @@ fn coincident_vertices(b: &Brep) -> Vec<(VertexId, VertexId)> {
             }
         }
     }
-    out
+    Ok(out)
 }
 
 /// How many fans of faces meet at each vertex: following each corner there across the edge it
