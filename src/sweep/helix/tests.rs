@@ -702,3 +702,66 @@ fn assemble_polls_before_cloning_each_turn_piece() {
         );
     }
 }
+
+#[test]
+fn assemble_skips_remaining_spline_columns_after_cancellation() {
+    use crate::{ctx::Ctx, error::Error, profile::PointsInterp};
+    let screw = Helix {
+        origin: Point3::ZERO,
+        axis: Vec3::Z,
+        rise: 1.2 / TAU,
+        sign: 1.0,
+    };
+    let frame = Frame::new(Point3::ZERO, Vec3::Y, Vec3::X).unwrap();
+    let pts: Vec<Vec2> = (0..12)
+        .map(|k| {
+            let a = TAU * k as f64 / 12.0;
+            Vec2::new(5.0 + 0.2 * a.cos(), 0.2 * a.sin())
+        })
+        .collect();
+    let prof = Profile::points(&pts, PointsInterp::PeriodicSpline, "wall")
+        .unwrap()
+        .normalized()
+        .unwrap();
+    let seg = &prof.loops[0].segments[0];
+    let placed = seg.segment.place(&frame);
+    let rail = Rail::of_curve(&placed.curve, placed.range.0, placed.range.1).unwrap();
+    let nv = rail.pw.len();
+    assert!(nv >= 12, "expected >= 12 control points, got {nv}");
+    let loops = vec![vec![Seg {
+        rail,
+        name: std::collections::BTreeSet::from(["wall".into()]),
+    }]];
+
+    let angle = TAU;
+    let nodes = nodes(angle, 6.0);
+    let ku = knots(&nodes);
+    let ctx = Ctx::new();
+    let calls = std::cell::Cell::new(0usize);
+    // Call 1 builds the corner helix in `rings`; calls 2..=1+nv build the spline surface columns.
+    // Canceling on call 3 must skip the remaining columns instead of evaluating all `1 + nv`.
+    let motion = Motion {
+        degree: DEGREE,
+        knots: ku,
+        range: (0.0, angle),
+        column: Box::new(|p| {
+            let n = calls.get() + 1;
+            calls.set(n);
+            if n == 3 {
+                ctx.cancel();
+            }
+            column(&screw, p, &nodes)
+        }),
+        at_end: Box::new(|p| screw.at(p, angle)),
+        velocity: Box::new(|p| screw.d3(p, 0.0)[1]),
+        end_frame: frame.transformed(&screw.transform(angle)),
+        screw: Some(screw),
+    };
+    let res = assemble(&ctx, &loops, frame, &motion, "h");
+    assert!(matches!(res, Err(Error::Canceled)), "got {res:?}");
+    assert_eq!(
+        calls.get(),
+        3,
+        "expected remaining spline columns to be skipped after cancel on call 3 (total nv={nv})"
+    );
+}

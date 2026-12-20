@@ -2095,4 +2095,63 @@ mod tests {
         let closed = shell(&cyl, &[stale], 1.0, Wall::Inward, "s").unwrap();
         assert_eq!(closed.face_count(), 6);
     }
+
+    #[test]
+    fn direct_shell_guard_polls_openings_and_cancels_before_opening() {
+        let cube =
+            crate::primitive::block(&Frame::WORLD, Vec3::new(20.0, 20.0, 20.0), "b").unwrap();
+        let all_edges: Vec<EdgeId> = cube.edge_ids().collect();
+        let rounded = blend::fillet_edges(&cube, &all_edges, 2.0, "r").unwrap();
+        let top = measure::face_at(&rounded, Vec3::new(10.0, 10.0, 20.0))
+            .unwrap()
+            .0;
+        let coedges: u64 = rounded
+            .face(top)
+            .loops
+            .iter()
+            .map(|&lp| rounded.lp(lp).coedges.len() as u64)
+            .sum();
+        assert!(coedges >= 4, "expected >= 4 boundary coedges on top");
+
+        // Warm shared memos on `rounded` first so poll counts compare identically.
+        let (plain_direct, count) =
+            local::counted(|| shell_in(&Ctx::NONE, &rounded, &[top], 1.0, Wall::Inward, "s"));
+        let plain_direct = plain_direct.unwrap();
+        assert_eq!(
+            count, 1,
+            "expected eligible rounded box to take direct path"
+        );
+
+        let ctx_opened = Ctx::canceling_at(u64::MAX);
+        let plain_opened = opened(&ctx_opened, &rounded, &[top], 1.0, Wall::Inward, "s").unwrap();
+        assert_eq!(plain_opened, plain_direct);
+        let opened_polls = ctx_opened.polls();
+
+        let ctx_direct = Ctx::canceling_at(u64::MAX);
+        let (got, got_count) =
+            local::counted(|| shell_in(&ctx_direct, &rounded, &[top], 1.0, Wall::Inward, "s"));
+        assert_eq!(got.unwrap(), plain_direct);
+        assert_eq!(got_count, 1);
+        let direct_polls = ctx_direct.polls();
+        let guard_polls = 1 + coedges;
+        assert!(
+            direct_polls >= opened_polls + guard_polls,
+            "expected direct-guard polls (>= {}), got {direct_polls} (opened={opened_polls})",
+            opened_polls + guard_polls
+        );
+        for n in [1, 1 + coedges / 2, guard_polls] {
+            let (res, c) = local::counted(|| {
+                shell_in(
+                    &Ctx::canceling_at(n),
+                    &rounded,
+                    &[top],
+                    1.0,
+                    Wall::Inward,
+                    "s",
+                )
+            });
+            assert!(matches!(res, Err(Error::Canceled)), "poll {n}");
+            assert_eq!(c, 0, "canceled guard must not fall through to opened");
+        }
+    }
 }
