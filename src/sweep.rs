@@ -1124,6 +1124,7 @@ enum Sweep {
 struct Axis {
     origin: Point3,
     frame: Frame,
+    off_plane: bool,
 }
 
 impl Axis {
@@ -1139,6 +1140,22 @@ impl Axis {
     fn at_height(&self, h: f64) -> Frame {
         self.frame.translated(self.frame.z * h)
     }
+
+    fn frame_at(&self, p: Point3) -> Frame {
+        let h = self.height(p);
+        if !self.off_plane {
+            return self.at_height(h);
+        }
+        let d = p - self.origin;
+        let radial = self.frame.x * d.dot(self.frame.x) + self.frame.y * d.dot(self.frame.y);
+        let x = radial.unit().unwrap_or(self.frame.x);
+        Frame {
+            origin: self.origin + self.frame.z * h,
+            x,
+            y: self.frame.z.cross(x),
+            z: self.frame.z,
+        }
+    }
 }
 
 fn classify(axis: &Axis, s: &PlacedSegment) -> Sweep {
@@ -1147,19 +1164,25 @@ fn classify(axis: &Axis, s: &PlacedSegment) -> Sweep {
         Curve::Line(l) => {
             let (rho, h) = (axis.radius(l.origin), axis.height(l.origin));
             let (dr, dh) = (l.dir.dot(e_rho), l.dir.dot(a));
-            let frame = axis.at_height(h);
             if dr.abs() <= tol::ANGULAR {
                 Sweep::Curved {
-                    surface: Surface::Cylinder(Cylinder { frame, radius: rho }),
+                    surface: Surface::Cylinder(Cylinder {
+                        frame: axis.frame_at(l.origin),
+                        radius: rho,
+                    }),
                     v0: 0.0,
                     dv: dh,
                 }
             } else if dh.abs() <= tol::ANGULAR {
+                let frame = axis.at_height(h);
                 Sweep::Plane {
                     surface: Surface::Plane(Plane { frame }),
                     frame,
                 }
+            } else if axis.off_plane {
+                revolution(axis, &s.curve)
             } else {
+                let frame = axis.at_height(h);
                 let cone = Cone {
                     frame,
                     radius: rho,
@@ -1172,7 +1195,7 @@ fn classify(axis: &Axis, s: &PlacedSegment) -> Sweep {
                 }
             }
         }
-        Curve::Circle(c) => {
+        Curve::Circle(c) if !axis.off_plane => {
             let (rho, h) = (axis.radius(c.frame.origin), axis.height(c.frame.origin));
             let x = c.frame.x;
             let phi0 = x.dot(a).atan2(x.dot(e_rho));
@@ -1245,13 +1268,18 @@ pub fn revolve(
     )?)
 }
 
-fn revolve_motion(frame: &Frame, origin: Point3, dir: Vec3, angle: f64) -> Result<(Vec3, f64)> {
+fn revolve_motion(
+    frame: &Frame,
+    origin: Point3,
+    dir: Vec3,
+    angle: f64,
+    allow_offset: bool,
+) -> Result<(Vec3, f64, bool)> {
     let Some(mut a) = dir.unit() else {
         return invalid("revolve axis has no direction");
     };
-    if a.dot(frame.z).abs() > tol::ANGULAR
-        || (origin - frame.origin).dot(frame.z).abs() > tol::LINEAR
-    {
+    let off_plane = (origin - frame.origin).dot(frame.z).abs() > tol::LINEAR;
+    if a.dot(frame.z).abs() > tol::ANGULAR || (!allow_offset && off_plane) {
         return invalid("revolve axis must lie in the sketch plane");
     }
     let mut angle = angle;
@@ -1265,7 +1293,7 @@ fn revolve_motion(frame: &Frame, origin: Point3, dir: Vec3, angle: f64) -> Resul
     if angle >= TAU - tol::ANGULAR {
         angle = TAU;
     }
-    Ok((a, angle))
+    Ok((a, angle, off_plane))
 }
 
 fn turning(
@@ -1274,17 +1302,26 @@ fn turning(
     origin: Point3,
     a: Vec3,
     full: bool,
+    off_plane: bool,
     touches: &[Vec2],
 ) -> Result<Axis> {
     let mut e_rho = frame.z.cross(a);
     // The signed distance from the axis line, in sketch coordinates: n·p + c.
     let n = Vec2::new(frame.x.dot(e_rho), frame.y.dot(e_rho));
     let c = (frame.origin - origin).dot(e_rho);
-    let (above, below) = across::sides(profile, n, c)?;
+    let (above, below) = if off_plane {
+        // Off the sketch plane the rotation velocity lies in the sketch plane along `n·p + c = 0`,
+        // so the profile must stay strictly on one side of that line by more than the tolerance.
+        let (near_or_above, _) = across::sides(profile, n, c + 2.0 * tol::LINEAR)?;
+        let (_, near_or_below) = across::sides(profile, n, c - 2.0 * tol::LINEAR)?;
+        (near_or_above, near_or_below)
+    } else {
+        across::sides(profile, n, c)?
+    };
     if above && below {
         return invalid("revolve axis crosses the profile");
     }
-    if !full {
+    if !full && !off_plane {
         // Where the profile touches the axis inside a segment, the caps and the side meet in that
         // one point, which only a vertex there lets them share.
         *profile = across::split_at_touches(profile, n, c)?;
@@ -1300,10 +1337,12 @@ fn turning(
             y: a.cross(e_rho),
             z: a,
         },
+        off_plane,
     };
-    if let Some(p) = touches
-        .iter()
-        .find(|p| (n.dot(**p) + c).abs() <= tol::LINEAR)
+    if !off_plane
+        && let Some(p) = touches
+            .iter()
+            .find(|p| (n.dot(**p) + c).abs() <= tol::LINEAR)
     {
         return Err(Error::Unsupported(format!(
             "turning a profile whose loops touch on the axis, at ({:.6}, {:.6})",
@@ -1311,6 +1350,21 @@ fn turning(
         )));
     }
     Ok(axis)
+}
+
+/// [`revolve`] with the axis only required to be parallel to the sketch plane, for circular path
+/// sweeps whose centre lies off it.
+fn revolve_parallel(
+    profile: &Profile,
+    frame: &Frame,
+    origin: Point3,
+    dir: Vec3,
+    angle: f64,
+    feature: &str,
+) -> Result<Brep> {
+    finish(revolve_about(
+        profile, frame, origin, dir, angle, feature, true,
+    )?)
 }
 
 /// [`revolve`] without the check of its result, as [`extrude_unchecked`].
@@ -1322,10 +1376,22 @@ pub(crate) fn revolve_unchecked(
     angle: f64,
     feature: &str,
 ) -> Result<Brep> {
-    let (a, angle) = revolve_motion(frame, origin, dir, angle)?;
+    revolve_about(profile, frame, origin, dir, angle, feature, false)
+}
+
+fn revolve_about(
+    profile: &Profile,
+    frame: &Frame,
+    origin: Point3,
+    dir: Vec3,
+    angle: f64,
+    feature: &str,
+    allow_offset: bool,
+) -> Result<Brep> {
+    let (a, angle, off_plane) = revolve_motion(frame, origin, dir, angle, allow_offset)?;
     let full = angle == TAU;
     let (mut profile, touches) = profile.normalized_touches()?;
-    let axis = turning(&mut profile, frame, origin, a, full, &touches)?;
+    let axis = turning(&mut profile, frame, origin, a, full, off_plane, &touches)?;
     let (e_rho, e_theta) = (axis.frame.x, axis.frame.y);
     // Cut where the loops touch, and the caps' chains round the region, read with the outline
     // counter-clockwise; then the loops turned to run with the turn about the axis.
@@ -1356,7 +1422,7 @@ pub(crate) fn revolve_unchecked(
 
     let mut b = Brep::new();
     let start_frame = Frame {
-        origin,
+        origin: if off_plane { frame.origin } else { origin },
         x: e_rho,
         y: a,
         z: e_rho.cross(a),
@@ -1503,9 +1569,9 @@ pub(crate) fn revolve_run(
     angle: f64,
     feature: &str,
 ) -> Result<Vec<FaceId>> {
-    let (a, angle) = revolve_motion(frame, origin, dir, angle)?;
+    let (a, angle, off_plane) = revolve_motion(frame, origin, dir, angle, false)?;
     let (mut profile, closed) = Profile::run(run)?;
-    let axis = turning(&mut profile, frame, origin, a, angle == TAU, &[])?;
+    let axis = turning(&mut profile, frame, origin, a, angle == TAU, off_plane, &[])?;
     if frame.z.dot(axis.frame.y) < 0.0 {
         profile.loops[0].reverse();
     }
@@ -1558,7 +1624,7 @@ impl RevolutionBuilder {
         feature: &str,
     ) -> Revolved {
         let axis = &self.axis;
-        let (origin, a, e_rho, e_theta) = (axis.origin, axis.frame.z, axis.frame.x, axis.frame.y);
+        let (origin, a, e_theta) = (axis.origin, axis.frame.z, axis.frame.y);
         let (angle, full, turn) = (self.angle, self.full, self.turn);
         let on_axis = |p: Point3| axis.radius(p) <= tol::LINEAR;
         let k = lp.segs.len();
@@ -1580,9 +1646,8 @@ impl RevolutionBuilder {
             .map(|i| {
                 *self.made_rings[ids[i]].get_or_insert_with(|| {
                     (!on_axis(pts[i])).then(|| {
-                        let h = axis.height(pts[i]);
                         let circle = crate::geom::Circle {
-                            frame: axis.at_height(h),
+                            frame: axis.frame_at(pts[i]),
                             radius: axis.radius(pts[i]),
                         };
                         b.add_edge(Curve::Circle(circle), (0.0, angle), v0[i], v1[i])
@@ -1635,10 +1700,15 @@ impl RevolutionBuilder {
             let j = (i + 1) % corners;
             let (ta, tb) = traversal(s);
             let tm = 0.5 * (s.range.0 + s.range.1);
-            let (_, tangent) = s.curve.d1(tm);
+            let (pm, tangent) = s.curve.d1(tm);
             let tangent = if s.forward { tangent } else { -tangent };
             let half = Transform::rotation(origin, a, 0.5 * angle);
-            let outward = half.vector(tangent.cross(e_theta));
+            let along = if axis.off_plane {
+                a.cross(pm - origin)
+            } else {
+                e_theta
+            };
+            let outward = half.vector(tangent.cross(along));
             match sweep {
                 Sweep::Curved {
                     surface,
@@ -1727,21 +1797,17 @@ impl RevolutionBuilder {
                             b.add_loop(face, vec![c]);
                         }
                     } else {
-                        let start = s.curve.eval(s.range.0);
-                        let sr = axis.radius(start);
-                        let (_, d) = s.curve.d1(s.range.0);
-                        let dr = d.dot(e_rho);
-                        let (c, sn) = (angle.cos(), angle.sin());
+                        let c1 = s.curve.transformed(&turn);
                         let mut l = vec![coedge(
                             e0[i].expect("partial sweep has edges"),
                             !s.forward,
-                            affine(Vec2::new(sr, 0.0), Vec2::new(dr, 0.0)),
+                            plane_pcurve(pf, &s.curve, s.curve.eval(ta)),
                         )];
                         l.extend(ring_coedge(j, false));
                         l.push(coedge(
                             e1[i].expect("partial sweep has edges"),
                             s.forward,
-                            affine(Vec2::new(sr * c, sr * sn), Vec2::new(dr * c, dr * sn)),
+                            plane_pcurve(pf, &c1, c1.eval(tb)),
                         ));
                         l.extend(ring_coedge(i, true));
                         b.add_loop(face, l);
