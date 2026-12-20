@@ -329,4 +329,55 @@ mod tests {
         let (lo, hi) = extent(&barrel, Vec3::Z);
         assert!(lo.abs() < 1e-9 && (hi - 10.0).abs() < 1e-9, "{lo} {hi}");
     }
+
+    #[test]
+    fn edge_length_in_polls_during_long_adaptive_subdivision() {
+        use crate::{
+            Error,
+            geom::{Curve, NurbsCurve},
+        };
+        let a = 34_359_738_368.0_f64;
+        let b_knot = a + 1.1;
+        let nurbs = NurbsCurve::new(
+            2,
+            vec![a, a, a, b_knot, b_knot, b_knot],
+            vec![
+                Point3::new(0.0, 0.0, 0.0),
+                Point3::new(1.0, 2.0, 0.0),
+                Point3::new(3.0, 1.0, 0.0),
+            ],
+            None,
+        )
+        .unwrap();
+        let mut brep = Brep::new();
+        let v0 = brep.add_vertex(Point3::new(0.0, 0.0, 0.0));
+        let v1 = brep.add_vertex(Point3::new(3.0, 1.0, 0.0));
+        let e = brep.add_edge(Curve::Nurbs(Box::new(nurbs)), (a, b_knot), v0, v1);
+
+        let plain = edge_length(&brep, e);
+        assert_eq!(
+            edge_length_in(&Ctx::NONE, &brep, e).unwrap().to_bits(),
+            plain.to_bits()
+        );
+        let counting = Ctx::canceling_at(u64::MAX);
+        assert_eq!(
+            edge_length_in(&counting, &brep, e).unwrap().to_bits(),
+            plain.to_bits()
+        );
+        let polls = counting.polls();
+        // Entry + one knot span alone takes 2 polls; adaptive subdivision must poll inside the span.
+        assert!(
+            polls > 2,
+            "expected adaptive subdivision polls (> 2), got {polls}"
+        );
+        for n in [3, polls / 2, polls] {
+            assert!(
+                matches!(
+                    edge_length_in(&Ctx::canceling_at(n), &brep, e),
+                    Err(Error::Canceled)
+                ),
+                "poll {n} of {polls}"
+            );
+        }
+    }
 }

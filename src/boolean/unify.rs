@@ -353,4 +353,43 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn assemble_in_refuses_sheet_with_nan_face_frame() {
+        use crate::{Error, geom::Surface, math::Vec3, primitive};
+        let cube = |x: f64, size: f64| {
+            let at = Frame::WORLD.translated(Vec3::new(x, 0.0, 0.0));
+            primitive::block(&at, Vec3::new(size, size, size), "b").unwrap()
+        };
+        let mut both = cube(0.0, 10.0);
+        both.append(&cube(20.0, 0.5));
+
+        // Finite control retains both cubes (12 faces, 2 solids).
+        let (ctrl_faces, ctrl_pool, ctrl_vtol, ctrl_pieces) =
+            sewing_parts(&Ctx::NONE, &both).unwrap();
+        let ctrl = sew::assemble_in(
+            &Ctx::new(),
+            ctrl_faces,
+            &ctrl_pool,
+            &ctrl_vtol,
+            &ctrl_pieces,
+        )
+        .unwrap();
+        assert_eq!(ctrl.face_count(), 12);
+        assert_eq!(ctrl.solid_ids().count(), 2);
+
+        // Corrupting the small sheet's face frames with NaN must still fail assembly rather than
+        // dropping the sheet as narrow.
+        let (mut faces, pool, vtol, pieces) = sewing_parts(&Ctx::NONE, &both).unwrap();
+        for f in &mut faces[6..] {
+            f.memo = None;
+            if let Surface::Plane(p) = &mut f.surface {
+                p.frame.x.x = f64::NAN;
+            }
+        }
+        assert!(matches!(
+            sew::assemble_in(&Ctx::new(), faces, &pool, &vtol, &pieces),
+            Err(Error::InvalidResult(_))
+        ));
+    }
 }
