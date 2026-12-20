@@ -446,6 +446,26 @@ mod tests {
         assert!((d.unwrap().distance - 20.0).abs() <= 1e-9);
     }
 
+    fn assert_post_query_clone_shares_arena(body: &Brep, probes: &[(Point3, Side)]) {
+        let rays = Rays::new(body).unwrap();
+        for &(p, want) in probes {
+            assert_eq!(rays.side(p), want);
+        }
+        let shared = body.clone();
+        assert!(Arc::ptr_eq(
+            body.arena.heavy.get().unwrap(),
+            shared.arena.heavy.get().unwrap()
+        ));
+        assert!(Arc::ptr_eq(
+            body.arena.light.get().unwrap(),
+            shared.arena.light.get().unwrap()
+        ));
+        let shared_rays = Rays::new(&shared).unwrap();
+        for &(p, want) in probes {
+            assert_eq!(shared_rays.side(p), want);
+        }
+    }
+
     #[test]
     fn checked_solid_clone_does_not_pin_rays_cache_on_original() {
         use std::f64::consts::PI;
@@ -487,14 +507,7 @@ mod tests {
         let expected_vol = 9732.0 + 309.0 * PI;
         assert!((crate::measure::volume(&body) - expected_vol).abs() <= 1e-5);
 
-        let rays = Rays::new(&body).unwrap();
-        assert_eq!(rays.side(probe), clone_side);
-        let shared = body.clone();
-        assert!(Arc::ptr_eq(
-            body.arena.heavy.get().unwrap(),
-            shared.arena.heavy.get().unwrap()
-        ));
-        assert_eq!(Rays::new(&shared).unwrap().side(probe), clone_side);
+        assert_post_query_clone_shares_arena(&body, &[(probe, clone_side)]);
     }
 
     #[test]
@@ -503,20 +516,20 @@ mod tests {
         use crate::profile::{NamedSegment as S, Profile, ProfileLoop};
         use std::f64::consts::PI;
 
-        let mut loops = Vec::with_capacity(10);
+        let mut loops = Vec::with_capacity(101);
         let corners = [
             Vec2::new(0.0, 0.0),
-            Vec2::new(30.0, 0.0),
-            Vec2::new(30.0, 30.0),
-            Vec2::new(0.0, 30.0),
+            Vec2::new(100.0, 0.0),
+            Vec2::new(100.0, 100.0),
+            Vec2::new(0.0, 100.0),
         ];
         loops.push(ProfileLoop {
             segments: (0..4)
                 .map(|i| S::line(corners[i], corners[(i + 1) % 4], &format!("e{i}")))
                 .collect(),
         });
-        for iy in 0..3 {
-            for ix in 0..3 {
+        for iy in 0..10 {
+            for ix in 0..10 {
                 let c = Vec2::new(5.0 + ix as f64 * 10.0, 5.0 + iy as f64 * 10.0);
                 loops.push(ProfileLoop {
                     segments: vec![
@@ -526,19 +539,24 @@ mod tests {
                 });
             }
         }
-        let body = crate::sweep::extrude(&Profile { loops }, &Frame::WORLD, 4.0, "plate").unwrap();
+        let mut body =
+            crate::sweep::extrude(&Profile { loops }, &Frame::WORLD, 4.0, "plate").unwrap();
+        assert!(body.arena.heavy.get().is_none());
         let multi = body
             .face_ids()
             .find(|&f| body.face(f).loops.len() > 8)
             .unwrap();
+        // Reset caches so this check isolates `face_poles` from `extrude`'s internal `check`.
+        body.changed();
         assert!(body.face_poles(multi).is_empty());
+        assert!(body.arena.light.get().is_some());
         assert!(
             body.arena.heavy.get().is_none(),
             "face_poles on a multi-loop face must not initialise ArenaMemo"
         );
 
-        let probe_in = Point3::new(10.0, 10.0, 2.0);
-        let probe_out = Point3::new(15.0, 15.0, 2.0);
+        let probe_in = Point3::new(50.0, 50.0, 2.0);
+        let probe_out = Point3::new(5.0, 5.0, 2.0);
         let (clone_sides, clone_content) = {
             let clone = body.clone();
             let rays = Rays::new(&clone).unwrap();
@@ -551,22 +569,14 @@ mod tests {
             "dropping a queried clone of a multi-loop solid must not populate original's ArenaMemo"
         );
         assert_eq!(body.content(), clone_content);
-        assert_eq!(body.face_count(), 24);
+        assert_eq!(body.face_count(), 206);
         assert_eq!(clone_sides, (Side::Inside, Side::Outside));
-        let expected_vol = 4.0 * (30.0 * 30.0 - 9.0 * PI * 4.0);
-        assert!((crate::measure::volume(&body) - expected_vol).abs() <= 1e-6);
+        let expected_vol = 4.0 * (10000.0 - 400.0 * PI);
+        assert!((crate::measure::volume(&body) - expected_vol).abs() <= 1e-5);
 
-        let rays = Rays::new(&body).unwrap();
-        assert_eq!((rays.side(probe_in), rays.side(probe_out)), clone_sides);
-        let shared = body.clone();
-        assert!(Arc::ptr_eq(
-            body.arena.heavy.get().unwrap(),
-            shared.arena.heavy.get().unwrap()
-        ));
-        let shared_rays = Rays::new(&shared).unwrap();
-        assert_eq!(
-            (shared_rays.side(probe_in), shared_rays.side(probe_out)),
-            clone_sides
+        assert_post_query_clone_shares_arena(
+            &body,
+            &[(probe_in, Side::Inside), (probe_out, Side::Outside)],
         );
     }
 }
