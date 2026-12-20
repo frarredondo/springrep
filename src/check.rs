@@ -5272,6 +5272,60 @@ mod tests {
         }
     }
 
+    #[test]
+    fn siblings_of_checked_or_queried_arena_share_later_checks() {
+        let hits = || SOUND_HITS.with(|h| h.get());
+        let b = crate::primitive::block(&Frame::WORLD, Vec3::new(4.0, 3.0, 2.0), "b").unwrap();
+        assert!(check(&b).is_empty());
+
+        // A flag first learned on one sibling of a checked arena is a hit on another sibling and
+        // on the original, while a changed copy checks afresh without clearing the shared record.
+        let was = hits();
+        let s1 = b.clone();
+        assert!(check_each(&s1).is_empty());
+        assert_eq!(hits(), was);
+        let s2 = b.clone();
+        assert!(check_each(&s2).is_empty());
+        assert_eq!(hits(), was + 1);
+        assert!(check_each(&b).is_empty());
+        assert_eq!(hits(), was + 2);
+
+        let mut moved = b.clone();
+        moved.transform(&crate::math::Transform::translation(Vec3::X));
+        assert!(check_each(&moved).is_empty());
+        assert_eq!(hits(), was + 2);
+        assert!(check_each(&b).is_empty());
+        assert_eq!(hits(), was + 3);
+
+        // A decoded solid queried before its first check shares later checks across its clones.
+        let decoded = crate::codec::from_bytes(&crate::codec::to_bytes(std::slice::from_ref(&b)))
+            .unwrap()
+            .pop()
+            .unwrap();
+        assert_eq!(
+            crate::rays::Rays::new(&decoded)
+                .unwrap()
+                .side(Point3::new(1.0, 1.0, 1.0)),
+            crate::rays::Side::Inside
+        );
+        let was = hits();
+        let d1 = decoded.clone();
+        assert!(check(&d1).is_empty());
+        assert_eq!(hits(), was);
+        let d2 = decoded.clone();
+        assert!(check(&d2).is_empty());
+        assert_eq!(hits(), was + 1);
+        assert!(check(&decoded).is_empty());
+        assert_eq!(hits(), was + 2);
+
+        let mut moved = decoded.clone();
+        moved.transform(&crate::math::Transform::translation(Vec3::X));
+        assert!(check(&moved).is_empty());
+        assert_eq!(hits(), was + 2);
+        assert!(check(&decoded).is_empty());
+        assert_eq!(hits(), was + 3);
+    }
+
     // A convex solid free of crossings by construction, settled by a ray without the search for
     // crossings, has the issues the structure's check by the volume integral finds: none for
     // offset blocks and balls placed at random, and the same list for each turned inside out.
