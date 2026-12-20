@@ -1816,6 +1816,58 @@ mod tests {
         }
     }
 
+    /// A 30 × 10 × 10 block `a` with a 10 × 12 × 6 slot cut across its top, which leaves the top
+    /// as faces 1 and 2, both `a.end`.
+    fn slotted_block() -> Brep {
+        let block = primitive::block(&Frame::WORLD, Vec3::new(30.0, 10.0, 10.0), "a").unwrap();
+        let at = Frame::new(Vec3::new(10.0, -1.0, 5.0), Vec3::Z, Vec3::X).unwrap();
+        let slot = primitive::block(&at, Vec3::new(10.0, 12.0, 6.0), "s").unwrap();
+        boolean::difference(&block, &slot).unwrap()
+    }
+
+    #[test]
+    fn faces_of_one_name_each_take_their_own_by_id() {
+        let slotted = slotted_block();
+        assert_eq!(slotted.face_count(), 10);
+        let top: BTreeSet<_> = [FaceName::new("a", FaceName::END)].into();
+        assert_eq!(slotted.face(FaceId::at(1)).names, top);
+        assert_eq!(slotted.face(FaceId::at(2)).names, top);
+        let mut named = slotted.clone();
+        named.set_face_names(FaceId::at(1), [FaceName::new("left", "top")].into());
+        named.set_face_names(FaceId::at(2), [FaceName::new("right", "top")].into());
+        assert_eq!(
+            named.face(FaceId::at(1)).names,
+            [FaceName::new("left", "top")].into()
+        );
+        assert_eq!(
+            named.face(FaceId::at(2)).names,
+            [FaceName::new("right", "top")].into()
+        );
+        for f in slotted.face_ids().filter(|f| ![1, 2].contains(&f.index())) {
+            assert_eq!(
+                named.face(f).names,
+                slotted.face(f).names,
+                "face {}",
+                f.index()
+            );
+        }
+        assert!(crate::check::check(&named).is_empty());
+    }
+
+    #[test]
+    fn a_face_without_names_takes_names_by_id() {
+        let mut unnamed = slotted_block();
+        unnamed.rename_faces(|_| std::iter::empty());
+        unnamed.set_face_names(FaceId::at(0), [FaceName::new("x", "y")].into());
+        assert_eq!(
+            unnamed.face(FaceId::at(0)).names,
+            [FaceName::new("x", "y")].into()
+        );
+        for f in unnamed.face_ids().skip(1) {
+            assert!(unnamed.face(f).names.is_empty(), "face {}", f.index());
+        }
+    }
+
     // A point inside a projected edge of a plane is projected straight onto the plane: the same
     // points, to the bit, as following the edge, for the circles of discs and the cuts of slanted
     // bores and of balls through blocks placed at random, asked at even steps and at random runs,
