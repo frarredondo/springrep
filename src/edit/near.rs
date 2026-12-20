@@ -1425,28 +1425,17 @@ pub(crate) fn corners(s: &Brep, edges: &[EdgeId], apex: impl Fn(FaceId) -> bool)
 mod tests {
     use super::*;
     use crate::{
-        math::{Frame, Vec2},
-        profile::Profile,
-        sweep::extrude,
+        math::{Frame, Vec3},
+        primitive,
     };
-    use std::f64::consts::TAU;
 
     #[test]
     fn slabs_polls_during_slab_groups_before_building_first_slab() {
-        let sides = 12usize;
-        let pts: Vec<Vec2> = (0..sides)
-            .map(|k| {
-                let a = TAU * k as f64 / sides as f64;
-                Vec2::new(10.0 * a.cos(), 10.0 * a.sin())
-            })
-            .collect();
-        let names: Vec<String> = (0..sides).map(|k| format!("s{k}")).collect();
-        let refs: Vec<&str> = names.iter().map(String::as_str).collect();
-        let prism = extrude(&Profile::polygon(&pts, &refs), &Frame::WORLD, 5.0, "p").unwrap();
-        let faces = prism.face_count() as u64;
+        let block = primitive::block(&Frame::WORLD, Vec3::new(10.0, 8.0, 6.0), "b").unwrap();
+        let faces = block.face_count() as u64;
         // Zero distance makes the very first `slab` fail immediately, isolating `slab_groups`.
         let counting = Ctx::canceling_at(u64::MAX);
-        assert!(slabs(&counting, &prism, prism.face_ids(), 0.0, "s").is_err());
+        assert!(slabs(&counting, &block, block.face_ids(), 0.0, "s").is_err());
         let polls = counting.polls();
         assert!(
             polls > faces,
@@ -1455,7 +1444,7 @@ mod tests {
         for n in [1, faces / 2, faces] {
             assert!(
                 matches!(
-                    slabs(&Ctx::canceling_at(n), &prism, prism.face_ids(), 0.0, "s"),
+                    slabs(&Ctx::canceling_at(n), &block, block.face_ids(), 0.0, "s"),
                     Err(Error::Canceled)
                 ),
                 "poll {n} of {polls}"

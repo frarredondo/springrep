@@ -5915,14 +5915,21 @@ mod tests {
         let plain = check(&b);
         let counting = Ctx::canceling_at(u64::MAX);
         assert_eq!(check_in(&counting, &b).unwrap(), plain);
+        let verts = b.vertex_ids().count() as u64;
         let polls = counting.polls();
-        // Three edge passes run before face validation: folds/endpoints, chord lengths, and uses.
+        // Before face validation: fold/endpoint edge pass (`edges`), vertex discovery (`verts`),
+        // chord-length pass (`edges`), and edge-use/radial pass (`edges`).
+        let min_polls = verts + 3 * edges as u64;
         assert!(
-            polls >= (3 * edges) as u64,
-            "expected edge-pass polls (>= {}), got {polls}",
-            3 * edges
+            polls >= min_polls,
+            "expected vertex + three edge-pass polls (>= {min_polls}), got {polls}"
         );
-        for k in [1, edges as u64, (2 * edges) as u64, (3 * edges) as u64] {
+        for k in [
+            1,
+            edges as u64,
+            verts + edges as u64 + 1,
+            verts + 2 * edges as u64 + 1,
+        ] {
             assert!(
                 matches!(check_in(&Ctx::canceling_at(k), &b), Err(Error::Canceled)),
                 "poll {k} of {polls}"
