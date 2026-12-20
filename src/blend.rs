@@ -7687,7 +7687,9 @@ fn ring_past_short_edge(
 /// turns it. None unless that stretch is straight, between plane walls parallel to the axis that
 /// stand on the floor to above the section, and comes nearer the axis all the way, so that each
 /// circle meets it once, without turning back behind `v`; and None where another edge of the floor
-/// lies outside the nearest circle within that turn, as at a boss in the fill's way.
+/// lies outside the nearest circle short of the farthest point, as at a boss in the fill's way.
+/// Past that point the prism takes all the ring turns on, so an edge there, as of a keyway just
+/// past where the nearest circle meets the flat, is in no fill's way.
 fn fill_past_short_edge(
     body: &Brep,
     pk: &Picked,
@@ -7831,8 +7833,9 @@ fn fill_past_short_edge(
     if (m * 0.5).dist(turned(stop, 0.5 * inner)) <= tol::LINEAR {
         return None;
     }
-    let close = turned(stop, 1.0);
-    // Whether the floor's edge from `p` to `q` reaches outside the nearest circle within the turn.
+    let close = turned(farthest, 1.0);
+    // Whether the floor's edge from `p` to `q` reaches outside the nearest circle short of the
+    // farthest point.
     let within = |mut p: Vec2, mut q: Vec2| {
         for side in [start.perp() * way, close.perp() * -way] {
             let (fp, fq) = (side.dot(p), side.dot(q));
