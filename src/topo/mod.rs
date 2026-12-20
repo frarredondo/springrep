@@ -136,6 +136,8 @@ pub struct Brep {
     solids: Vec<Solid>,
     memos: memo::Memos,
     arena: memo::Arena,
+    sound: memo::Sound,
+    poles: memo::Poles,
     /// Local tolerances above [`tol::LINEAR`], which only an import's edges and vertices carry.
     tolerances: Box<Tolerances>,
     /// Each coedge of an edge more than two faces use, with the coedge across the wedge of
@@ -171,11 +173,28 @@ impl Brep {
         self.arena.0.get_or_init(Arc::default)
     }
 
+    /// What queries have already worked out about the whole arena, without initialising it.
+    pub(crate) fn arena_if_init(&self) -> Option<&ArenaMemo> {
+        self.arena.0.get().map(Arc::as_ref)
+    }
+
+    /// The checker's record of the flags it found the arena sound with.
+    pub(crate) fn sound(&self) -> &std::sync::atomic::AtomicU64 {
+        &self.sound.0
+    }
+
+    /// The vertices of each multi-loop face's pole edges.
+    pub(super) fn poles(&self) -> &memo::PoleMap {
+        self.poles.0.get_or_init(Arc::default)
+    }
+
     /// Drops what was worked out about the whole arena: every method that adds an entity,
     /// changes one's geometry, tolerance or place in the topology, or gives a face another memo,
     /// calls it first.
     fn changed(&mut self) {
-        self.arena = memo::Arena::default();
+        self.arena.0.take();
+        *self.sound.0.get_mut() = 0;
+        self.poles.0.take();
     }
 
     pub(crate) fn add_vertex(&mut self, point: Point3) -> VertexId {
@@ -1617,7 +1636,7 @@ mod tests {
         }
         assert!(many > 0);
         let mut anew = fresh(&b);
-        anew.arena = memo::Arena::default();
+        anew.changed();
         for c in b.coedge_ids() {
             assert_eq!(b.uv_key(c), anew.uv_key(c));
         }

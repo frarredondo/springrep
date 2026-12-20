@@ -154,6 +154,8 @@ impl Codec for Brep {
             solids,
             memos,
             arena: _,
+            sound: _,
+            poles: _,
             tolerances,
             partners,
             beside,
@@ -198,6 +200,8 @@ impl Codec for Brep {
             solids,
             memos: Memos(memos),
             arena: Default::default(),
+            sound: Default::default(),
+            poles: Default::default(),
             tolerances,
             partners,
             beside,
@@ -231,6 +235,8 @@ impl Brep {
             solids,
             memos: _,
             arena: _,
+            sound: _,
+            poles: _,
             tolerances,
             partners,
             beside,
@@ -327,8 +333,8 @@ impl Brep {
     }
 
     /// The vertices of face `f`'s pole edges, in the order of its loops and coedges. A face of
-    /// many loops asks for them once for each of its coedges, so they are kept in the arena's
-    /// memo, which every change to the arena drops: they are what a pass over the face finds.
+    /// many loops asks for them once for each of its coedges, so they are kept on the arena,
+    /// which every change to the arena drops: they are what a pass over the face finds.
     pub(super) fn face_poles(&self, f: FaceId) -> Arc<[Point3]> {
         let anew = || -> Arc<[Point3]> {
             self.face(f)
@@ -343,7 +349,7 @@ impl Brep {
         if self.face(f).loops.len() <= 8 {
             return anew();
         }
-        let kept = &self.arena().poles;
+        let kept = self.poles();
         if let Some(p) = kept.lock().ok().and_then(|k| k.get(&f).cloned()) {
             return p;
         }

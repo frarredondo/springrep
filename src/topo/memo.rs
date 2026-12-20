@@ -198,9 +198,6 @@ pub(crate) type WithinTurns = Arc<(crate::topo::Brep, Vec<crate::topo::FaceId>)>
 /// What queries derive from a whole arena, kept for as long as the arena stays as it is.
 #[derive(Default)]
 pub(crate) struct ArenaMemo {
-    /// The vertices of each face's pole edges, in the order of its loops and coedges, for faces
-    /// of many loops whose keys ask for them (see [`crate::topo::Brep::uv_key`]).
-    pub poles: Mutex<HashMap<crate::topo::FaceId, Arc<[Point3]>>>,
     /// The mesh that seeds exact searches (see [`crate::mesh::seed_mesh`]).
     pub seed: OnceLock<Result<Arc<SeedMesh>>>,
     /// That mesh's triangles and the tree over them, for rays.
@@ -212,12 +209,51 @@ pub(crate) struct ArenaMemo {
     pub faces: OnceLock<Result<Arc<crate::distance::Meshed>>>,
     /// The solid the arena is an affine image of, where [`crate::edit::affine`] built it so.
     pub preimage: OnceLock<crate::rays::Preimage>,
-    /// The checker's record of the flags it found the arena sound with, a bit for each (see
-    /// `check::remembered`): written and read by the checker alone.
-    pub sound: AtomicU64,
     /// `step::turns::within_turns` cut geometry and piece-to-source map, kept so repeated writes
     /// cut and check once while taking current face names from the solid being written.
     pub within_turns: OnceLock<Option<WithinTurns>>,
+}
+
+/// The checker's record of the flags it found an arena sound with, a bit for each (see
+/// `check::remembered`): copied on clone and cleared on every change. Never part of equality.
+#[derive(Default)]
+pub(crate) struct Sound(pub AtomicU64);
+
+impl Clone for Sound {
+    fn clone(&self) -> Sound {
+        Sound(AtomicU64::new(self.0.load(Ordering::Acquire)))
+    }
+}
+
+impl PartialEq for Sound {
+    fn eq(&self, _: &Sound) -> bool {
+        true
+    }
+}
+
+impl fmt::Debug for Sound {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Sound")
+    }
+}
+
+/// The vertices of each face's pole edges, in the order of its loops and coedges, for faces of
+/// many loops whose keys ask for them (see [`crate::topo::Brep::uv_key`]). Never part of equality.
+pub(crate) type PoleMap = Mutex<HashMap<crate::topo::FaceId, Arc<[Point3]>>>;
+
+#[derive(Clone, Default)]
+pub(crate) struct Poles(pub OnceLock<Arc<PoleMap>>);
+
+impl PartialEq for Poles {
+    fn eq(&self, _: &Poles) -> bool {
+        true
+    }
+}
+
+impl fmt::Debug for Poles {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Poles")
+    }
 }
 
 /// One arena's memo. A copy of the arena shares it, its geometry being the same, until either
@@ -358,17 +394,26 @@ mod tests {
             }),
         ];
         let whole = block();
+        assert!(crate::check::check(&whole).is_empty());
+        assert_ne!(whole.sound().load(super::Ordering::Acquire), 0);
+        let _ = whole.poles();
         let kept = mesh::seed_mesh(&whole).unwrap();
         for (name, change) in changes {
             let mut b = whole.clone();
             assert!(Arc::ptr_eq(&mesh::seed_mesh(&b).unwrap(), &kept), "{name}");
+            assert_ne!(b.sound().load(super::Ordering::Acquire), 0, "{name}");
+            assert!(b.poles.0.get().is_some(), "{name}");
             change(&mut b);
             assert!(b.arena.0.get().is_none(), "{name}");
+            assert_eq!(b.sound().load(super::Ordering::Acquire), 0, "{name}");
+            assert!(b.poles.0.get().is_none(), "{name}");
             // The solid it was copied from stays as it was, and so does what is kept about it.
             assert!(
                 Arc::ptr_eq(&mesh::seed_mesh(&whole).unwrap(), &kept),
                 "{name}"
             );
+            assert_ne!(whole.sound().load(super::Ordering::Acquire), 0, "{name}");
+            assert!(whole.poles.0.get().is_some(), "{name}");
         }
     }
 

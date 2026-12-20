@@ -521,16 +521,15 @@ thread_local! {
 }
 
 /// [`checked`], answered at once for an arena it found sound before with the same flags: the
-/// record of that, `ArenaMemo::sound`, is the checker's own, kept in the arena's memo, and nothing
-/// else kept there or anywhere is read here.
+/// record of that, `Brep::sound`, is the checker's own, kept on the arena outside `ArenaMemo`, and
+/// nothing else kept there or anywhere is read here.
 ///
 /// An arena with that record is the one checked before, as it was then, its faces' memos and all.
-/// Its memo is shared only by copies of the arena made after it was first asked for, and every
-/// method that changes an entity, a number or a reference of the arena's content
-/// (`Brep::content`), or gives a face another memo, `Brep::share_memo` among them, drops it
-/// first. So the copies that share the memo have the same content to the bit and the same faces'
-/// memos, and have kept both since the arena was found sound: an operation's result checked again
-/// by its caller.
+/// Its record is copied onto clones of an already-checked arena, and every method that changes an
+/// entity, a number or a reference of the arena's content (`Brep::content`), or gives a face
+/// another memo, `Brep::share_memo` among them, clears it first. So copies carrying the record
+/// have the same content to the bit and the same faces' memos, and have kept both since the arena
+/// was found sound: an operation's result checked again by its caller.
 ///
 /// Nothing the checker reads of it differs. It reads each entity, number and reference of the
 /// content. It never reads a face's names, nor do the parts of the kernel it calls, which copy
@@ -554,7 +553,7 @@ fn remembered(
     let flags = [each, crossing, sheet, rays, first, signed]
         .iter()
         .fold(0u8, |acc, &x| (acc << 1) | u8::from(x));
-    let record = &b.arena().sound;
+    let record = b.sound();
     let sound = record.load(std::sync::atomic::Ordering::Acquire) & (1 << flags) != 0;
     // In tests every answer the record gives is held to the checker's own, and the record is
     // passed by where the checker's maps start from another word, so they are searched afresh.
