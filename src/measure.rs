@@ -32,7 +32,7 @@ use crate::{
     geom::{Curve, IsoLine, NurbsSurface, Patch, Surface, revolution_poles},
     math::{Aabb, Frame, Point3, Vec2, Vec3},
     numeric::{KRONROD_7, KRONROD_15, gauss, solve2},
-    threads,
+    threads, tol,
     topo::{
         Brep, CoedgeId, FaceId, FaceVolume, IntegralKey, LoopId, PCurve, SolidId, VertexId,
         pcurve::{spline_rate, spline_uv},
@@ -3036,53 +3036,57 @@ fn stationary(s: &Surface, polys: &[Vec<Vec2>], e: Vec3, starts: Option<Vec<Vec2
                 }
             }
         }
-        Surface::Revolution(r) => {
+        Surface::Revolution(_) | Surface::Ruled(_) | Surface::Nurbs(_) => {
             let (lo, hi) = uv_bounds(polys);
-            cands.extend(revolution_stationary(r, lo, hi, e));
-        }
-        Surface::Ruled(_) | Surface::Nurbs(_) => {
-            let (lo, hi) = uv_bounds(polys);
-            let n = 12;
-            let starts = starts.unwrap_or_else(|| {
-                (0..=n)
-                    .flat_map(|i| {
-                        (0..=n).map(move |j| {
-                            Vec2::new(
-                                lo.x + (hi.x - lo.x) * i as f64 / n as f64,
-                                lo.y + (hi.y - lo.y) * j as f64 / n as f64,
-                            )
+            if let Surface::Revolution(r) = s
+                && let Some(found) = revolution_stationary(r, lo, hi, e)
+            {
+                cands.extend(found);
+            } else {
+                let n = 12;
+                let starts = starts.unwrap_or_else(|| {
+                    (0..=n)
+                        .flat_map(|i| {
+                            (0..=n).map(move |j| {
+                                Vec2::new(
+                                    lo.x + (hi.x - lo.x) * i as f64 / n as f64,
+                                    lo.y + (hi.y - lo.y) * j as f64 / n as f64,
+                                )
+                            })
                         })
-                    })
-                    .collect()
-            });
-            for start in starts {
-                let mut uv = start;
-                let grad = |uv: Vec2| {
-                    let (_, su, sv) = s.d1(uv.x, uv.y);
-                    Vec2::new(su.dot(e), sv.dot(e))
-                };
-                let mut ok = false;
-                for _ in 0..40 {
-                    let g = grad(uv);
-                    let h = 1e-6;
-                    let gu = (grad(Vec2::new(uv.x + h, uv.y)) - grad(Vec2::new(uv.x - h, uv.y)))
-                        / (2.0 * h);
-                    let gv = (grad(Vec2::new(uv.x, uv.y + h)) - grad(Vec2::new(uv.x, uv.y - h)))
-                        / (2.0 * h);
-                    let Some((du, dv)) = solve2(gu.x, gv.x, gu.y, gv.y, -g.x, -g.y) else {
-                        break;
+                        .collect()
+                });
+                for start in starts {
+                    let mut uv = start;
+                    let grad = |uv: Vec2| {
+                        let (_, su, sv) = s.d1(uv.x, uv.y);
+                        Vec2::new(su.dot(e), sv.dot(e))
                     };
-                    uv = Vec2::new(uv.x + du, uv.y + dv);
-                    // Converged once the step is lost in the rounding of the parameters
-                    // themselves. A profile parametrised by its length runs to hundreds or
-                    // thousands, where a step never falls below a fixed 1e-13.
-                    if du.abs() + dv.abs() < 1e-13 * (1.0 + uv.x.abs() + uv.y.abs()) {
-                        ok = true;
-                        break;
+                    let mut ok = false;
+                    for _ in 0..40 {
+                        let g = grad(uv);
+                        let h = 1e-6;
+                        let gu = (grad(Vec2::new(uv.x + h, uv.y))
+                            - grad(Vec2::new(uv.x - h, uv.y)))
+                            / (2.0 * h);
+                        let gv = (grad(Vec2::new(uv.x, uv.y + h))
+                            - grad(Vec2::new(uv.x, uv.y - h)))
+                            / (2.0 * h);
+                        let Some((du, dv)) = solve2(gu.x, gv.x, gu.y, gv.y, -g.x, -g.y) else {
+                            break;
+                        };
+                        uv = Vec2::new(uv.x + du, uv.y + dv);
+                        // Converged once the step is lost in the rounding of the parameters
+                        // themselves. A profile parametrised by its length runs to hundreds or
+                        // thousands, where a step never falls below a fixed 1e-13.
+                        if du.abs() + dv.abs() < 1e-13 * (1.0 + uv.x.abs() + uv.y.abs()) {
+                            ok = true;
+                            break;
+                        }
                     }
-                }
-                if ok {
-                    cands.push(uv);
+                    if ok {
+                        cands.push(uv);
+                    }
                 }
             }
         }
@@ -3094,166 +3098,169 @@ fn stationary(s: &Surface, polys: &[Vec<Vec2>], e: Vec3, starts: Option<Vec<Vec2
         .collect()
 }
 
-/// Stationary points of `S(u, v)·e` on a surface of revolution over `v ∈ [lo.y, hi.y]`.
+/// Stationary points of `S(u, v)·e` on a surface of revolution when they reduce in closed form to
+/// `Curve::extremes`, or `None` to fall back to the general 2D search.
 ///
-/// Decomposing `e = e_a·a + perp·e_hat` with `e_hat ⊥ a`, each point of the generator at `v`
-/// traces `O·e + e_a·h(v) + perp·ρ(v)·cos(u + φ(v))`, so `∂/∂u = 0` fixes `u = −φ(v)` or
-/// `π − φ(v)` in closed form and `∂/∂v = 0` reduces to the 1D root `e_a·h′(v) ± perp·ρ′(v) = 0`.
-fn revolution_stationary(r: &crate::geom::Revolution, lo: Vec2, hi: Vec2, e: Vec3) -> Vec<Vec2> {
+/// For `Line`, `Circle`, `Ellipse` and `BSpline`, `Curve::extremes` is exact. Decomposing
+/// `e = e_a·a + perp·e_hat` (`e_hat ⊥ a`), `∂(S·e)/∂u = 0` fixes `u = −φ(v)` or `π − φ(v)` and
+/// `∂(S·e)/∂v = 0` becomes `e_a·h′(v) ± perp·ρ′(v) = 0`:
+/// - `e ∥ a`: `h′(v) = 0` (`extremes(a)`).
+/// - Generator in a meridian plane with radial `m_rad`: `C′(v)·(e_a·a ± perp·m_rad) = 0`.
+/// - Generator in a plane parallel to the axis, staying clear of `(p − O)·m_rad = 0`, with
+///   `e ⊥ a`: `ρ(v)² = x(v)² + offset²`, so `ρ′(v) = 0` iff `x′(v) = 0` (`extremes(m_rad)`).
+fn revolution_stationary(
+    r: &crate::geom::Revolution,
+    lo: Vec2,
+    hi: Vec2,
+    e: Vec3,
+) -> Option<Vec<Vec2>> {
     if !lo.y.is_finite() || !hi.y.is_finite() || lo.y >= hi.y {
-        return Vec::new();
+        return Some(Vec::new());
     }
-    let Some(a) = r.axis.unit() else {
-        return Vec::new();
+    let a = r.axis.unit()?;
+    if !matches!(
+        r.curve,
+        Curve::Line(_) | Curve::Circle(_) | Curve::Ellipse(_) | Curve::BSpline(_)
+    ) {
+        return None;
+    }
+    let pad = 0.05 * (hi.y - lo.y);
+    let (v0, v1) = if r.curve.period().is_some() {
+        (lo.y - pad, hi.y + pad)
+    } else {
+        let (d0, d1) = r.curve.domain();
+        ((lo.y - pad).max(d0), (hi.y + pad).min(d1))
     };
     let e_a = e.dot(a);
     let e_perp = e - a * e_a;
     let perp = e_perp.norm();
-    if perp <= 1e-12 {
+    if perp <= tol::ANGULAR {
         let mut out = Vec::new();
-        for v in r.curve.extremes(a, lo.y, hi.y) {
+        for v in r.curve.extremes(a, v0, v1) {
             for k in 0..4 {
                 let u = lo.x + (hi.x - lo.x) * (k as f64 + 0.5) / 4.0;
                 out.push(Vec2::new(u, v));
             }
         }
-        return out;
+        return Some(out);
     }
+    let (m_rad, in_meridian, clear_of_zero) = parallel_plane(r, a, (v0, v1))?;
     let e_hat = e_perp * (1.0 / perp);
     let b_hat = a.cross(e_hat);
-    let eval = |v: f64| -> Option<(f64, f64, f64, f64, f64)> {
-        let (p, dq, ddq) = r.curve.d2(v);
-        let q = p - r.origin;
-        let (x, y) = (q.dot(e_hat), q.dot(b_hat));
-        let rho = x.hypot(y);
-        if rho <= 1e-12 {
-            return None;
-        }
-        let (dx, dy, dh) = (dq.dot(e_hat), dq.dot(b_hat), dq.dot(a));
-        let (ddx, ddy, ddh) = (ddq.dot(e_hat), ddq.dot(b_hat), ddq.dot(a));
-        let rho1 = (x * dx + y * dy) / rho;
-        let rho2 = (dx * dx + dy * dy + x * ddx + y * ddy - rho1 * rho1) / rho;
-        Some((y.atan2(x), dh, ddh, rho1, rho2))
-    };
-    let mut cuts = vec![lo.y];
-    cuts.extend(r.curve.breakpoints(lo.y, hi.y));
-    cuts.push(hi.y);
-    cuts.sort_by(f64::total_cmp);
-    cuts.dedup();
-    let per = if cuts.len() > 2 { 8 } else { 12 };
-    let mut vs = Vec::with_capacity((cuts.len() - 1) * per + 1);
-    for w in cuts.windows(2) {
-        for k in 0..per {
-            vs.push(w[0] + (w[1] - w[0]) * k as f64 / per as f64);
-        }
-    }
-    vs.push(hi.y);
-    let samples: Vec<_> = vs.iter().map(|&v| eval(v)).collect();
     let mut out = Vec::new();
-    for sign in [1.0_f64, -1.0] {
-        let g_of = |st: (f64, f64, f64, f64, f64)| {
-            (
-                e_a * st.1 + sign * perp * st.3,
-                e_a * st.2 + sign * perp * st.4,
-            )
-        };
-        let push = |out: &mut Vec<Vec2>, v: f64, phi: f64| {
-            let u = if sign > 0.0 {
-                -phi
-            } else {
-                std::f64::consts::PI - phi
-            };
-            out.push(Vec2::new(u, v));
-        };
-        let gs: Vec<Option<f64>> = samples.iter().map(|s| s.map(|st| g_of(st).0)).collect();
-        for k in 0..vs.len().saturating_sub(1) {
-            let (Some(ga), Some(gb)) = (gs[k], gs[k + 1]) else {
-                continue;
-            };
-            if ga == 0.0
-                && let Some(st) = samples[k]
-            {
-                push(&mut out, vs[k], st.0);
-                continue;
+    let push = |out: &mut Vec<Vec2>, v: f64, sign: f64| {
+        let q = r.curve.eval(v) - r.origin;
+        let (x, y) = (q.dot(e_hat), q.dot(b_hat));
+        if x.hypot(y) <= tol::LINEAR {
+            return;
+        }
+        let phi = y.atan2(x);
+        if sign >= 0.0 {
+            out.push(Vec2::new(-phi, v));
+        }
+        if sign <= 0.0 {
+            out.push(Vec2::new(std::f64::consts::PI - phi, v));
+        }
+    };
+    if in_meridian {
+        if e_a.abs() <= tol::ANGULAR {
+            for v in r.curve.extremes(m_rad, v0, v1) {
+                push(&mut out, v, 0.0);
             }
-            if ga * gb > 0.0 {
-                continue;
-            }
-            let (mut a_v, mut b_v, mut fa) = (vs[k], vs[k + 1], ga);
-            let mut v = 0.5 * (a_v + b_v);
-            for _ in 0..52 {
-                let tol = 1e-13 * (1.0 + a_v.abs() + b_v.abs());
-                if (b_v - a_v).abs() <= tol {
-                    break;
+        } else {
+            for d_sign in [1.0_f64, -1.0] {
+                let dir = a * e_a + m_rad * (d_sign * perp);
+                for v in r.curve.extremes(dir, v0, v1) {
+                    let s = d_sign * (r.curve.eval(v) - r.origin).dot(m_rad).signum();
+                    push(&mut out, v, s);
                 }
-                let Some(st) = eval(v) else {
-                    v = 0.5 * (a_v + b_v);
-                    break;
-                };
-                let (fv, dfv) = g_of(st);
-                if fv == 0.0 {
-                    break;
-                }
-                if fa * fv <= 0.0 {
-                    b_v = v;
-                } else {
-                    a_v = v;
-                    fa = fv;
-                }
-                let cand = if dfv.abs() > 1e-15 {
-                    v - fv / dfv
-                } else {
-                    f64::NAN
-                };
-                let next = if cand > a_v && cand < b_v {
-                    cand
-                } else {
-                    0.5 * (a_v + b_v)
-                };
-                if (next - v).abs() <= 1e-13 * (1.0 + v.abs()) {
-                    v = next;
-                    break;
-                }
-                v = next;
-            }
-            if let Some(st) = eval(v) {
-                push(&mut out, v, st.0);
             }
         }
-        // Catch tangent roots where `g` touches zero without changing sign.
-        for k in 0..vs.len() {
-            let Some(gk) = gs[k] else {
-                continue;
-            };
-            let prev = k == 0 || gs[k - 1].is_none_or(|g| gk.abs() <= g.abs());
-            let next = k + 1 == vs.len() || gs[k + 1].is_none_or(|g| gk.abs() <= g.abs());
-            if !(prev && next) {
-                continue;
-            }
-            let mut v = vs[k];
-            for _ in 0..30 {
-                let Some(st) = eval(v) else {
-                    break;
-                };
-                let (fv, dfv) = g_of(st);
-                if dfv.abs() <= 1e-15 {
-                    break;
-                }
-                let dv = -fv / dfv;
-                let nv = (v + dv).clamp(lo.y, hi.y);
-                if dv.abs() < 1e-13 * (1.0 + nv.abs()) {
-                    if let Some(end) = eval(nv)
-                        && g_of(end).0.abs() <= 1e-9 * (1.0 + end.1.abs() + end.3.abs())
-                    {
-                        push(&mut out, nv, end.0);
-                    }
-                    break;
-                }
-                v = nv;
-            }
-        }
+        return Some(out);
     }
-    out
+    if e_a.abs() <= tol::ANGULAR && clear_of_zero {
+        for v in r.curve.extremes(m_rad, v0, v1) {
+            push(&mut out, v, 0.0);
+        }
+        return Some(out);
+    }
+    None
+}
+
+/// If `r.curve` lies in a plane parallel to unit axis `a`, returns `(m_rad, in_meridian, clear)`:
+/// `m_rad` is the unit direction in that plane square to `a`, `in_meridian` holds when the plane
+/// contains `r.origin`, and `clear` holds when `(p − r.origin)·m_rad` stays away from zero over
+/// `(v0, v1)`.
+fn parallel_plane(
+    r: &crate::geom::Revolution,
+    a: Vec3,
+    (v0, v1): (f64, f64),
+) -> Option<(Vec3, bool, bool)> {
+    match &r.curve {
+        Curve::Line(l) => {
+            let Some(side) = a.cross(l.dir).unit() else {
+                return Some((a.any_perpendicular(), true, true));
+            };
+            let m_rad = a.cross(side);
+            let in_meridian = (l.origin - r.origin).dot(side).abs() <= tol::LINEAR;
+            let x0 = (l.origin + l.dir * v0 - r.origin).dot(m_rad);
+            let x1 = (l.origin + l.dir * v1 - r.origin).dot(m_rad);
+            let clear =
+                (x0 > tol::LINEAR && x1 > tol::LINEAR) || (x0 < -tol::LINEAR && x1 < -tol::LINEAR);
+            Some((m_rad, in_meridian, clear))
+        }
+        Curve::Circle(c) => {
+            if c.frame.z.dot(a).abs() > tol::ANGULAR {
+                return None;
+            }
+            let side = (c.frame.z - a * c.frame.z.dot(a)).unit()?;
+            let m_rad = a.cross(side);
+            let in_meridian = (c.frame.origin - r.origin).dot(side).abs() <= tol::LINEAR;
+            let clear = (c.frame.origin - r.origin).dot(m_rad).abs() > c.radius + tol::LINEAR;
+            Some((m_rad, in_meridian, clear))
+        }
+        Curve::Ellipse(c) => {
+            if c.frame.z.dot(a).abs() > tol::ANGULAR {
+                return None;
+            }
+            let side = (c.frame.z - a * c.frame.z.dot(a)).unit()?;
+            let m_rad = a.cross(side);
+            let in_meridian = (c.frame.origin - r.origin).dot(side).abs() <= tol::LINEAR;
+            let clear =
+                (c.frame.origin - r.origin).dot(m_rad).abs() > c.major.max(c.minor) + tol::LINEAR;
+            Some((m_rad, in_meridian, clear))
+        }
+        Curve::BSpline(b) => {
+            let pts = b.control_points();
+            let p0 = *pts.first()?;
+            let far = pts
+                .iter()
+                .map(|&p| {
+                    let d = p - p0;
+                    d - a * d.dot(a)
+                })
+                .max_by(|x, y| x.norm().total_cmp(&y.norm()))?;
+            if far.norm() <= tol::LINEAR {
+                return Some((a.any_perpendicular(), true, true));
+            }
+            let m_rad = far.unit()?;
+            let side = m_rad.cross(a);
+            let offset = (p0 - r.origin).dot(side);
+            if !pts
+                .iter()
+                .all(|&p| ((p - r.origin).dot(side) - offset).abs() <= tol::LINEAR)
+            {
+                return None;
+            }
+            let in_meridian = offset.abs() <= tol::LINEAR;
+            let clear = pts.iter().all(|&p| (p - r.origin).dot(m_rad) > tol::LINEAR)
+                || pts
+                    .iter()
+                    .all(|&p| (p - r.origin).dot(m_rad) < -tol::LINEAR);
+            Some((m_rad, in_meridian, clear))
+        }
+        _ => None,
+    }
 }
 
 /// Where to look for a B-spline face's stationary points along axis `i`: a few points in each
