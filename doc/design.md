@@ -230,6 +230,19 @@ apex, measured on the matched columns before further refinement. With either end
 across the sections is a cubic spline in homogeneous coordinates, knotted at every section even
 for two rows. A free end then takes the natural condition of zero second derivative in the fit.
 
+A tangent end takes one surface for each segment of the section's loops, the outline's first and
+then each hole's as the profile lists them, found on the normalized loops by their segments. Each
+column's derivative at its control points on that row is set by collocation at the Greville points
+of its rail there: at an inner one square to the section in the tangent plane beside it, at a vertex
+along the line where the surfaces on either side meet, or square to the section in their tangent
+plane where they agree within `ANGULAR`. Each is the magnitude times the same mean length long, in
+homogeneous form with the weight's derivative zero, so a control point off the curve takes its
+derivative from the curve's points. Midway between Greville points the derivative must lie in the
+tangent plane within `ANGULAR`; where it does not, every rail of the column takes a knot there, for
+at most sixteen rounds. A straight segment on a plane and a circle on a cone or cylinder about its
+axis take none, as the derivative wanted there is affine in the point. Guides with a tangent end are
+unsupported.
+
 Connections replace the default matching. They split outlines at given points, reusing the first
 point as the seam of a whole circle or ellipse. They then match edges in order from the first
 connection. Holes and unequal edge counts after splitting are unsupported.

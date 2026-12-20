@@ -238,5 +238,5 @@ fn fit(
         }
         tracks.push(rails);
     }
-    smooth_band(&tracks, vs.len(), &world).map(Some)
+    smooth_band(&tracks, vs.len(), &world, None).map(Some)
 }

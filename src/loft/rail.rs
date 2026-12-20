@@ -102,7 +102,7 @@ impl Rail {
     }
 
     /// Inserts `t` once (Boehm's algorithm).
-    fn insert(&mut self, t: f64) {
+    pub(super) fn insert(&mut self, t: f64) {
         let (p, n) = (self.degree, self.pw.len());
         let u = &self.knots;
         let mut k = p;
@@ -458,19 +458,18 @@ impl Across {
                 lu.solve(&mut x);
                 x
             }
-            Map::Clamped { lu, ends } => {
+            Map::Clamped { ends, .. } => {
                 // Hold the weight's derivative at zero where the derivative in space is given.
                 let row = |end: Option<Vec3>, weight: f64| {
-                    end.map_or([0.0; 4], |d| {
-                        [d.x * weight, d.y * weight, d.z * weight, 0.0]
-                    })
+                    end.map(|d| [d.x * weight, d.y * weight, d.z * weight, 0.0])
                 };
-                let mut x = Vec::with_capacity(data.len() + 2);
-                x.push(row(ends[0], data[0][3]));
-                x.extend_from_slice(data);
-                x.push(row(ends[1], data[data.len() - 1][3]));
-                lu.solve(&mut x);
-                x
+                self.apply_ends(
+                    data,
+                    [
+                        row(ends[0], data[0][3]),
+                        row(ends[1], data[data.len() - 1][3]),
+                    ],
+                )
             }
             Map::Pieces { per, pieces } => {
                 let mut out = Vec::with_capacity(self.controls());
@@ -502,6 +501,20 @@ impl Across {
                 out
             }
         }
+    }
+
+    /// The clamped fit of `data` with the derivative at each end that takes one given in
+    /// homogeneous coordinates, in place of the stored derivative.
+    pub(crate) fn apply_ends(&self, data: &[Hom], ends: [Option<Hom>; 2]) -> Vec<Hom> {
+        let Map::Clamped { lu, .. } = &self.map else {
+            return self.apply(data);
+        };
+        let mut x = Vec::with_capacity(data.len() + 2);
+        x.push(ends[0].unwrap_or([0.0; 4]));
+        x.extend_from_slice(data);
+        x.push(ends[1].unwrap_or([0.0; 4]));
+        lu.solve(&mut x);
+        x
     }
 
     pub(crate) fn eval(&self, ctrl: &[Hom], v: f64) -> Hom {
@@ -666,6 +679,12 @@ pub(crate) fn clamped(params: &[f64], ends: [Option<Vec3>; 2]) -> Result<Across>
         },
         knots,
     })
+}
+
+/// The cubic of [`clamped`] with a derivative at each end that `given` marks but none of its own:
+/// [`Across::apply_ends`] takes each column's.
+pub(crate) fn clamped_open(params: &[f64], given: [bool; 2]) -> Result<Across> {
+    clamped(params, given.map(|g| g.then_some(Vec3::ZERO)))
 }
 
 /// The cubic (quadratic, linear for fewer sections) through every data point at `params`, with
