@@ -992,13 +992,13 @@ fn a_revolved_cubic_with_close_extremes_keeps_its_tight_box() {
     .unwrap();
     assert!(check::check(&offset).is_empty());
     let want_max_y = delta + r_max.hypot(delta);
-    for bb in [measure::bbox(&offset), measure::loose_bbox(&offset)] {
-        assert!(
-            (bb.max.y - want_max_y).abs() < tol::LINEAR,
-            "max.y {} vs {want_max_y}",
-            bb.max.y
-        );
-    }
+    let bb = measure::bbox(&offset);
+    assert!(
+        (bb.max.y - want_max_y).abs() < tol::LINEAR,
+        "max.y {} vs {want_max_y}",
+        bb.max.y
+    );
+    assert!(measure::loose_bbox(&offset).max.y >= want_max_y - tol::LINEAR);
 }
 
 #[test]
@@ -1073,13 +1073,13 @@ fn revolved_box_handles_repeated_knots_narrow_spans_and_near_axial_queries() {
     let join_off = along_curve_with(&join_profile(5.0), &xz, &path, (0.0, PI), &opts, "j").unwrap();
     assert!(check::check(&join_off).is_empty());
     let want_join_y = delta + r_peak.hypot(delta);
-    for bb in [measure::bbox(&join_off), measure::loose_bbox(&join_off)] {
-        assert!(
-            (bb.max.y - want_join_y).abs() < tol::LINEAR,
-            "join_off max.y {} vs {want_join_y}",
-            bb.max.y
-        );
-    }
+    let bb = measure::bbox(&join_off);
+    assert!(
+        (bb.max.y - want_join_y).abs() < tol::LINEAR,
+        "join_off max.y {} vs {want_join_y}",
+        bb.max.y
+    );
+    assert!(measure::loose_bbox(&join_off).max.y >= want_join_y - tol::LINEAR);
 
     // 2. Narrow-span cubic NURBS (unit and rational weights) and tilted multi-span B-spline.
     let knots = vec![
@@ -1118,13 +1118,13 @@ fn revolved_box_handles_repeated_knots_narrow_spans_and_near_axial_queries() {
         let solid = along_curve_with(&prof, &xz, &path, (0.0, PI), &opts, "p").unwrap();
         assert!(check::check(&solid).is_empty());
         let want_y = delta + r_true.hypot(delta);
-        for bb in [measure::bbox(&solid), measure::loose_bbox(&solid)] {
-            assert!(
-                (bb.max.y - want_y).abs() < tol::LINEAR,
-                "w4={w4} max.y {} vs {want_y}",
-                bb.max.y
-            );
-        }
+        let bb = measure::bbox(&solid);
+        assert!(
+            (bb.max.y - want_y).abs() < tol::LINEAR,
+            "w4={w4} max.y {} vs {want_y}",
+            bb.max.y
+        );
+        assert!(measure::loose_bbox(&solid).max.y >= want_y - tol::LINEAR);
     }
 
     let bs = BSpline::new(3, knots, peak_ctrl).unwrap();

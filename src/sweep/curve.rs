@@ -247,8 +247,10 @@ pub fn along_curve(
 /// Sweeps `profile` on `sketch` along `path` over `range`. The sketch keeps its placement in the
 /// starting frame and may lie anywhere unless its plane contains the start tangent's direction.
 /// An untwisted circular path at unit scale in [`FrameMode::Minimal`] or [`FrameMode::Frenet`] whose
-/// axis is parallel to the sketch's plane sweeps an exact revolution (giving [`revolve`]'s solid
-/// when the axis lies in the plane).
+/// axis lies in the sketch's plane gives [`revolve`]'s solid. When the axis is parallel to and
+/// offset from the sketch's plane, analytic profiles (lines, arcs, circles and ellipses) that stay
+/// clear of the axis plane sweep exact revolved walls, while marginal, touching-loop and spline
+/// profiles fall back to the fitted sweep.
 pub fn along_curve_with(
     profile: &Profile,
     sketch: &Frame,
