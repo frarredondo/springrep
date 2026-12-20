@@ -365,12 +365,13 @@ mod tests {
             plain.to_bits()
         );
         let polls = counting.polls();
-        // Entry + one knot span alone takes 2 polls; adaptive subdivision must poll inside the span.
+        // Entry + span + `integrate_in` entry + root call take 4 polls; requiring > 4 proves
+        // recursive adaptive subdivisions poll inside the span.
         assert!(
-            polls > 2,
-            "expected adaptive subdivision polls (> 2), got {polls}"
+            polls > 4,
+            "expected recursive adaptive subdivision polls (> 4), got {polls}"
         );
-        for n in [3, polls / 2, polls] {
+        for n in [5, polls / 2, polls] {
             assert!(
                 matches!(
                     edge_length_in(&Ctx::canceling_at(n), &brep, e),
@@ -379,5 +380,11 @@ mod tests {
                 "poll {n} of {polls}"
             );
         }
+        assert_eq!(
+            edge_length_in(&Ctx::canceling_at(polls + 1), &brep, e)
+                .unwrap()
+                .to_bits(),
+            plain.to_bits()
+        );
     }
 }

@@ -99,14 +99,38 @@ pub(crate) fn integrate(f: &mut impl FnMut(f64) -> f64, a: f64, b: f64, abs_tol:
     adapt(f, a, b, whole, abs_tol, 0)
 }
 
-fn adapt(f: &mut impl FnMut(f64) -> f64, a: f64, b: f64, whole: f64, tol: f64, depth: u32) -> f64 {
-    let m = (a + b) * 0.5;
-    let left = gauss_fixed(f, a, m, 16);
-    let right = gauss_fixed(f, m, b, 16);
+enum AdaptStep {
+    Done(f64),
+    Split { mid: f64, left: f64, right: f64 },
+}
+
+#[inline]
+fn adapt_step(
+    f: &mut impl FnMut(f64) -> f64,
+    a: f64,
+    b: f64,
+    whole: f64,
+    tol: f64,
+    depth: u32,
+) -> AdaptStep {
+    let mid = (a + b) * 0.5;
+    let left = gauss_fixed(f, a, mid, 16);
+    let right = gauss_fixed(f, mid, b, 16);
     if (left + right - whole).abs() <= tol || depth >= 24 {
-        return left + right;
+        AdaptStep::Done(left + right)
+    } else {
+        AdaptStep::Split { mid, left, right }
     }
-    adapt(f, a, m, left, tol * 0.5, depth + 1) + adapt(f, m, b, right, tol * 0.5, depth + 1)
+}
+
+fn adapt(f: &mut impl FnMut(f64) -> f64, a: f64, b: f64, whole: f64, tol: f64, depth: u32) -> f64 {
+    match adapt_step(f, a, b, whole, tol, depth) {
+        AdaptStep::Done(val) => val,
+        AdaptStep::Split { mid, left, right } => {
+            adapt(f, a, mid, left, tol * 0.5, depth + 1)
+                + adapt(f, mid, b, right, tol * 0.5, depth + 1)
+        }
+    }
 }
 
 /// [`integrate`] under `ctx`, polling at adaptive subdivision boundaries when `ctx` is watched.
@@ -135,15 +159,14 @@ fn adapt_in(
     depth: u32,
 ) -> Result<f64> {
     ctx.poll()?;
-    let m = (a + b) * 0.5;
-    let left = gauss_fixed(f, a, m, 16);
-    let right = gauss_fixed(f, m, b, 16);
-    if (left + right - whole).abs() <= tol || depth >= 24 {
-        return Ok(left + right);
+    match adapt_step(f, a, b, whole, tol, depth) {
+        AdaptStep::Done(val) => Ok(val),
+        AdaptStep::Split { mid, left, right } => {
+            let l = adapt_in(ctx, f, a, mid, left, tol * 0.5, depth + 1)?;
+            let r = adapt_in(ctx, f, mid, b, right, tol * 0.5, depth + 1)?;
+            Ok(l + r)
+        }
     }
-    let l = adapt_in(ctx, f, a, m, left, tol * 0.5, depth + 1)?;
-    let r = adapt_in(ctx, f, m, b, right, tol * 0.5, depth + 1)?;
-    Ok(l + r)
 }
 
 /// Solves `a x = b` by Gaussian elimination with partial pivoting. `a` is row-major `n × n`, and
