@@ -1243,6 +1243,118 @@ fn a_boolean_polls_during_post_sewing_checks() {
     }
 }
 
+#[test]
+#[allow(clippy::disallowed_types)]
+fn a_direct_shell_polls_after_offsetting_and_cancels_late() {
+    use crate::edit::Wall;
+    use std::f64::consts::TAU;
+    let sides = 16;
+    let pts: Vec<Vec2> = (0..sides)
+        .map(|k| {
+            let a = TAU * k as f64 / sides as f64;
+            Vec2::new(10.0 * a.cos(), 10.0 * a.sin())
+        })
+        .collect();
+    let names: Vec<String> = (0..sides).map(|k| format!("s{k}")).collect();
+    let name_refs: Vec<&str> = names.iter().map(String::as_str).collect();
+    let prism = extrude(
+        &Profile::polygon(&pts, &name_refs),
+        &Frame::WORLD,
+        10.0,
+        "p",
+    )
+    .unwrap();
+    let top = faces_named(&prism, &["end"])[0];
+    let by: std::collections::HashMap<FaceId, f64> = prism
+        .face_ids()
+        .filter(|&f| f != top)
+        .map(|f| (f, -0.5))
+        .collect();
+    let c_off = Ctx::canceling_at(u64::MAX);
+    edit::offset_faces(&c_off, &prism, &by).unwrap();
+    let offset_polls = c_off.polls();
+
+    let c_sh = Ctx::canceling_at(u64::MAX);
+    let plain = edit::shell(&c_sh, &prism, &[top], 0.5, Wall::Inward, "s").unwrap();
+    assert!(done(&c_sh));
+    let shell_polls = c_sh.polls();
+    assert!(
+        shell_polls > offset_polls + 10,
+        "direct shell must poll past offset_faces_traced ({shell_polls} vs {offset_polls})"
+    );
+    for n in [offset_polls + 1, shell_polls] {
+        let stopped = Ctx::canceling_at(n);
+        assert!(
+            matches!(
+                edit::shell(&stopped, &prism, &[top], 0.5, Wall::Inward, "s"),
+                Err(Error::Canceled)
+            ),
+            "late cancel at poll {n} of {shell_polls}"
+        );
+        assert_eq!(stopped.progress().stage, Stage::Offsetting, "poll {n}");
+    }
+    assert_eq!(
+        edit::shell(
+            &Ctx::canceling_at(shell_polls + 1),
+            &prism,
+            &[top],
+            0.5,
+            Wall::Inward,
+            "s"
+        )
+        .unwrap(),
+        plain
+    );
+}
+
+#[test]
+fn a_colliding_helix_polls_during_self_contact() {
+    use crate::math::Point3;
+    use std::f64::consts::TAU;
+    let sides = 32;
+    let pts: Vec<Vec2> = (0..sides)
+        .map(|k| {
+            let a = TAU * k as f64 / sides as f64;
+            Vec2::new(5.0 + a.cos(), a.sin())
+        })
+        .collect();
+    let names: Vec<String> = (0..sides).map(|k| format!("e{k}")).collect();
+    let name_refs: Vec<&str> = names.iter().map(String::as_str).collect();
+    let profile = Profile::polygon(&pts, &name_refs);
+    let frame = Frame::new(Point3::ZERO, Vec3::Y, Vec3::X).unwrap();
+    let screw = crate::sweep::Helix {
+        origin: Point3::ZERO,
+        axis: Vec3::Z,
+        rise: 1.2 / TAU,
+        sign: 1.0,
+    };
+    let angle = 2.0 * TAU;
+    let plain = crate::sweep::helix(&profile, &frame, &screw, angle, "th");
+    assert!(matches!(plain, Err(Error::InvalidInput(_))), "{plain:?}");
+
+    let counting = Ctx::canceling_at(u64::MAX);
+    assert_eq!(
+        sweep::helix(&counting, &profile, &frame, &screw, angle, "th"),
+        plain
+    );
+    let polls = counting.polls();
+    assert!(
+        polls > sides as u64,
+        "expected per-curve polls, got {polls}"
+    );
+    for n in [3, polls] {
+        let stopped = Ctx::canceling_at(n);
+        assert!(
+            matches!(
+                sweep::helix(&stopped, &profile, &frame, &screw, angle, "th"),
+                Err(Error::Canceled)
+            ),
+            "poll {n} of {polls}"
+        );
+        assert_eq!(stopped.progress().stage, Stage::Sweeping, "poll {n}");
+    }
+}
+
 /// Where a child process puts what it gave, between these lines.
 const BEGIN: &str = "<<< springrep canceled: begin >>>";
 const END: &str = "<<< springrep canceled: end >>>";

@@ -5701,4 +5701,120 @@ mod tests {
             assert!((c.eval(t).z - z).abs() < 1e-12);
         }
     }
+
+    #[test]
+    fn crossings_polls_when_every_pair_is_rejected_by_boxes() {
+        let mut b = Brep::new();
+        for i in 0..20 {
+            b.append(&block([0.0, 0.0, 2.0 * i as f64], [1.0, 1.0, 1.0]));
+        }
+        let faces = b.face_count() as u64;
+        let counting = Ctx::canceling_at(u64::MAX);
+        assert!(
+            crossings(
+                &counting,
+                &b,
+                false,
+                &mut PairCache::default(),
+                None,
+                &|_| false
+            )
+            .unwrap()
+            .is_empty()
+        );
+        let polls = counting.polls();
+        assert!(
+            polls >= 2 * faces,
+            "expected box and outer scan polls (>= {}), got {polls}",
+            2 * faces
+        );
+        let stopped = Ctx::canceling_at(faces + 5);
+        assert!(matches!(
+            crossings(
+                &stopped,
+                &b,
+                false,
+                &mut PairCache::default(),
+                None,
+                &|_| false
+            ),
+            Err(Error::Canceled)
+        ));
+    }
+
+    #[test]
+    fn crossings_polls_during_pair_and_edge_tests_on_cold_memos() {
+        // Two overlapping blocks whose non-adjacent faces have cold memos and overlapping boxes,
+        // forcing crossings into pair and uncached edge_meets_face tests.
+        let make_cold = || {
+            let mut raw = block([0.0, 0.0, 0.0], [4.0, 4.0, 4.0]);
+            raw.append(&block([2.0, 2.0, 2.0], [4.0, 4.0, 4.0]));
+            let cold = rebuilt(&raw, |_| false, false);
+            for f in cold.face_ids() {
+                assert!(cold.memo(f).apart.lock().unwrap().is_empty());
+                assert!(cold.memo(f).clear.lock().unwrap().is_empty());
+            }
+            cold
+        };
+        let plain_cold = make_cold();
+        let plain = crossings(
+            &Ctx::NONE,
+            &plain_cold,
+            false,
+            &mut PairCache::default(),
+            None,
+            &|_| false,
+        )
+        .unwrap();
+        assert!(!plain.is_empty());
+
+        let counting_cold = make_cold();
+        let faces = counting_cold.face_count() as u64;
+        let counting = Ctx::canceling_at(u64::MAX);
+        let got = crossings(
+            &counting,
+            &counting_cold,
+            false,
+            &mut PairCache::default(),
+            None,
+            &|_| false,
+        )
+        .unwrap();
+        assert_eq!(got.len(), plain.len());
+        let polls = counting.polls();
+        // More polls than box construction + outer scan alone proves pair/edge polls ran.
+        assert!(
+            polls > 2 * faces,
+            "expected pair/edge polls (> {}), got {polls}",
+            2 * faces
+        );
+
+        let rerun_cold = make_cold();
+        for n in [2 * faces + 1, polls] {
+            assert!(matches!(
+                crossings(
+                    &Ctx::canceling_at(n),
+                    &rerun_cold,
+                    false,
+                    &mut PairCache::default(),
+                    None,
+                    &|_| false,
+                ),
+                Err(Error::Canceled)
+            ));
+        }
+        // Re-running uncanceled on the exact same Brep after mid-pair cancellation gives the same
+        // crossings and check issues.
+        let after = crossings(
+            &Ctx::NONE,
+            &rerun_cold,
+            false,
+            &mut PairCache::default(),
+            None,
+            &|_| false,
+        )
+        .unwrap();
+        assert_eq!(after.len(), plain.len());
+        assert_eq!(check(&rerun_cold), check(&make_cold()));
+    }
 }

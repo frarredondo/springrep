@@ -818,3 +818,55 @@ fn collapse(b: &Brep, eps: f64, shrunk: &HashSet<EdgeId>) -> Option<(Brep, Vec<O
     out.pair_radial();
     Some((out, kept))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::math::Vec3;
+
+    #[test]
+    fn a_canceled_path_inside_passing_propagates_canceled_rather_than_invalid_input() {
+        let cube = crate::primitive::block(&Frame::WORLD, Vec3::new(2.0, 2.0, 2.0), "c").unwrap();
+        fn make_paths<'a>(cube: &Brep, ctx: &'a Ctx) -> HashMap<FaceId, Path<'a>> {
+            let mut paths: HashMap<FaceId, Path<'a>> = HashMap::default();
+            for (idx, f) in cube.face_ids().enumerate() {
+                let face = cube.face(f);
+                let natural = if face.reversed { 1.5 } else { -1.5 };
+                let surface = face.surface.clone();
+                if idx == 0 {
+                    paths.insert(
+                        f,
+                        Box::new(move |s| {
+                            ctx.poll()?;
+                            crate::edit::tweak::offset_surface(&surface, s * natural)
+                        }),
+                    );
+                } else {
+                    paths.insert(
+                        f,
+                        Box::new(move |s| {
+                            crate::edit::tweak::offset_surface(&surface, s * natural)
+                        }),
+                    );
+                }
+            }
+            paths
+        }
+
+        let counting = Ctx::canceling_at(u64::MAX);
+        let paths = make_paths(&cube, &counting);
+        let plain = through(&counting, &cube, &paths);
+        assert!(matches!(plain, Err(Error::InvalidInput(_))), "{plain:?}");
+        let last = counting.polls();
+        assert!(last >= 2, "{last} polls");
+
+        // The last poll occurs inside `passing` on face 0's `path(1.0)`. Canceling there must
+        // return `Error::Canceled` rather than letting another face return `InvalidInput`.
+        let stopped = Ctx::canceling_at(last);
+        let paths = make_paths(&cube, &stopped);
+        assert!(
+            matches!(through(&stopped, &cube, &paths), Err(Error::Canceled)),
+            "expected Canceled at poll {last}"
+        );
+    }
+}
