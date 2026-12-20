@@ -410,6 +410,11 @@ fn numeric_hits(c: &Curve, range: (f64, f64), s: &Surface, boxes: &mut CurveBoxe
     let mut read: HashMap<u64, f64> = HashMap::default();
     let mut f = |t: f64| {
         let d = track.at(c.eval(t));
+        #[cfg(test)]
+        assert!(
+            matches!(s, Surface::Nurbs(_)),
+            "recording a non-NURBS distance"
+        );
         read.insert(t.to_bits(), d);
         d
     };
@@ -3026,5 +3031,161 @@ mod tests {
             // The sheet's x changes by 2u for one of u, and 60 times its error is that of x².
             assert!(off(u).abs() <= 60.0 * tol::LINEAR, "{u}: {}", off(u));
         }
+    }
+
+    #[test]
+    fn numeric_hits_on_non_nurbs_surfaces_match_sampled_roots_bit_for_bit() {
+        enum Expect {
+            OnSurface,
+            Count(usize),
+            NonEmpty,
+        }
+
+        // Circles in the xz plane of radius 3: at x = 4 it crosses cylinder(5) at cos t = 1/3,
+        // at x = 8 it touches at x = 5, and at x = 12 it misses.
+        let xz_circle = |x: f64| {
+            Curve::Circle(Circle {
+                frame: Frame::new(Vec3::new(x, 0.0, 0.0), Vec3::Y, Vec3::X).unwrap(),
+                radius: 3.0,
+            })
+        };
+        let (cross_circle, touch_circle, miss_circle) =
+            (xz_circle(4.0), xz_circle(8.0), xz_circle(12.0));
+        let rev_circle = Curve::Circle(Circle {
+            frame: Frame::new(Vec3::new(5.0, 0.0, 0.0), Vec3::X, Vec3::Y).unwrap(),
+            radius: 0.5,
+        });
+        let rev = Surface::Revolution(Box::new(Revolution {
+            curve: rev_circle.clone(),
+            origin: Vec3::ZERO,
+            axis: Vec3::Z,
+        }));
+        let wave = Curve::BSpline(
+            crate::geom::BSpline::interpolate(&[
+                Vec3::new(-8.0, 0.0, -1.0),
+                Vec3::new(-2.0, 1.5, 0.0),
+                Vec3::new(2.0, -1.5, 1.0),
+                Vec3::new(8.0, 0.0, 2.0),
+                Vec3::new(12.0, 1.0, 1.0),
+            ])
+            .unwrap(),
+        );
+        let cyl = cylinder(5.0);
+        let cone = Surface::Cone(crate::geom::Cone {
+            frame: Frame::WORLD,
+            radius: 5.0,
+            half_angle: 0.3,
+        });
+        let sphere = Surface::Sphere(crate::geom::Sphere {
+            frame: Frame::WORLD,
+            radius: 5.0,
+        });
+        let torus = Surface::Torus(Torus {
+            frame: Frame::WORLD,
+            major: 5.0,
+            minor: 1.5,
+        });
+        let extr = Surface::Extrusion(Box::new(Extrusion {
+            curve: Curve::Circle(Circle {
+                frame: Frame::WORLD,
+                radius: 5.0,
+            }),
+            dir: Vec3::Z,
+        }));
+        let ruled = Surface::Ruled(Box::new(Ruled {
+            a: Curve::Line(Line {
+                origin: Vec3::new(0.0, -5.0, -5.0),
+                dir: Vec3::Y,
+            }),
+            a_range: (0.0, 10.0),
+            b: Curve::Line(Line {
+                origin: Vec3::new(0.0, -5.0, 5.0),
+                dir: Vec3::Y,
+            }),
+            b_range: (0.0, 10.0),
+        }));
+
+        let cases = [
+            ("cross", &cross_circle, (0.0, TAU), &cyl, Expect::Count(2)),
+            ("touch", &touch_circle, (0.0, TAU), &cyl, Expect::Count(1)),
+            ("miss", &miss_circle, (0.0, TAU), &cyl, Expect::Count(0)),
+            ("rev", &rev_circle, (0.0, TAU), &rev, Expect::OnSurface),
+            ("wave/cyl", &wave, wave.domain(), &cyl, Expect::NonEmpty),
+            ("wave/cone", &wave, wave.domain(), &cone, Expect::NonEmpty),
+            (
+                "wave/sphere",
+                &wave,
+                wave.domain(),
+                &sphere,
+                Expect::NonEmpty,
+            ),
+            ("wave/torus", &wave, wave.domain(), &torus, Expect::NonEmpty),
+            ("wave/extr", &wave, wave.domain(), &extr, Expect::NonEmpty),
+            ("wave/ruled", &wave, wave.domain(), &ruled, Expect::NonEmpty),
+        ];
+
+        for (label, c, range, s, expect) in cases {
+            let got = numeric_hits(c, range, s, &mut CurveBoxes::default());
+            let mut cuts = vec![range.0];
+            cuts.extend(c.breakpoints(range.0, range.1));
+            cuts.push(range.1);
+            let n = if cuts.len() > 2 { 12 } else { 96 };
+            let mut track = Tracker::new(s);
+            let (ts, on_surface) = sampled_roots(&mut |t| track.at(c.eval(t)), &cuts, n);
+            assert_eq!(got.on_surface, on_surface, "{label}");
+            assert_eq!(
+                got.ts.iter().map(|t| t.to_bits()).collect::<Vec<_>>(),
+                ts.iter().map(|t| t.to_bits()).collect::<Vec<_>>(),
+                "{label}: {got:?} vs {ts:?}"
+            );
+            match expect {
+                Expect::OnSurface => assert!(got.on_surface, "{label}"),
+                Expect::Count(k) => {
+                    assert!(!got.on_surface && got.ts.len() == k, "{label}: {got:?}")
+                }
+                Expect::NonEmpty => assert!(!got.ts.is_empty(), "{label}: {got:?}"),
+            }
+            if label == "cross" {
+                let a = (1.0f64 / 3.0).acos();
+                assert!((got.ts[0] - a).abs() < 1e-12, "{got:?}");
+                assert!((got.ts[1] - (TAU - a)).abs() < 1e-12, "{got:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn filleted_and_shelled_block_keep_exact_topology_and_closed_form_volume() {
+        let boxed =
+            crate::primitive::block(&Frame::WORLD, Vec3::new(40.0, 20.0, 15.0), "box").unwrap();
+        let edges: Vec<_> = boxed.edge_ids().collect();
+        let fb = crate::blend::fillet_edges(&boxed, &edges, 3.0, "f").unwrap();
+        assert!(crate::check::check(&fb).is_empty());
+        assert_eq!(fb.face_count(), 26);
+        assert_eq!(fb.edge_ids().count(), 48);
+        assert_eq!(fb.vertex_ids().count(), 24);
+        // Core 34×14×9 + six 3 mm slabs + three cylinders (r=3, total length 57) + one sphere (r=3).
+        let want_fb = 9732.0 + 549.0 * std::f64::consts::PI;
+        let got_fb = crate::measure::volume(&fb);
+        assert!(
+            (got_fb - want_fb).abs() <= 1e-6 * want_fb,
+            "filleted box volume: {got_fb} vs {want_fb}"
+        );
+
+        let open: Vec<_> = crate::pick::faces_named(&fb, "box.end")
+            .into_iter()
+            .collect();
+        assert_eq!(open.len(), 1);
+        let sh = crate::edit::shell(&fb, &open, 1.5, crate::edit::Wall::Inward, "sh").unwrap();
+        assert!(crate::check::check(&sh).is_empty());
+        assert_eq!(sh.face_count(), 54);
+        assert_eq!(sh.edge_ids().count(), 100);
+        assert_eq!(sh.vertex_ids().count(), 48);
+        // Outer filleted box minus inner 37×17×12 filleted box (r=1.5) and 34×14×1.5 opening slab.
+        let want_sh = 2010.0 + 416.25 * std::f64::consts::PI;
+        let got_sh = crate::measure::volume(&sh);
+        assert!(
+            (got_sh - want_sh).abs() <= 1e-6 * want_sh,
+            "shelled box volume: {got_sh} vs {want_sh}"
+        );
     }
 }
