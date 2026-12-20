@@ -5536,4 +5536,122 @@ mod tests {
             "{ranges:?}"
         );
     }
+
+    #[test]
+    fn near_ranges_keeps_crossings_when_nurbs_bbox_undershoots_a_dip() {
+        // C(t) = (t, t, t^3 / 3 - 0.04 t^2 + 0.0007 t) on [0, 1] has z turning points at 0.01
+        // and 0.07, both inside the first 1/12 of the span; its minimum z is -3.26667e-5.
+        let curve = Curve::Nurbs(Box::new(
+            crate::geom::NurbsCurve::new(
+                3,
+                vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+                vec![
+                    Vec3::new(0.0, 0.0, 0.0),
+                    Vec3::new(1.0 / 3.0, 1.0 / 3.0, 0.0007 / 3.0),
+                    Vec3::new(2.0 / 3.0, 2.0 / 3.0, (0.0014 - 0.04) / 3.0),
+                    Vec3::new(1.0, 1.0, 1.0 / 3.0 - 0.04 + 0.0007),
+                ],
+                None,
+            )
+            .unwrap(),
+        ));
+        let whole = padded_box(curve.bbox(0.0, 1.0));
+
+        let flat = Surface::Nurbs(Box::new(
+            NurbsSurface::new(
+                (1, 1),
+                (vec![0.0, 0.0, 1.0, 1.0], vec![0.0, 0.0, 1.0, 1.0]),
+                (2, 2),
+                vec![
+                    Vec3::new(-1.0, -1.0, -1.5e-7),
+                    Vec3::new(-1.0, 2.0, -1.5e-7),
+                    Vec3::new(1.5, -1.0, -1.5e-7),
+                    Vec3::new(1.5, 2.0, -1.5e-7),
+                ],
+                None,
+            )
+            .unwrap(),
+        ));
+        let flat_bound = padded_box(Aabb {
+            min: Vec3::new(-1.0, -1.0, -1.5e-7),
+            max: Vec3::new(1.5, 2.0, -1.5e-7),
+        });
+
+        let ramped = Surface::Nurbs(Box::new(
+            NurbsSurface::new(
+                (1, 1),
+                (vec![0.0, 0.0, 1.0, 2.0, 2.0], vec![0.0, 0.0, 1.0, 1.0]),
+                (3, 2),
+                vec![
+                    Vec3::new(-1.0, -1.0, -1e-5),
+                    Vec3::new(-1.0, 2.0, -1e-5),
+                    Vec3::new(1.5, -1.0, -1e-5),
+                    Vec3::new(1.5, 2.0, -1e-5),
+                    Vec3::new(2.0, -1.0, 1.0),
+                    Vec3::new(2.0, 2.0, 1.0),
+                ],
+                None,
+            )
+            .unwrap(),
+        ));
+        let ramped_bound = padded_box(Aabb {
+            min: Vec3::new(-1.0, -1.0, -1e-5),
+            max: Vec3::new(2.0, 2.0, 1.0),
+        });
+
+        for (s, bound, z0) in [
+            (&flat, &flat_bound, -1.5e-7),
+            (&ramped, &ramped_bound, -1e-5),
+        ] {
+            let mut boxes = CurveBoxes::default();
+            let ranges = near_ranges(&curve, (0.0, 1.0), whole, s, bound, &mut boxes);
+            assert!(!ranges.is_empty(), "z0={z0}: dropped all ranges");
+            let mut ts = Vec::new();
+            for r in ranges {
+                ts.extend(curve_surface_in(&curve, r, s, &mut boxes).ts);
+            }
+            ts.sort_by(f64::total_cmp);
+            assert_eq!(ts.len(), 2, "z0={z0}: {ts:?}");
+            assert!(ts[0] > 0.01 && ts[0] < 0.07, "z0={z0}: {ts:?}");
+            assert!(ts[1] > 0.07 && ts[1] < 0.12, "z0={z0}: {ts:?}");
+            for t in ts {
+                let z = t * t * t / 3.0 - 0.04 * t * t + 0.0007 * t;
+                assert!((z - z0).abs() < 1e-12, "z0={z0}, t={t}, z={z}");
+            }
+        }
+    }
+
+    #[test]
+    fn near_ranges_keeps_a_line_within_tolerance_across_patch_knot_rounding() {
+        let s = Surface::Nurbs(Box::new(
+            NurbsSurface::new(
+                (1, 1),
+                (vec![0.0, 0.0, 1.0, 1.0], vec![0.0, 0.0, 1.0, 1.0]),
+                (2, 2),
+                vec![
+                    Vec3::new(0.0, 0.0, 0.7),
+                    Vec3::new(0.0, 0.02, 0.7),
+                    Vec3::new(1.0, 0.0, 0.7),
+                    Vec3::new(1.0, 0.02, 0.7),
+                ],
+                None,
+            )
+            .unwrap(),
+        ));
+        let bound = padded_box(Aabb {
+            min: Vec3::new(0.0, 0.0, 0.7),
+            max: Vec3::new(1.0, 0.02, 0.7),
+        });
+        let line = Curve::Line(crate::geom::Line {
+            origin: Vec3::new(0.19, 0.01, 0.6999999),
+            dir: Vec3::Y,
+        });
+        let range = (-0.001, 0.001);
+        let whole = padded_box(line.bbox(range.0, range.1));
+        let mut boxes = CurveBoxes::default();
+        assert_eq!(
+            near_ranges(&line, range, whole, &s, &bound, &mut boxes),
+            vec![range]
+        );
+    }
 }

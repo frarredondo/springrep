@@ -5727,4 +5727,25 @@ pub(crate) mod tests {
         let bent = s.with_control_points(ctrl2).unwrap();
         assert!(bent.kept.kinks.get().is_none());
     }
+
+    #[test]
+    fn periodic_breakpoints_skip_nonfinite_shifts() {
+        let c = NurbsCurve::new(
+            1,
+            vec![-1e308, -1e308, 0.0, 1e308, 1e308],
+            vec![Vec3::ZERO, Vec3::X, Vec3::ZERO],
+            None,
+        )
+        .unwrap();
+        assert!(c.breakpoints(-1.0, 1.0).is_empty());
+
+        let finite = NurbsCurve::new(
+            1,
+            vec![-1e100, -1e100, 0.0, 1e100, 1e100],
+            vec![Vec3::ZERO, Vec3::X, Vec3::ZERO],
+            None,
+        )
+        .unwrap();
+        assert_eq!(finite.breakpoints(-1.0, 1.0), vec![0.0]);
+    }
 }
