@@ -947,7 +947,300 @@ fn slow() -> Vec<(&'static str, Make)> {
             let foot = [("d.round_side", "slope.side")];
             Box::new(move |ctx| bytes_of(super::blend::fillet(ctx, &d, &foot, 1.0, "foot")))
         }),
+        ("shell", || {
+            let u = slotted();
+            let top = faces_named(&u, &["end"]);
+            Box::new(move |ctx| {
+                bytes_of(edit::shell(
+                    ctx,
+                    &u,
+                    &top,
+                    0.5,
+                    crate::edit::Wall::Inward,
+                    "s",
+                ))
+            })
+        }),
+        ("helix", || {
+            let (profile, frame, screw, angle) = short_helix();
+            Box::new(move |ctx| bytes_of(sweep::helix(ctx, &profile, &frame, &screw, angle, "th")))
+        }),
     ]
+}
+
+/// A two-turn helical thread groove whose rational fillets and cylinder strips exercise
+/// [`sweep::helix`], [`super::check::check`] and post-sewing checks in [`boolean::intersection`].
+fn short_helix() -> (Profile, Frame, crate::sweep::Helix, f64) {
+    use crate::math::Point3;
+    use crate::profile::{NamedSegment, ProfileLoop, Segment};
+    use std::f64::consts::{PI, TAU};
+    let line = |a: Vec2, b: Vec2, name: &str| NamedSegment::new(Segment::Line { a, b }, name);
+    let arc = |p0: Vec2, p1: Vec2, center: Vec2, radius: f64, name: &str| {
+        let a0 = (p0.y - center.y).atan2(p0.x - center.x);
+        let a1 = (p1.y - center.y).atan2(p1.x - center.x);
+        let mut sweep = (a1 - a0).rem_euclid(TAU);
+        if sweep > PI {
+            sweep -= TAU;
+        }
+        NamedSegment::new(
+            Segment::Arc {
+                center,
+                radius,
+                start: a0,
+                sweep,
+            },
+            name,
+        )
+    };
+    let (surface_r, pitch) = (1.85, 0.7);
+    let flank = 30.0_f64.to_radians();
+    let slope = flank.tan();
+    let depth = (0.375 * pitch - 0.20) / slope;
+    let half_mouth = 0.375 * pitch;
+    let half_root = half_mouth - depth * slope;
+    let overlap = (0.025 * pitch / (1.0 + slope)).min(surface_r * 0.1);
+    let half_angle = (TAU / 4.0 + flank) * 0.5;
+    let corner = (0.05 * pitch).min(half_root * 0.4).min(depth * 0.2);
+    let tan_len = corner / half_angle.tan();
+    let frame = Frame::new(Point3::ZERO, Vec3::Y, Vec3::X).unwrap();
+    let pt = |x: f64, z: f64| Vec2::new(surface_r + x, z);
+    let crest = -(corner / 30.0).min(overlap * 0.5);
+    let crest_z = half_mouth - crest * slope;
+    let (dx, dz) = (tan_len * flank.cos(), tan_len * flank.sin());
+    let bisector = corner / half_angle.sin();
+    let center = |v: Vec2, u1: Vec2, u2: Vec2| {
+        let s = Vec2::new(u1.x + u2.x, u1.y + u2.y);
+        let l = (s.x * s.x + s.y * s.y).sqrt();
+        Vec2::new(v.x + s.x / l * bisector, v.y + s.y / l * bisector)
+    };
+    let mut segs = Vec::with_capacity(10);
+    let add_side = |segs: &mut Vec<NamedSegment>, side: f64, rev: bool| {
+        let air = pt(-overlap, side * (crest_z + tan_len));
+        let cs = pt(crest, side * (crest_z + tan_len));
+        let ce = pt(crest + dx, side * (crest_z - dz));
+        let rs = pt(depth - dx, side * (half_root + dz));
+        let re = pt(depth, side * (half_root - tan_len));
+        let cc = center(
+            pt(crest, side * crest_z),
+            Vec2::new(0.0, side),
+            Vec2::new(flank.cos(), -side * flank.sin()),
+        );
+        let cr = center(
+            pt(depth, side * half_root),
+            Vec2::new(-flank.cos(), side * flank.sin()),
+            Vec2::new(0.0, -side),
+        );
+        if rev {
+            segs.extend([
+                arc(re, rs, cr, corner, "rr"),
+                line(rs, ce, "fl"),
+                arc(ce, cs, cc, corner, "cr"),
+                line(cs, air, "ar"),
+            ]);
+        } else {
+            segs.extend([
+                line(air, cs, "ar"),
+                arc(cs, ce, cc, corner, "cr"),
+                line(ce, rs, "fl"),
+                arc(rs, re, cr, corner, "rr"),
+            ]);
+        }
+    };
+    add_side(&mut segs, -1.0, false);
+    segs.push(line(
+        pt(depth, -(half_root - tan_len)),
+        pt(depth, half_root - tan_len),
+        "root",
+    ));
+    add_side(&mut segs, 1.0, true);
+    segs.push(line(
+        pt(-overlap, crest_z + tan_len),
+        pt(-overlap, -(crest_z + tan_len)),
+        "air",
+    ));
+    let profile = Profile {
+        loops: vec![ProfileLoop { segments: segs }],
+    }
+    .normalized()
+    .unwrap();
+    let screw = crate::sweep::Helix {
+        origin: Point3::ZERO,
+        axis: Vec3::Z,
+        rise: pitch / TAU,
+        sign: 1.0,
+    };
+    (profile, frame, screw, 2.0 * TAU)
+}
+
+#[test]
+fn a_shell_canceled_at_any_poll_is_canceled_or_the_plain_shell() {
+    use crate::edit::Wall;
+    let u = slotted();
+    let top = faces_named(&u, &["end"]);
+    canceled_anywhere("shell inward", |ctx| {
+        edit::shell(ctx, &u, &top, 0.5, Wall::Inward, "s")
+    });
+    canceled_anywhere("shell outward", |ctx| {
+        edit::shell(ctx, &u, &top, 0.25, Wall::Outward, "s")
+    });
+    let counting = Ctx::canceling_at(u64::MAX);
+    edit::shell(&counting, &u, &top, 0.5, Wall::Inward, "s").unwrap();
+    assert!(done(&counting));
+    let stopped = Ctx::canceling_at(counting.polls() / 2);
+    assert!(matches!(
+        edit::shell(&stopped, &u, &top, 0.5, Wall::Inward, "s"),
+        Err(Error::Canceled)
+    ));
+    assert_eq!(stopped.progress().stage, Stage::Offsetting);
+
+    // A filleted top rim opens through a tangent round and falls back to `opened`.
+    let block = primitive::block(&at(0.0, 0.0, 0.0), Vec3::new(10.0, 8.0, 6.0), "b").unwrap();
+    let rim: Vec<_> = block
+        .edge_ids()
+        .filter(|&e| {
+            let x = block.edge(e);
+            block.vertex(x.start).point.z > 5.9 && block.vertex(x.end).point.z > 5.9
+        })
+        .collect();
+    let rounded = crate::blend::fillet_edges(&block, &rim, 1.0, "r").unwrap();
+    let top = crate::measure::face_at(&rounded, Vec3::new(5.0, 4.0, 6.0))
+        .unwrap()
+        .0;
+    let counting = Ctx::canceling_at(u64::MAX);
+    let plain = edit::shell(&counting, &rounded, &[top], 0.5, Wall::Inward, "s").unwrap();
+    assert!(done(&counting));
+    let polls = counting.polls();
+    assert!(polls > 8, "shell rounded opening: {polls} polls");
+    for k in 1..=8 {
+        let n = k * polls / 8;
+        let stopped = Ctx::canceling_at(n);
+        assert!(
+            matches!(
+                edit::shell(&stopped, &rounded, &[top], 0.5, Wall::Inward, "s"),
+                Err(Error::Canceled)
+            ),
+            "shell rounded opening, poll {n}"
+        );
+        assert_eq!(stopped.progress().stage, Stage::Offsetting, "poll {n}");
+    }
+    assert_eq!(
+        edit::shell(
+            &Ctx::canceling_at(polls + 1),
+            &rounded,
+            &[top],
+            0.5,
+            Wall::Inward,
+            "s"
+        )
+        .unwrap(),
+        plain
+    );
+}
+
+#[test]
+fn a_filleted_spline_shell_polls_while_offsetting() {
+    use crate::edit::Wall;
+    use crate::profile::PointsInterp;
+    let pts = [
+        Vec2::new(0.0, 0.0),
+        Vec2::new(12.0, -4.0),
+        Vec2::new(25.0, 2.0),
+        Vec2::new(22.0, 14.0),
+        Vec2::new(10.0, 18.0),
+        Vec2::new(-3.0, 10.0),
+    ];
+    let p = Profile::points(&pts, PointsInterp::PeriodicSpline, "wall").unwrap();
+    let base = extrude(&p, &Frame::WORLD, 10.0, "base").unwrap();
+    let rounded = crate::blend::fillet(&base, &[("base.end", "base.wall")], 1.0, "round").unwrap();
+    let top = crate::measure::face_at(&rounded, Vec3::new(10.0, 7.0, 10.0))
+        .unwrap()
+        .0;
+    for n in [2, 20] {
+        let stopped = Ctx::canceling_at(n);
+        let got = edit::shell(&stopped, &rounded, &[top], 0.5, Wall::Inward, "s");
+        assert!(matches!(got, Err(Error::Canceled)), "poll {n}: got {got:?}");
+        assert_eq!(stopped.progress().stage, Stage::Offsetting, "poll {n}");
+    }
+}
+
+#[test]
+fn a_helix_sweep_canceled_at_any_poll_is_canceled_or_the_plain_sweep() {
+    let (profile, frame, screw, angle) = short_helix();
+    canceled_anywhere("helix", |ctx| {
+        sweep::helix(ctx, &profile, &frame, &screw, angle, "th")
+    });
+    let counting = Ctx::canceling_at(u64::MAX);
+    let plain = sweep::helix(&counting, &profile, &frame, &screw, angle, "th").unwrap();
+    assert!(done(&counting));
+    let polls = counting.polls();
+    assert!(polls > 10, "{polls} polls");
+    for n in [2, polls / 2, polls] {
+        let stopped = Ctx::canceling_at(n);
+        let got = sweep::helix(&stopped, &profile, &frame, &screw, angle, "th");
+        assert!(matches!(got, Err(Error::Canceled)), "poll {n}");
+        assert_eq!(stopped.progress().stage, Stage::Sweeping, "poll {n}");
+    }
+    assert_eq!(
+        sweep::helix(
+            &Ctx::canceling_at(polls + 1),
+            &profile,
+            &frame,
+            &screw,
+            angle,
+            "th"
+        )
+        .unwrap(),
+        plain
+    );
+}
+
+#[test]
+fn a_check_canceled_at_any_poll_is_canceled_or_the_plain_check() {
+    let (profile, frame, screw, angle) = short_helix();
+    let swept = crate::sweep::helix(&profile, &frame, &screw, angle, "th").unwrap();
+    let fresh = || {
+        let mut b = Brep::new();
+        b.append(&swept);
+        b
+    };
+    canceled_anywhere("self_crossings", |ctx| {
+        super::check::self_crossings(ctx, &fresh())
+    });
+    canceled_anywhere("check", |ctx| super::check::check(ctx, &fresh()));
+    canceled_anywhere("check_each", |ctx| super::check::check_each(ctx, &fresh()));
+}
+
+#[test]
+fn a_boolean_polls_during_post_sewing_checks() {
+    let (profile, frame, screw, angle) = short_helix();
+    let swept = crate::sweep::helix(&profile, &frame, &screw, angle, "th").unwrap();
+    let limit = primitive::cylinder(&at(0.0, 0.0, -1.0), 2.7, 4.0, "lim").unwrap();
+    let plain = crate::boolean::intersection(&swept, &limit).unwrap();
+    let counting = Ctx::canceling_at(u64::MAX);
+    assert_eq!(
+        boolean::intersection(&counting, &swept, &limit).unwrap(),
+        plain
+    );
+    assert!(done(&counting));
+    let polls = counting.polls();
+    // Both of the last two polls must fall after face selection finished (done == total), inside
+    // post-sewing checks, not only at the single poll before sewing starts.
+    for n in [polls - 1, polls] {
+        let stopped = Ctx::canceling_at(n);
+        assert!(
+            matches!(
+                boolean::intersection(&stopped, &swept, &limit),
+                Err(Error::Canceled)
+            ),
+            "poll {n} of {polls}"
+        );
+        let p = stopped.progress();
+        assert_eq!(p.stage, Stage::Sewing, "poll {n} of {polls}");
+        assert!(
+            p.total.is_some_and(|total| p.done == total),
+            "poll {n} of {polls}: expected post-sewing check with done == total, got {p:?}"
+        );
+    }
 }
 
 /// Where a child process puts what it gave, between these lines.
