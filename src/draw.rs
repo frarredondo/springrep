@@ -1371,4 +1371,23 @@ mod tests {
         let body = primitive::cylinder(&frame, 5.0, 2.0, "post").unwrap();
         assert!(lateral_outlines(&body, frame.z).is_empty());
     }
+
+    #[test]
+    fn distant_blocks_do_not_add_cross_body_chord_work() {
+        let size = Vec3::new(20.0, 20.0, 20.0);
+        let a = primitive::block(&Frame::WORLD, size, "a").unwrap();
+        let b = primitive::block(&Frame::WORLD.translated(100.0 * Vec3::X), size, "b").unwrap();
+        let work = |bodies: &[&Brep]| {
+            let ctx = Ctx::canceling_at(u64::MAX);
+            let pieces = scene_in(&ctx, bodies, -Vec3::Z, 0.05, false).unwrap();
+            assert_eq!(pieces.len(), 12 * bodies.len());
+            ctx.polls()
+        };
+        let single = work(&[&a]);
+        let both = work(&[&a, &b]);
+        assert!(
+            both <= 3 * single,
+            "expected cross-body pruning: single={single} polls, both={both} polls"
+        );
+    }
 }

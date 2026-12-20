@@ -4,17 +4,18 @@ use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
 use springrep::{
     Error,
-    blend::{EdgeName, fillet},
+    blend::{EdgeName, fillet, fillet_edges},
     boolean::{difference, union},
     check::{check, check_sheet},
     draw::{Drawing, Kind, Piece, Source, hidden_lines, scene},
-    geom::{BSpline, Surface},
+    geom::{BSpline, Circle, Curve, IntersectionCurve, NurbsCurve, Plane, Surface},
     math::{Frame, Point3, Vec2, Vec3},
     measure::edge_at,
     pick::{edges_named, faces_named},
     primitive::{block, cone, cylinder, sphere, torus},
     profile::{NamedSegment, Profile, Segment},
-    sheet::{flipped, from_faces},
+    sew::Span,
+    sheet::{fill, flipped, from_faces},
     sweep::{extrude, revolve},
     tol,
     topo::{Brep, EdgeId},
@@ -1394,5 +1395,374 @@ fn a_scene_hides_a_plates_bottom_edge_from_a_view_that_nearly_grazes_its_side() 
                 assert_eq!(seen, [visible], "{length} {slope} {edge:?}");
             }
         }
+    }
+}
+
+#[test]
+fn filleted_boxes_keep_their_pieces_visibility_and_coordinates() {
+    let filleted = |offset: Vec3| {
+        let b = block(
+            &Frame::WORLD.translated(offset),
+            Vec3::new(20.0, 20.0, 20.0),
+            "box",
+        )
+        .unwrap();
+        let es: Vec<_> = b.edge_ids().collect();
+        fillet_edges(&b, &es, 2.0, "fillet").unwrap()
+    };
+
+    let dir = Vec3::new(1.0, 1.0, 1.0);
+    let tol = 0.05;
+
+    let one = filleted(Vec3::ZERO);
+    let single = scene(&[&one], dir, tol, true).unwrap();
+    assert_eq!(single.len(), 72);
+    assert!(single.iter().all(|p| p.kind != Kind::Sharp && p.body == 0));
+
+    // Along (1, 1, 1), the six silhouette edge cylinders and six silhouette corner spheres each
+    // contribute one visible outline, joining into a closed silhouette loop.
+    let outlines: Vec<&Piece> = single.iter().filter(|p| p.kind == Kind::Outline).collect();
+    assert_eq!(outlines.len(), 12);
+    assert!(outlines.iter().all(|p| p.visible));
+    let outline_ends: Vec<Point3> = outlines
+        .iter()
+        .flat_map(|p| [p.points[0], *p.points.last().unwrap()])
+        .collect();
+    for (k, &end) in outline_ends.iter().enumerate() {
+        assert!(
+            outline_ends
+                .iter()
+                .enumerate()
+                .any(|(m, &other)| m != k && end.dist(other) <= tol::LINEAR),
+            "outline end {end:?} does not join another outline"
+        );
+    }
+
+    let mut copies = Vec::new();
+    for ix in 0..2 {
+        for iy in 0..2 {
+            copies.push(filleted(Vec3::new(ix as f64 * 30.0, iy as f64 * 30.0, 0.0)));
+        }
+    }
+    let refs: Vec<&_> = copies.iter().collect();
+    let four = scene(&refs, dir, tol, true).unwrap();
+    assert_eq!(four.len(), 300);
+
+    for p in single.iter().chain(&four) {
+        let (c, a, z) = p.curve.as_ref().unwrap();
+        assert!(p.points[0].dist(c.eval(*a)) <= tol::LINEAR);
+        assert!(p.points.last().unwrap().dist(c.eval(*z)) <= tol::LINEAR);
+    }
+
+    // Body 0 sits in front of the other three along (1, 1, 1), so its pieces match the single box.
+    let body0: Vec<&Piece> = four.iter().filter(|p| p.body == 0).collect();
+    assert_eq!(body0.len(), single.len());
+    for (a, b) in body0.iter().zip(&single) {
+        assert_eq!((a.source, a.kind, a.visible), (b.source, b.kind, b.visible));
+        assert_eq!(a.points.len(), b.points.len());
+        for (&pa, &pb) in a.points.iter().zip(&b.points) {
+            assert!(pa.dist(pb) <= 1e-12, "{pa:?} vs {pb:?}");
+        }
+    }
+
+    // Bodies 1 and 2 are symmetric across x = y.
+    let swap_xy = |p: Point3| Point3::new(p.y, p.x, p.z);
+    let body1: Vec<&Piece> = four.iter().filter(|p| p.body == 1).collect();
+    let body2: Vec<&Piece> = four.iter().filter(|p| p.body == 2).collect();
+    assert_eq!(body1.len(), body2.len());
+    for p in &body1 {
+        let (a, z) = (swap_xy(p.points[0]), swap_xy(*p.points.last().unwrap()));
+        assert!(
+            body2.iter().any(|q| {
+                if q.kind != p.kind || q.visible != p.visible {
+                    return false;
+                }
+                let (qa, qz) = (q.points[0], *q.points.last().unwrap());
+                (qa.dist(a) <= 1e-6 && qz.dist(z) <= 1e-6)
+                    || (qz.dist(a) <= 1e-6 && qa.dist(z) <= 1e-6)
+            }),
+            "no mirror piece in body 2 for {p:?}"
+        );
+    }
+}
+
+#[test]
+fn strokes_whose_sample_boxes_sit_apart_within_tolerance_still_cut_each_other() {
+    // Rotate the cylinder so its 64 rim samples at tolerance 0.5 reach x = 100 cos(pi/64) ≈ 99.88,
+    // leaving a 0.06 mm gap to the foreground bar at x = 99.94 while the true rim reaches x = 100.
+    let radius = 100.0;
+    let rim_frame = Frame::new(Point3::ZERO, Vec3::Z, Frame::WORLD.radial(PI / 64.0)).unwrap();
+    let rim = cylinder(&rim_frame, radius, 1.0, "rim").unwrap();
+    let bar = block(
+        &Frame::WORLD.translated(Vec3::new(99.94, -4.0, 4.0)),
+        Vec3::new(1.0, 8.0, 1.0),
+        "bar",
+    )
+    .unwrap();
+    let pieces = scene(&[&rim, &bar], -Vec3::Z, 0.5, false).unwrap();
+    let hidden: Vec<&Piece> = pieces
+        .iter()
+        .filter(|p| {
+            p.body == 0 && !p.visible && p.points.iter().all(|q| (q.z - 1.0).abs() <= tol::LINEAR)
+        })
+        .collect();
+    assert_eq!(hidden.len(), 1, "{hidden:?}");
+    let y = (radius * radius - 99.94_f64.powi(2)).sqrt();
+    let (a, z) = (hidden[0].points[0], *hidden[0].points.last().unwrap());
+    for side in [-1.0, 1.0] {
+        let crossing = Point3::new(99.94, side * y, 1.0);
+        assert!(
+            a.dist(crossing) <= tol::LINEAR || z.dist(crossing) <= tol::LINEAR,
+            "expected crossing at {crossing:?}, got {a:?}..{z:?}"
+        );
+    }
+
+    // A diamond corner touching x = 0 at (0, 5) has edge boxes that meet the back edge's box at
+    // x = 0 with zero overlap width and cuts the back edge at y = 5.
+    let back = block(&Frame::WORLD, Vec3::new(10.0, 10.0, 1.0), "back").unwrap();
+    let diamond_frame = Frame::new(
+        Point3::new(0.0, 5.0, 4.0),
+        Vec3::Z,
+        Vec3::new(1.0, 1.0, 0.0),
+    )
+    .unwrap();
+    let front = block(&diamond_frame, Vec3::new(6.0, 6.0, 1.0), "front").unwrap();
+    let cut_pieces = scene(&[&back, &front], -Vec3::Z, 0.05, false).unwrap();
+    let back_edge = edge_at(&back, Point3::new(0.0, 2.0, 1.0)).unwrap().0;
+    let spans: Vec<&Piece> = cut_pieces
+        .iter()
+        .filter(|p| p.body == 0 && p.source == Source::Edge(back_edge))
+        .collect();
+    assert_eq!(spans.len(), 2, "{spans:?}");
+    let visible = spans.iter().find(|p| p.visible).unwrap();
+    let hidden = spans.iter().find(|p| !p.visible).unwrap();
+    let y_range = |p: &Piece| {
+        let (a, z) = (p.points[0].y, p.points.last().unwrap().y);
+        (a.min(z), a.max(z))
+    };
+    let (v0, v1) = y_range(visible);
+    let (h0, h1) = y_range(hidden);
+    assert!(v0.abs() <= tol::LINEAR && (v1 - 5.0).abs() <= tol::LINEAR);
+    assert!((h0 - 5.0).abs() <= tol::LINEAR && (h1 - 10.0).abs() <= tol::LINEAR);
+}
+
+#[test]
+fn a_spline_bump_missed_by_coarse_samples_still_gets_endpoint_cuts() {
+    // Every retained sample of the degree-one spline lies on y = 0, while its bump rises to y = 1
+    // over x in [32.25, 32.75]. The rotated foreground square hides the plateau between its two
+    // corners at x = 32.375 and x = 32.625, which cut the spline solely through endpoint feet.
+    let xs = [0.0, 32.125, 32.25, 32.75, 32.875, 64.0];
+    let ctrl = xs
+        .into_iter()
+        .zip([0.0, 0.0, 1.0, 1.0, 0.0, 0.0])
+        .map(|(x, y)| Point3::new(x, y, 0.0))
+        .collect();
+    let knots = [vec![0.0], xs.to_vec(), vec![64.0]].concat();
+    let side = Segment::Spline {
+        curve: BSpline::new(1, knots, ctrl).unwrap(),
+        reversed: false,
+    };
+    let mut segments = vec![NamedSegment::new(side, "wall")];
+    let cap = [
+        Vec2::new(64.0, 0.0),
+        Vec2::new(64.0, 5.0),
+        Vec2::new(0.0, 5.0),
+        Vec2::ZERO,
+    ];
+    for (i, ab) in cap.windows(2).enumerate() {
+        segments.push(NamedSegment::line(ab[0], ab[1], &format!("edge{i}")));
+    }
+    let rear = extrude(&Profile::outline(segments), &Frame::WORLD, 1.0, "rear").unwrap();
+    let frame = Frame::new(
+        Point3::new(32.375, 1.0, 4.0),
+        Vec3::Z,
+        Vec3::new(1.0, -1.0, 0.0),
+    )
+    .unwrap();
+    let width = 0.125 * 2.0_f64.sqrt();
+    let front = block(&frame, Vec3::new(width, width, 1.0), "front").unwrap();
+    assert!(check(&rear).is_empty() && check(&front).is_empty());
+
+    let top_spline = edge_at(&rear, Point3::new(32.5, 1.0, 1.0)).unwrap().0;
+    for tol in [0.05, 0.55] {
+        let pieces = scene(&[&rear, &front], -Vec3::Z, tol, false).unwrap();
+        let spans: Vec<&Piece> = pieces
+            .iter()
+            .filter(|p| p.body == 0 && p.source == Source::Edge(top_spline))
+            .collect();
+        assert_eq!(spans.len(), 3, "tol={tol}: {spans:?}");
+        let hidden: Vec<&Piece> = spans.iter().copied().filter(|p| !p.visible).collect();
+        assert_eq!(hidden.len(), 1, "tol={tol}: {spans:?}");
+        let (a, z) = (hidden[0].points[0], *hidden[0].points.last().unwrap());
+        let lo = Point3::new(32.375, 1.0, 1.0);
+        let hi = Point3::new(32.625, 1.0, 1.0);
+        assert!(
+            (a.dist(lo) <= tol::LINEAR && z.dist(hi) <= tol::LINEAR)
+                || (z.dist(lo) <= tol::LINEAR && a.dist(hi) <= tol::LINEAR),
+            "tol={tol}: expected hidden plateau {lo:?}..{hi:?}, got {a:?}..{z:?}"
+        );
+    }
+}
+
+#[test]
+fn an_open_spline_extending_past_its_domain_still_gets_hidden_behind_a_block() {
+    let a = Point3::ZERO;
+    let b = Vec3::X * 20.0;
+    let c = b + Vec3::Y * 5.0;
+    let d = a + Vec3::Y * 5.0;
+    let front = block(
+        &Frame::WORLD.translated(Vec3::new(14.0, -1.0, 4.0)),
+        Vec3::new(2.0, 2.0, 1.0),
+        "front",
+    )
+    .unwrap();
+    let knots = vec![0.0, 0.0, 1.0, 1.0];
+    let ctrl = vec![a, Vec3::X * 10.0];
+    let curves = [
+        Curve::BSpline(BSpline::new(1, knots.clone(), ctrl.clone()).unwrap()),
+        Curve::Nurbs(Box::new(
+            NurbsCurve::new(1, knots.clone(), ctrl.clone(), None).unwrap(),
+        )),
+        Curve::Intersection(Box::new(IntersectionCurve {
+            approx: BSpline::new(1, knots, ctrl).unwrap(),
+            surfaces: [
+                Surface::Plane(Plane {
+                    frame: Frame::WORLD,
+                }),
+                Surface::Plane(Plane {
+                    frame: Frame::new(a, Vec3::Y, Vec3::X).unwrap(),
+                }),
+            ],
+        })),
+    ];
+    for curve in curves {
+        let rear = fill(
+            &[
+                Span::new(curve, 0.0, 2.0),
+                Span::line(b, c).unwrap(),
+                Span::line(c, d).unwrap(),
+                Span::line(d, a).unwrap(),
+            ],
+            "sheet",
+        )
+        .unwrap();
+        assert!(check_sheet(&rear).is_empty() && check(&front).is_empty());
+        let edge = rear.edge_ids().next().unwrap();
+        let pieces = scene(&[&rear, &front], -Vec3::Z, 0.05, false).unwrap();
+        let mut spans: Vec<(bool, f64, f64)> = pieces
+            .iter()
+            .filter(|p| p.body == 0 && p.source == Source::Edge(edge))
+            .map(|p| {
+                let (x0, x1) = (p.points[0].x, p.points.last().unwrap().x);
+                (p.visible, x0.min(x1), x0.max(x1))
+            })
+            .collect();
+        spans.sort_by(|x, y| x.1.total_cmp(&y.1));
+        assert_eq!(spans.len(), 3, "{spans:?}");
+        for ((vis, lo, hi), (exp_vis, exp_lo, exp_hi)) in
+            spans
+                .into_iter()
+                .zip([(true, 0.0, 14.0), (false, 14.0, 16.0), (true, 16.0, 20.0)])
+        {
+            assert_eq!(vis, exp_vis);
+            assert!((lo - exp_lo).abs() <= tol::LINEAR && (hi - exp_hi).abs() <= tol::LINEAR);
+        }
+    }
+}
+
+#[test]
+fn a_translated_sheet_far_from_the_origin_keeps_its_visibility_cuts() {
+    let quad = |origin: Point3, u: Vec3, v: Vec3| {
+        let pts = [origin, origin + u, origin + u + v, origin + v, origin];
+        let spans: Vec<Span> = pts
+            .windows(2)
+            .map(|w| Span::line(w[0], w[1]).unwrap())
+            .collect();
+        fill(&spans, "sheet").unwrap()
+    };
+    let view = Vec3::new(3.0, 4.0, 0.0);
+    let u = Vec3::new(3.0, 4.0, 12.0);
+    for shift in [0.0, 2.0_f64.powi(29)] {
+        let a = Point3::new(3.0 * shift + 9.0, 4.0 * shift, 0.0);
+        let q = a + u * 0.25 - view * 2.0;
+        let rear = quad(a, u, Vec3::X * 4.0);
+        let front = quad(q, -Vec3::X * 2.0, Vec3::Z * 6.0);
+        assert!(check_sheet(&rear).is_empty() && check_sheet(&front).is_empty());
+        let edge = rear.edge_ids().next().unwrap();
+        let pieces = scene(&[&rear, &front], view, 0.05, false).unwrap();
+        let mut spans: Vec<(bool, f64, f64)> = pieces
+            .iter()
+            .filter(|p| p.body == 0 && p.source == Source::Edge(edge))
+            .map(|p| {
+                let (z0, z1) = (p.points[0].z, p.points.last().unwrap().z);
+                (p.visible, z0.min(z1), z0.max(z1))
+            })
+            .collect();
+        spans.sort_by(|x, y| x.1.total_cmp(&y.1));
+        assert_eq!(spans.len(), 3, "shift={shift}: {spans:?}");
+        for ((vis, lo, hi), (exp_vis, exp_lo, exp_hi)) in
+            spans
+                .into_iter()
+                .zip([(true, 0.0, 3.0), (false, 3.0, 9.0), (true, 9.0, 12.0)])
+        {
+            assert_eq!(vis, exp_vis, "shift={shift}");
+            assert!(
+                (lo - exp_lo).abs() <= tol::LINEAR && (hi - exp_hi).abs() <= tol::LINEAR,
+                "shift={shift}: expected {exp_lo}..{exp_hi}, got {lo}..{hi}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_short_arc_of_a_large_circle_keeps_its_visibility_cuts() {
+    let radius = 2.0_f64.powi(33);
+    let angle = 0.0872;
+    let frame = Frame::new(-Vec3::X * radius, Vec3::Z, Frame::WORLD.radial(angle)).unwrap();
+    let arc = Curve::Circle(Circle { frame, radius });
+    let (start, end) = (-angle - 16.0 / radius, -angle + 16.0 / radius);
+    let (a, b) = (arc.eval(start), arc.eval(end));
+    let back = -Vec3::X * 4.0;
+    let rear = fill(
+        &[
+            Span::new(arc, start, end),
+            Span::line(b, b + back).unwrap(),
+            Span::line(b + back, a + back).unwrap(),
+            Span::line(a + back, a).unwrap(),
+        ],
+        "rear",
+    )
+    .unwrap();
+    let front = block(
+        &Frame::WORLD.translated(Vec3::new(-2.0_f64.powi(-21), -2.0, 4.0)),
+        Vec3::new(1.0, 4.0, 1.0),
+        "front",
+    )
+    .unwrap();
+    assert!(check_sheet(&rear).is_empty() && check(&front).is_empty());
+
+    let edge = rear.edge_ids().next().unwrap();
+    let pieces = scene(&[&rear, &front], -Vec3::Z, 0.05, false).unwrap();
+    let mut spans: Vec<(bool, f64, f64)> = pieces
+        .iter()
+        .filter(|p| p.body == 0 && p.source == Source::Edge(edge))
+        .map(|p| {
+            let (y0, y1) = (p.points[0].y, p.points.last().unwrap().y);
+            (p.visible, y0.min(y1), y0.max(y1))
+        })
+        .collect();
+    spans.sort_by(|x, y| x.1.total_cmp(&y.1));
+    assert_eq!(spans.len(), 3, "{spans:?}");
+    let (y_min, y_max) = (a.y.min(b.y), a.y.max(b.y));
+    for ((vis, lo, hi), (exp_vis, exp_lo, exp_hi)) in
+        spans
+            .into_iter()
+            .zip([(true, y_min, -2.0), (false, -2.0, 2.0), (true, 2.0, y_max)])
+    {
+        assert_eq!(vis, exp_vis);
+        assert!(
+            (lo - exp_lo).abs() <= tol::LINEAR && (hi - exp_hi).abs() <= tol::LINEAR,
+            "expected {exp_lo}..{exp_hi}, got {lo}..{hi}"
+        );
     }
 }
