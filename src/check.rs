@@ -5587,4 +5587,65 @@ mod tests {
             vec![range]
         );
     }
+
+    #[test]
+    fn half_span_must_keep_both_crossings_of_a_degree_elevated_plane() {
+        let p = 13;
+        let z = 5.3;
+        let mut ku = vec![0.0; p + 1];
+        ku.extend(vec![1.0; p]);
+        ku.extend(vec![2.0; p + 1]);
+        let mut kv = vec![0.0; p + 1];
+        kv.extend(vec![1.0; p + 1]);
+        let mut pts = Vec::new();
+        for i in 0..=2 * p {
+            for j in 0..=p {
+                let u = i as f64 / p as f64;
+                let v = j as f64 / p as f64;
+                pts.push(Vec3::new(
+                    -0.1 + 1.5 * u,
+                    -0.1 + 1.5 * v,
+                    z + (u - 1.0).max(0.0),
+                ));
+            }
+        }
+        let n = NurbsSurface::new((p, p), (ku, kv), (2 * p + 1, p + 1), pts, None).unwrap();
+        let bound = padded_box(n.hull_box());
+        let s = Surface::Nurbs(Box::new(n));
+        let a = z + 1e-6;
+        let c = Curve::Nurbs(Box::new(
+            crate::geom::NurbsCurve::new(
+                3,
+                vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+                vec![
+                    Vec3::new(0.0, 0.0, a),
+                    Vec3::new(1.0 / 3.0, 1.0 / 3.0, a + 0.0007 * 2.0 / 3.0),
+                    Vec3::new(2.0 / 3.0, 2.0 / 3.0, a + (0.0014 * 2.0 - 0.04 * 4.0) / 3.0),
+                    Vec3::new(1.0, 1.0, a + 8.0 / 3.0 - 0.04 * 4.0 + 0.0007 * 2.0),
+                ],
+                None,
+            )
+            .unwrap(),
+        ));
+        let mut boxes = CurveBoxes::default();
+        let ranges = near_ranges(
+            &c,
+            (0.0, 1.0),
+            padded_box(c.bbox(0.0, 1.0)),
+            &s,
+            &bound,
+            &mut boxes,
+        );
+        let mut ts = Vec::new();
+        for &r in &ranges {
+            let hits = crate::boolean::csi::proved_curve_surface(&c, r, &s)
+                .unwrap_or_else(|| curve_surface_in(&c, r, &s, &mut boxes));
+            ts.extend(hits.ts);
+        }
+        assert_eq!(ts.len(), 2, "ranges={ranges:?} roots={ts:?}");
+        assert!(ts[0] > 0.005 && ts[0] < 0.035 && ts[1] > 0.035 && ts[1] < 0.06);
+        for t in ts {
+            assert!((c.eval(t).z - z).abs() < 1e-12);
+        }
+    }
 }
