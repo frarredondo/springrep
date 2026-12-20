@@ -135,3 +135,38 @@ fn a_box_shelled_outward_round_is_the_box_grown_up_to_its_top() {
         .count();
     assert_eq!(inside, 5);
 }
+
+#[test]
+fn near_inside_polls_while_filtering_concave_edges() {
+    let b = prism(&DUMBBELL, 6.0);
+    let edges = b.edge_ids().count() as u64;
+    let concave = crate::pick::concave_edges(&b).unwrap().len() as u64;
+    assert!(concave >= 4, "expected concave edges on dumbbell");
+    let all_faces: Vec<FaceId> = b.face_ids().collect();
+
+    let plain = near_inside(&Ctx::NONE, &b, &all_faces, 0.5, "w").unwrap();
+    let diff_ctx = Ctx::canceling_at(u64::MAX);
+    let _ = crate::boolean::twins::difference_in(&diff_ctx, &b, &Brep::new()).unwrap();
+    let baseline = edges + 1 + diff_ctx.polls();
+
+    let counting = Ctx::canceling_at(u64::MAX);
+    let out = near_inside(&counting, &b, &all_faces, 0.5, "w").unwrap();
+    assert_eq!(out, plain);
+    let polls = counting.polls();
+    // `concave_edges_in` polls once per edge, `union_all_in(&[])` polls once, and `difference_in`
+    // takes `diff_ctx.polls()`; filtering each concave edge adds `concave` more polls.
+    assert!(
+        polls >= baseline + concave,
+        "expected concave-edge filter polls (>= {}), got {polls} (baseline={baseline})",
+        baseline + concave
+    );
+    for n in [edges + 1, edges + concave] {
+        assert!(
+            matches!(
+                near_inside(&Ctx::canceling_at(n), &b, &all_faces, 0.5, "w"),
+                Err(Error::Canceled)
+            ),
+            "poll {n} of {polls}"
+        );
+    }
+}

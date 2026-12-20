@@ -615,3 +615,90 @@ fn threads_of_one_screw_meet_along_its_helices() {
         assert!(!crossings.is_empty() && crossings.iter().all(|&x| x <= 1e-10));
     }
 }
+
+#[test]
+fn assemble_polls_before_cloning_each_turn_piece() {
+    use crate::{ctx::Ctx, error::Error};
+    let screw = Helix {
+        origin: Point3::ZERO,
+        axis: Vec3::Z,
+        rise: 1.2 / TAU,
+        sign: 1.0,
+    };
+    let frame = Frame::new(Point3::ZERO, Vec3::Y, Vec3::X).unwrap();
+    let p0 = frame.at(5.0, 0.0);
+    let p1 = frame.at(5.2, 0.2);
+    let dir0 = (p1 - p0).unit().unwrap();
+    let len0 = p0.dist(p1);
+    let r0 = Rail::of_curve(
+        &Curve::Line(crate::geom::Line {
+            origin: p0,
+            dir: dir0,
+        }),
+        0.0,
+        len0,
+    )
+    .unwrap();
+    let r1 = Rail::of_curve(
+        &Curve::Line(crate::geom::Line {
+            origin: p1,
+            dir: -dir0,
+        }),
+        0.0,
+        len0,
+    )
+    .unwrap();
+    let loops = vec![vec![
+        Seg {
+            rail: r0,
+            name: std::collections::BTreeSet::from(["a".into()]),
+        },
+        Seg {
+            rail: r1,
+            name: std::collections::BTreeSet::from(["b".into()]),
+        },
+    ]];
+    let turns = 10usize;
+    let angle = turns as f64 * TAU;
+    let nodes = nodes(angle, 6.0);
+    let ku = knots(&nodes);
+    let make_motion = || Motion {
+        degree: DEGREE,
+        knots: ku.clone(),
+        range: (0.0, angle),
+        // Corner 0 produces a valid helix curve; corner 1 produces an empty point vector so
+        // `assemble` stops immediately after corner 0's piece-cloning loop.
+        column: Box::new(|p| {
+            if p.dist(p0) < 1e-9 {
+                column(&screw, p, &nodes)
+            } else {
+                Vec::new()
+            }
+        }),
+        at_end: Box::new(|p| screw.at(p, angle)),
+        velocity: Box::new(|p| screw.d3(p, 0.0)[1]),
+        end_frame: frame.transformed(&screw.transform(angle)),
+        screw: Some(screw),
+    };
+    let counting = Ctx::canceling_at(u64::MAX);
+    let plain = assemble(&counting, &loops, frame, &make_motion(), "h");
+    assert!(
+        matches!(plain, Err(Error::InvalidInput(_))),
+        "expected corner 1 error, got {plain:?}"
+    );
+    let polls = counting.polls();
+    assert!(
+        polls >= (4 + turns) as u64,
+        "expected per-piece polls (>= {}), got {polls}",
+        4 + turns
+    );
+    for n in [4, 4 + turns as u64 / 2, (3 + turns) as u64] {
+        assert!(
+            matches!(
+                assemble(&Ctx::canceling_at(n), &loops, frame, &make_motion(), "h"),
+                Err(Error::Canceled)
+            ),
+            "poll {n} of {polls}"
+        );
+    }
+}

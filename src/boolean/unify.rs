@@ -279,4 +279,78 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn assemble_in_polls_during_exact_thin_sheet_measurement() {
+        use crate::{Error, math::Vec3, primitive, profile::Profile, sweep::extrude};
+        use std::f64::consts::TAU;
+        let build = |scale: f64| {
+            let sides = 16usize;
+            let pts: Vec<Vec2> = (0..sides)
+                .map(|k| {
+                    let a = TAU * k as f64 / sides as f64;
+                    Vec2::new(0.3 * scale * a.cos(), 0.3 * scale * a.sin())
+                })
+                .collect();
+            let names: Vec<String> = (0..sides).map(|k| format!("s{k}")).collect();
+            let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+            let mut both =
+                extrude(&Profile::polygon(&pts, &refs), &Frame::WORLD, scale, "p").unwrap();
+            let cube = primitive::block(
+                &Frame::WORLD.translated(Vec3::new(5.0 * scale, 0.0, 0.0)),
+                Vec3::new(0.5 * scale, 0.5 * scale, 0.5 * scale),
+                "c",
+            )
+            .unwrap();
+            both.append(&cube);
+            let (mut faces, pool, vtol, pieces) = sewing_parts(&Ctx::NONE, &both).unwrap();
+            let split = sides + 2;
+            // Turn the second sheet inside out so `assemble_checked` exits on stray void placement
+            // right after the thin-sheet pass, before the final checker runs.
+            for f in &mut faces[split..] {
+                f.reversed = !f.reversed;
+                f.memo = None;
+            }
+            (faces, pool, vtol, pieces)
+        };
+        // Scale 10.0 has volumes > 10 (skips exact thin-sheet measurement); scale 1.0 has volumes
+        // < 1 (runs exact volume, area, and rim measurements on both sheets).
+        let (big_faces, big_pool, big_vtol, big_pieces) = build(10.0);
+        let big_ctx = Ctx::canceling_at(u64::MAX);
+        assert!(matches!(
+            sew::assemble_in(&big_ctx, big_faces, &big_pool, &big_vtol, &big_pieces),
+            Err(Error::InvalidResult(_))
+        ));
+        let big_polls = big_ctx.polls();
+
+        let (small_faces, small_pool, small_vtol, small_pieces) = build(1.0);
+        let face_count = small_faces.len() as u64;
+        let small_ctx = Ctx::canceling_at(u64::MAX);
+        assert!(matches!(
+            sew::assemble_in(
+                &small_ctx,
+                small_faces.clone(),
+                &small_pool,
+                &small_vtol,
+                &small_pieces
+            ),
+            Err(Error::InvalidResult(_))
+        ));
+        let small_polls = small_ctx.polls();
+        assert!(
+            small_polls >= big_polls + 2 * face_count,
+            "expected exact thin-sheet measurement polls (>= {}), got {small_polls} (big={big_polls})",
+            big_polls + 2 * face_count
+        );
+        for n in [big_polls + 1, (big_polls + small_polls) / 2, small_polls] {
+            let (f, p, vt, pc) = build(1.0);
+            assert!(
+                matches!(
+                    sew::assemble_in(&Ctx::canceling_at(n), f, &p, &vt, &pc),
+                    Err(Error::Canceled)
+                ),
+                "poll {n} of {small_polls}"
+            );
+        }
+    }
 }

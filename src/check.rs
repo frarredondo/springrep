@@ -5846,4 +5846,68 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn coincident_vertices_polls_and_cancels_before_face_validation() {
+        let mut b = Brep::new();
+        let n = 40usize;
+        for _ in 0..n {
+            b.add_vertex(Point3::ZERO);
+        }
+        let plain = check(&b);
+        assert_eq!(plain.len(), n * (n - 1) / 2);
+
+        let counting = Ctx::canceling_at(u64::MAX);
+        assert_eq!(check_in(&counting, &b).unwrap(), plain);
+        let polls = counting.polls();
+        assert!(
+            polls >= n as u64,
+            "expected per-vertex coincident_vertices polls (>= {n}), got {polls}"
+        );
+        for k in [1, polls / 2, polls] {
+            assert!(
+                matches!(check_in(&Ctx::canceling_at(k), &b), Err(Error::Canceled)),
+                "poll {k} of {polls}"
+            );
+        }
+        assert_eq!(check_in(&Ctx::canceling_at(polls + 1), &b).unwrap(), plain);
+    }
+
+    #[test]
+    fn checked_polls_during_edge_passes_before_face_validation() {
+        use crate::geom::Line;
+        let mut b = Brep::new();
+        let edges = 12usize;
+        for i in 0..edges {
+            let p0 = Point3::new(i as f64 * 2.0, 0.0, 0.0);
+            let p1 = Point3::new(i as f64 * 2.0 + 1.0, 0.0, 0.0);
+            let v0 = b.add_vertex(p0);
+            let v1 = b.add_vertex(p1);
+            b.add_edge(
+                Curve::Line(Line {
+                    origin: p0,
+                    dir: Vec3::X,
+                }),
+                (0.0, 1.0),
+                v0,
+                v1,
+            );
+        }
+        let plain = check(&b);
+        let counting = Ctx::canceling_at(u64::MAX);
+        assert_eq!(check_in(&counting, &b).unwrap(), plain);
+        let polls = counting.polls();
+        // Three edge passes run before face validation: folds/endpoints, chord lengths, and uses.
+        assert!(
+            polls >= (3 * edges) as u64,
+            "expected edge-pass polls (>= {}), got {polls}",
+            3 * edges
+        );
+        for k in [1, edges as u64, (2 * edges) as u64, (3 * edges) as u64] {
+            assert!(
+                matches!(check_in(&Ctx::canceling_at(k), &b), Err(Error::Canceled)),
+                "poll {k} of {polls}"
+            );
+        }
+    }
 }
