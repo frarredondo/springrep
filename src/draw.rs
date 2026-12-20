@@ -269,7 +269,9 @@ fn draw(
     if b.face_count() == 0 {
         return Ok(());
     }
-    let scale = bbox(b).diagonal().max(1.0);
+    let bounds = bbox(b);
+    let scale = bounds.diagonal().max(1.0);
+    let scene_reach = bounds.min.max_abs().max(bounds.max.max_abs()).max(1.0);
     let view = Frame::new(Point3::ZERO, d, d.any_perpendicular())?;
     let flat = |p: Point3| {
         let l = view.to_local(p);
@@ -283,25 +285,30 @@ fn draw(
         scene.is_some_and(|scene| scene.smooth),
     )?;
 
+    let near = 1e-9 * scale;
+    let pad = near + tol::LINEAR;
+
     // Each stroke's samples, close enough for the tolerance, and their projections.
     let mut samples = Vec::with_capacity(strokes.len());
     let mut flats: Vec<Vec<Vec2>> = Vec::with_capacity(strokes.len());
+    let mut boxes: Vec<Option<Box2>> = Vec::with_capacity(strokes.len());
     for s in &strokes {
         ctx.poll()?;
         let mut ts = Vec::new();
         sample(&|t| s.curve.eval(t), s.t0, s.t1, tolerance, 0, &mut ts);
         ts.push(s.t1);
-        flats.push(ts.iter().map(|&t| flat(s.curve.eval(t))).collect());
+        let projected: Vec<Vec2> = ts.iter().map(|&t| flat(s.curve.eval(t))).collect();
+        boxes.push(stroke_box(s, &projected, &view, &flat, pad, scene_reach));
+        flats.push(projected);
         samples.push(ts);
     }
 
     // Where each stroke is cut: crossings with the others' projections, and their ends on it.
     let mut cuts: Vec<Vec<f64>> = vec![Vec::new(); strokes.len()];
-    let near = 1e-9 * scale;
     for i in 0..strokes.len() {
         ctx.poll()?;
         for j in 0..strokes.len() {
-            if i == j {
+            if i == j || boxes[i].zip(boxes[j]).is_some_and(|(a, b)| !a.meets(b)) {
                 continue;
             }
             ctx.poll()?;
@@ -326,10 +333,12 @@ fn draw(
                     }
                 }
             }
-            let sj = &strokes[j];
-            for end in [sj.curve.eval(sj.t0), sj.curve.eval(sj.t1)] {
-                if let Some(t) = foot(&strokes[i], &samples[i], end, &flat)
-                    && flat(strokes[i].curve.eval(t)).dist(flat(end)) <= near
+            for &end in flats[j].first().into_iter().chain(flats[j].last()) {
+                if boxes[i].is_some_and(|bb| !bb.contains(end)) {
+                    continue;
+                }
+                if let Some(t) = foot(&strokes[i], &samples[i], &flats[i], end, &flat)
+                    && flat(strokes[i].curve.eval(t)).dist(end) <= near
                 {
                     cuts[i].push(t);
                 }
@@ -1138,15 +1147,124 @@ fn pin_crossing(
         .then_some(ta)
 }
 
-/// The parameter of the point of stroke `s` nearest `p` seen along the view: the nearest sample,
+#[derive(Clone, Copy)]
+struct Box2 {
+    min: Vec2,
+    max: Vec2,
+}
+
+impl Box2 {
+    const EMPTY: Self = Self {
+        min: Vec2::new(f64::INFINITY, f64::INFINITY),
+        max: Vec2::new(f64::NEG_INFINITY, f64::NEG_INFINITY),
+    };
+
+    fn add(&mut self, p: Vec2) {
+        self.min.x = self.min.x.min(p.x);
+        self.min.y = self.min.y.min(p.y);
+        self.max.x = self.max.x.max(p.x);
+        self.max.y = self.max.y.max(p.y);
+    }
+
+    fn padded(self, pad: f64) -> Self {
+        Self {
+            min: Vec2::new(self.min.x - pad, self.min.y - pad),
+            max: Vec2::new(self.max.x + pad, self.max.y + pad),
+        }
+    }
+
+    fn meets(self, other: Self) -> bool {
+        self.min.x <= other.max.x
+            && other.min.x <= self.max.x
+            && self.min.y <= other.max.y
+            && other.min.y <= self.max.y
+    }
+
+    fn contains(self, p: Vec2) -> bool {
+        p.x >= self.min.x && p.x <= self.max.x && p.y >= self.min.y && p.y <= self.max.y
+    }
+}
+
+/// A conservative 2D box for `s` in the view plane, padded by `pad` and a rounding margin scaled
+/// from world coordinates and analytic evaluation inputs: endpoints, extrema, and projected
+/// samples for lines, circles, and ellipses, the control-point hull and projected samples for
+/// splines within their knot domain, and `None` for extended open splines or curves without a
+/// cheap enclosure (which are never pruned).
+fn stroke_box(
+    s: &Stroke,
+    projected: &[Vec2],
+    view: &Frame,
+    flat: &dyn Fn(Point3) -> Vec2,
+    pad: f64,
+    scene_reach: f64,
+) -> Option<Box2> {
+    let StrokeCurve::Kernel(curve) = &s.curve else {
+        return None;
+    };
+    let (lo, hi) = (s.t0.min(s.t1), s.t0.max(s.t1));
+    let mut bb = Box2::EMPTY;
+    for &q in projected {
+        bb.add(q);
+    }
+    let mut reach = scene_reach.max(match curve {
+        Curve::Line(l) => l.origin.max_abs() + lo.abs().max(hi.abs()) * l.dir.max_abs(),
+        Curve::Circle(c) => c.frame.origin.max_abs() + c.radius.abs(),
+        Curve::Ellipse(e) => e.frame.origin.max_abs() + e.major.abs() + e.minor.abs(),
+        Curve::BSpline(_) | Curve::Intersection(_) | Curve::Nurbs(_) => 0.0,
+    });
+    let mut add = |p: Point3| {
+        bb.add(flat(p));
+        reach = reach.max(p.max_abs());
+    };
+    match curve {
+        Curve::Line(_) => {
+            add(curve.eval(lo));
+            add(curve.eval(hi));
+        }
+        Curve::Circle(_) | Curve::Ellipse(_) => {
+            add(curve.eval(lo));
+            add(curve.eval(hi));
+            for axis in [view.x, view.y] {
+                for t in curve.extremes(axis, lo, hi) {
+                    add(curve.eval(t));
+                }
+            }
+        }
+        Curve::BSpline(_) | Curve::Intersection(_) | Curve::Nurbs(_) => {
+            if curve.period().is_none() {
+                let (d0, d1) = curve.domain();
+                if !(lo >= d0 && hi <= d1) {
+                    return None;
+                }
+            }
+            let ctrl = match curve {
+                Curve::BSpline(b) => b.control_points(),
+                Curve::Intersection(c) => c.approx.control_points(),
+                Curve::Nurbs(c) => c.control_points(),
+                _ => return None,
+            };
+            for &p in ctrl {
+                add(p);
+            }
+        }
+    }
+    (bb.min.x <= bb.max.x).then(|| bb.padded(pad + 16.0 * f64::EPSILON * reach))
+}
+
+/// The parameter of the point of stroke `s` nearest `q` seen along the view: the nearest sample,
 /// refined by Newton's method on the projected distance.
-fn foot(s: &Stroke, ts: &[f64], p: Point3, flat: &dyn Fn(Point3) -> Vec2) -> Option<f64> {
-    let q = flat(p);
-    let mut t = *ts.iter().min_by(|&&x, &&y| {
-        flat(s.curve.eval(x))
-            .dist(q)
-            .total_cmp(&flat(s.curve.eval(y)).dist(q))
-    })?;
+fn foot(
+    s: &Stroke,
+    ts: &[f64],
+    qs: &[Vec2],
+    q: Vec2,
+    flat: &dyn Fn(Point3) -> Vec2,
+) -> Option<f64> {
+    let mut t = *ts
+        .iter()
+        .zip(qs)
+        .min_by(|(_, a), (_, b)| a.dist(q).total_cmp(&b.dist(q)))?
+        .0;
     let flat_d = |v: Vec3| flat(v + Point3::ZERO) - flat(Point3::ZERO);
     let (lo, hi) = (s.t0.min(s.t1), s.t0.max(s.t1));
     for _ in 0..30 {
