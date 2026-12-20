@@ -15,10 +15,11 @@ use crate::hash::{HashMap, HashSet};
 
 mod splits;
 
-use super::{move_faces_pinned, near_uv, pole_v};
+use super::{move_faces_pinned_in, near_uv, pole_v};
 use crate::{
     Error, Result,
     boolean::{csi::signed_distance, unify},
+    ctx::Ctx,
     geom::{Cone, Surface},
     math::{Frame, Point3, Vec2},
     tol,
@@ -169,7 +170,11 @@ fn lengths(b: &Brep) -> Vec<f64> {
 
 /// `b` with the faces of `paths` moved to the ends of their paths, its topology changed where a
 /// face closes on the way, and the faces of `b` that closed.
-pub(crate) fn through(b: &Brep, paths: &HashMap<FaceId, Path>) -> Result<(Brep, Vec<FaceId>)> {
+pub(crate) fn through(
+    ctx: &Ctx,
+    b: &Brep,
+    paths: &HashMap<FaceId, Path>,
+) -> Result<(Brep, Vec<FaceId>)> {
     let mut cur = b.clone();
     // The face of `b` each face of `cur` comes from.
     let mut from: HashMap<FaceId, FaceId> = b.face_ids().map(|f| (f, f)).collect();
@@ -187,9 +192,10 @@ pub(crate) fn through(b: &Brep, paths: &HashMap<FaceId, Path>) -> Result<(Brep, 
                 moved.insert(f, on.face(f).surface.clone());
             }
         }
-        move_faces_pinned(on, &moved, &HashMap::default())
+        move_faces_pinned_in(ctx, on, &moved, &HashMap::default())
     };
     loop {
+        ctx.poll()?;
         let at = |s: f64| moved(&cur, &from, changed, s);
         let last = match at(1.0) {
             Ok(out) if changed => {
@@ -198,6 +204,7 @@ pub(crate) fn through(b: &Brep, paths: &HashMap<FaceId, Path>) -> Result<(Brep, 
                 return Ok((unify(&out)?, closed));
             }
             Ok(out) => return Ok((out, Vec::new())),
+            Err(Error::Canceled) => return Err(Error::Canceled),
             Err(e) => e,
         };
         let (mut lo, mut hi) = (s0, 1.0);
@@ -207,8 +214,10 @@ pub(crate) fn through(b: &Brep, paths: &HashMap<FaceId, Path>) -> Result<(Brep, 
         // just to its other side, only choose where the bracket is cut: it still closes on a
         // share the move reaches beside one it does not, as halving it does.
         let mut reached: Vec<Reached> = Vec::new();
-        if let Ok(start) = at(s0) {
-            reached.push(Reached::new(s0, &start));
+        match at(s0) {
+            Ok(start) => reached.push(Reached::new(s0, &start)),
+            Err(Error::Canceled) => return Err(Error::Canceled),
+            Err(_) => {}
         }
         let (mut guesses, mut guessed, mut probe) = (0, None::<(f64, f64)>, None::<f64>);
         // Where an edge shrinks in proportion to the move, the first guess is where it closes, and
@@ -228,6 +237,7 @@ pub(crate) fn through(b: &Brep, paths: &HashMap<FaceId, Path>) -> Result<(Brep, 
         // The solid at `lo`, where the search stopped there.
         let mut near = None;
         while hi - lo > 1e-15 * (1.0 + hi) {
+            ctx.poll()?;
             let mut mid = 0.5 * (lo + hi);
             if mid <= lo || mid >= hi {
                 break;
@@ -275,6 +285,7 @@ pub(crate) fn through(b: &Brep, paths: &HashMap<FaceId, Path>) -> Result<(Brep, 
                     }
                     true
                 }
+                Err(Error::Canceled) => return Err(Error::Canceled),
                 Err(_) => {
                     hi = mid;
                     false
@@ -300,24 +311,39 @@ pub(crate) fn through(b: &Brep, paths: &HashMap<FaceId, Path>) -> Result<(Brep, 
                 probe = Some(if ok { s + step } else { s - step });
             }
         }
-        let closing = near.or_else(|| at(lo).ok()).and_then(|near| {
-            // A corner carried onto an edge it did not touch splits the edge there.
-            if let Some(split) = splits::split_at_vertices(&near, CLOSED) {
-                return collapse(&split, CLOSED, &HashSet::default());
+        let near = match near {
+            Some(b) => Some(b),
+            None => match at(lo) {
+                Ok(b) => Some(b),
+                Err(Error::Canceled) => return Err(Error::Canceled),
+                Err(_) => None,
+            },
+        };
+        let closing = match near {
+            None => None,
+            Some(near) => {
+                // A corner carried onto an edge it did not touch splits the edge there.
+                if let Some(split) = splits::split_at_vertices(&near, CLOSED) {
+                    collapse(&split, CLOSED, &HashSet::default())
+                } else {
+                    let shrunk = if collapse(&near, CLOSED, &HashSet::default()).is_none() {
+                        match at(s0) {
+                            Ok(start) => shrinking(&start, &near),
+                            Err(Error::Canceled) => return Err(Error::Canceled),
+                            Err(_) => HashSet::default(),
+                        }
+                    } else {
+                        HashSet::default()
+                    };
+                    collapse(&near, CLOSED, &shrunk)
+                }
             }
-            let shrunk = if collapse(&near, CLOSED, &HashSet::default()).is_none() {
-                at(s0)
-                    .map(|start| shrinking(&start, &near))
-                    .unwrap_or_default()
-            } else {
-                HashSet::default()
-            };
-            collapse(&near, CLOSED, &shrunk)
-        });
+        };
         let Some((next, kept)) = closing else {
             // Nothing closed, and the move cannot go on from where it is: a corner of four faces
             // that the move pulls apart into two.
-            let Some((split, s)) = pulled_apart(&cur, |on, s| moved(on, &from, changed, s), s0)
+            let Some((split, s)) =
+                pulled_apart(ctx, &cur, |on, s| moved(on, &from, changed, s), s0)?
             else {
                 return Err(last);
             };
@@ -329,11 +355,17 @@ pub(crate) fn through(b: &Brep, paths: &HashMap<FaceId, Path>) -> Result<(Brep, 
         // Every face closed: the solid has shrunk to nothing.
         if next.face_count() == 0 {
             let path_of = |f: FaceId| from.get(&f).and_then(|g| paths.get(g));
-            if at(lo).is_ok_and(|near| passing(&near, path_of)) {
+            let near = match at(lo) {
+                Ok(near) => Some(near),
+                Err(Error::Canceled) => return Err(Error::Canceled),
+                Err(_) => None,
+            };
+            if near.is_some_and(|near| passing(&near, path_of)) {
                 return Err(Error::InvalidInput(
                     "faces moved through each other: nothing of the solid is left".into(),
                 ));
             }
+            ctx.poll()?;
             return Ok((Brep::new(), b.face_ids().collect()));
         }
         // Faces of `near` are `cur`'s in order; each kept one maps on to its face of `next`.
@@ -400,16 +432,17 @@ const MOST_CORNERS: usize = 4;
 /// from a billionth of what is left of the move, so each new edge is longer than the tolerance.
 /// Fewer corners pulled apart are tried first. `None` where no way moves.
 fn pulled_apart(
+    ctx: &Ctx,
     cur: &Brep,
     at: impl Fn(&Brep, f64) -> Result<Brep>,
     s0: f64,
-) -> Option<(Brep, f64)> {
+) -> Result<Option<(Brep, f64)>> {
     let corners: Vec<VertexId> = cur
         .vertex_ids()
         .filter(|&v| !splits::corner_splits(cur, v).is_empty())
         .collect();
     if corners.is_empty() || corners.len() > MOST_CORNERS {
-        return None;
+        return Ok(None);
     }
     // Each corner kept (0) or pulled apart one of its four ways (1 to 4).
     let mut ways: Vec<Vec<usize>> = (0..5usize.pow(corners.len() as u32))
@@ -426,6 +459,7 @@ fn pulled_apart(
         .collect();
     ways.sort_by_key(|w| w.iter().filter(|&&x| x > 0).count());
     for way in ways {
+        ctx.poll()?;
         let mut split = Some(cur.clone());
         for (&v, &w) in corners.iter().zip(&way) {
             if w > 0 {
@@ -435,13 +469,16 @@ fn pulled_apart(
         let Some(split) = split else { continue };
         let mut step = 1e-9 * (1.0 - s0);
         while step < 1e-2 * (1.0 - s0) {
-            if at(&split, s0 + step).is_ok() {
-                return Some((split, s0 + step));
+            ctx.poll()?;
+            match at(&split, s0 + step) {
+                Ok(_) => return Ok(Some((split, s0 + step))),
+                Err(Error::Canceled) => return Err(Error::Canceled),
+                Err(_) => {}
             }
             step *= 4.0;
         }
     }
-    None
+    Ok(None)
 }
 
 /// The closed edges of `near` that have shrunk to under a thousandth of their length in `start`,

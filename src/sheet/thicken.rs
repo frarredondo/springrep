@@ -92,7 +92,7 @@ pub(crate) mod twins {
 }
 
 /// [`thicken`] under `ctx`, which its booleans poll; it records no progress.
-fn thicken_in(
+pub(crate) fn thicken_in(
     ctx: &Ctx,
     sheet: &Brep,
     front: f64,

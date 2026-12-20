@@ -1,5 +1,5 @@
-//! The functions of [`crate::check`], with a [`Ctx`] first. Each polls before it starts and
-//! marks its context done when it returns.
+//! The functions of [`crate::check`], with a [`Ctx`] first. Each polls as it goes and marks its
+//! context done when it returns.
 
 use crate::{
     Result,
@@ -11,23 +11,23 @@ use crate::{
 /// [`crate::check::check`], under `ctx`.
 pub fn check(ctx: &Ctx, b: &Brep) -> Result<Vec<Issue>> {
     ctx.poll()?;
-    ctx.finish(Ok(crate::check::check(b)))
+    ctx.finish(crate::check::check_in(ctx, b))
 }
 
 /// [`crate::check::self_crossings`], under `ctx`.
 pub fn self_crossings(ctx: &Ctx, b: &Brep) -> Result<Vec<SelfCrossing>> {
     ctx.poll()?;
-    ctx.finish(Ok(crate::check::self_crossings(b)))
+    ctx.finish(crate::check::self_crossings_in(ctx, b))
 }
 
 /// [`crate::check::check_each`], under `ctx`.
 pub fn check_each(ctx: &Ctx, b: &Brep) -> Result<Vec<Issue>> {
     ctx.poll()?;
-    ctx.finish(Ok(crate::check::check_each(b)))
+    ctx.finish(crate::check::check_each_in(ctx, b))
 }
 
 /// [`crate::check::check_sheet`], under `ctx`.
 pub fn check_sheet(ctx: &Ctx, b: &Brep) -> Result<Vec<Issue>> {
     ctx.poll()?;
-    ctx.finish(Ok(crate::check::check_sheet(b)))
+    ctx.finish(crate::check::check_sheet_in(ctx, b))
 }

@@ -227,7 +227,7 @@ fn drafted<'a>(
         {
             return Ok(out);
         }
-        through::through(b, &paths)
+        through::through(&Ctx::NONE, b, &paths)
             .map(|(out, _)| out)
             .map_err(|_| e)
     })
@@ -265,13 +265,17 @@ fn sloped_hinge(face: &Frame, neutral: &Frame, k: Vec3, angle: f64) -> Result<Fr
 
 /// [`move_planes`], or [`move_faces`] where a curved face meets the moved planes.
 pub(crate) fn planes_or_faces(b: &Brep, moved: &HashMap<FaceId, Frame>) -> Result<Brep> {
-    match move_planes(b, moved) {
+    planes_or_faces_in(&Ctx::NONE, b, moved)
+}
+
+fn planes_or_faces_in(ctx: &Ctx, b: &Brep, moved: &HashMap<FaceId, Frame>) -> Result<Brep> {
+    match move_planes_in(ctx, b, moved) {
         Err(Error::Unsupported(_)) => {
             let surfaces = moved
                 .iter()
                 .map(|(&f, &frame)| (f, Surface::Plane(Plane { frame })))
                 .collect();
-            move_faces_pinned(b, &surfaces, &HashMap::default())
+            move_faces_pinned_in(ctx, b, &surfaces, &HashMap::default())
         }
         r => r,
     }
@@ -311,12 +315,16 @@ pub(crate) fn offset_faces_traced(
     b: &Brep,
     by: &HashMap<FaceId, f64>,
 ) -> Result<(Brep, Vec<FaceId>, bool)> {
+    ctx.poll()?;
     clear_of_contacts(b, by.keys())?;
     // Where a face closes on the way, a round offset past its radius or a riser between two faces
     // brought level, the offset is followed there.
-    offset_kept(b, by)
+    offset_kept(ctx, b, by)
         .map(|out| (out, Vec::new(), true))
         .or_else(|e| {
+            if e == Error::Canceled {
+                return Err(e);
+            }
             let mut paths: HashMap<FaceId, through::Path> = HashMap::default();
             for (&f, &d) in by {
                 let face = b.face(f);
@@ -325,7 +333,9 @@ pub(crate) fn offset_faces_traced(
                 paths.insert(
                     f,
                     Box::new(move |s| match offset_surface(&surface, s * natural) {
-                        Err(Error::Unsupported(_)) => offset_fitted(&surface, s * natural, bounds),
+                        Err(Error::Unsupported(_)) => {
+                            offset_fitted_in(ctx, &surface, s * natural, bounds)
+                        }
                         r => r,
                     }),
                 );
@@ -345,8 +355,8 @@ pub(crate) fn offset_faces_traced(
                     .map(|out| (out, Vec::new(), false))
                     .map_err(refused);
             }
-            let followed = through::through(b, &paths).or_else(|r| match r {
-                Error::InvalidInput(_) => Err(r),
+            let followed = through::through(ctx, b, &paths).or_else(|r| match r {
+                Error::Canceled | Error::InvalidInput(_) => Err(r),
                 _ => slabbed(ctx, b, by)
                     .map(|out| (out, Vec::new()))
                     .map_err(refused),
@@ -555,7 +565,7 @@ fn edges_moved_onto(b: &Brep, f: FaceId, by: &HashMap<FaceId, f64>) -> Vec<(Vec2
 }
 
 /// [`offset_faces`] with the solid's topology kept.
-fn offset_kept(b: &Brep, by: &HashMap<FaceId, f64>) -> Result<Brep> {
+fn offset_kept(ctx: &Ctx, b: &Brep, by: &HashMap<FaceId, f64>) -> Result<Brep> {
     let mut planes = HashMap::default();
     let mut surfaces = HashMap::default();
     // Faces on one surface moved by one distance share one moved surface: fitted on their own,
@@ -578,6 +588,7 @@ fn offset_kept(b: &Brep, by: &HashMap<FaceId, f64>) -> Result<Brep> {
         }
     }
     for (surface, natural, faces) in shared {
+        ctx.poll()?;
         let moved = match offset_surface(surface, natural) {
             Err(Error::Unsupported(_)) => {
                 // The union of the faces' parameter boxes.
@@ -629,7 +640,7 @@ fn offset_kept(b: &Brep, by: &HashMap<FaceId, f64>) -> Result<Brep> {
                 {
                     return unsupported(CROSSED);
                 }
-                offset_fitted(surface, natural, (u, v))?
+                offset_fitted_in(ctx, surface, natural, (u, v))?
             }
             r => r?,
         };
@@ -638,14 +649,18 @@ fn offset_kept(b: &Brep, by: &HashMap<FaceId, f64>) -> Result<Brep> {
         }
     }
     if planes.len() == surfaces.len() {
-        return planes_or_faces(b, &planes);
+        return planes_or_faces_in(ctx, b, &planes);
     }
-    move_faces_pinned(b, &surfaces, &HashMap::default())
+    move_faces_pinned_in(ctx, b, &surfaces, &HashMap::default())
 }
 
 /// `b` with each face of `moved` on its new plane, given by a frame whose `z` is the face's new
 /// natural normal (on the side of its old one).
 pub(crate) fn move_planes(b: &Brep, moved: &HashMap<FaceId, Frame>) -> Result<Brep> {
+    move_planes_in(&Ctx::NONE, b, moved)
+}
+
+fn move_planes_in(ctx: &Ctx, b: &Brep, moved: &HashMap<FaceId, Frame>) -> Result<Brep> {
     clear_of_contacts(b, moved.keys())?;
     for (&f, fr) in moved {
         let Some(old) = plane_of(&b.face(f).surface) else {
@@ -693,6 +708,7 @@ pub(crate) fn move_planes(b: &Brep, moved: &HashMap<FaceId, Frame>) -> Result<Br
     let mut rebuilt = vec![false; b.edge_ids().count()];
     let mut edges = Vec::new();
     for e in b.edge_ids() {
+        ctx.poll()?;
         let x = b.edge(e);
         let (s, t) = (verts[x.start.index()], verts[x.end.index()]);
         let touched = edge_faces
@@ -728,6 +744,7 @@ pub(crate) fn move_planes(b: &Brep, moved: &HashMap<FaceId, Frame>) -> Result<Br
     }
     let mut faces = Vec::new();
     for f in b.face_ids() {
+        ctx.poll()?;
         let face = b.face(f);
         let surface = match moved.get(&f) {
             Some(&frame) => Surface::Plane(Plane { frame }),
@@ -775,7 +792,7 @@ pub(crate) fn move_planes(b: &Brep, moved: &HashMap<FaceId, Frame>) -> Result<Br
         out.add_solid_of(b.solid(so).shells.clone(), b.solid(so).outer);
     }
     out.pair_radial();
-    let issues = check::check(&out);
+    let issues = check::check_in(ctx, &out)?;
     if issues.is_empty() {
         Ok(out)
     } else {
@@ -810,6 +827,16 @@ fn derivative(f: &dyn Fn(f64) -> Point3, t: f64, h: f64, (t0, t1): (f64, f64)) -
 /// piece's middle. An open curve may need distinct derivatives at a break.
 pub(crate) fn fit_offset_curve(
     true_at: &dyn Fn(f64) -> Point3,
+    range: (f64, f64),
+    period: Option<f64>,
+    breaks: &[f64],
+) -> Result<crate::geom::BSpline> {
+    fit_offset_curve_in(&Ctx::NONE, true_at, range, period, breaks)
+}
+
+fn fit_offset_curve_in(
+    ctx: &Ctx,
+    true_at: &dyn Fn(f64) -> Point3,
     (t0, t1): (f64, f64),
     period: Option<f64>,
     breaks: &[f64],
@@ -831,6 +858,7 @@ pub(crate) fn fit_offset_curve(
     let h = 1e-4 * (t1 - t0) / cuts.len() as f64;
     let mut per = 2;
     while (cuts.len() - 1) * per <= OFFSET_SAMPLES {
+        ctx.poll()?;
         let mut nodes: Vec<f64> = Vec::new();
         for w in cuts.windows(2) {
             for k in 0..per {
@@ -1006,8 +1034,18 @@ pub(crate) fn in_meridian_plane(r: &Revolution) -> bool {
 pub(crate) fn offset_fitted(
     s: &Surface,
     d: f64,
+    bounds: ((f64, f64), (f64, f64)),
+) -> Result<Surface> {
+    offset_fitted_in(&Ctx::NONE, s, d, bounds)
+}
+
+fn offset_fitted_in(
+    ctx: &Ctx,
+    s: &Surface,
+    d: f64,
     (u, v): ((f64, f64), (f64, f64)),
 ) -> Result<Surface> {
+    ctx.poll()?;
     let mid = Vec2::new(0.5 * (u.0 + u.1), 0.5 * (v.0 + v.1));
     let at = |a: f64, b: f64| s.eval(a, b) + s.normal_from(a, b, mid) * d;
     if folds(s, d, (u, v)) {
@@ -1022,7 +1060,7 @@ pub(crate) fn offset_fitted(
             {
                 return unsupported(CROSSED);
             }
-            let fit = fit_offset_curve(&|t| at(t, 0.0), u, e.curve.period(), &breaks)?;
+            let fit = fit_offset_curve_in(ctx, &|t| at(t, 0.0), u, e.curve.period(), &breaks)?;
             Ok(Surface::Extrusion(Box::new(crate::geom::Extrusion {
                 curve: Curve::BSpline(fit),
                 dir: e.dir,
@@ -1051,7 +1089,7 @@ pub(crate) fn offset_fitted(
                 r.curve.eval(t) + n * (sign * d)
             };
             let breaks = r.curve.breakpoints(v.0, v.1);
-            let fit = fit_offset_curve(&along, v, r.curve.period(), &breaks)?;
+            let fit = fit_offset_curve_in(ctx, &along, v, r.curve.period(), &breaks)?;
             Ok(Surface::Revolution(Box::new(crate::geom::Revolution {
                 curve: Curve::BSpline(fit),
                 origin: r.origin,
@@ -1070,7 +1108,7 @@ pub(crate) fn offset_fitted(
                 let (du, dv) = n.domain();
                 if let (Some(ru), Some(rv)) =
                     (reach(u, du, n.u_period()), reach(v, dv, n.v_period()))
-                    && let Some(fit) = n.offset_in_own_basis(&at, OFFSET_FIT, (ru, rv))
+                    && let Some(fit) = n.offset_in_own_basis(ctx, &at, OFFSET_FIT, (ru, rv))?
                 {
                     return Ok(Surface::Nurbs(Box::new(fit)));
                 }
@@ -1099,6 +1137,7 @@ pub(crate) fn offset_fitted(
             let (mut uper, mut vper) =
                 (vec![8usize; ucuts.len() - 1], vec![8usize; vcuts.len() - 1]);
             while uper.iter().sum::<usize>() <= 512 && vper.iter().sum::<usize>() <= 512 {
+                ctx.poll()?;
                 // Even steps, each block's end steps halved: a not-a-knot interpolant's error is
                 // largest there, and at a block's corner both directions' ends meet.
                 let nodes = |c: &[f64], per: &[usize]| -> Vec<Vec<f64>> {
@@ -1114,10 +1153,11 @@ pub(crate) fn offset_fitted(
                         .collect()
                 };
                 let (ubl, vbl) = (nodes(&ucuts, &uper), nodes(&vcuts, &vper));
-                let fit = fit_blocks(&at, &ubl, &vbl)?;
+                let fit = fit_blocks(ctx, &at, &ubl, &vbl)?;
                 let miss = |a: f64, b: f64| fit.eval(a, b).dist(at(a, b));
                 let (mut finer_u, mut finer_v) = (vec![false; uper.len()], vec![false; vper.len()]);
                 for (i, us) in ubl.iter().enumerate() {
+                    ctx.poll()?;
                     for (j, vs) in vbl.iter().enumerate() {
                         for w in us.windows(2) {
                             for z in vs.windows(2) {
@@ -1214,6 +1254,7 @@ fn parallel_crosses(s: &Surface, d: f64, (t0, t1): (f64, f64), closed: bool) -> 
 /// then columns through the rows' control points), joined to the next at a triple knot. Blocks
 /// that meet share their boundary nodes, so their nets agree along the join.
 fn fit_blocks(
+    ctx: &Ctx,
     at: &dyn Fn(f64, f64) -> Point3,
     ubl: &[Vec<f64>],
     vbl: &[Vec<f64>],
@@ -1256,6 +1297,7 @@ fn fit_blocks(
     for us in ubl {
         let mut row = Vec::new();
         for vs in vbl {
+            ctx.poll()?;
             row.push(block(us, vs)?);
         }
         blocks.push(row);
@@ -1564,9 +1606,10 @@ fn moved_meridian(
 /// The point nearest `p` on every surface of `on`, by Gauss–Newton steps along their normals:
 /// the least move that puts it on all of them where they leave it free (a seam's end on two),
 /// their one meeting where three or more pin it.
-fn settle(p: Point3, on: &[&Surface]) -> Option<Point3> {
+fn settle(ctx: &Ctx, p: Point3, on: &[&Surface]) -> Result<Option<Point3>> {
     let mut x = p;
     for _ in 0..60 {
+        ctx.poll()?;
         let rows: Vec<(Vec3, f64)> = on
             .iter()
             .map(|s| {
@@ -1577,7 +1620,7 @@ fn settle(p: Point3, on: &[&Surface]) -> Option<Point3> {
             })
             .collect();
         if rows.iter().all(|r| r.1.abs() <= 1e-3 * tol::LINEAR) {
-            return Some(x);
+            return Ok(Some(x));
         }
         // Faces tangent at the point (a round and the wall it runs into) stay tangent when both
         // move by one distance: their rows say the same, and one of them is kept.
@@ -1597,7 +1640,9 @@ fn settle(p: Point3, on: &[&Surface]) -> Option<Point3> {
                     a[i * k + j] = rows[i].0.dot(rows[j].0);
                 }
             }
-            let y = solve_dense(a, rows.iter().map(|r| r.1).collect(), k, 1).ok()?;
+            let Ok(y) = solve_dense(a, rows.iter().map(|r| r.1).collect(), k, 1) else {
+                return Ok(None);
+            };
             rows.iter()
                 .zip(&y)
                 .fold(Vec3::ZERO, |acc, (r, &yi)| acc + r.0 * yi)
@@ -1613,23 +1658,31 @@ fn settle(p: Point3, on: &[&Surface]) -> Option<Point3> {
                     rhs[i] += n[i] * r;
                 }
             }
-            let s = solve_dense(a, rhs, 3, 1).ok()?;
+            let Ok(s) = solve_dense(a, rhs, 3, 1) else {
+                return Ok(None);
+            };
             Vec3::new(s[0], s[1], s[2])
         };
         if !(step.x.is_finite() && step.y.is_finite() && step.z.is_finite()) {
-            return None;
+            return Ok(None);
         }
         x += step;
     }
-    None
+    Ok(None)
 }
 
 /// The point nearest `p` where the two surfaces of `on` meet, for a point [`settle`] cannot move:
 /// where they are tangent at `p` (a wall moved off the round it ran into), their normals give its
 /// steps one direction and they turn back and forth along it. Points on the faces of `fixed`, which
 /// stay where they are, come before the rest.
-fn meet_near(b: &Brep, p: Point3, on: &[&Surface], fixed: &[FaceId]) -> Option<Point3> {
-    let [s0, s1] = on else { return None };
+fn meet_near(
+    ctx: &Ctx,
+    b: &Brep,
+    p: Point3,
+    on: &[&Surface],
+    fixed: &[FaceId],
+) -> Result<Option<Point3>> {
+    let [s0, s1] = on else { return Ok(None) };
     let bx = crate::measure::bbox(b);
     let reach = bx.min.dist(bx.max) + 1.0;
     let pad = Vec3::new(reach, reach, reach);
@@ -1637,11 +1690,12 @@ fn meet_near(b: &Brep, p: Point3, on: &[&Surface], fixed: &[FaceId]) -> Option<P
         min: bx.min - pad,
         max: bx.max + pad,
     };
-    let crate::boolean::ssi::Ssi::Curves { curves, points } =
-        crate::boolean::ssi::intersect(s0, s1, &region, &mut || vec![p]).ok()?
-    else {
-        return None;
-    };
+    let (curves, points) =
+        match crate::boolean::ssi::intersect_in(ctx, None, s0, s1, &region, &mut || vec![p]) {
+            Ok(crate::boolean::ssi::Ssi::Curves { curves, points }) => (curves, points),
+            Err(Error::Canceled) => return Err(Error::Canceled),
+            _ => return Ok(None),
+        };
     let domains: Vec<_> = fixed
         .iter()
         .map(|&f| crate::boolean::face_domain(b, f))
@@ -1651,7 +1705,7 @@ fn meet_near(b: &Brep, p: Point3, on: &[&Surface], fixed: &[FaceId]) -> Option<P
             .iter()
             .all(|d| !matches!(d.locate(q), crate::boolean::domain::Where::Outside))
     };
-    curves
+    Ok(curves
         .iter()
         .map(|sc| sc.curve.eval(sc.curve.project(p, sc.range.0, sc.range.1)))
         .chain(points)
@@ -1659,7 +1713,7 @@ fn meet_near(b: &Brep, p: Point3, on: &[&Surface], fixed: &[FaceId]) -> Option<P
             (!on_fixed(*q), q.dist(p))
                 .partial_cmp(&(!on_fixed(*r), r.dist(p)))
                 .expect("finite")
-        })
+        }))
 }
 
 /// The circle through three points, if they are not on a line.
@@ -1783,7 +1837,7 @@ pub fn move_faces_by(b: &Brep, faces: &[FaceId], motion: &Transform) -> Result<B
         .iter()
         .map(|&f| (f, b.face(f).surface.transformed(motion)))
         .collect();
-    move_faces_carried(b, &moved, &HashMap::default(), Some(motion)).or_else(|err| {
+    move_faces_carried(&Ctx::NONE, b, &moved, &HashMap::default(), Some(motion)).or_else(|err| {
         // Translating one plane moves its supporting surface by the normal
         // component alone. A cut through a hole needs a change of topology;
         // use the same wall and travel checks as for an inward offset.
@@ -1813,13 +1867,23 @@ pub(crate) fn move_faces_pinned(
     moved: &HashMap<FaceId, Surface>,
     pins: &HashMap<VertexId, Point3>,
 ) -> Result<Brep> {
-    move_faces_carried(b, moved, pins, None)
+    move_faces_pinned_in(&Ctx::NONE, b, moved, pins)
+}
+
+pub(crate) fn move_faces_pinned_in(
+    ctx: &Ctx,
+    b: &Brep,
+    moved: &HashMap<FaceId, Surface>,
+    pins: &HashMap<VertexId, Point3>,
+) -> Result<Brep> {
+    move_faces_carried(ctx, b, moved, pins, None)
 }
 
 /// [`move_faces_pinned`], each edge of a face carried by `motion` found through its old middle
 /// carried by it too. Settled from where it was, the middle of an arc moved further than its
 /// radius lands on the far side of the arc's circle, and the edge would take the rest of it.
 fn move_faces_carried(
+    ctx: &Ctx,
     b: &Brep,
     moved: &HashMap<FaceId, Surface>,
     pins: &HashMap<VertexId, Point3>,
@@ -1885,6 +1949,7 @@ fn move_faces_carried(
     let mut shifted = vec![false; b.vertex_ids().count()];
     let mut verts = Vec::new();
     for v in b.vertex_ids() {
+        ctx.poll()?;
         let faces = around.get(&v).cloned().unwrap_or_default();
         let p = b.vertex(v).point;
         if !faces.iter().any(|f| moved.contains_key(f)) {
@@ -1908,15 +1973,22 @@ fn move_faces_carried(
             .copied()
             .filter(|f| !moved.contains_key(f))
             .collect();
-        let on_meridian = || match (&on[..], meridians.get(&v)) {
-            ([f, g], Some((from, plane))) => settle(*from, &[f, g, plane]),
-            _ => None,
+        let q = match pinned {
+            Some(q) => Some(q),
+            None => match (&on[..], meridians.get(&v)) {
+                ([f, g], Some((from, plane))) => settle(ctx, *from, &[f, g, plane])?,
+                _ => None,
+            },
         };
-        let Some(q) = pinned
-            .or_else(on_meridian)
-            .or_else(|| settle(p, &on))
-            .or_else(|| meet_near(b, p, &on, &fixed))
-        else {
+        let q = match q {
+            Some(q) => Some(q),
+            None => settle(ctx, p, &on)?,
+        };
+        let q = match q {
+            Some(q) => Some(q),
+            None => meet_near(ctx, b, p, &on, &fixed)?,
+        };
+        let Some(q) = q else {
             return unsupported("moving a corner whose faces' new surfaces do not meet near it");
         };
         shifted[v.index()] = q.dist(p) > 0.0;
@@ -1926,6 +1998,7 @@ fn move_faces_carried(
     let mut rebuilt = vec![false; b.edge_ids().count()];
     let mut edges = Vec::new();
     for e in b.edge_ids() {
+        ctx.poll()?;
         let x = b.edge(e);
         let (s, t) = (verts[x.start.index()], verts[x.end.index()]);
         let mut faces = edge_faces.get(&e).cloned().unwrap_or_default();
@@ -2044,7 +2117,11 @@ fn move_faces_carried(
             Some(m) if fixed.len() < faces.len() => (m.point(old_mid), m.vector(old_dir)),
             _ => (old_mid, old_dir),
         };
-        let Some(mid) = settle(from, &on).or_else(|| meet_near(b, from, &on, &fixed)) else {
+        let mid = match settle(ctx, from, &on)? {
+            Some(mid) => Some(mid),
+            None => meet_near(ctx, b, from, &on, &fixed)?,
+        };
+        let Some(mid) = mid else {
             return unsupported("moving an edge whose faces' new surfaces do not meet near it");
         };
         // Whether the faces were tangent along the old edge, at its ends and middle.
@@ -2144,7 +2221,9 @@ fn move_faces_carried(
             (c, (0.0, TAU))
         } else {
             intersections =
-                crate::boolean::ssi::intersect(on[0], on[1], &region, &mut || vec![mid])?;
+                crate::boolean::ssi::intersect_in(ctx, None, on[0], on[1], &region, &mut || {
+                    vec![mid]
+                })?;
             let crate::boolean::ssi::Ssi::Curves { curves, .. } = &intersections else {
                 return unsupported("moving an edge between faces that come to coincide");
             };
@@ -2219,6 +2298,7 @@ fn move_faces_carried(
     }
     let mut faces = Vec::new();
     for f in b.face_ids() {
+        ctx.poll()?;
         let face = b.face(f);
         let surface = surface_of(f).clone();
         // A loop with anything rebuilt is re-seeded whole, so its parameters run on unbroken.
@@ -2331,7 +2411,7 @@ fn move_faces_carried(
         out.add_solid_of(b.solid(so).shells.clone(), b.solid(so).outer);
     }
     out.pair_radial();
-    let issues = check::check(&out);
+    let issues = check::check_in(ctx, &out)?;
     if issues.is_empty() {
         Ok(out)
     } else {

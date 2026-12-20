@@ -1443,7 +1443,14 @@ impl<'a> Work<'a> {
         geoms.extend(poles);
         self.touch_loops(&mut kept, &mut geoms);
         self.ctx.poll()?;
-        sew::assemble_sampled(kept, &self.pool, &self.vtol, &geoms, &self.sampler)
+        sew::assemble_sampled(
+            self.ctx,
+            kept,
+            &self.pool,
+            &self.vtol,
+            &geoms,
+            &self.sampler,
+        )
     }
 
     /// Whether the face pairs or edge pairs whose boxes overlap are many enough that meshing both

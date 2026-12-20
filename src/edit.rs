@@ -62,6 +62,18 @@ pub enum Wall {
 /// outward wall's outside is new and carries no name, and each face of `s` is the wall's inside,
 /// keeping its names beside `inner`.
 pub fn shell(s: &Brep, open: &[FaceId], thickness: f64, wall: Wall, feature: &str) -> Result<Brep> {
+    shell_in(&Ctx::NONE, s, open, thickness, wall, feature)
+}
+
+/// [`shell`] under `ctx`, polling as it goes; it records no progress.
+pub(crate) fn shell_in(
+    ctx: &Ctx,
+    s: &Brep,
+    open: &[FaceId],
+    thickness: f64,
+    wall: Wall,
+    feature: &str,
+) -> Result<Brep> {
     if thickness.is_nan() || thickness <= tol::LINEAR {
         return Err(Error::InvalidInput(
             "a shell's wall must be thicker than the tolerance".into(),
@@ -70,14 +82,20 @@ pub fn shell(s: &Brep, open: &[FaceId], thickness: f64, wall: Wall, feature: &st
     let direct = wall == Wall::Inward
         && local::direct_allowed()
         && inward_rounded_plane_opening(s, open, thickness);
-    if direct && let Ok(out) = opened(s, open, thickness, wall, feature) {
-        #[cfg(test)]
-        local::count_direct();
-        return Ok(out);
+    if direct {
+        match opened(ctx, s, open, thickness, wall, feature) {
+            Ok(out) => {
+                #[cfg(test)]
+                local::count_direct();
+                return Ok(out);
+            }
+            Err(Error::Canceled) => return Err(Error::Canceled),
+            Err(_) => {}
+        }
     }
-    followed(s, open, thickness, wall, feature).or_else(|e| match e {
+    followed(ctx, s, open, thickness, wall, feature).or_else(|e| match e {
         Error::Unsupported(_) if !direct && rounded_into(s, open) => {
-            opened(s, open, thickness, wall, feature).map_err(|_| e)
+            opened(ctx, s, open, thickness, wall, feature).map_err(crate::error::unless_canceled(e))
         }
         _ => Err(e),
     })
@@ -252,13 +270,13 @@ fn rounded_into(s: &Brep, open: &[FaceId]) -> bool {
 /// every face is moved through the wall, the open ones too, so the faces that were tangent still
 /// are, and each opening is cut straight through the wall from where it moved to. The wall ends
 /// there along its own normal.
-fn opened(s: &Brep, open: &[FaceId], t: f64, wall: Wall, feature: &str) -> Result<Brep> {
+fn opened(ctx: &Ctx, s: &Brep, open: &[FaceId], t: f64, wall: Wall, feature: &str) -> Result<Brep> {
     let (by, front, back) = match wall {
         Wall::Inward => (-t, t, 0.0),
         Wall::Outward => (t, 0.0, t),
     };
     let by: HashMap<FaceId, f64> = s.face_ids().map(|f| (f, by)).collect();
-    let (mut moved, _, kept) = tweak::offset_faces_traced(&Ctx::NONE, s, &by)?;
+    let (mut moved, _, kept) = tweak::offset_faces_traced(ctx, s, &by)?;
     if !kept {
         return Err(Error::Unsupported(
             "a shell open at a face that closes as the walls move".into(),
@@ -280,11 +298,12 @@ fn opened(s: &Brep, open: &[FaceId], t: f64, wall: Wall, feature: &str) -> Resul
     // keeps the opening's names. Thickened from a sheet with none, the cut names only its sides.
     let mut cuts = Vec::with_capacity(open.len());
     for &f in open {
+        ctx.poll()?;
         let mut face = sheet::from_faces(&moved, &[f])?;
         for g in face.face_ids().collect::<Vec<_>>() {
             face.set_face_names(g, Default::default());
         }
-        let mut cut = sheet::thicken(&face, front, back, sheet::Corners::Sharp, feature)?;
+        let mut cut = sheet::thicken_in(ctx, &face, front, back, sheet::Corners::Sharp, feature)?;
         for g in cut.face_ids().collect::<Vec<_>>() {
             let names = if wall == Wall::Outward && cut.face(g).names.is_empty() {
                 s.face(f).names.clone()
@@ -297,7 +316,7 @@ fn opened(s: &Brep, open: &[FaceId], t: f64, wall: Wall, feature: &str) -> Resul
     }
     let cut = |outer: &Brep, cavity: &Brep| {
         let tools: Vec<&Brep> = std::iter::once(cavity).chain(&cuts).collect();
-        boolean::difference_all(outer, &tools)
+        boolean::twins::difference_all_in(ctx, outer, &tools)
     };
     match wall {
         Wall::Inward => {
@@ -316,7 +335,14 @@ fn opened(s: &Brep, open: &[FaceId], t: f64, wall: Wall, feature: &str) -> Resul
 }
 
 /// [`shell`] with each wall followed to where the faces beside it move.
-fn followed(s: &Brep, open: &[FaceId], thickness: f64, wall: Wall, feature: &str) -> Result<Brep> {
+fn followed(
+    ctx: &Ctx,
+    s: &Brep,
+    open: &[FaceId],
+    thickness: f64,
+    wall: Wall,
+    feature: &str,
+) -> Result<Brep> {
     let inner = FaceName::new(feature, FaceName::INNER);
     // Every face moved `by` along its outward normal, the open ones `open_by`.
     // A wall that closes beside an edge turned the other way leaves no corner to meet sharp: the
@@ -327,7 +353,7 @@ fn followed(s: &Brep, open: &[FaceId], thickness: f64, wall: Wall, feature: &str
             .map(|f| (f, if open.contains(&f) { open_by } else { by }))
             .filter(|&(_, d)| d != 0.0)
             .collect();
-        let (out, closed, kept) = tweak::offset_faces_traced(&Ctx::NONE, s, &by)?;
+        let (out, closed, kept) = tweak::offset_faces_traced(ctx, s, &by)?;
         closed_beside(
             s,
             &turned,
@@ -358,13 +384,14 @@ fn followed(s: &Brep, open: &[FaceId], thickness: f64, wall: Wall, feature: &str
                 });
                 match wall {
                     Some(out) => Ok(out),
-                    None => boolean::difference(s, &cavity),
+                    None => boolean::twins::difference_in(ctx, s, &cavity),
                 }
             };
             // Walls moved through each other leave no cavity: the shell is as thick as the part.
             sharp().or_else(|e| match e {
-                Error::InvalidInput(_) => Err(e),
-                _ => hollowed(s, open, thickness, feature).map_err(|_| e),
+                Error::Canceled | Error::InvalidInput(_) => Err(e),
+                _ => hollowed(ctx, s, open, thickness, feature)
+                    .map_err(crate::error::unless_canceled(e)),
             })
         }
         Wall::Outward => {
@@ -401,7 +428,7 @@ fn followed(s: &Brep, open: &[FaceId], thickness: f64, wall: Wall, feature: &str
             });
             match wall.and_then(|p| between(&p)) {
                 Some(out) => Ok(out),
-                None => boolean::difference(&outer, &cavity),
+                None => boolean::twins::difference_in(ctx, &outer, &cavity),
             }
         }
     }
@@ -463,7 +490,7 @@ fn edge_faces(s: &Brep, e: EdgeId) -> Option<(FaceId, FaceId)> {
 /// only where it rounds every concave edge, which it may only where a face beside the edge closes,
 /// and where each open face meets the walls at a right angle or less, so the walls' slabs reach it
 /// as the moved walls would; otherwise an error.
-fn hollowed(s: &Brep, open: &[FaceId], t: f64, feature: &str) -> Result<Brep> {
+fn hollowed(ctx: &Ctx, s: &Brep, open: &[FaceId], t: f64, feature: &str) -> Result<Brep> {
     let refuse = || {
         Err(Error::Unsupported(
             "a shell whose moved walls cannot be followed, and whose wall is not the points near them"
@@ -478,9 +505,11 @@ fn hollowed(s: &Brep, open: &[FaceId], t: f64, feature: &str) -> Result<Brep> {
         .filter(|f| !open.contains(f))
         .map(|f| (f, -t))
         .collect();
-    let closed = tweak::offset_faces_closing(&Ctx::NONE, s, &by)
-        .map(|(_, closed)| closed)
-        .unwrap_or_default();
+    let closed = match tweak::offset_faces_closing(ctx, s, &by) {
+        Ok((_, closed)) => closed,
+        Err(Error::Canceled) => return Err(Error::Canceled),
+        Err(_) => Vec::new(),
+    };
     for &e in &concave_edges(s)? {
         let Some((f, g)) = edge_faces(s, e) else {
             return refuse();
@@ -489,12 +518,12 @@ fn hollowed(s: &Brep, open: &[FaceId], t: f64, feature: &str) -> Result<Brep> {
             return refuse();
         }
     }
-    let mut cavity = rounded::near_inside(&Ctx::NONE, s, open, t, feature)?;
+    let mut cavity = rounded::near_inside(ctx, s, open, t, feature)?;
     let inner = FaceName::new(feature, FaceName::INNER);
     for f in cavity.face_ids().collect::<Vec<_>>() {
         cavity.set_face_names(f, std::iter::once(inner.clone()).collect());
     }
-    boolean::difference(s, &cavity)
+    boolean::twins::difference_in(ctx, s, &cavity)
 }
 
 /// The points within `distance` of `s`: every face moved out that far, a hole that closes on the

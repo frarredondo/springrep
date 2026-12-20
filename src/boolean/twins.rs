@@ -31,8 +31,8 @@ pub fn imprint(ctx: &Ctx, parts: &[&Brep], glue: Glue) -> Result<Imprinted> {
 /// [`crate::boolean::boolean`], under `ctx`. It reports
 /// [`Stage::Intersecting`](crate::ctx::Stage::Intersecting) for each pair of faces whose boxes
 /// meet, then [`Stage::Cutting`](crate::ctx::Stage::Cutting) and
-/// [`Stage::Sewing`](crate::ctx::Stage::Sewing) for each face. Sewing the kept pieces into the
-/// result is not canceled once it has started.
+/// [`Stage::Sewing`](crate::ctx::Stage::Sewing) for each face, and polls during the post-sewing
+/// validity checks as well.
 pub fn boolean(ctx: &Ctx, a: &Brep, b: &Brep, op: Op) -> Result<Brep> {
     ctx.finish(boolean_in(ctx, a, b, op, &Facts::default()))
 }

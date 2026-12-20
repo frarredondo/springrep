@@ -15,6 +15,7 @@ use super::{
 };
 use crate::{
     Error, Result, check,
+    ctx::Ctx,
     geom::{Curve, Surface},
     math::{Aabb, Point3, Vec2, Vec3},
     measure, tol,
@@ -784,19 +785,28 @@ pub(crate) fn assemble(
     vtol: &[f64],
     pieces: &[PieceGeom],
 ) -> Result<Brep> {
-    assemble_checked(faces, pool, vtol, pieces, false, &Sampler::default())
+    assemble_checked(
+        &Ctx::NONE,
+        faces,
+        pool,
+        vtol,
+        pieces,
+        false,
+        &Sampler::default(),
+    )
 }
 
 /// As [`assemble`], the faces' domains built with `sampler`, which built domains of the faces'
 /// trims before.
 pub(crate) fn assemble_sampled(
+    ctx: &Ctx,
     faces: Vec<OutFace>,
     pool: &[Point3],
     vtol: &[f64],
     pieces: &[PieceGeom],
     sampler: &Sampler,
 ) -> Result<Brep> {
-    assemble_checked(faces, pool, vtol, pieces, false, sampler)
+    assemble_checked(ctx, faces, pool, vtol, pieces, false, sampler)
 }
 
 /// As [`assemble`], for a caller that builds the solid another way where this one is refused: an
@@ -807,10 +817,19 @@ pub(crate) fn assemble_or_refuse(
     vtol: &[f64],
     pieces: &[PieceGeom],
 ) -> Result<Brep> {
-    assemble_checked(faces, pool, vtol, pieces, true, &Sampler::default())
+    assemble_checked(
+        &Ctx::NONE,
+        faces,
+        pool,
+        vtol,
+        pieces,
+        true,
+        &Sampler::default(),
+    )
 }
 
 fn assemble_checked(
+    ctx: &Ctx,
     faces: Vec<OutFace>,
     pool: &[Point3],
     vtol: &[f64],
@@ -916,7 +935,7 @@ fn assemble_checked(
                 .filter(|(i, _)| !flat[sheet_of[*i]])
                 .map(|(_, f)| f)
                 .collect();
-            return assemble_checked(kept, pool, vtol, pieces, false, sampler);
+            return assemble_checked(ctx, kept, pool, vtol, pieces, false, sampler);
         }
         volumes
     };
@@ -1008,9 +1027,9 @@ fn assemble_checked(
         }
     }
     let issues = if to_first {
-        check::check_to_first(&b)
+        check::check_to_first_in(ctx, &b)?
     } else {
-        check::check(&b)
+        check::check_in(ctx, &b)?
     };
     if issues.is_empty() {
         Ok(b)

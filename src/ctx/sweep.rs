@@ -1,14 +1,14 @@
 //! The functions of [`crate::sweep`], with a [`Ctx`] first, each marking its context done when it
 //! returns.
 //!
-//! Sweeping a solid reports [`Stage::Sweeping`](super::Stage::Sweeping) and polls as it goes,
-//! within the booleans it runs. The other functions poll before they start.
+//! Sweeping a solid or along a helix reports [`Stage::Sweeping`](super::Stage::Sweeping) and
+//! polls as it goes. The other functions poll before they start.
 
 pub use crate::sweep::twins::*;
 
 use crate::{
     Result,
-    ctx::Ctx,
+    ctx::{Ctx, Stage},
     geom::Curve,
     math::{Frame, Point3, Vec3},
     profile::Profile,
@@ -98,7 +98,11 @@ pub fn helix(
     feature: &str,
 ) -> Result<Brep> {
     ctx.poll()?;
-    ctx.finish(crate::sweep::helix(profile, frame, screw, angle, feature))
+    ctx.enter(Stage::Sweeping, None);
+    let inner = ctx.clone_without_progress();
+    ctx.finish(crate::sweep::helix_in(
+        &inner, profile, frame, screw, angle, feature,
+    ))
 }
 
 /// [`crate::sweep::extrude_to_next`], under `ctx`.

@@ -14,6 +14,7 @@ use crate::{
     Error, Result,
     boolean::csi,
     check,
+    ctx::Ctx,
     error::invalid,
     geom::{Curve, Cylinder, NurbsCurve, NurbsSurface, Plane, Steady, Surface, Swept},
     loft::rail::{Hom, Rail, hom, point},
@@ -244,7 +245,13 @@ pub(crate) struct Seg {
 /// Where the swept profile would meet itself: the profile must keep to one side of the axis, and
 /// where the sweep turns a whole turn or more, the profile must stay clear of its copy a pitch
 /// along the axis, which the sweep lays in the same half-plane a turn later.
-fn self_contact(profile: &Profile, frame: &Frame, screw: &Helix, angle: f64) -> Result<()> {
+fn self_contact(
+    ctx: &Ctx,
+    profile: &Profile,
+    frame: &Frame,
+    screw: &Helix,
+    angle: f64,
+) -> Result<()> {
     let side = screw.axis.cross(frame.z);
     let curves = placed_curves(profile, frame);
     let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
@@ -270,6 +277,7 @@ fn self_contact(profile: &Profile, frame: &Frame, screw: &Helix, angle: f64) -> 
     let rise = screw.rise * TAU;
     let mut k = 1.0;
     while k <= turns && (k * rise).abs() <= z_hi - z_lo + tol::LINEAR {
+        ctx.poll()?;
         let shift = Transform::translation(screw.axis * (k * rise));
         let meets = curves.iter().any(|(c, r)| {
             let moved = c.transformed(&shift);
@@ -337,6 +345,7 @@ const RETURN_SAMPLES: usize = 64;
 /// does cross that way within reach may still miss the profile, so this refuses as unsupported
 /// rather than invalid.
 fn returns(
+    ctx: &Ctx,
     curves: &[(Curve, (f64, f64))],
     frame: &Frame,
     screw: &Helix,
@@ -360,6 +369,7 @@ fn returns(
     };
     let l = screw.rise * n.dot(a);
     for (c, (t0, t1)) in curves {
+        ctx.poll()?;
         for k in 0..=RETURN_SAMPLES {
             let b = c.eval(t0 + (t1 - t0) * k as f64 / RETURN_SAMPLES as f64);
             let q = b - screw.origin;
@@ -430,6 +440,18 @@ pub fn helix(
     angle: f64,
     feature: &str,
 ) -> Result<Brep> {
+    helix_in(&Ctx::NONE, profile, frame, screw, angle, feature)
+}
+
+/// [`helix`], polling `ctx` as it goes.
+pub(crate) fn helix_in(
+    ctx: &Ctx,
+    profile: &Profile,
+    frame: &Frame,
+    screw: &Helix,
+    angle: f64,
+    feature: &str,
+) -> Result<Brep> {
     if !(angle.is_finite() && angle > tol::ANGULAR) {
         return invalid("a screw sweep turns through a positive angle");
     }
@@ -447,11 +469,11 @@ pub fn helix(
     }
     let mut profile = profile.normalized_apart()?;
     if through {
-        self_contact(&profile, frame, &screw, angle)?;
+        self_contact(ctx, &profile, frame, &screw, angle)?;
     } else if !square {
         let curves = placed_curves(&profile, frame);
         let side = crossing_side(&curves, frame, &screw)?;
-        returns(&curves, frame, &screw, angle, side)?;
+        returns(ctx, &curves, frame, &screw, angle, side)?;
     }
     let (mut radius, mut far) = (0.0f64, frame.origin);
     for lp in &profile.loops {
@@ -522,7 +544,7 @@ pub fn helix(
         end_frame,
         screw: Some(screw),
     };
-    assemble(&loops, frame, &motion, feature)
+    assemble(ctx, &loops, frame, &motion, feature)
 }
 
 /// How a profile moves along a sweep: each point's track as a curve of `degree` on `knots` over
@@ -548,6 +570,7 @@ pub(crate) struct Motion<'a> {
 /// surface. A cylinder's angle runs once round, so the strip is cut at each whole turn, and with
 /// it the helices along every corner of the profile, each other face bounded by their pieces.
 pub(crate) fn assemble(
+    ctx: &Ctx,
     loops: &[Vec<Seg>],
     frame: Frame,
     m: &Motion,
@@ -607,6 +630,7 @@ pub(crate) fn assemble(
             .collect();
         let rings: Vec<Vec<EdgeId>> = (0..k)
             .map(|i| {
+                ctx.poll()?;
                 let curve = helix(corners[i])?;
                 Ok((0..pieces)
                     .map(|c| {
@@ -623,6 +647,7 @@ pub(crate) fn assemble(
         let mut e0 = Vec::with_capacity(k);
         let mut e1 = Vec::with_capacity(k);
         for (i, s) in segs.iter().enumerate() {
+            ctx.poll()?;
             let r = &s.rail;
             let (pts, w) = split(&r.pw);
             let at_end: Vec<Hom> =
@@ -691,6 +716,7 @@ pub(crate) fn assemble(
                     })
                     .collect::<Result<_>>()?;
                 for c in 0..pieces {
+                    ctx.poll()?;
                     let p = at(corners[i], c) - sc.origin;
                     let x = (p - sc.axis * p.dot(sc.axis)).unit().ok_or_else(|| {
                         Error::InvalidInput("a screw's crest lies on its axis".into())
@@ -816,7 +842,7 @@ pub(crate) fn assemble(
     }
     let shell = b.add_shell(faces);
     b.add_solid(vec![shell]);
-    let issues = check::check(&b);
+    let issues = check::check_in(ctx, &b)?;
     if issues.is_empty() {
         Ok(b)
     } else {

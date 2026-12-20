@@ -356,14 +356,20 @@ pub(crate) fn carried(s: &Surface, p: Vec2, q: Vec2) -> f64 {
 /// faces within the tolerance, as two pieces of a cut that meet at a point do; one passing into
 /// another or lying inside it makes it invalid.
 pub fn check(b: &Brep) -> Vec<Issue> {
-    remembered(b, false, true, false, true, false, true)
+    check_in(&Ctx::NONE, b).expect("a context never canceled")
+}
+
+/// [`check`], polling `ctx` as it goes.
+pub(crate) fn check_in(ctx: &Ctx, b: &Brep) -> Result<Vec<Issue>> {
+    remembered(ctx, b, false, true, false, true, false, true)
 }
 
 /// [`check`] without the search for faces passing through each other: the structure, the geometry
 /// each entity lies on, and every loop's closure and direction. An imported solid is refused for
 /// these; one passing through itself is kept and reported by [`self_crossings`].
 pub(crate) fn check_structure(b: &Brep) -> Vec<Issue> {
-    remembered(b, false, false, false, false, false, true)
+    remembered(&Ctx::NONE, b, false, false, false, false, false, true)
+        .expect("a context never canceled")
 }
 
 /// [`check_structure`] for a solid its caller has proved free of faces passing through each other
@@ -376,7 +382,8 @@ pub(crate) fn check_structure(b: &Brep) -> Vec<Issue> {
 // Called by the offset of a convex polytope once it is built on this; until then only tests call it.
 #[allow(dead_code)]
 pub(crate) fn check_uncrossed(b: &Brep) -> Vec<Issue> {
-    remembered(b, false, false, false, true, false, true)
+    remembered(&Ctx::NONE, b, false, false, false, true, false, true)
+        .expect("a context never canceled")
 }
 
 /// [`check_structure`] without the test of each solid's volume for its sign, for a solid its
@@ -387,15 +394,21 @@ pub(crate) fn check_uncrossed(b: &Brep) -> Vec<Issue> {
 // Called by closed-form builders once they are built on this; until then only tests call it.
 #[allow(dead_code)]
 pub(crate) fn check_oriented(b: &Brep) -> Vec<Issue> {
-    remembered(b, false, false, false, false, false, false)
+    remembered(&Ctx::NONE, b, false, false, false, false, false, false)
+        .expect("a context never canceled")
 }
 
 /// Where two faces of one solid of `b` that share no edge meet, and how far they pass through each
 /// other there: an imported mesh stitched with small folds passes through itself by microns. Then
 /// where a face's own edges meet away from the vertices they share, as the face with itself.
 pub fn self_crossings(b: &Brep) -> Vec<SelfCrossing> {
+    self_crossings_in(&Ctx::NONE, b).expect("a context never canceled")
+}
+
+/// [`self_crossings`], polling `ctx` as it goes.
+pub(crate) fn self_crossings_in(ctx: &Ctx, b: &Brep) -> Result<Vec<SelfCrossing>> {
     let mut cache = PairCache::default();
-    let faces = crossings(b, true, &mut cache, None, &|_| false)
+    let faces = crossings(ctx, b, true, &mut cache, None, &|_| false)?
         .into_iter()
         .map(|x| SelfCrossing {
             a: x.a,
@@ -403,7 +416,7 @@ pub fn self_crossings(b: &Brep) -> Vec<SelfCrossing> {
             at: x.at,
             depth: depth(b, x.a, x.b).max(depth(b, x.b, x.a)),
         });
-    let boundaries = boundary::boundary_meetings(b, &mut cache, false)
+    let boundaries = boundary::boundary_meetings(ctx, b, &mut cache, false)?
         .into_iter()
         .map(|x| SelfCrossing {
             a: x.face,
@@ -411,7 +424,7 @@ pub fn self_crossings(b: &Brep) -> Vec<SelfCrossing> {
             at: x.at,
             depth: 0.0,
         });
-    faces.chain(boundaries).collect()
+    Ok(faces.chain(boundaries).collect())
 }
 
 /// How many times its tolerance an edge may come from a face that shares neither it nor its end
@@ -458,14 +471,19 @@ fn depth(b: &Brep, fa: FaceId, fb: FaceId) -> f64 {
 /// assembly's placed solids, where a part seated on a board shares the board's corners within
 /// the tolerance. Within any one solid it finds everything [`check`] does.
 pub fn check_each(b: &Brep) -> Vec<Issue> {
-    remembered(b, true, true, false, true, false, true)
+    check_each_in(&Ctx::NONE, b).expect("a context never canceled")
+}
+
+/// [`check_each`], polling `ctx` as it goes.
+pub(crate) fn check_each_in(ctx: &Ctx, b: &Brep) -> Result<Vec<Issue>> {
+    remembered(ctx, b, true, true, false, true, false, true)
 }
 
 /// As [`check`], for a caller that asks only whether the result is valid: the search for faces
 /// passing through each other stops at the first pair found, so an invalid result may list fewer
 /// issues, and a valid one lists none either way.
-pub(crate) fn check_to_first(b: &Brep) -> Vec<Issue> {
-    remembered(b, false, true, false, true, true, true)
+pub(crate) fn check_to_first_in(ctx: &Ctx, b: &Brep) -> Result<Vec<Issue>> {
+    remembered(ctx, b, false, true, false, true, true, true)
 }
 
 /// The shell each vertex belongs to, by the faces whose edges end there.
@@ -488,7 +506,12 @@ fn vertex_shells(b: &Brep) -> IdMap<VertexId, ShellId> {
 /// once, on the sheet's boundary, or twice, by coedges that run opposite ways in faces of one shell;
 /// everything else [`check`] finds of faces, loops, edges and vertices holds as for a solid.
 pub fn check_sheet(b: &Brep) -> Vec<Issue> {
-    remembered(b, false, true, true, false, false, true)
+    check_sheet_in(&Ctx::NONE, b).expect("a context never canceled")
+}
+
+/// [`check_sheet`], polling `ctx` as it goes.
+pub(crate) fn check_sheet_in(ctx: &Ctx, b: &Brep) -> Result<Vec<Issue>> {
+    remembered(ctx, b, false, true, true, false, false, true)
 }
 
 // How many times this thread's checks were answered by the record, in tests.
@@ -517,7 +540,9 @@ thread_local! {
 /// there is what it found of this arena: a face's loops sound, a pair of faces apart, a face's
 /// integrals. Read again, that leaves out only tests the first check made and passed. So the
 /// second check finds what the first found: no issue.
+#[allow(clippy::too_many_arguments)]
 fn remembered(
+    ctx: &Ctx,
     b: &Brep,
     each: bool,
     crossing: bool,
@@ -525,7 +550,7 @@ fn remembered(
     rays: bool,
     first: bool,
     signed: bool,
-) -> Vec<Issue> {
+) -> Result<Vec<Issue>> {
     let flags = [each, crossing, sheet, rays, first, signed]
         .iter()
         .fold(0u8, |acc, &x| (acc << 1) | u8::from(x));
@@ -537,19 +562,20 @@ fn remembered(
     if sound {
         SOUND_HITS.with(|h| h.set(h.get() + 1));
         if hash_start() != 0 {
-            return checked(b, each, crossing, sheet, rays, first, signed);
+            return checked(ctx, b, each, crossing, sheet, rays, first, signed);
         }
-        let issues = checked(b, each, crossing, sheet, rays, first, signed);
+        let issues = checked(&Ctx::NONE, b, each, crossing, sheet, rays, first, signed)
+            .expect("a context never canceled");
         assert!(issues.is_empty(), "a sound arena found unsound: {issues:?}");
     }
     if sound {
-        return Vec::new();
+        return Ok(Vec::new());
     }
-    let issues = checked(b, each, crossing, sheet, rays, first, signed);
+    let issues = checked(ctx, b, each, crossing, sheet, rays, first, signed)?;
     if issues.is_empty() {
         record.fetch_or(1 << flags, std::sync::atomic::Ordering::Release);
     }
-    issues
+    Ok(issues)
 }
 
 /// With `rays`, the sign of a one-sheet solid's volume is settled by a ray where
@@ -559,7 +585,9 @@ fn remembered(
 /// With `first`, the search for faces passing through each other ends at the first pair found.
 /// Without `signed`, no solid's volume is tested for its sign, nor any shell for the way it
 /// faces: for a caller that has proved both.
+#[allow(clippy::too_many_arguments)]
 fn checked(
+    ctx: &Ctx,
     b: &Brep,
     each: bool,
     crossing: bool,
@@ -567,7 +595,7 @@ fn checked(
     rays: bool,
     first: bool,
     signed: bool,
-) -> Vec<Issue> {
+) -> Result<Vec<Issue>> {
     let mut out = Vec::new();
     let domains = Domains::new(b);
     let found = std::cell::Cell::new(0usize);
@@ -713,6 +741,7 @@ fn checked(
     }
 
     for f in b.face_ids() {
+        ctx.poll()?;
         let face = b.face(f);
         if face.loops.is_empty() {
             issue(format!("face {} has no loops", f.index()));
@@ -889,8 +918,8 @@ fn checked(
         }
     }
     if out.is_empty() && signed {
-        let turned = turned_shells_but(&Ctx::NONE, b, &outward);
-        for (s, sh, outer) in turned.expect("a context never canceled") {
+        let turned = turned_shells_but(ctx, b, &outward)?;
+        for (s, sh, outer) in turned {
             let what = if outer { "an outer sheet" } else { "a void" };
             out.push(Issue {
                 message: format!(
@@ -929,9 +958,9 @@ fn checked(
         };
         cache.domains.extend(domains.built());
         let mut open: IdSet<SolidId> = IdSet::default();
-        let found = crossings(b, each, &mut cache, Some(&mut open), &|x| {
+        let found = crossings(ctx, b, each, &mut cache, Some(&mut open), &|x| {
             first && !touching(x)
-        });
+        })?;
         // A solid a ray settled, two of whose faces could not be searched for a crossing no edge
         // shows, is settled by its volume after all.
         let unproven = |s: &SolidId| {
@@ -939,7 +968,7 @@ fn checked(
             v.is_nan() || v <= 0.0
         };
         if outward.intersection(&open).any(unproven) {
-            return checked(b, each, crossing, sheet, false, first, signed);
+            return checked(ctx, b, each, crossing, sheet, false, first, signed);
         }
         for x in found.into_iter().filter(|x| !touching(x)) {
             out.push(Issue {
@@ -955,7 +984,7 @@ fn checked(
             });
         }
         if !(first && !out.is_empty()) {
-            for x in boundary::boundary_meetings(b, &mut cache, first) {
+            for x in boundary::boundary_meetings(ctx, b, &mut cache, first)? {
                 let (p, f) = (x.at, x.face.index());
                 let at = format!("({:.6}, {:.6}, {:.6})", p.x, p.y, p.z);
                 let what = match x.edges {
@@ -995,9 +1024,9 @@ fn checked(
     // The ray proved nothing if faces pass through each other, lie outside their shell or nest:
     // what the integral would have reported first is reported.
     if !out.is_empty() && !outward.is_empty() {
-        return checked(b, each, crossing, sheet, false, first, signed);
+        return checked(ctx, b, each, crossing, sheet, false, first, signed);
     }
-    out
+    Ok(out)
 }
 
 /// The parameters a coedge starts at in its face, read off its pcurve without projecting.
@@ -2611,12 +2640,13 @@ fn equal_key(s: &Surface) -> [u64; 4] {
 /// solid are paired, as an import's parts may rest on one another. The search ends at the first
 /// pair that is `enough`.
 fn crossings(
+    ctx: &Ctx,
     b: &Brep,
     each: bool,
     cache: &mut PairCache,
     mut open: Option<&mut IdSet<SolidId>>,
     enough: &dyn Fn(&Crossing) -> bool,
-) -> Vec<Crossing> {
+) -> Result<Vec<Crossing>> {
     let hidden = open.is_some();
     let faces: Vec<FaceId> = b.face_ids().collect();
     let solid_of = |f: FaceId| b.face(f).shell.and_then(|s| b.shell(s).solid);
@@ -2698,6 +2728,7 @@ fn crossings(
                 clear(ma, mb);
                 continue;
             }
+            ctx.poll()?;
             let mut hit = None;
             'pair: for (x, y, ybox) in [(fa, fb, &boxes[j]), (fb, fa, &boxes[i])] {
                 for &lp in &b.face(x).loops {
@@ -2712,6 +2743,7 @@ fn crossings(
                         hit = match cache.meetings.get(&(e, y)) {
                             Some(&m) => m,
                             None => {
+                                ctx.poll()?;
                                 let m = edge_meets_face(b, e, y, ybox, &verts[&y], cache);
                                 cache.meetings.insert((e, y), m);
                                 m
@@ -2750,7 +2782,7 @@ fn crossings(
                     let done = enough(&x);
                     out.push(x);
                     if done {
-                        return out;
+                        return Ok(out);
                     }
                 }
                 None => {
@@ -2764,7 +2796,7 @@ fn crossings(
             }
         }
     }
-    out
+    Ok(out)
 }
 
 /// The distance from `p` to `s`, or a lower bound of it: the analytic surfaces' signed distances
@@ -3846,7 +3878,7 @@ mod tests {
     /// The issues [`check`] finds in `b`, which are those the volume integral alone gives.
     fn cut_issues(b: &Brep) -> Vec<String> {
         let issues: Vec<String> = check(b).into_iter().map(|i| i.message).collect();
-        let by_integral = checked(b, false, true, false, false, false, true);
+        let by_integral = checked(&Ctx::NONE, b, false, true, false, false, false, true).unwrap();
         let by_integral: Vec<String> = by_integral.into_iter().map(|i| i.message).collect();
         assert_eq!(issues, by_integral);
         issues
@@ -4255,12 +4287,14 @@ mod tests {
         assert!(one_sheet(&b, &faces));
         let mut open = IdSet::default();
         let found = crossings(
+            &Ctx::NONE,
             &b,
             false,
             &mut PairCache::default(),
             Some(&mut open),
             &|_| false,
-        );
+        )
+        .unwrap();
         assert!(found.is_empty() && open.is_empty());
         // The rays off the outward block's edges see nothing.
         assert!(seen_off_edges(&b).contains(&Some(true)));
@@ -4328,7 +4362,10 @@ mod tests {
                 "{issues:?}"
             );
             let each: Vec<Issue> = check_each(b);
-            assert_eq!(each, checked(b, true, true, false, false, false, true));
+            assert_eq!(
+                each,
+                checked(&Ctx::NONE, b, true, true, false, false, false, true).unwrap()
+            );
         }
     }
 
@@ -4480,16 +4517,29 @@ mod tests {
         };
         assert!((p.x - p.z).abs() < 1e-9 && p.x < -0.5, "{p:?}");
         let found = crossings(
+            &Ctx::NONE,
             &b,
             false,
             &mut PairCache::default(),
             Some(&mut IdSet::default()),
             &|_| false,
-        );
+        )
+        .unwrap();
         assert_eq!(found.len(), 1);
         assert!(found[0].through);
         // What the edges and the shared vertices alone show is nothing.
-        assert!(crossings(&b, false, &mut PairCache::default(), None, &|_| false).is_empty());
+        assert!(
+            crossings(
+                &Ctx::NONE,
+                &b,
+                false,
+                &mut PairCache::default(),
+                None,
+                &|_| false
+            )
+            .unwrap()
+            .is_empty()
+        );
     }
 
     #[test]
@@ -4622,7 +4672,18 @@ mod tests {
     fn two_curved_faces_that_cross_along_a_closed_curve_inside_both_are_found() {
         let b = two_balls();
         // No edge of either ball meets the other, and they share no vertex.
-        assert!(crossings(&b, false, &mut PairCache::default(), None, &|_| false).is_empty());
+        assert!(
+            crossings(
+                &Ctx::NONE,
+                &b,
+                false,
+                &mut PairCache::default(),
+                None,
+                &|_| false
+            )
+            .unwrap()
+            .is_empty()
+        );
         let issues = cut_issues(&b);
         assert_eq!(issues.len(), 1, "{issues:?}");
         assert!(
@@ -5039,13 +5100,13 @@ mod tests {
         for _ in 0..2 {
             out.push(format!("{:?}", check(b)));
             out.push(format!("{:?}", check_each(b)));
-            out.push(format!("{:?}", check_to_first(b)));
+            out.push(format!("{:?}", check_to_first_in(&Ctx::NONE, b).unwrap()));
             out.push(format!("{:?}", check_structure(b)));
             out.push(format!("{:?}", check_sheet(b)));
             out.push(format!("{:?}", self_crossings(b)));
             out.push(format!(
                 "{:?}",
-                checked(b, false, true, false, false, false, true)
+                checked(&Ctx::NONE, b, false, true, false, false, false, true).unwrap()
             ));
         }
         out
