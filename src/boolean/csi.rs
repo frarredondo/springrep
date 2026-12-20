@@ -406,6 +406,10 @@ fn numeric_hits(c: &Curve, range: (f64, f64), s: &Surface, boxes: &mut CurveBoxe
     cuts.push(range.1);
     let n = if cuts.len() > 2 { 12 } else { 96 };
     let mut track = Tracker::new(s);
+    let Surface::Nurbs(ns) = s else {
+        let (ts, on) = sampled_roots(&mut |t| track.at(c.eval(t)), &cuts, n);
+        return Hits { ts, on_surface: on };
+    };
     // Every distance read, by the parameter it was read at.
     let mut read: HashMap<u64, f64> = HashMap::default();
     let mut f = |t: f64| {
@@ -417,10 +421,6 @@ fn numeric_hits(c: &Curve, range: (f64, f64), s: &Surface, boxes: &mut CurveBoxe
         );
         read.insert(t.to_bits(), d);
         d
-    };
-    let Surface::Nurbs(ns) = s else {
-        let (ts, on) = sampled_roots(&mut f, &cuts, n);
-        return Hits { ts, on_surface: on };
     };
     // The curve can meet the surface only where a stretch of it between samples comes near a
     // patch's box: only runs of such stretches are sampled, at the same points.
