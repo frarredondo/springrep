@@ -17,7 +17,7 @@ use crate::{
     loft::rail::{Across, Hom, Rail, hom, interpolation_pieces, point},
     math::{Frame, Point3, Vec2, Vec3},
     profile::Profile,
-    sweep::extrude,
+    sweep::{extrude, revolve},
     tol,
 };
 
@@ -225,7 +225,7 @@ fn path_start(path: &Curve, (u0, u1): (f64, f64)) -> Result<(Point3, Vec3)> {
 
 /// Sweeps `profile`, drawn on `sketch`'s xy plane, along `path` over `range`, turning it through
 /// `twist` radians by the end. The sketch lies at the path's start square to it. An untwisted
-/// circular path gives [`super::revolve`]'s solid, and more than a turn is invalid input.
+/// circular path gives [`revolve`]'s solid, and more than a turn is invalid input.
 pub fn along_curve(
     profile: &Profile,
     sketch: &Frame,
@@ -247,8 +247,8 @@ pub fn along_curve(
 /// Sweeps `profile` on `sketch` along `path` over `range`. The sketch keeps its placement in the
 /// starting frame and may lie anywhere unless its plane contains the start tangent's direction.
 /// An untwisted circular path at unit scale in [`FrameMode::Minimal`] or [`FrameMode::Frenet`] whose
-/// axis is parallel to the sketch's plane sweeps an exact revolution (giving [`super::revolve`]'s
-/// solid when the axis lies in the plane).
+/// axis is parallel to the sketch's plane sweeps an exact revolution (giving [`revolve`]'s solid
+/// when the axis lies in the plane).
 pub fn along_curve_with(
     profile: &Profile,
     sketch: &Frame,
@@ -301,14 +301,19 @@ pub fn along_curve_with(
         && let Curve::Circle(circle) = path
         && circle.frame.z.dot(sketch.z).abs() <= tol::ANGULAR
     {
-        return super::revolve_parallel(
-            profile,
-            sketch,
-            circle.frame.origin,
-            circle.frame.z,
-            u1 - u0,
-            feature,
-        );
+        if (circle.frame.origin - sketch.origin).dot(sketch.z).abs() <= tol::LINEAR {
+            return revolve(
+                profile,
+                sketch,
+                circle.frame.origin,
+                circle.frame.z,
+                u1 - u0,
+                feature,
+            );
+        }
+        if let Some(res) = super::try_revolve_off_plane(profile, sketch, circle, range, feature) {
+            return res;
+        }
     }
     let length = arc_length(path, u0, u1);
     let mut breaks = vec![u0];

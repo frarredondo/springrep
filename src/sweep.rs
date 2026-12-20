@@ -1268,18 +1268,24 @@ pub fn revolve(
     )?)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AxisPlacement {
+    InPlane,
+    OffPlane,
+}
+
 fn revolve_motion(
     frame: &Frame,
     origin: Point3,
     dir: Vec3,
     angle: f64,
-    allow_offset: bool,
-) -> Result<(Vec3, f64, bool)> {
+    placement: AxisPlacement,
+) -> Result<(Vec3, f64)> {
     let Some(mut a) = dir.unit() else {
         return invalid("revolve axis has no direction");
     };
     let off_plane = (origin - frame.origin).dot(frame.z).abs() > tol::LINEAR;
-    if a.dot(frame.z).abs() > tol::ANGULAR || (!allow_offset && off_plane) {
+    if a.dot(frame.z).abs() > tol::ANGULAR || (placement == AxisPlacement::InPlane && off_plane) {
         return invalid("revolve axis must lie in the sketch plane");
     }
     let mut angle = angle;
@@ -1293,7 +1299,7 @@ fn revolve_motion(
     if angle >= TAU - tol::ANGULAR {
         angle = TAU;
     }
-    Ok((a, angle, off_plane))
+    Ok((a, angle))
 }
 
 fn turning(
@@ -1302,9 +1308,10 @@ fn turning(
     origin: Point3,
     a: Vec3,
     full: bool,
-    off_plane: bool,
+    placement: AxisPlacement,
     touches: &[Vec2],
 ) -> Result<Axis> {
+    let off_plane = placement == AxisPlacement::OffPlane;
     let mut e_rho = frame.z.cross(a);
     // The signed distance from the axis line, in sketch coordinates: n·p + c.
     let n = Vec2::new(frame.x.dot(e_rho), frame.y.dot(e_rho));
@@ -1352,19 +1359,65 @@ fn turning(
     Ok(axis)
 }
 
-/// [`revolve`] with the axis only required to be parallel to the sketch plane, for circular path
-/// sweeps whose centre lies off it.
-fn revolve_parallel(
+/// Exact revolution for a circular path sweep whose axis is parallel to, and offset from,
+/// `frame`'s plane. Returns `None` to fall back to the general path when loops touch, when the
+/// section fails the path's starting curvature-centre check, or when it reaches within
+/// [`tol::LINEAR`] of the axis plane.
+fn try_revolve_off_plane(
     profile: &Profile,
     frame: &Frame,
-    origin: Point3,
-    dir: Vec3,
-    angle: f64,
+    circle: &Circle,
+    (u0, u1): (f64, f64),
     feature: &str,
-) -> Result<Brep> {
-    finish(revolve_about(
-        profile, frame, origin, dir, angle, feature, true,
-    )?)
+) -> Option<Result<Brep>> {
+    let angle = u1 - u0;
+    if angle > TAU + tol::ANGULAR {
+        return Some(invalid("revolve angle must be in (0, 360°]"));
+    }
+    if angle <= tol::ANGULAR {
+        return None;
+    }
+    let Ok((clean, touches)) = profile.normalized_touches() else {
+        return None;
+    };
+    if !touches.is_empty() {
+        return None;
+    }
+    let origin = circle.frame.origin;
+    let a = circle.frame.z;
+    let inward = -circle.frame.radial(u0);
+    let n_in = Vec2::new(inward.dot(frame.x), inward.dot(frame.y));
+    let c_in = inward.dot(frame.origin - origin);
+    if !matches!(
+        across::sides(&clean, n_in, c_in + 2.0 * tol::LINEAR),
+        Ok((false, _))
+    ) {
+        return None;
+    }
+    let e_rho = frame.z.cross(a);
+    let n = Vec2::new(frame.x.dot(e_rho), frame.y.dot(e_rho));
+    let c = (frame.origin - origin).dot(e_rho);
+    let Ok((near_or_above, _)) = across::sides(&clean, n, c + 2.0 * tol::LINEAR) else {
+        return None;
+    };
+    let Ok((_, near_or_below)) = across::sides(&clean, n, c - 2.0 * tol::LINEAR) else {
+        return None;
+    };
+    if near_or_above && near_or_below {
+        return None;
+    }
+    Some(
+        revolve_about(
+            profile,
+            frame,
+            origin,
+            a,
+            angle,
+            feature,
+            AxisPlacement::OffPlane,
+        )
+        .and_then(finish),
+    )
 }
 
 /// [`revolve`] without the check of its result, as [`extrude_unchecked`].
@@ -1376,7 +1429,15 @@ pub(crate) fn revolve_unchecked(
     angle: f64,
     feature: &str,
 ) -> Result<Brep> {
-    revolve_about(profile, frame, origin, dir, angle, feature, false)
+    revolve_about(
+        profile,
+        frame,
+        origin,
+        dir,
+        angle,
+        feature,
+        AxisPlacement::InPlane,
+    )
 }
 
 fn revolve_about(
@@ -1386,12 +1447,13 @@ fn revolve_about(
     dir: Vec3,
     angle: f64,
     feature: &str,
-    allow_offset: bool,
+    placement: AxisPlacement,
 ) -> Result<Brep> {
-    let (a, angle, off_plane) = revolve_motion(frame, origin, dir, angle, allow_offset)?;
+    let off_plane = placement == AxisPlacement::OffPlane;
+    let (a, angle) = revolve_motion(frame, origin, dir, angle, placement)?;
     let full = angle == TAU;
     let (mut profile, touches) = profile.normalized_touches()?;
-    let axis = turning(&mut profile, frame, origin, a, full, off_plane, &touches)?;
+    let axis = turning(&mut profile, frame, origin, a, full, placement, &touches)?;
     let (e_rho, e_theta) = (axis.frame.x, axis.frame.y);
     // Cut where the loops touch, and the caps' chains round the region, read with the outline
     // counter-clockwise; then the loops turned to run with the turn about the axis.
@@ -1569,9 +1631,17 @@ pub(crate) fn revolve_run(
     angle: f64,
     feature: &str,
 ) -> Result<Vec<FaceId>> {
-    let (a, angle, off_plane) = revolve_motion(frame, origin, dir, angle, false)?;
+    let (a, angle) = revolve_motion(frame, origin, dir, angle, AxisPlacement::InPlane)?;
     let (mut profile, closed) = Profile::run(run)?;
-    let axis = turning(&mut profile, frame, origin, a, angle == TAU, off_plane, &[])?;
+    let axis = turning(
+        &mut profile,
+        frame,
+        origin,
+        a,
+        angle == TAU,
+        AxisPlacement::InPlane,
+        &[],
+    )?;
     if frame.z.dot(axis.frame.y) < 0.0 {
         profile.loops[0].reverse();
     }
