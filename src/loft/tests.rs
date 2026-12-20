@@ -266,6 +266,218 @@ fn end_conditions_refuse_ruled_sides_an_apex_end_and_bad_magnitudes() {
     }
 }
 
+fn tangent(beside: Vec<Surface>) -> EndCondition {
+    EndCondition::Tangent {
+        beside,
+        magnitude: 1.0,
+    }
+}
+
+/// The planes beside the edges of a square centred on the z axis, in the order of
+/// [`Profile::rect`]'s edges: each through its edge, `half` from the axis on z = `z`, and leaning
+/// in toward the axis by `lean` for each unit up.
+fn square_sides(half: f64, z: f64, lean: f64) -> Vec<Surface> {
+    [-Vec3::Y, Vec3::X, Vec3::Y, -Vec3::X]
+        .into_iter()
+        .map(|out| {
+            let frame = Frame::new(out * half + Vec3::Z * z, out + Vec3::Z * lean, Vec3::Z);
+            Surface::Plane(Plane {
+                frame: frame.unwrap(),
+            })
+        })
+        .collect()
+}
+
+#[test]
+fn a_tangent_end_beside_upright_sides_leaves_as_a_normal_end() {
+    let sections = [square(10.0, 0.0), square(20.0, 10.0)];
+    let d = 150f64.sqrt();
+    let start = LoftOptions::default().start(tangent(square_sides(5.0, 0.0, 0.0)));
+    let b = loft_with(&sections, None, false, &start, "lf").unwrap();
+    let want = 7000.0 / 3.0 - 730.0 / 21.0 * d;
+    assert!(
+        rel(volume(&b), want) < tol::ANGULAR,
+        "{} vs {want}",
+        volume(&b)
+    );
+    let both = start.end(tangent(square_sides(10.0, 10.0, 0.0)));
+    let b = loft_with(&sections, None, false, &both, "lf").unwrap();
+    let want = 7000.0 / 3.0 + 80.0 / 21.0 * d;
+    assert!(
+        rel(volume(&b), want) < tol::ANGULAR,
+        "{} vs {want}",
+        volume(&b)
+    );
+}
+
+#[test]
+fn a_tangent_end_continues_a_frustum_s_sides_with_no_crease() {
+    // A frustum from 20 square on z = −10 to 10 square on z = 0 below the loft. Its corner at
+    // (5, 5, 0) leaves along the frustum's edge (−5, −5, 10), √150 long, so a corner's column is
+    // s = 5 − 5v + 15v² − 5v³, z = 10v, and the volume ∫ (2s)² dz.
+    let sections = [square(10.0, 0.0), square(20.0, 10.0)];
+    let options = LoftOptions::default().start(tangent(square_sides(5.0, 0.0, 0.5)));
+    let b = loft_with(&sections, None, false, &options, "lf").unwrap();
+    let want = 35200.0 / 21.0;
+    assert!(
+        rel(volume(&b), want) < tol::ANGULAR,
+        "{} vs {want}",
+        volume(&b)
+    );
+    for (name, out) in [
+        ("v_min", -Vec3::Y),
+        ("u_max", Vec3::X),
+        ("v_max", Vec3::Y),
+        ("u_min", -Vec3::X),
+    ] {
+        let side = FaceName::new("lf", name);
+        let face = b
+            .face_ids()
+            .find(|&f| b.face(f).names.contains(&side))
+            .unwrap();
+        let surface = &b.face(face).surface;
+        let frustum = (out * 2.0 + Vec3::Z) * (1.0 / 5f64.sqrt());
+        let along = Vec3::Z.cross(out);
+        for t in [-4.0, -1.0, 0.0, 2.5, 4.5] {
+            let uv = surface.project(out * 5.0 + along * t);
+            let normal = surface.normal(uv.x, uv.y);
+            assert!(normal.cross(frustum).norm() < tol::ANGULAR, "{name} at {t}");
+        }
+    }
+}
+
+#[test]
+fn a_tangent_end_on_a_cone_leaves_along_its_generators() {
+    // A circle of radius 5 on z = 0 atop a cone from radius 10 on z = −10, lofted to radius 10 on
+    // z = 10. Every control point leaves along the cone's generator through it, as far up as
+    // `L` and as far in as `L / 2` for each 5 of its distance from the axis, `L` the mean of the
+    // control points' paths: five on the circle, √125 long, and four at the corners of its
+    // quarters, √150 long. So every slice is a circle about the z axis, of radius r and at
+    // height z, cubics with r(0) = 5, r'(0) = −L/√5 and z(0) = 0, z'(0) = 2L/√5, through 10 and 10
+    // at v = 1 with no second derivative there.
+    let circle = |radius: f64, z: f64| sec(Profile::circle(Vec2::ZERO, 2.0 * radius), at_z(z));
+    let sections = [circle(5.0, 0.0), circle(10.0, 10.0)];
+    let cone = Surface::Cone(crate::geom::Cone {
+        frame: Frame::WORLD,
+        radius: 5.0,
+        half_angle: -0.5f64.atan(),
+    });
+    let options = LoftOptions::default().start(tangent(vec![cone]));
+    let b = loft_with(&sections, None, false, &options, "lf").unwrap();
+    let l = (5.0 * 125f64.sqrt() + 4.0 * 150f64.sqrt()) / 9.0;
+    let natural = |a: f64, b: f64, end: f64| {
+        let e = (a + b - end) / 2.0;
+        [a, b, -3.0 * e, e]
+    };
+    let r = natural(5.0, -l / 5f64.sqrt(), 10.0);
+    let z = natural(0.0, 2.0 * l / 5f64.sqrt(), 10.0);
+    let want = PI / 4.0 * square_slice_volume(r, z, 1.0);
+    assert!(
+        rel(volume(&b), want) < tol::ANGULAR,
+        "{} vs {want}",
+        volume(&b)
+    );
+    let side = FaceName::new("lf", "side");
+    let face = b
+        .face_ids()
+        .find(|&f| b.face(f).names.contains(&side))
+        .unwrap();
+    let surface = &b.face(face).surface;
+    let cubic = |c: [f64; 4], v: f64| c[0] + v * (c[1] + v * (c[2] + v * c[3]));
+    for v in [0.0, 0.2, 0.5, 0.9, 1.0] {
+        for i in 0..24 {
+            let p = surface.eval(i as f64 / 24.0, v);
+            assert!((p.z - cubic(z, v)).abs() < tol::LINEAR, "{v}, {i}");
+            assert!(
+                (p.x.hypot(p.y) - cubic(r, v)).abs() < tol::LINEAR,
+                "{v}, {i}"
+            );
+        }
+    }
+    for i in 0..24 {
+        let (p, _, across) = surface.d1(i as f64 / 24.0, 0.0);
+        let generator = Vec3::new(-p.x / 5.0, -p.y / 5.0, 2.0) * (1.0 / 5f64.sqrt());
+        assert!(
+            across.unit().unwrap().cross(generator).norm() < tol::ANGULAR,
+            "{i}"
+        );
+    }
+}
+
+#[test]
+fn a_tangent_end_takes_the_outline_s_surfaces_then_each_hole_s() {
+    // Upright sides beside the outline and the hole at both ends leave as normal ends do.
+    let sections = [
+        sec(hollow_square(10.0, 5.0), at_z(0.0)),
+        sec(hollow_square(20.0, 10.0), at_z(10.0)),
+    ];
+    let beside = |outside: f64, z: f64| {
+        let mut sides = square_sides(outside / 2.0, z, 0.0);
+        sides.extend(square_sides(outside / 4.0, z, 0.0));
+        tangent(sides)
+    };
+    let options = LoftOptions::default()
+        .start(beside(10.0, 0.0))
+        .end(beside(20.0, 10.0));
+    let b = loft_with(&sections, None, false, &options, "lf").unwrap();
+    let d = (150f64.sqrt() + 112.5f64.sqrt()) / 2.0;
+    let want = 0.75
+        * square_slice_volume(
+            [5.0, 0.0, 15.0, -10.0],
+            height_with_equal_end_slopes(d),
+            1.0,
+        );
+    assert!(
+        rel(volume(&b), want) < tol::ANGULAR,
+        "{} vs {want}",
+        volume(&b)
+    );
+}
+
+#[test]
+fn tangent_ends_refuse_bad_counts_magnitudes_and_surfaces_ruled_sides_and_an_apex_end() {
+    let sections = [square(10.0, 0.0), square(20.0, 10.0)];
+    let start = |beside: Vec<Surface>, magnitude| {
+        LoftOptions::default().start(EndCondition::Tangent { beside, magnitude })
+    };
+    let refused = |apex, ruled, options: LoftOptions| {
+        matches!(
+            loft_with(&sections, apex, ruled, &options, "lf"),
+            Err(Error::InvalidInput(_))
+        )
+    };
+    let sides = square_sides(5.0, 0.0, 0.0);
+    assert!(refused(None, false, start(sides[..3].to_vec(), 1.0)));
+    assert!(refused(None, true, start(sides.clone(), 1.0)));
+    let apex_end = LoftOptions::default().end(tangent(square_sides(10.0, 10.0, 0.0)));
+    assert!(refused(Some(Vec3::Z * 20.0), false, apex_end));
+    for magnitude in [0.0, f64::NAN] {
+        assert!(
+            refused(None, false, start(sides.clone(), magnitude)),
+            "{magnitude}"
+        );
+    }
+    assert!(refused(
+        None,
+        false,
+        start(square_sides(6.0, 0.0, 0.0), 1.0)
+    ));
+    let section_plane = Surface::Plane(Plane {
+        frame: Frame::WORLD,
+    });
+    assert!(refused(None, false, start(vec![section_plane; 4], 1.0)));
+    let (line, length) =
+        Line::through(Vec3::new(5.0, 5.0, 0.0), Vec3::new(10.0, 10.0, 10.0)).unwrap();
+    let guided = start(sides, 1.0).guide(Guide {
+        curve: Curve::Line(line),
+        range: (0.0, length),
+    });
+    assert!(matches!(
+        loft_with(&sections, None, false, &guided, "lf"),
+        Err(Error::Unsupported(_))
+    ));
+}
+
 fn connected(connections: &[&[[f64; 3]]]) -> LoftOptions {
     connections
         .iter()
