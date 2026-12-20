@@ -327,9 +327,10 @@ pub(crate) fn offset_faces_traced(
             }
             let mut paths: HashMap<FaceId, through::Path> = HashMap::default();
             for (&f, &d) in by {
+                ctx.poll()?;
                 let face = b.face(f);
                 let natural = if face.reversed { -d } else { d };
-                let (surface, bounds) = (face.surface.clone(), face_box(b, f));
+                let (surface, bounds) = (face.surface.clone(), face_box_in(ctx, b, f)?);
                 paths.insert(
                     f,
                     Box::new(move |s| match offset_surface(&surface, s * natural) {
@@ -507,7 +508,12 @@ fn slabbed(ctx: &Ctx, b: &Brep, by: &HashMap<FaceId, f64>) -> Result<Brep> {
 /// `α + β·c = d_f` and `α·c + β = d_g` for `c = n_f·n_g`. That lies over the point
 /// `p + β·(n_g − c·n_f)` of `f`'s surface. Only points that move off the face across their edge
 /// are given, and none where the faces are tangent or the surface's parameters degenerate.
-fn edges_moved_onto(b: &Brep, f: FaceId, by: &HashMap<FaceId, f64>) -> Vec<(Vec2, Vec2)> {
+fn edges_moved_onto_in(
+    ctx: &Ctx,
+    b: &Brep,
+    f: FaceId,
+    by: &HashMap<FaceId, f64>,
+) -> Result<Vec<(Vec2, Vec2)>> {
     let outward = |g: FaceId, p: Point3| {
         let s = &b.face(g).surface;
         let uv = crate::measure::face_params(b, g, p);
@@ -519,6 +525,7 @@ fn edges_moved_onto(b: &Brep, f: FaceId, by: &HashMap<FaceId, f64>) -> Vec<(Vec2
     let mut out = Vec::new();
     for &lp in &b.face(f).loops {
         for &c in &b.lp(lp).coedges {
+            ctx.poll()?;
             let e = b.coedge(c).edge;
             let Some(curve) = &b.edge(e).curve else {
                 continue;
@@ -562,7 +569,7 @@ fn edges_moved_onto(b: &Brep, f: FaceId, by: &HashMap<FaceId, f64>) -> Vec<(Vec2
             }
         }
     }
-    out
+    Ok(out)
 }
 
 /// [`offset_faces`] with the solid's topology kept.
@@ -601,10 +608,11 @@ fn offset_kept(ctx: &Ctx, b: &Brep, by: &HashMap<FaceId, f64>) -> Result<Brep> {
                     Vec2::new(f64::NEG_INFINITY, f64::NEG_INFINITY),
                 );
                 for &f in &faces {
-                    let (fu, fv) = face_box(b, f);
+                    ctx.poll()?;
+                    let (fu, fv) = face_box_in(ctx, b, f)?;
                     u = (u.0.min(fu.0), u.1.max(fu.1));
                     v = (v.0.min(fv.0), v.1.max(fv.1));
-                    let (l, h) = face_params(b, f);
+                    let (l, h) = face_params_in(ctx, b, f)?;
                     lo = Vec2::new(lo.x.min(l.x), lo.y.min(l.y));
                     hi = Vec2::new(hi.x.max(h.x), hi.y.max(h.y));
                 }
@@ -616,13 +624,16 @@ fn offset_kept(ctx: &Ctx, b: &Brep, by: &HashMap<FaceId, f64>) -> Result<Brep> {
                 };
                 let (whole_u, whole_v) =
                     (whole(u, surface.u_period()), whole(v, surface.v_period()));
-                for (from, to) in faces.iter().flat_map(|&f| edges_moved_onto(b, f, by)) {
-                    let q = to + (to - from) * 0.1;
-                    if !whole_u && (to.x < u.0 || to.x > u.1) {
-                        u = (u.0.min(q.x), u.1.max(q.x));
-                    }
-                    if !whole_v && (to.y < v.0 || to.y > v.1) {
-                        v = (v.0.min(q.y), v.1.max(q.y));
+                for &f in &faces {
+                    ctx.poll()?;
+                    for (from, to) in edges_moved_onto_in(ctx, b, f, by)? {
+                        let q = to + (to - from) * 0.1;
+                        if !whole_u && (to.x < u.0 || to.x > u.1) {
+                            u = (u.0.min(q.x), u.1.max(q.x));
+                        }
+                        if !whole_v && (to.y < v.0 || to.y > v.1) {
+                            v = (v.0.min(q.y), v.1.max(q.y));
+                        }
                     }
                 }
                 if let Surface::Revolution(r) = surface {
@@ -1353,6 +1364,11 @@ fn fit_blocks(
 /// The least and greatest parameters of `f`'s boundary on its surface, read from its pcurves (a
 /// pole's among them).
 pub(crate) fn face_params(b: &Brep, f: FaceId) -> (Vec2, Vec2) {
+    face_params_in(&Ctx::NONE, b, f).expect("a context never canceled")
+}
+
+/// [`face_params`], polling `ctx` per boundary coedge.
+fn face_params_in(ctx: &Ctx, b: &Brep, f: FaceId) -> Result<(Vec2, Vec2)> {
     let face = b.face(f);
     let (mut lo, mut hi) = (
         Vec2::new(f64::INFINITY, f64::INFINITY),
@@ -1360,13 +1376,14 @@ pub(crate) fn face_params(b: &Brep, f: FaceId) -> (Vec2, Vec2) {
     );
     for &lp in &face.loops {
         for &c in &b.lp(lp).coedges {
+            ctx.poll()?;
             for uv in b.coedge_uvs(c, &check::coedge_params(b, c, 16)) {
                 lo = Vec2::new(lo.x.min(uv.x), lo.y.min(uv.y));
                 hi = Vec2::new(hi.x.max(uv.x), hi.y.max(uv.y));
             }
         }
     }
-    (lo, hi)
+    Ok((lo, hi))
 }
 
 /// The box of `f`'s boundary in its surface's parameters, read from its pcurves (a pole's among
@@ -1374,8 +1391,13 @@ pub(crate) fn face_params(b: &Brep, f: FaceId) -> (Vec2, Vec2) {
 /// moved edges stay inside. Along a period the face wraps whole, it is that one period; along one
 /// it does not, it may run past the period's ends; otherwise it is held to the surface's domain.
 pub(crate) fn face_box(b: &Brep, f: FaceId) -> ((f64, f64), (f64, f64)) {
+    face_box_in(&Ctx::NONE, b, f).expect("a context never canceled")
+}
+
+/// [`face_box`], polling `ctx` per boundary coedge.
+fn face_box_in(ctx: &Ctx, b: &Brep, f: FaceId) -> Result<((f64, f64), (f64, f64))> {
     let s = &b.face(f).surface;
-    let (lo, hi) = face_params(b, f);
+    let (lo, hi) = face_params_in(ctx, b, f)?;
     let (du, dv) = match s {
         Surface::Extrusion(e) => (Some(e.curve.domain()), None),
         Surface::Revolution(r) => (None, Some(r.curve.domain())),
@@ -1402,7 +1424,7 @@ pub(crate) fn face_box(b: &Brep, f: FaceId) -> ((f64, f64), (f64, f64)) {
     if let Surface::Revolution(r) = s {
         v = short_of_poles(r, (lo.y, hi.y), v);
     }
-    (u, v)
+    Ok((u, v))
 }
 
 /// `v`, a box along `r`'s meridian round faces that span `lo..hi` of it, held short of the poles

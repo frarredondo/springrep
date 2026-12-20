@@ -81,7 +81,7 @@ pub(crate) fn shell_in(
     }
     let direct = wall == Wall::Inward
         && local::direct_allowed()
-        && inward_rounded_plane_opening(s, open, thickness);
+        && inward_rounded_plane_opening(ctx, s, open, thickness)?;
     if direct {
         match opened(ctx, s, open, thickness, wall, feature) {
             Ok(out) => {
@@ -166,9 +166,14 @@ fn wall_pulls_below_plane(
 /// edge between two open faces is also tangent). Moving those walls inward by `thickness` pulls
 /// every wall globally below its opening plane and leaves no perpendicular wall-opening edge that
 /// [`followed`] could treat differently, so [`opened`] can run before [`followed`].
-fn inward_rounded_plane_opening(s: &Brep, open: &[FaceId], thickness: f64) -> bool {
+fn inward_rounded_plane_opening(
+    ctx: &Ctx,
+    s: &Brep,
+    open: &[FaceId],
+    thickness: f64,
+) -> Result<bool> {
     if open.is_empty() || open.iter().any(|f| f.index() >= s.face_count()) {
-        return false;
+        return Ok(false);
     }
     let plane_of_face = |f: FaceId| match &s.face(f).surface {
         Surface::Plane(p) => Some((
@@ -184,14 +189,16 @@ fn inward_rounded_plane_opening(s: &Brep, open: &[FaceId], thickness: f64) -> bo
     let mut has_wall = false;
     let mut reach = None;
     for &f in open {
+        ctx.poll()?;
         let Some((of, nf)) = plane_of_face(f) else {
-            return false;
+            return Ok(false);
         };
         for &lp in &s.face(f).loops {
             for &co in &s.lp(lp).coedges {
+                ctx.poll()?;
                 let e = s.coedge(co).edge;
                 let &[a, b] = s.edge_uses(e) else {
-                    return false;
+                    return Ok(false);
                 };
                 let (fa, fb) = (s.coedge_face(a), s.coedge_face(b));
                 let g = if fa == f { fb } else { fa };
@@ -200,21 +207,21 @@ fn inward_rounded_plane_opening(s: &Brep, open: &[FaceId], thickness: f64) -> bo
                 }
                 if open.contains(&g) {
                     let Some((_, ng)) = plane_of_face(g) else {
-                        return false;
+                        return Ok(false);
                     };
                     if !(nf.dot(ng) > 0.0 && nf.cross(ng).norm() <= tol::TANGENT) {
-                        return false;
+                        return Ok(false);
                     }
                     continue;
                 }
                 let x = s.edge(e);
                 let Some(c) = &x.curve else {
-                    return false;
+                    return Ok(false);
                 };
                 has_wall = true;
                 let p_mid = c.eval(0.5 * (x.range.0 + x.range.1));
                 if !wall_pulls_below_plane(s, g, of, nf, p_mid, thickness, &mut reach) {
-                    return false;
+                    return Ok(false);
                 }
                 let wall = s.face(g);
                 let tangent = [0.25, 0.5, 0.75].iter().all(|&k| {
@@ -225,12 +232,12 @@ fn inward_rounded_plane_opening(s: &Brep, open: &[FaceId], thickness: f64) -> bo
                     nf.dot(ng) > 0.0 && nf.cross(ng).norm() <= tol::TANGENT
                 });
                 if !tangent {
-                    return false;
+                    return Ok(false);
                 }
             }
         }
     }
-    has_wall
+    Ok(has_wall)
 }
 
 /// Whether [`opened`] builds the shell open at `open`: a wall runs into an opening tangentially,
@@ -1873,7 +1880,7 @@ mod tests {
             .unwrap()
             .0;
 
-        assert!(inward_rounded_plane_opening(&filleted, &[top], 1.0));
+        assert!(inward_rounded_plane_opening(&Ctx::NONE, &filleted, &[top], 1.0).unwrap());
         let (fast, direct) =
             local::counted(|| shell(&filleted, &[top], 1.0, Wall::Inward, "s").unwrap());
         assert_eq!(direct, 1, "should open directly without following");
@@ -1906,7 +1913,8 @@ mod tests {
     fn tangent_openings_only_skip_following_when_walls_pull_away() {
         let same_as_general =
             |s: &Brep, open: &[FaceId], t: f64, wall: Wall, expect_direct: bool| {
-                let will_skip = wall == Wall::Inward && inward_rounded_plane_opening(s, open, t);
+                let will_skip = wall == Wall::Inward
+                    && inward_rounded_plane_opening(&Ctx::NONE, s, open, t).unwrap();
                 assert_eq!(
                     will_skip, expect_direct,
                     "unexpected direct-opening routing for {wall:?}"
@@ -1997,7 +2005,7 @@ mod tests {
         let boss_wall: Vec<FaceId> = crate::pick::faces_named(&boss, "p.wall")
             .into_iter()
             .collect();
-        assert!(!inward_rounded_plane_opening(&boss, &boss_wall, 0.5));
+        assert!(!inward_rounded_plane_opening(&Ctx::NONE, &boss, &boss_wall, 0.5).unwrap());
         let err = shell(&boss, &boss_wall, 0.5, Wall::Outward, "s").unwrap_err();
         let slow_err =
             local::general(|| shell(&boss, &boss_wall, 0.5, Wall::Outward, "s")).unwrap_err();
@@ -2019,7 +2027,7 @@ mod tests {
         let recess_wall: Vec<FaceId> = crate::pick::faces_named(&recess, "r.recess")
             .into_iter()
             .collect();
-        assert!(!inward_rounded_plane_opening(&recess, &recess_wall, 0.5));
+        assert!(!inward_rounded_plane_opening(&Ctx::NONE, &recess, &recess_wall, 0.5).unwrap());
         let err = shell(&recess, &recess_wall, 0.5, Wall::Inward, "s").unwrap_err();
         let slow_err =
             local::general(|| shell(&recess, &recess_wall, 0.5, Wall::Inward, "s")).unwrap_err();
@@ -2058,7 +2066,7 @@ mod tests {
             .into_iter()
             .collect();
 
-        assert!(!inward_rounded_plane_opening(&solid, &disk, 0.2));
+        assert!(!inward_rounded_plane_opening(&Ctx::NONE, &solid, &disk, 0.2).unwrap());
         let fast = shell(&solid, &disk, 0.2, Wall::Inward, "s").unwrap();
         let slow = local::general(|| shell(&solid, &disk, 0.2, Wall::Inward, "s").unwrap());
         local::assert_same(&fast, &slow);
@@ -2087,7 +2095,7 @@ mod tests {
         assert!(stale.index() >= cyl.face_count());
 
         for open in [vec![stale], vec![stale, top], vec![top, stale]] {
-            assert!(!inward_rounded_plane_opening(&cyl, &open, 1.0));
+            assert!(!inward_rounded_plane_opening(&Ctx::NONE, &cyl, &open, 1.0).unwrap());
             let fast = shell(&cyl, &open, 1.0, Wall::Inward, "s").unwrap();
             let slow = local::general(|| shell(&cyl, &open, 1.0, Wall::Inward, "s").unwrap());
             local::assert_same(&fast, &slow);
@@ -2139,7 +2147,15 @@ mod tests {
             "expected direct-guard polls (>= {}), got {direct_polls} (opened={opened_polls})",
             opened_polls + guard_polls
         );
+        assert!(inward_rounded_plane_opening(&Ctx::NONE, &rounded, &[top], 1.0).unwrap());
         for n in [1, 1 + coedges / 2, guard_polls] {
+            assert!(
+                matches!(
+                    inward_rounded_plane_opening(&Ctx::canceling_at(n), &rounded, &[top], 1.0),
+                    Err(Error::Canceled)
+                ),
+                "direct guard poll {n}"
+            );
             let (res, c) = local::counted(|| {
                 shell_in(
                     &Ctx::canceling_at(n),
