@@ -2149,24 +2149,24 @@ mod tests {
         );
         assert!(inward_rounded_plane_opening(&Ctx::NONE, &rounded, &[top], 1.0).unwrap());
         for n in [1, 1 + coedges / 2, guard_polls] {
+            let guard_ctx = Ctx::canceling_at(n);
             assert!(
                 matches!(
-                    inward_rounded_plane_opening(&Ctx::canceling_at(n), &rounded, &[top], 1.0),
+                    inward_rounded_plane_opening(&guard_ctx, &rounded, &[top], 1.0),
                     Err(Error::Canceled)
                 ),
                 "direct guard poll {n}"
             );
-            let (res, c) = local::counted(|| {
-                shell_in(
-                    &Ctx::canceling_at(n),
-                    &rounded,
-                    &[top],
-                    1.0,
-                    Wall::Inward,
-                    "s",
-                )
-            });
+            assert_eq!(guard_ctx.polls(), n, "direct guard poll count {n}");
+            let shell_ctx = Ctx::canceling_at(n);
+            let (res, c) =
+                local::counted(|| shell_in(&shell_ctx, &rounded, &[top], 1.0, Wall::Inward, "s"));
             assert!(matches!(res, Err(Error::Canceled)), "poll {n}");
+            assert_eq!(
+                shell_ctx.polls(),
+                n,
+                "canceled guard must stop immediately without falling back (poll {n})"
+            );
             assert_eq!(c, 0, "canceled guard must not fall through to opened");
         }
     }
