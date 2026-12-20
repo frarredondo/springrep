@@ -13,7 +13,7 @@ use crate::{
     error::{Error, Result},
     geom::Surface,
     math::Point3,
-    pick::{concave_edges, convex_edges},
+    pick::{concave_edges_in, convex_edges_in},
     tol,
     topo::{Brep, EdgeId, FaceId, FaceName},
 };
@@ -33,8 +33,10 @@ fn concave_apex(s: &Brep, f: FaceId) -> bool {
 /// edge rounded at `d`, or, where that cannot be followed, `s` less the points within `d` of its
 /// faces, concave edges and concave corners. A solid the distance splits keeps every piece.
 pub(super) fn shrunk(ctx: &Ctx, s: &Brep, d: f64, feature: &str) -> Result<Brep> {
-    moved_and_rounded(ctx, s, &[], -d, feature)
-        .or_else(|e| near_inside(ctx, s, &[], d, feature).map_err(crate::error::unless_canceled(e)))
+    moved_and_rounded(ctx, s, &[], -d, feature).or_else(|e| match e {
+        Error::Canceled => Err(Error::Canceled),
+        _ => near_inside(ctx, s, &[], d, feature).map_err(crate::error::unless_canceled(e)),
+    })
 }
 
 /// `s` with every face but those of `open` moved `by` along its outward normal, the faces of
@@ -62,9 +64,9 @@ fn moved_and_rounded(ctx: &Ctx, s: &Brep, open: &[FaceId], by: f64, feature: &st
         ));
     }
     let turned = if by > 0.0 {
-        convex_edges(s)?
+        convex_edges_in(ctx, s)?
     } else {
-        concave_edges(s)?
+        concave_edges_in(ctx, s)?
     };
     let mut rounded = Vec::new();
     for &e in &turned {
@@ -112,9 +114,9 @@ fn moved_and_rounded(ctx: &Ctx, s: &Brep, open: &[FaceId], by: f64, feature: &st
             .any(|&c| b.face(b.coedge_face(c)).names.contains(&opening()))
     };
     let edges: Vec<EdgeId> = if by > 0.0 {
-        convex_edges(&moved)?
+        convex_edges_in(ctx, &moved)?
     } else {
-        concave_edges(&moved)?
+        concave_edges_in(ctx, &moved)?
     }
     .into_iter()
     .filter(|&e| !on_opening(&moved, e))
@@ -139,15 +141,17 @@ pub(super) fn near_inside(
     feature: &str,
 ) -> Result<Brep> {
     let kept = |f: FaceId| !open.contains(&f);
-    let concave: Vec<EdgeId> = concave_edges(s)?
+    let concave: Vec<EdgeId> = concave_edges_in(ctx, s)?
         .into_iter()
         .filter(|&e| edge_faces(s, e).is_some_and(|(f, g)| kept(f) || kept(g)))
         .collect();
     let mut parts = near::slabs(ctx, s, s.face_ids().filter(|&f| kept(f)), -t, feature)?;
     for &e in &concave {
+        ctx.poll()?;
         parts.push(near::tube(s, e, t, feature)?);
     }
     for v in near::corners(s, &concave, |f| kept(f) && concave_apex(s, f)) {
+        ctx.poll()?;
         parts.push(near::ball(s.vertex(v).point, t, feature)?);
     }
     let refs: Vec<&Brep> = parts.iter().collect();
@@ -157,15 +161,16 @@ pub(super) fn near_inside(
 
 /// An error unless each face of `open` meets the faces beside it at a right angle or less, where
 /// the slabs of those faces reach the opening as the moved faces would.
-pub(super) fn square_openings(s: &Brep, open: &[FaceId]) -> Result<()> {
+pub(super) fn square_openings(ctx: &Ctx, s: &Brep, open: &[FaceId]) -> Result<()> {
     let outward = |f: FaceId, p: Point3| {
         let sf = &s.face(f).surface;
         let uv = crate::measure::face_params(s, f, p);
         let n = sf.normal(uv.x, uv.y);
         if s.face(f).reversed { -n } else { n }
     };
-    let convex = convex_edges(s)?;
+    let convex = convex_edges_in(ctx, s)?;
     for e in s.edge_ids() {
+        ctx.poll()?;
         let Some((f, g)) = edge_faces(s, e) else {
             continue;
         };
@@ -212,7 +217,7 @@ pub fn shell_rounded(
         Wall::Inward => {
             let mut cavity =
                 moved_and_rounded(&Ctx::NONE, s, open, -thickness, feature).or_else(|e| {
-                    square_openings(s, open)
+                    square_openings(&Ctx::NONE, s, open)
                         .and_then(|()| near_inside(&Ctx::NONE, s, open, thickness, feature))
                         .map_err(|_| e)
                 })?;

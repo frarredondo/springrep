@@ -14,7 +14,7 @@ use crate::{
     geom::{Curve, Surface},
     math::{Aabb, Frame, Point3, Vec2, Vec3},
     measure,
-    pick::{concave_edges, convex_edges},
+    pick::{concave_edges_in, convex_edges, convex_edges_in},
     profile::{NamedSegment, Profile, ProfileLoop, Segment},
     sheet,
     sweep::revolve,
@@ -94,8 +94,13 @@ pub(crate) fn shell_in(
         }
     }
     followed(ctx, s, open, thickness, wall, feature).or_else(|e| match e {
-        Error::Unsupported(_) if !direct && rounded_into(s, open) => {
-            opened(ctx, s, open, thickness, wall, feature).map_err(crate::error::unless_canceled(e))
+        Error::Unsupported(_) if !direct => {
+            if rounded_into(ctx, s, open)? {
+                opened(ctx, s, open, thickness, wall, feature)
+                    .map_err(crate::error::unless_canceled(e))
+            } else {
+                Err(e)
+            }
         }
         _ => Err(e),
     })
@@ -232,7 +237,7 @@ fn inward_rounded_plane_opening(s: &Brep, open: &[FaceId], thickness: f64) -> bo
 /// and every other wall beside one does too or meets it square, where the wall followed to the
 /// opening ends along the opening's normal as well. Two openings may only meet tangentially: cut
 /// straight out, each leaves the corner between them standing.
-fn rounded_into(s: &Brep, open: &[FaceId]) -> bool {
+fn rounded_into(ctx: &Ctx, s: &Brep, open: &[FaceId]) -> Result<bool> {
     let outward = |f: FaceId, p: Point3| {
         let sf = &s.face(f).surface;
         let uv = measure::face_params(s, f, p);
@@ -241,6 +246,7 @@ fn rounded_into(s: &Brep, open: &[FaceId]) -> bool {
     };
     let mut tangent = false;
     for e in s.edge_ids() {
+        ctx.poll()?;
         let Some((f, g)) = edge_faces(s, e) else {
             continue;
         };
@@ -260,10 +266,10 @@ fn rounded_into(s: &Brep, open: &[FaceId]) -> bool {
         {
             tangent |= walls;
         } else if !walls || normals.iter().any(|(n, m)| n.dot(*m).abs() > tol::TANGENT) {
-            return false;
+            return Ok(false);
         }
     }
-    tangent
+    Ok(tangent)
 }
 
 /// A shell open at faces its walls run into through rounds, which the walls leave as they move:
@@ -367,7 +373,7 @@ fn followed(
     match wall {
         Wall::Inward => {
             let sharp = || {
-                let (mut cavity, kept) = moved(-thickness, 0.0, concave_edges(s)?)?;
+                let (mut cavity, kept) = moved(-thickness, 0.0, concave_edges_in(ctx, s)?)?;
                 let paired = openings(s, &cavity, open, kept);
                 for f in cavity.face_ids().collect::<Vec<_>>() {
                     cavity.set_face_names(f, std::iter::once(inner.clone()).collect());
@@ -399,7 +405,7 @@ fn followed(
             })
         }
         Wall::Outward => {
-            let (mut outer, kept) = moved(thickness, 0.0, convex_edges(s)?)?;
+            let (mut outer, kept) = moved(thickness, 0.0, convex_edges_in(ctx, s)?)?;
             // Where a face closed on the way the faces after it are renumbered: an opening is
             // then known by its surface, which no moved face is on.
             let stays = |outer: &Brep, f: FaceId| {
@@ -505,8 +511,10 @@ fn hollowed(ctx: &Ctx, s: &Brep, open: &[FaceId], t: f64, feature: &str) -> Resu
                 .into(),
         ))
     };
-    if rounded::square_openings(s, open).is_err() {
-        return refuse();
+    match rounded::square_openings(ctx, s, open) {
+        Ok(()) => {}
+        Err(Error::Canceled) => return Err(Error::Canceled),
+        Err(_) => return refuse(),
     }
     let by: HashMap<FaceId, f64> = s
         .face_ids()
@@ -518,7 +526,8 @@ fn hollowed(ctx: &Ctx, s: &Brep, open: &[FaceId], t: f64, feature: &str) -> Resu
         Err(Error::Canceled) => return Err(Error::Canceled),
         Err(_) => Vec::new(),
     };
-    for &e in &concave_edges(s)? {
+    for &e in &concave_edges_in(ctx, s)? {
+        ctx.poll()?;
         let Some((f, g)) = edge_faces(s, e) else {
             return refuse();
         };

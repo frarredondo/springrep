@@ -374,8 +374,8 @@ pub(crate) fn offset_faces_traced(
 /// one) or tangentially. Otherwise an error.
 fn slabbed(ctx: &Ctx, b: &Brep, by: &HashMap<FaceId, f64>) -> Result<Brep> {
     let refuse = || unsupported("moving faces whose slabs do not make the moved solid");
-    let convex = crate::pick::convex_edges(b)?;
-    let concave = crate::pick::concave_edges(b)?;
+    let convex = crate::pick::convex_edges_in(ctx, b)?;
+    let concave = crate::pick::concave_edges_in(ctx, b)?;
     let outward = |f: FaceId, p: Point3| {
         let s = &b.face(f).surface;
         let uv = crate::measure::face_params(b, f, p);
@@ -575,6 +575,7 @@ fn offset_kept(ctx: &Ctx, b: &Brep, by: &HashMap<FaceId, f64>) -> Result<Brep> {
     // meeting as they did; where the boxes run round a whole period, it closes on itself.
     let mut shared: Vec<(&Surface, f64, Vec<FaceId>)> = Vec::new();
     for (&f, &d) in by {
+        ctx.poll()?;
         let face = b.face(f);
         let natural = if face.reversed { -d } else { d };
         if let Some(fr) = plane_of(&face.surface) {
