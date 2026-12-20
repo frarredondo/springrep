@@ -1,5 +1,6 @@
-//! STEP AP214 import and export: [`write()`] turns an arena's solids into an exchange file whose
-//! faces carry their names, and [`write_assembly`] several parts placed by their instances;
+//! STEP AP214 import and export: [`write()`] turns an arena's solids, or its sheets, into an
+//! exchange file whose faces carry their names, and [`write_assembly`] several parts placed by
+//! their instances;
 //! [`read`] turns a file's advanced B-reps, placed by its product structure, into checked kernel
 //! solids, each with its product's name, its colour and its material.
 //!
@@ -65,8 +66,10 @@ pub fn read_with(text: &[u8], feature: &str, options: &ReadOptions) -> Result<Im
     twins::read_with(&Ctx::NONE, text, feature, options)
 }
 
-/// The whole arena as one part's advanced B-rep, in millimetres and radians. `name` names the
-/// product.
+/// The whole arena as one part, in millimetres and radians: its solids as an advanced B-rep, or,
+/// where every shell is a sheet, in no solid, its sheets as the shells of one surface model, open
+/// where a sheet has a boundary and closed where it has none. An arena of solids and sheets is
+/// [`Unsupported`](crate::Error::Unsupported). `name` names the product.
 pub fn write(b: &Brep, name: &str) -> Result<String> {
     twins::write(&Ctx::NONE, b, name)
 }
@@ -83,7 +86,8 @@ pub fn write_faces(b: &Brep, name: &str) -> Result<(String, Vec<FaceId>)> {
 }
 
 /// An assembly named `name` as one file, in millimetres and radians: each part a product with its
-/// own advanced B-rep, and each instance a use of its part's product, placed in the assembly.
+/// own advanced B-rep or surface model, as [`write()`] writes it, and each instance a use of its
+/// part's product, placed in the assembly.
 /// [`read`] gives every instance's solids where it places them, with the part's and the
 /// instance's names.
 pub fn write_assembly(name: &str, parts: &[Part], instances: &[Instance]) -> Result<String> {

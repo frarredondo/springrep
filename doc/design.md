@@ -2753,7 +2753,12 @@ solid never pinches.
 ([`part21.rs`](../src/step/part21.rs)).
 
 - **Writing** puts every solid of the arena in one part's advanced B-rep, in millimetres and
-  radians. A sheet, whose shells are in no solid, is an explicit error rather than left out.
+  radians. An arena of sheets, whose shells are all in no solid, is one part's surface model
+  instead, a `SHELL_BASED_SURFACE_MODEL` under a `MANIFOLD_SURFACE_SHAPE_REPRESENTATION`: each sheet
+  an `OPEN_SHELL`, or a `CLOSED_SHELL` where each of its edges bounds two of its faces or one face
+  twice, its faces, edges and vertices written as a solid's are. Round a vertex on a sheet's
+  boundary the fan of faces is open, and it is one vertex. An arena of solids and sheets is an
+  explicit error rather than one of them left out. A read takes solids alone.
   Each face's STEP name is its names joined by `;`, and the header names the kernel as the
   originating system, so a read gives those names back. Every curve and surface type has an exact
   STEP form: a cone narrowing along its axis is written about the reversed axis, an intersection
@@ -2813,10 +2818,10 @@ solid never pinches.
   would move it by more than a tenth of the tolerance. An edge round its closed curve more than
   once, which the kernel never makes, is an explicit error.
 - **Writing an assembly** ([`write_assembly`](../src/step/write.rs)) puts several parts in one file.
-  Each part is a product with its own advanced B-rep, written once however often it is used, and
-  each instance is a use of its part's product under the assembly's, placed by its motion. A part
-  given a colour has its solids styled with it. Each part's representation states its own
-  uncertainty.
+  Each part is a product with its own advanced B-rep, or surface model for a part of sheets,
+  written once however often it is used, and each instance is a use of its part's product under
+  the assembly's, placed by its motion. A part given a colour has its solids, or its surface model,
+  styled with it. Each part's representation states its own uncertainty.
 - **What a read says of each body** is in the import's `bodies`, one for each solid: the id of the
   file's solid it came from, the name of the product whose shape holds it, the uses that place it
   from the root down, and its surface colour where a presentation style names the solid. A face
