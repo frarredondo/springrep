@@ -292,28 +292,43 @@ impl Basis {
 
     /// The distinct knots strictly inside (t0, t1), repeated each period when periodic.
     fn breakpoints(&self, t0: f64, t1: f64, period: Option<f64>) -> Vec<f64> {
+        if t0.is_nan() || t1.is_nan() || t0 >= t1 {
+            return Vec::new();
+        }
         let (a, b) = self.domain();
-        let inner: Vec<f64> = self.knots[self.degree..=self.n].to_vec();
+        let inner = &self.knots[self.degree..=self.n];
         let mut out: Vec<f64> = Vec::new();
-        let mut push = |k: f64| {
-            if k > t0 && k < t1 && out.last().is_none_or(|&l| k > l) {
-                out.push(k);
-            }
-        };
         match period {
             Some(p) => {
                 let start = ((t0 - a) / p).floor() as i64;
                 let end = ((t1 - a) / p).ceil() as i64;
                 for w in start..=end {
-                    for &k in &inner {
-                        push(k + w as f64 * p);
+                    let shift = w as f64 * p;
+                    let from = inner.partition_point(|&k| k + shift <= t0);
+                    for &k in &inner[from..] {
+                        let shifted = k + shift;
+                        if shifted >= t1 {
+                            break;
+                        }
+                        if out.last().is_none_or(|&l| shifted > l) {
+                            out.push(shifted);
+                        }
                     }
                 }
             }
             None => {
-                for &k in &inner {
-                    if k > a && k < b {
-                        push(k);
+                let lo = t0.max(a);
+                let hi = t1.min(b);
+                if lo >= hi {
+                    return out;
+                }
+                let from = inner.partition_point(|&k| k <= lo);
+                for &k in &inner[from..] {
+                    if k >= hi {
+                        break;
+                    }
+                    if out.last().is_none_or(|&l| k > l) {
+                        out.push(k);
                     }
                 }
             }
@@ -1356,6 +1371,8 @@ struct Kept {
     bound_nets: OnceLock<Vec<OnceLock<Arc<BoundNets>>>>,
     /// Each control point times its weight, and the weight: `(x·w, y·w, z·w, w)`.
     weighted: OnceLock<Box<[[f64; 4]]>>,
+    /// [`NurbsSurface::kinks`] along u and along v.
+    kinks: OnceLock<[Vec<f64>; 2]>,
 }
 
 /// The seeds of global projection: points of the surface with their parameters, row by row along
@@ -3496,7 +3513,10 @@ impl NurbsSurface {
             margin,
             enough: within.unwrap_or(f64::NEG_INFINITY),
             looked: 0,
-            kinks: [self.kinks(true), self.kinks(false)],
+            kinks: self
+                .kept
+                .kinks
+                .get_or_init(|| [self.kinks(true), self.kinks(false)]),
         };
         for k in near {
             if bound.best.0 <= bound.enough {
@@ -3859,7 +3879,7 @@ struct Bound<'a> {
     enough: f64,
     looked: usize,
     /// [`NurbsSurface::kinks`] along u and along v.
-    kinks: [Vec<f64>; 2],
+    kinks: &'a [Vec<f64>; 2],
 }
 
 impl Bound<'_> {
@@ -5678,5 +5698,33 @@ pub(crate) mod tests {
                 "periodic ({t0}, {t1})"
             );
         }
+    }
+
+    #[test]
+    fn surface_kinks_are_cached_once_and_shared_between_copies() {
+        let ku = vec![0.0, 0.0, 0.0, 1.0, 1.0, 2.0, 2.0, 2.0];
+        let kv = vec![0.0, 0.0, 0.0, 1.0, 2.0, 2.0, 2.0];
+        let mut ctrl = Vec::with_capacity(20);
+        for i in 0..5 {
+            for j in 0..4 {
+                ctrl.push(Vec3::new(i as f64 * 0.5, j as f64 * 0.5, 0.0));
+            }
+        }
+        let s = NurbsSurface::new((2, 2), (ku, kv), (5, 4), ctrl, None).unwrap();
+        assert!(s.kept.kinks.get().is_none());
+        let copy = s.clone();
+        let p = Vec3::new(1.0, 0.75, 0.5);
+        let got = copy.bounded(p, (p.norm(), Vec2::ZERO));
+        assert!((got.0 - 0.5).abs() <= tol::LINEAR, "{got:?}");
+        let kept = s.kept.kinks.get().expect("kinks populated on bounded");
+        assert_eq!(kept, &[vec![0.0, 2.0, 1.0], vec![0.0, 2.0]]);
+        assert!(std::ptr::eq(kept, copy.kept.kinks.get().unwrap()));
+
+        let moved = s.transformed(&Transform::translation(Vec3::new(1.0, 0.0, 0.0)));
+        assert!(moved.kept.kinks.get().is_none());
+        let mut ctrl2 = s.control_points().to_vec();
+        ctrl2[0] += Vec3::Z * 0.1;
+        let bent = s.with_control_points(ctrl2).unwrap();
+        assert!(bent.kept.kinks.get().is_none());
     }
 }
