@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+`step::write`, `step::write_with` and `step::write_faces` write an arena of
+sheets, whose shells are in no solid, as one part's surface model: a
+`SHELL_BASED_SURFACE_MODEL` under a `MANIFOLD_SURFACE_SHAPE_REPRESENTATION`, an
+`OPEN_SHELL` for each sheet with a boundary and a `CLOSED_SHELL` for each
+without. `step::write_assembly` and `step::write_assembly_with` write a part of
+sheets the same way, its colour styling the surface model. Any sheet was refused
+before. An arena of solids and sheets is still refused, and `step::read` reads
+solids alone, as before (#775).
+
 `step::Body` has `material`, a `step::Material` with an `id` and a `name`: the
 material of the product whose shape holds the solid. It is read from a
 representation named `material name` of a property of the product's definition

@@ -7960,9 +7960,8 @@ fn a_degenerate_toroidal_surface_needs_a_sheet_it_has_and_a_plain_one_reads_too(
     );
 }
 
-#[test]
-fn every_writer_refuses_a_sheet_naming_its_shell() {
-    use super::{Instance, Part, write_assembly, write_assembly_with, write_faces};
+/// The side of a can of radius 10 and height 10 as a sheet, `200π` of a cylinder.
+fn can_side() -> Brep {
     let can = crate::primitive::cylinder(&Frame::WORLD, 10.0, 10.0, "can").unwrap();
     let side = can
         .face_ids()
@@ -7970,40 +7969,289 @@ fn every_writer_refuses_a_sheet_naming_its_shell() {
         .unwrap();
     let sheet = crate::sheet::from_faces(&can, &[side]).unwrap();
     assert!(check::check_sheet(&sheet).is_empty());
+    sheet
+}
+
+/// The parameters of instance `id` of a file, as its part `kind`.
+fn params<'f>(file: &'f super::part21::File, id: u64, kind: &str) -> &'f [super::part21::Param] {
+    file.get(id).and_then(|e| e.part(kind)).unwrap()
+}
+
+fn list_refs(p: &super::part21::Param) -> Vec<u64> {
+    p.as_list()
+        .unwrap()
+        .iter()
+        .map(|r| r.as_ref().unwrap())
+        .collect()
+}
+
+/// The shells of each surface model of a file, its representation's one, each as its type and
+/// its faces.
+fn surface_models(file: &super::part21::File) -> Vec<Vec<(String, Vec<u64>)>> {
+    let rep = "MANIFOLD_SURFACE_SHAPE_REPRESENTATION";
+    let model = "SHELL_BASED_SURFACE_MODEL";
+    step_ids(file, rep)
+        .into_iter()
+        .map(|r| {
+            let models: Vec<u64> = list_refs(&params(file, r, rep)[1])
+                .into_iter()
+                .filter(|&i| file.get(i).unwrap().has(model))
+                .collect();
+            assert_eq!(models.len(), 1);
+            list_refs(&params(file, models[0], model)[1])
+                .into_iter()
+                .map(|s| {
+                    let shell = file.get(s).unwrap();
+                    (shell.kind().to_string(), list_refs(&shell.parts[0].1[1]))
+                })
+                .collect()
+        })
+        .collect()
+}
+
+/// Each `EDGE_CURVE` of face `f`'s bounds as the file writes them, with the sense its
+/// `ORIENTED_EDGE` takes it in.
+fn face_edges(file: &super::part21::File, f: u64) -> Vec<(u64, bool)> {
+    let mut out = Vec::new();
+    for bound in list_refs(&params(file, f, "ADVANCED_FACE")[1]) {
+        let lp = file.get(bound).unwrap().parts[0].1[1].as_ref().unwrap();
+        for oe in list_refs(&params(file, lp, "EDGE_LOOP")[1]) {
+            let p = params(file, oe, "ORIENTED_EDGE");
+            out.push((p[3].as_ref().unwrap(), p[4].as_bool().unwrap()));
+        }
+    }
+    out
+}
+
+/// The curve in space of `EDGE_CURVE` `e`, under its pcurves where it has them.
+fn edge_curve(file: &super::part21::File, e: u64) -> &super::part21::Entity {
+    let g = file
+        .get(params(file, e, "EDGE_CURVE")[3].as_ref().unwrap())
+        .unwrap();
+    match g.kind() {
+        "SURFACE_CURVE" | "SEAM_CURVE" => file.get(g.parts[0].1[1].as_ref().unwrap()).unwrap(),
+        _ => g,
+    }
+}
+
+fn face_name(file: &super::part21::File, f: u64) -> &str {
+    params(file, f, "ADVANCED_FACE")[0].as_str().unwrap()
+}
+
+fn close_to(got: f64, want: f64) {
+    assert!((got - want).abs() <= 1e-9 * want, "{got} for {want}");
+}
+
+#[test]
+fn a_cylinders_side_is_written_as_a_surface_model_of_one_open_shell() {
+    use super::write_faces;
+    let sheet = can_side();
+    let no_pcurves = WriteOptions::default().pcurves(false);
+    let (text, order) = write_faces(&sheet, "side").unwrap();
+    assert_eq!(order, sheet.face_ids().collect::<Vec<_>>());
+    for text in [
+        text,
+        write(&sheet, "side").unwrap(),
+        write_with(&sheet, "side", &no_pcurves).unwrap(),
+    ] {
+        let file = super::part21::parse(text.as_bytes()).unwrap();
+        assert!(step_ids(&file, "ADVANCED_BREP_SHAPE_REPRESENTATION").is_empty());
+        let models = surface_models(&file);
+        assert_eq!(models.len(), 1);
+        let [(kind, faces)] = models[0].as_slice() else {
+            panic!("{models:?}")
+        };
+        assert_eq!((kind.as_str(), faces.len()), ("OPEN_SHELL", 1));
+        let face = params(&file, faces[0], "ADVANCED_FACE");
+        let surface = params(&file, face[2].as_ref().unwrap(), "CYLINDRICAL_SURFACE");
+        assert_eq!(surface[2].as_f64(), Some(10.0));
+
+        let edges = face_edges(&file, faces[0]);
+        assert_eq!(edges.len(), 4);
+        let uses = |e: u64| edges.iter().filter(|u| u.0 == e).count();
+        let seams: Vec<&(u64, bool)> = edges.iter().filter(|u| uses(u.0) == 2).collect();
+        let [(seam, a), (_, b)] = seams.as_slice() else {
+            panic!("{edges:?}")
+        };
+        assert_ne!(a, b);
+        assert_eq!(edge_curve(&file, *seam).kind(), "LINE");
+        let rims: Vec<u64> = edges
+            .iter()
+            .map(|u| u.0)
+            .filter(|&e| uses(e) == 1)
+            .collect();
+        assert_eq!(rims.len(), 2);
+        for rim in rims {
+            let circle = edge_curve(&file, rim).part("CIRCLE").unwrap();
+            assert_eq!(circle[2].as_f64(), Some(10.0));
+        }
+
+        let back = super::topology::faces_of(text.as_bytes()).unwrap();
+        assert_eq!(back.face_count(), 1);
+        close_to(measure::area(&back), 200.0 * PI);
+    }
+}
+
+#[test]
+fn faces_that_share_an_edge_in_a_sheet_share_it_in_the_file() {
+    let b = block("b", [0.0, 0.0, 0.0], [10.0, 20.0, 30.0]);
+    let named = |n: &str| {
+        b.face_ids()
+            .find(|&f| b.face(f).names.iter().any(|x| x.to_string() == n))
+            .unwrap()
+    };
+    let sheet = crate::sheet::from_faces(&b, &[named("b.end"), named("b.v_min")]).unwrap();
+    assert!(check::check_sheet(&sheet).is_empty());
+    let text = write(&sheet, "corner").unwrap();
+    let file = super::part21::parse(text.as_bytes()).unwrap();
+    let models = surface_models(&file);
+    let [(kind, faces)] = models[0].as_slice() else {
+        panic!("{models:?}")
+    };
+    assert_eq!((kind.as_str(), faces.len()), ("OPEN_SHELL", 2));
+    assert_eq!(step_ids(&file, "EDGE_CURVE").len(), 7);
+    assert_eq!(step_ids(&file, "VERTEX_POINT").len(), 6);
+    let (one, other) = (face_edges(&file, faces[0]), face_edges(&file, faces[1]));
+    let shared: Vec<_> = one
+        .iter()
+        .filter(|u| other.iter().any(|w| w.0 == u.0 && w.1 != u.1))
+        .collect();
+    assert_eq!(shared.len(), 1);
+
+    let back = super::topology::faces_of(text.as_bytes()).unwrap();
+    let mut got: Vec<(&str, f64)> = faces
+        .iter()
+        .zip(back.face_ids())
+        .map(|(&f, g)| (face_name(&file, f), measure::face_area(&back, g)))
+        .collect();
+    got.sort_by(|x, y| x.0.cmp(y.0));
+    assert_eq!((got[0].0, got[1].0), ("b.end", "b.v_min"));
+    close_to(got[0].1, 200.0);
+    close_to(got[1].1, 300.0);
+}
+
+#[test]
+fn sheets_apart_are_open_shells_of_one_surface_model() {
+    let mut sheets = can_side();
+    let b = block("b", [100.0, 0.0, 0.0], [110.0, 20.0, 30.0]);
+    let top = b
+        .face_ids()
+        .find(|&f| b.face(f).names.iter().any(|x| x.to_string() == "b.end"))
+        .unwrap();
+    sheets.append(&crate::sheet::from_faces(&b, &[top]).unwrap());
+    assert!(check::check_sheet(&sheets).is_empty());
+    let file = super::part21::parse(write(&sheets, "two").unwrap().as_bytes()).unwrap();
+    let models = surface_models(&file);
+    assert_eq!(models.len(), 1);
+    let kinds: Vec<(&str, usize)> = models[0]
+        .iter()
+        .map(|(k, faces)| (k.as_str(), faces.len()))
+        .collect();
+    assert_eq!(kinds, [("OPEN_SHELL", 1), ("OPEN_SHELL", 1)]);
+}
+
+#[test]
+fn an_assembly_holds_a_solid_part_and_a_sheet_part() {
+    use super::{Instance, Part, write_assembly, write_assembly_with};
+    let (solid, sheet) = (block("b", [0.0; 3], [1.0; 3]), can_side());
+    let parts = [
+        Part::new("b", &solid, None),
+        Part::new("side", &sheet, None),
+    ];
+    let instances = [
+        Instance::new("i", 0, Transform::IDENTITY),
+        Instance::new("j", 1, Transform::IDENTITY),
+    ];
+    let no_pcurves = WriteOptions::default().pcurves(false);
+    for text in [
+        write_assembly("a", &parts, &instances).unwrap(),
+        write_assembly_with("a", &parts, &instances, &no_pcurves).unwrap(),
+    ] {
+        let file = super::part21::parse(text.as_bytes()).unwrap();
+        assert_eq!(
+            step_ids(&file, "ADVANCED_BREP_SHAPE_REPRESENTATION").len(),
+            1
+        );
+        let models = surface_models(&file);
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0].len(), 1);
+    }
+}
+
+#[test]
+fn every_writer_refuses_solids_and_sheets_in_one_part() {
+    use super::{Instance, Part, write_assembly, write_assembly_with, write_faces};
     let solid = block("b", [0.0, 0.0, 0.0], [1.0, 1.0, 1.0]);
+    let sheet_shell = solid.shell_ids().count();
+    let mut mixed = solid.clone();
+    mixed.append(&can_side());
     let no_pcurves = WriteOptions::default().pcurves(false);
     let parts = [
         Part::new("b", &solid, None),
-        Part::new("bob's plate", &sheet, None),
+        Part::new("bob's plate", &mixed, None),
     ];
-    let instances = [Instance::new("i", 1, crate::math::Transform::IDENTITY)];
+    let instances = [Instance::new("i", 1, Transform::IDENTITY)];
     for refused in [
-        write(&sheet, "bob's plate"),
-        write_with(&sheet, "bob's plate", &no_pcurves),
-        write_faces(&sheet, "bob's plate").map(|(text, _)| text),
+        write(&mixed, "bob's plate"),
+        write_with(&mixed, "bob's plate", &no_pcurves),
+        write_faces(&mixed, "bob's plate").map(|(text, _)| text),
         write_assembly("a", &parts, &instances),
         write_assembly_with("a", &parts, &instances, &no_pcurves),
     ] {
         assert!(
             matches!(
                 &refused,
-                Err(crate::Error::Unsupported(why)) if why.contains("shell 0 of \"bob's plate\"")
+                Err(crate::Error::Unsupported(why))
+                    if why.contains(&format!("shell {sheet_shell} of \"bob's plate\""))
             ),
             "{refused:?}"
         );
     }
 
-    let sheet_shell = solid.shell_ids().count();
-    let mut mixed = solid;
-    mixed.append(&sheet);
-    let refused = write(&mixed, "mixed");
-    assert!(
-        matches!(
-            &refused,
-            Err(crate::Error::Unsupported(why))
-                if why.contains(&format!("shell {sheet_shell} of \"mixed\""))
-        ),
-        "{refused:?}"
-    );
-    assert!(write(&Brep::new(), "empty").is_ok());
+    let empty = write(&Brep::new(), "empty").unwrap();
+    let file = super::part21::parse(empty.as_bytes()).unwrap();
+    let reps = step_ids(&file, "ADVANCED_BREP_SHAPE_REPRESENTATION");
+    assert_eq!(reps.len(), 1);
+    let items = list_refs(&params(&file, reps[0], "ADVANCED_BREP_SHAPE_REPRESENTATION")[1]);
+    assert_eq!(items.len(), 1);
+    assert!(step_ids(&file, "MANIFOLD_SURFACE_SHAPE_REPRESENTATION").is_empty());
+}
+
+#[test]
+fn a_sheet_with_no_boundary_is_a_closed_shell_of_its_surface_model() {
+    let circle = Profile::circle(Vec2::new(10.0, 0.0), 4.0);
+    let ring = crate::sheet::revolve(
+        &circle.loops[0].segments,
+        &Frame::WORLD,
+        Vec3::ZERO,
+        Vec3::Y,
+        TAU,
+        "r",
+    )
+    .unwrap();
+    let text = write(&ring, "ring").unwrap();
+    let file = super::part21::parse(text.as_bytes()).unwrap();
+    let models = surface_models(&file);
+    let kinds: Vec<(&str, usize)> = models[0]
+        .iter()
+        .map(|(k, faces)| (k.as_str(), faces.len()))
+        .collect();
+    assert_eq!(kinds, [("CLOSED_SHELL", 1)]);
+    assert!(step_ids(&file, "OPEN_SHELL").is_empty());
+    let back = super::topology::faces_of(text.as_bytes()).unwrap();
+    close_to(measure::area(&back), 80.0 * PI * PI);
+}
+
+#[test]
+fn a_sheet_parts_colour_styles_its_surface_model() {
+    use super::{Instance, Part, write_assembly};
+    let sheet = can_side();
+    let parts = [Part::new("side", &sheet, Some([0.2, 0.4, 0.6]))];
+    let instances = [Instance::new("i", 0, Transform::IDENTITY)];
+    let text = write_assembly("a", &parts, &instances).unwrap();
+    let file = super::part21::parse(text.as_bytes()).unwrap();
+    let styled = step_ids(&file, "STYLED_ITEM");
+    assert_eq!(styled.len(), 1);
+    let item = params(&file, styled[0], "STYLED_ITEM")[2].as_ref().unwrap();
+    assert!(file.get(item).unwrap().has("SHELL_BASED_SURFACE_MODEL"));
 }

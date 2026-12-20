@@ -1,5 +1,6 @@
 //! Writing solids as a STEP AP214 file: one part whose advanced B-rep holds every solid of the
-//! arena, each face named by the names it carries.
+//! arena, or whose surface model holds every sheet of an arena of sheets, each face named by the
+//! names it carries.
 
 use crate::hash::HashMap;
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
@@ -1613,7 +1614,7 @@ impl Writer {
         )))
     }
 
-    fn shell(&mut self, b: &Brep, sh: ShellId, void: bool) -> Result<usize> {
+    fn shell(&mut self, b: &Brep, sh: ShellId, kind: &str, void: bool) -> Result<usize> {
         let mut faces = Vec::new();
         for &f in &b.shell(sh).faces {
             self.ctx.poll()?;
@@ -1621,15 +1622,13 @@ impl Writer {
             self.ctx.advance();
             self.faces.push(f);
         }
-        Ok(self.add(format!("CLOSED_SHELL('',{})", refs(&faces))))
+        Ok(self.add(format!("{kind}('',{})", refs(&faces))))
     }
 
-    /// Solid `s` as the manifold boundary of its interior, as STEP's solids are: each outer sheet a
-    /// solid of its own with the voids inside it, and where pieces touch, each with its own copy of
-    /// the vertices and edges there.
-    fn solid(&mut self, b: &Brep, s: SolidId) -> Result<Vec<usize>> {
-        self.ctx.poll()?;
-        for f in b.solid_faces(s) {
+    /// Refuses an edge of `faces` that goes round its curve more than once, then writes the faces'
+    /// surfaces.
+    fn surfaces_of(&mut self, b: &Brep, faces: &[FaceId]) -> Result<()> {
+        for &f in faces {
             for &lp in &b.face(f).loops {
                 for &c in &b.lp(lp).coedges {
                     let edge = b.edge(b.coedge(c).edge);
@@ -1639,9 +1638,36 @@ impl Writer {
                 }
             }
         }
-        for f in b.solid_faces(s) {
+        for &f in faces {
             self.face_surface(b, f)?;
         }
+        Ok(())
+    }
+
+    /// Sheet `sh` as a shell of a surface model: a closed one where each of its edges bounds two of
+    /// its faces or one face twice, and an open one where any bounds one face once.
+    fn sheet(&mut self, b: &Brep, sh: ShellId) -> Result<usize> {
+        self.ctx.poll()?;
+        let faces = &b.shell(sh).faces;
+        self.surfaces_of(b, faces)?;
+        let closed = faces.iter().all(|&f| {
+            b.face(f).loops.iter().all(|&lp| {
+                b.lp(lp)
+                    .coedges
+                    .iter()
+                    .all(|&c| b.edge(b.coedge(c).edge).is_degenerate() || b.partner(c).is_some())
+            })
+        });
+        let kind = if closed { "CLOSED_SHELL" } else { "OPEN_SHELL" };
+        self.shell(b, sh, kind, false)
+    }
+
+    /// Solid `s` as the manifold boundary of its interior, as STEP's solids are: each outer sheet a
+    /// solid of its own with the voids inside it, and where pieces touch, each with its own copy of
+    /// the vertices and edges there.
+    fn solid(&mut self, b: &Brep, s: SolidId) -> Result<Vec<usize>> {
+        self.ctx.poll()?;
+        self.surfaces_of(b, &b.solid_faces(s))?;
         let shells = b.solid(s).shells.clone();
         let n_outer = b.solid(s).outer;
         let hosts = if n_outer > 1 {
@@ -1651,14 +1677,14 @@ impl Writer {
         };
         let mut out = Vec::new();
         for (k, &sh) in shells[..n_outer].iter().enumerate() {
-            let outer = self.shell(b, sh, false)?;
+            let outer = self.shell(b, sh, "CLOSED_SHELL", false)?;
             let mut voids = Vec::new();
             for (&v, _) in shells[n_outer..]
                 .iter()
                 .zip(&hosts)
                 .filter(|(_, h)| **h == k)
             {
-                let inner = self.shell(b, v, true)?;
+                let inner = self.shell(b, v, "CLOSED_SHELL", true)?;
                 voids.push(self.add(format!("ORIENTED_CLOSED_SHELL('',*,#{inner},.F.)")));
             }
             out.push(if voids.is_empty() {
@@ -1669,6 +1695,35 @@ impl Writer {
         }
         Ok(out)
     }
+}
+
+/// The fans of faces round vertex `v`, an open one whole. Round a vertex on a sheet's boundary a
+/// fan is open, and `fans_at_vertices` finds it in pieces where its walk starts past the first
+/// corner: a piece is joined to the one that starts where its last corner leads.
+fn whole_fans(b: &Brep, v: VertexId, mut fans: Vec<Vec<CoedgeId>>) -> Vec<Vec<CoedgeId>> {
+    let leads_to = |arriving: CoedgeId| {
+        let cs = &b.lp(b.coedge(arriving).lp).coedges;
+        let k = cs.iter().position(|&c| c == arriving)?;
+        let leaving = cs[(k + 1) % cs.len()];
+        if b.edge(b.coedge(leaving).edge).is_degenerate() {
+            Some(leaving)
+        } else {
+            b.partner(leaving).filter(|&m| b.coedge_end(m) == v)
+        }
+    };
+    let mut i = 0;
+    while i < fans.len() {
+        let next = fans[i].last().copied().and_then(leads_to);
+        match next.and_then(|m| fans.iter().position(|f| f.first() == Some(&m))) {
+            Some(j) if j != i => {
+                let rest = fans.remove(j);
+                i -= usize::from(j < i);
+                fans[i].extend(rest);
+            }
+            _ => i += 1,
+        }
+    }
+    fans
 }
 
 /// The partner of coedge `c` where the two run along the same curve of one face and back, the face
@@ -2244,8 +2299,9 @@ impl Writer {
         ))
     }
 
-    /// Every solid of `b` as the shape of the product whose definition shape is `pds`, drawn in
-    /// `colour` where one is given. Returns the representation and the faces in written order.
+    /// Every solid of `b` as the shape of the product whose definition shape is `pds`, or where `b`
+    /// is sheets, every sheet as a shell of one surface model, drawn in `colour` where one is
+    /// given. Returns the representation and the faces in written order.
     fn body(
         &mut self,
         b: &Brep,
@@ -2277,20 +2333,28 @@ impl Writer {
             .chain(es.iter().map(|x| x.1))
             .fold(crate::tol::LINEAR, f64::max);
         let ctx = self.context(widest);
-        for fans in crate::check::fans_at_vertices(b).into_values() {
-            for (k, fan) in fans.into_iter().enumerate() {
+        for (v, fans) in crate::check::fans_at_vertices(b) {
+            for (k, fan) in whole_fans(b, v, fans).into_iter().enumerate() {
                 self.fans.extend(fan.into_iter().map(|c| (c, k)));
             }
         }
         let origin = self.placement(&Frame::WORLD)?;
         let mut items = vec![origin];
-        for s in b.solid_ids() {
-            items.extend(self.solid(b, s)?);
-        }
-        let rep = self.add(format!(
-            "ADVANCED_BREP_SHAPE_REPRESENTATION({n},{},#{ctx})",
-            refs(&items)
-        ));
+        let sheets = b.shell_ids().next().is_some() && b.solid_ids().next().is_none();
+        let kind = if sheets {
+            let mut shells = Vec::new();
+            for sh in b.shell_ids() {
+                shells.push(self.sheet(b, sh)?);
+            }
+            items.push(self.add(format!("SHELL_BASED_SURFACE_MODEL('',{})", refs(&shells))));
+            "MANIFOLD_SURFACE_SHAPE_REPRESENTATION"
+        } else {
+            for s in b.solid_ids() {
+                items.extend(self.solid(b, s)?);
+            }
+            "ADVANCED_BREP_SHAPE_REPRESENTATION"
+        };
+        let rep = self.add(format!("{kind}({n},{},#{ctx})", refs(&items)));
         self.add(format!("SHAPE_DEFINITION_REPRESENTATION(#{pds},#{rep})"));
         if let Some(c) = colour {
             let rgb = self.add(format!(
@@ -2307,7 +2371,7 @@ impl Writer {
             let style = self.add(format!("PRESENTATION_STYLE_ASSIGNMENT((#{usage}))"));
             let styled: Vec<usize> = items[1..]
                 .iter()
-                .map(|solid| self.add(format!("STYLED_ITEM('',(#{style}),#{solid})")))
+                .map(|item| self.add(format!("STYLED_ITEM('',(#{style}),#{item})")))
                 .collect();
             self.add(format!(
                 "MECHANICAL_DESIGN_GEOMETRIC_PRESENTATION_REPRESENTATION('',{},#{ctx})",
@@ -2352,10 +2416,15 @@ pub fn write_faces(ctx: &Ctx, b: &Brep, name: &str) -> Result<(String, Vec<FaceI
     ctx.finish(faces_with(ctx, b, name, &WriteOptions::default()))
 }
 
-fn refuse_sheets(b: &Brep, name: &str) -> Result<()> {
+/// Refuses an arena of solids and sheets: one part is written as solids or as a surface model.
+fn refuse_sheets_beside_solids(b: &Brep, name: &str) -> Result<()> {
+    if b.solid_ids().next().is_none() {
+        return Ok(());
+    }
     if let Some(sheet) = b.shell_ids().find(|&sh| b.shell(sh).solid.is_none()) {
         return Err(Error::Unsupported(format!(
-            "STEP: shell {} of {name:?} is a sheet, in no solid, and only solids are written",
+            "STEP: shell {} of {name:?} is a sheet beside solids, and a part is written as its \
+             solids or as its sheets",
             sheet.index()
         )));
     }
@@ -2369,7 +2438,7 @@ pub(super) fn faces_with(
     options: &WriteOptions,
 ) -> Result<(String, Vec<FaceId>)> {
     ctx.poll()?;
-    refuse_sheets(b, name)?;
+    refuse_sheets_beside_solids(b, name)?;
     let mut w = Writer::with(options);
     ctx.enter(Stage::Writing, Some(b.face_count()));
     w.ctx = ctx.clone();
@@ -2380,7 +2449,8 @@ pub(super) fn faces_with(
     Ok((w.finish(&n), faces))
 }
 
-/// One part of an assembly file: every solid of `brep`, written once however often it is placed.
+/// One part of an assembly file: every solid of `brep`, or every sheet of a `brep` of sheets,
+/// written once however often it is placed.
 #[derive(Clone, Copy, Debug)]
 #[non_exhaustive]
 pub struct Part<'a> {
@@ -2452,7 +2522,7 @@ pub(super) fn assembly(
         )));
     }
     for part in parts {
-        refuse_sheets(part.brep, part.name)?;
+        refuse_sheets_beside_solids(part.brep, part.name)?;
     }
     let mut w = Writer::with(options);
     ctx.enter(
