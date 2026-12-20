@@ -447,14 +447,18 @@ fn a_pocket_floor_fill_leaves_a_notch_by_a_corner_on_the_circle_through_its_mout
 #[test]
 fn a_pocket_floor_fill_a_hair_past_a_notch_mouth_is_refused_as_a_blend() {
     // Fills a hair wider than reach the corner of the notch's mouth meet its back under 1e-7 from
-    // where the circle through the mouth crosses it, too close for a step between.
+    // where the circle through the mouth crosses it, too close for a step between. A little wider,
+    // the step at the mouth's radius still stands under 1e-7 high: a chamfer 5e-8 wider stands
+    // 5e-8 high there, and a round 3e-4 wider only 3e-4² / 1.6.
     let mouth = 5.0 - 4_f64.hypot(1.2);
     for (b, arc) in placed(notched(0.1, 1.2), 5.0) {
-        for d in [mouth + 1e-12, mouth + 1e-8] {
-            for out in [
-                chamfer_edges(&b, &[arc], d, "fill"),
-                fillet_edges(&b, &[arc], d, "fill"),
-            ] {
+        for (past, chamfer) in [(1e-12, true), (1e-8, true), (5e-8, true), (3e-4, false)] {
+            let d = mouth + past;
+            let mut outs = vec![fillet_edges(&b, &[arc], d, "fill")];
+            if chamfer {
+                outs.push(chamfer_edges(&b, &[arc], d, "fill"));
+            }
+            for out in outs {
                 let err = out.expect_err("a step within the tolerance");
                 assert!(
                     err.to_string().contains("a blend on a circle"),
