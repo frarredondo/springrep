@@ -900,7 +900,8 @@ pub(crate) fn walls(
         let (_, su, sv) = surface.d1(m.range.0, 0.5);
         let (p, d) = r_mid(r);
         let outward = d.cross((m.velocity)(p));
-        let face = b.add_face(surface, su.cross(sv).dot(outward) < 0.0, name);
+        let reversed = su.cross(sv).dot(outward) < 0.0;
+        let face = b.add_face(surface, reversed, name);
         let mut lp = vec![coedge(
             e0[i],
             false,
@@ -922,6 +923,14 @@ pub(crate) fn walls(
                 .rev()
                 .map(|&e| coedge(e, true, affine(Vec2::ZERO, Vec2::new(1.0, 0.0)))),
         );
+        // The loop runs clockwise in (u, v), as a face fronting against its surface's normal
+        // needs; one fronting with it, as a sheet whose sketch faces back, runs the other way.
+        if !reversed {
+            lp.reverse();
+            for c in &mut lp {
+                c.reversed = !c.reversed;
+            }
+        }
         b.add_loop(face, lp);
         faces.push(face);
     }
