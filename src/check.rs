@@ -2658,9 +2658,13 @@ fn crossings(
     crossings_on(ctx, usize::MAX, b, each, cache, open, enough)
 }
 
-/// Minimum sum of spline surface control points across candidate `(edge, face)` tasks before
-/// spreading them over worker threads, so small spline solids do not pay thread startup.
-const PARALLEL_SPLINE_WORK: usize = 2048;
+/// Minimum sum of spline surface control points across a candidate `(edge, face)` batch before
+/// spreading it over worker threads, so small spline solids do not pay thread startup.
+const PARALLEL_SPLINE_WORK: usize = 16_384;
+
+/// Maximum uncached `(edge, spline-face)` tasks collected per worker thread in one deferred batch,
+/// bounding speculative work ahead of an early stop.
+const BATCH_PER_THREAD: usize = 16;
 
 /// [`crossings`], spreading spline `(edge, face)` checks over at most `threads` threads with the
 /// same result on any number.
@@ -2673,6 +2677,13 @@ fn crossings_on(
     mut open: Option<&mut IdSet<SolidId>>,
     enough: &dyn Fn(&Crossing) -> bool,
 ) -> Result<Vec<Crossing>> {
+    enum PairState {
+        Skip,
+        Taken,
+        Clear,
+        Check { searched: bool },
+    }
+
     let hidden = open.is_some();
     let faces: Vec<FaceId> = b.face_ids().collect();
     let solid_of = |f: FaceId| b.face(f).shell.and_then(|s| b.shell(s).solid);
@@ -2716,111 +2727,44 @@ fn crossings_on(
             }
         }
     };
-
-    if threads > 1
-        && faces
-            .iter()
-            .any(|&f| matches!(b.face(f).surface, Surface::Nurbs(_)))
-    {
-        let mut tasks: Vec<(EdgeId, Aabb, FaceId, Aabb)> = Vec::new();
-        let mut seen: IdSet<(EdgeId, FaceId)> = IdSet::default();
-        let mut work = 0usize;
-        for (k, &i) in order.iter().enumerate() {
-            ctx.poll()?;
-            for &j in &order[k + 1..] {
-                if boxes[j].min.x > boxes[i].max.x {
-                    break;
-                }
-                let (fa, fb) = (faces[i], faces[j]);
-                let (sa, sb) = (&b.face(fa).surface, &b.face(fb).surface);
-                if (!matches!(sa, Surface::Nurbs(_)) && !matches!(sb, Surface::Nurbs(_)))
-                    || !boxes_meet(&boxes[i], &boxes[j])
-                    || adjacent.contains(&(fa, fb))
-                    || (each && solid_of(fa) != solid_of(fb))
-                {
-                    continue;
-                }
-                let (ma, mb) = (b.memo(fa), b.memo(fb));
-                if ma.clear.lock().is_ok_and(|s| s.contains(&mb.id))
-                    || ma.apart.lock().is_ok_and(|s| s.contains(&mb.id))
-                    || (analytic(sb) && clear_of(&boxes[i], sb))
-                    || (analytic(sa) && clear_of(&boxes[j], sa))
-                {
-                    continue;
-                }
-                for (x, y, ybox) in [(fa, fb, boxes[j]), (fb, fa, boxes[i])] {
-                    let Surface::Nurbs(n) = &b.face(y).surface else {
-                        continue;
-                    };
-                    for &lp in &b.face(x).loops {
-                        for &c in &b.lp(lp).coedges {
-                            let e = b.coedge(c).edge;
-                            let Some(eb) = cache.edge_box(b, e) else {
-                                continue;
-                            };
-                            if boxes_meet(&eb, &ybox)
-                                && !cache.meetings.contains_key(&(e, y))
-                                && seen.insert((e, y))
-                            {
-                                work = work.saturating_add(n.control_points().len());
-                                tasks.push((e, eb, y, ybox));
-                            }
-                        }
-                    }
-                }
-            }
+    let pair_state = |i: usize, j: usize| -> PairState {
+        let (fa, fb) = (faces[i], faces[j]);
+        if !boxes_meet(&boxes[i], &boxes[j])
+            || adjacent.contains(&(fa, fb))
+            || (each && solid_of(fa) != solid_of(fb))
+        {
+            return PairState::Skip;
         }
-        if tasks.len() > 1 && work >= PARALLEL_SPLINE_WORK {
-            let next = AtomicUsize::new(0);
-            let runs = threads::spread(tasks.len().min(threads), || {
-                let mut local = PairCache::default();
-                let mut mine = Vec::new();
-                loop {
-                    let i = next.fetch_add(1, Ordering::Relaxed);
-                    if i >= tasks.len() {
-                        break Ok(mine);
-                    }
-                    ctx.poll()?;
-                    let (e, eb, y, ybox) = tasks[i];
-                    local.edge_boxes.entry(e).or_insert(eb);
-                    mine.push((i, edge_meets_face(b, e, y, &ybox, &verts[&y], &mut local)));
-                }
-            });
-            let mut done = Vec::with_capacity(tasks.len());
-            for run in runs {
-                done.extend(run?);
-            }
-            done.sort_unstable_by_key(|p| p.0);
-            for (i, m) in done {
-                let (e, _, y, _) = tasks[i];
-                cache.meetings.insert((e, y), m);
-            }
+        let (ma, mb) = (b.memo(fa), b.memo(fb));
+        if ma.clear.lock().is_ok_and(|s| s.contains(&mb.id)) {
+            return PairState::Skip;
         }
-    }
+        let (sa, sb) = (&b.face(fa).surface, &b.face(fb).surface);
+        // Found apart by an earlier check's edges, though not clear: searched again where the
+        // curves the surfaces meet in may be known, and otherwise left open.
+        let taken = ma.apart.lock().is_ok_and(|s| s.contains(&mb.id));
+        let searched = hidden && analytic(sa) && analytic(sb);
+        if taken && !searched {
+            return PairState::Taken;
+        }
+        // Where either face's box is clear of the other's surface, they cannot meet.
+        if (analytic(sb) && clear_of(&boxes[i], sb)) || (analytic(sa) && clear_of(&boxes[j], sa)) {
+            return PairState::Clear;
+        }
+        PairState::Check { searched }
+    };
 
+    let workers = threads.min(std::thread::available_parallelism().map_or(1, |n| n.get()));
+    let mut scan_from = if workers > 1 { 0 } else { order.len() };
     let mut out = Vec::new();
     for (k, &i) in order.iter().enumerate() {
         ctx.poll()?;
-        for &j in &order[k + 1..] {
+        for (j_pos, &j) in order[k + 1..].iter().enumerate() {
             if boxes[j].min.x > boxes[i].max.x {
                 break;
             }
             let (fa, fb) = (faces[i], faces[j]);
-            if !boxes_meet(&boxes[i], &boxes[j])
-                || adjacent.contains(&(fa, fb))
-                || (each && solid_of(fa) != solid_of(fb))
-            {
-                continue;
-            }
             let (ma, mb) = (b.memo(fa), b.memo(fb));
-            let (sa, sb) = (&b.face(fa).surface, &b.face(fb).surface);
-            if ma.clear.lock().is_ok_and(|s| s.contains(&mb.id)) {
-                continue;
-            }
-            // Found apart by an earlier check's edges, though not clear: searched again where the
-            // curves the surfaces meet in may be known, and otherwise left open.
-            let taken = ma.apart.lock().is_ok_and(|s| s.contains(&mb.id));
-            let searched = hidden && analytic(sa) && analytic(sb);
             let leave_open = |open: &mut Option<&mut IdSet<SolidId>>| {
                 if let (Some(open), Some(s)) = (open.as_mut(), solid_of(fa))
                     && solid_of(fb) == Some(s)
@@ -2828,19 +2772,20 @@ fn crossings_on(
                     open.insert(s);
                 }
             };
-            if taken && !searched {
-                apart(ma, mb);
-                leave_open(&mut open);
-                continue;
-            }
-            // Where either face's box is clear of the other's surface, they cannot meet.
-            if (analytic(sb) && clear_of(&boxes[i], sb))
-                || (analytic(sa) && clear_of(&boxes[j], sa))
-            {
-                apart(ma, mb);
-                clear(ma, mb);
-                continue;
-            }
+            let searched = match pair_state(i, j) {
+                PairState::Skip => continue,
+                PairState::Taken => {
+                    apart(ma, mb);
+                    leave_open(&mut open);
+                    continue;
+                }
+                PairState::Clear => {
+                    apart(ma, mb);
+                    clear(ma, mb);
+                    continue;
+                }
+                PairState::Check { searched } => searched,
+            };
             ctx.poll()?;
             let mut hit = None;
             'pair: for (x, y, ybox) in [(fa, fb, &boxes[j]), (fb, fa, &boxes[i])] {
@@ -2852,6 +2797,97 @@ fn crossings_on(
                         };
                         if !boxes_meet(&eb, ybox) {
                             continue;
+                        }
+                        if !cache.meetings.contains_key(&(e, y))
+                            && k >= scan_from
+                            && matches!(b.face(y).surface, Surface::Nurbs(_))
+                        {
+                            let batch_limit = workers.saturating_mul(BATCH_PER_THREAD);
+                            let mut tasks: Vec<(EdgeId, Aabb, FaceId, Aabb)> = Vec::new();
+                            let mut seen: IdSet<(EdgeId, FaceId)> = IdSet::default();
+                            let mut work = 0usize;
+                            let mut cluster_max = boxes[i].max.x;
+                            let mut stopped_at = order.len();
+                            'collect: for (bk, &bi) in order[k..].iter().enumerate() {
+                                if bk > 0 && boxes[bi].min.x > cluster_max {
+                                    stopped_at = k + bk;
+                                    break;
+                                }
+                                cluster_max = cluster_max.max(boxes[bi].max.x);
+                                let start = if bk == 0 { j_pos } else { 0 };
+                                for &bj in &order[k + bk + 1 + start..] {
+                                    if boxes[bj].min.x > boxes[bi].max.x {
+                                        break;
+                                    }
+                                    let (p_a, p_b) = (faces[bi], faces[bj]);
+                                    if (!matches!(b.face(p_a).surface, Surface::Nurbs(_))
+                                        && !matches!(b.face(p_b).surface, Surface::Nurbs(_)))
+                                        || !matches!(pair_state(bi, bj), PairState::Check { .. })
+                                    {
+                                        continue;
+                                    }
+                                    for (sx, sy, sybox) in
+                                        [(p_a, p_b, boxes[bj]), (p_b, p_a, boxes[bi])]
+                                    {
+                                        let Surface::Nurbs(n) = &b.face(sy).surface else {
+                                            continue;
+                                        };
+                                        for &slp in &b.face(sx).loops {
+                                            for &sc in &b.lp(slp).coedges {
+                                                let se = b.coedge(sc).edge;
+                                                let Some(seb) = cache.edge_box(b, se) else {
+                                                    continue;
+                                                };
+                                                if boxes_meet(&seb, &sybox)
+                                                    && !cache.meetings.contains_key(&(se, sy))
+                                                    && seen.insert((se, sy))
+                                                {
+                                                    work = work
+                                                        .saturating_add(n.control_points().len());
+                                                    tasks.push((se, seb, sy, sybox));
+                                                    if tasks.len() >= batch_limit {
+                                                        stopped_at = k + bk + 1;
+                                                        break 'collect;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if tasks.len() > 1 && work >= PARALLEL_SPLINE_WORK {
+                                let next = AtomicUsize::new(0);
+                                let runs = threads::spread(tasks.len().min(workers), || {
+                                    let mut local = PairCache::default();
+                                    let mut mine = Vec::new();
+                                    loop {
+                                        let idx = next.fetch_add(1, Ordering::Relaxed);
+                                        if idx >= tasks.len() {
+                                            break Ok(mine);
+                                        }
+                                        ctx.poll()?;
+                                        let (te, teb, ty, tybox) = tasks[idx];
+                                        local.edge_boxes.entry(te).or_insert(teb);
+                                        let m = edge_meets_face(
+                                            b,
+                                            te,
+                                            ty,
+                                            &tybox,
+                                            &verts[&ty],
+                                            &mut local,
+                                        );
+                                        mine.push(((te, ty), m));
+                                    }
+                                });
+                                let chunks: Vec<_> = runs.into_iter().collect::<Result<_>>()?;
+                                for chunk in chunks {
+                                    for (key, m) in chunk {
+                                        cache.meetings.insert(key, m);
+                                    }
+                                }
+                            } else {
+                                scan_from = stopped_at;
+                            }
                         }
                         hit = match cache.meetings.get(&(e, y)) {
                             Some(&m) => m,
