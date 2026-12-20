@@ -1674,4 +1674,128 @@ mod tests {
             PI * r * r * (10.0 - 2.0 * d) - 5.0 * segment + k,
         );
     }
+
+    #[test]
+    fn a_filleted_box_shelled_open_at_a_tangent_face_opens_directly() {
+        // A 20 mm cube with 2 mm fillets on all 12 edges is a 16 mm cube grown by a ball of radius
+        // R = 2: volume 16³ + 6·16²·R + 3π·16·R² + (4/3)π·R³. Moving every face 1 mm inward leaves
+        // R = 1, and taking out the 16 × 16 × 1 top opening prism leaves 1280 + 460π/3.
+        let raw =
+            crate::primitive::block(&Frame::WORLD, Vec3::new(20.0, 20.0, 20.0), "box").unwrap();
+        let all_edges: Vec<_> = raw.edge_ids().collect();
+        let filleted = blend::fillet_edges(&raw, &all_edges, 2.0, "fillet").unwrap();
+        let top = measure::face_at(&filleted, Vec3::new(10.0, 10.0, 20.0))
+            .unwrap()
+            .0;
+
+        let (fast, direct) =
+            local::counted(|| shell(&filleted, &[top], 1.0, Wall::Inward, "s").unwrap());
+        assert_eq!(direct, 1, "should open directly without following");
+        let (slow, skipped) = local::counted(|| {
+            local::general(|| shell(&filleted, &[top], 1.0, Wall::Inward, "s").unwrap())
+        });
+        assert_eq!(skipped, 0);
+        local::assert_same(&fast, &slow);
+        assert_eq!(fast.face_count(), 54);
+        let grown = |r: f64| {
+            let a = 16.0;
+            a * a * a + 6.0 * a * a * r + 3.0 * PI * a * r * r + 4.0 / 3.0 * PI * r.powi(3)
+        };
+        close(measure::volume(&fast), grown(2.0) - grown(1.0) - 256.0);
+
+        // Past the fillet radius the cylinders close, so the shell is still refused as invalid
+        // input, matching the general path.
+        let fast_err = shell(&filleted, &[top], 2.5, Wall::Inward, "s").unwrap_err();
+        let slow_err =
+            local::general(|| shell(&filleted, &[top], 2.5, Wall::Inward, "s")).unwrap_err();
+        assert!(matches!(fast_err, Error::InvalidInput(_)), "{fast_err:?}");
+        assert_eq!(fast_err.to_string(), slow_err.to_string());
+    }
+
+    #[test]
+    fn tangent_openings_only_skip_following_when_walls_pull_away() {
+        let same_as_general =
+            |s: &Brep, open: &[FaceId], t: f64, wall: Wall, expect_direct: bool| {
+                let (fast, direct) = local::counted(|| shell(s, open, t, wall, "s").unwrap());
+                let slow = local::general(|| shell(s, open, t, wall, "s").unwrap());
+                local::assert_same(&fast, &slow);
+                if expect_direct {
+                    assert_eq!(direct, 1, "expected direct opening for {wall:?}");
+                }
+                fast
+            };
+
+        // A cylinder R5 × 10 capped by a hemisphere R5, open at the dome: inward, the moved
+        // cylinder R4 runs up into the stationary dome to z = 13, leaving 124π; outward, the
+        // cylinder R6 pulls away from the dome and opens straight out, leaving 146π.
+        let half = Profile::outline(vec![
+            NamedSegment::line(Vec2::new(0.0, 0.0), Vec2::new(5.0, 0.0), "base"),
+            NamedSegment::line(Vec2::new(5.0, 0.0), Vec2::new(5.0, 10.0), "side"),
+            NamedSegment::arc(Vec2::new(0.0, 10.0), 5.0, 0.0, PI / 2.0, "dome"),
+            NamedSegment::line(Vec2::new(0.0, 15.0), Vec2::new(0.0, 0.0), "axis"),
+        ]);
+        let plane = Frame::new(Point3::ZERO, -Vec3::Y, Vec3::X).unwrap();
+        let capsule = revolve(&half, &plane, Point3::ZERO, Vec3::Z, TAU, "cap").unwrap();
+        let dome: Vec<FaceId> = crate::pick::faces_named(&capsule, "cap.dome")
+            .into_iter()
+            .collect();
+        let cap_in = same_as_general(&capsule, &dome, 1.0, Wall::Inward, false);
+        close(measure::volume(&cap_in), 124.0 * PI);
+        let cap_out = same_as_general(&capsule, &dome, 1.0, Wall::Outward, true);
+        close(measure::volume(&cap_out), 146.0 * PI);
+
+        // A can R10 × 10 with its top rim filleted R2, open at the flat top: inward, the rim
+        // shrinks away from the top and opens directly; outward, the rim grows into the stationary
+        // top and is followed to it.
+        let can = crate::primitive::cylinder(&Frame::WORLD, 10.0, 10.0, "can").unwrap();
+        let rounded_can = blend::fillet(&can, &[("can.end", "can.side")], 2.0, "rim").unwrap();
+        let can_top: Vec<FaceId> = crate::pick::faces_named(&rounded_can, "can.end")
+            .into_iter()
+            .collect();
+        let can_vol = |d: f64| {
+            let (big, h, r) = (10.0 - d, 10.0 - 2.0 * d, 2.0 - d);
+            PI * big * big * (h - r)
+                + PI * 64.0 * r
+                + TAU * (8.0 + 4.0 * r / (3.0 * PI)) * (PI * r * r / 4.0)
+        };
+        let can_in = same_as_general(&rounded_can, &can_top, 0.5, Wall::Inward, true);
+        close(
+            measure::volume(&can_in),
+            can_vol(0.0) - can_vol(0.5) - PI * 64.0 * 0.5,
+        );
+        let can_out = same_as_general(&rounded_can, &can_top, 0.5, Wall::Outward, false);
+        assert!(measure::volume(&can_out) > can_vol(-0.5) - can_vol(0.0) - PI * 64.0 * 0.5 + 1.0);
+
+        // A plate with a boss joined by a concave R1 root fillet, open at the plate's top: inward,
+        // the concave fillet grows into the stationary top and is followed; outward, it shrinks
+        // away from the top and opens directly.
+        let boss_half = Profile::outline(vec![
+            NamedSegment::line(Vec2::new(0.0, 0.0), Vec2::new(10.0, 0.0), "base"),
+            NamedSegment::line(Vec2::new(10.0, 0.0), Vec2::new(10.0, 4.0), "rim"),
+            NamedSegment::line(Vec2::new(10.0, 4.0), Vec2::new(5.0, 4.0), "top"),
+            NamedSegment::arc(Vec2::new(5.0, 5.0), 1.0, -PI / 2.0, -PI / 2.0, "root"),
+            NamedSegment::line(Vec2::new(4.0, 5.0), Vec2::new(4.0, 10.0), "wall"),
+            NamedSegment::line(Vec2::new(4.0, 10.0), Vec2::new(0.0, 10.0), "cap"),
+            NamedSegment::line(Vec2::new(0.0, 10.0), Vec2::new(0.0, 0.0), "axis"),
+        ]);
+        let boss = revolve(&boss_half, &plane, Point3::ZERO, Vec3::Z, TAU, "p").unwrap();
+        let boss_top: Vec<FaceId> = crate::pick::faces_named(&boss, "p.top")
+            .into_iter()
+            .collect();
+        let boss_vol = |d: f64| {
+            let (big, rb, r) = (10.0 - d, 4.0 - d, 1.0 + d);
+            PI * big * big * (4.0 - 2.0 * d) + PI * rb * rb * 6.0 + TAU * (5.0 - 0.5 * r) * r * r
+                - TAU * (5.0 - 4.0 * r / (3.0 * PI)) * (PI * r * r / 4.0)
+        };
+        let boss_in = same_as_general(&boss, &boss_top, 0.5, Wall::Inward, false);
+        assert!(
+            measure::volume(&boss_in)
+                > boss_vol(0.0) - boss_vol(0.5) - PI * (9.5 * 9.5 - 25.0) * 0.5 + 1.0
+        );
+        let boss_out = same_as_general(&boss, &boss_top, 0.5, Wall::Outward, true);
+        close(
+            measure::volume(&boss_out),
+            boss_vol(-0.5) - boss_vol(0.0) - PI * (10.5 * 10.5 - 25.0) * 0.5,
+        );
+    }
 }
