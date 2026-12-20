@@ -13,7 +13,7 @@ use springrep::{
     mesh::{self, MeshOptions},
     profile::{NamedSegment, PointsInterp, Profile, ProfileLoop, Segment},
     sheet::{self, Corners},
-    sweep::{along_curve, extrude, revolve},
+    sweep::{FrameMode, SweepOptions, along_curve, along_curve_with, extrude, revolve},
     tol,
     topo::{Brep, FaceName},
 };
@@ -625,6 +625,164 @@ fn a_circle_sweep_refuses_more_than_a_turn() {
         "{:?}",
         result.as_ref().map(measure::volume)
     );
+}
+
+fn surface_counts(b: &Brep) -> (usize, usize, usize, usize, usize, usize) {
+    let (mut planes, mut cyls, mut cones, mut tori, mut revs, mut nurbs) = (0, 0, 0, 0, 0, 0);
+    for f in b.face_ids() {
+        match &b.face(f).surface {
+            Surface::Plane(_) => planes += 1,
+            Surface::Cylinder(_) => cyls += 1,
+            Surface::Cone(_) => cones += 1,
+            Surface::Torus(_) => tori += 1,
+            Surface::Revolution(_) => revs += 1,
+            Surface::Nurbs(_) => nurbs += 1,
+            _ => {}
+        }
+    }
+    (planes, cyls, cones, tori, revs, nurbs)
+}
+
+#[test]
+fn an_off_plane_arc_sweep_emits_exact_revolved_walls() {
+    let (w, h, r) = (6.0, 4.0, 1.0);
+    let (hw, hh) = (0.5 * w, 0.5 * h);
+    let line = |a, b, n| NamedSegment::new(Segment::Line { a, b }, n);
+    let arc = |c, s, n| {
+        NamedSegment::new(
+            Segment::Arc {
+                center: c,
+                radius: r,
+                start: s,
+                sweep: FRAC_PI_2,
+            },
+            n,
+        )
+    };
+    let profile = Profile {
+        loops: vec![ProfileLoop {
+            segments: vec![
+                line(Vec2::new(-hw + r, -hh), Vec2::new(hw - r, -hh), "b"),
+                arc(Vec2::new(hw - r, -hh + r), -FRAC_PI_2, "br"),
+                line(Vec2::new(hw, -hh + r), Vec2::new(hw, hh - r), "r"),
+                arc(Vec2::new(hw - r, hh - r), 0.0, "tr"),
+                line(Vec2::new(hw - r, hh), Vec2::new(-hw + r, hh), "t"),
+                arc(Vec2::new(-hw + r, hh - r), FRAC_PI_2, "tl"),
+                line(Vec2::new(-hw, hh - r), Vec2::new(-hw, -hh + r), "l"),
+                arc(Vec2::new(-hw + r, -hh + r), PI, "bl"),
+            ],
+        }],
+    }
+    .normalized()
+    .unwrap();
+    let radius = 25.0;
+    let area = w * h - (4.0 - PI) * r * r;
+    let sketch = Frame::new(Vec3::X * radius, Vec3::Y, Vec3::X).unwrap();
+    let sweep = |delta: f64, angle: f64, options: &SweepOptions| {
+        let path = Curve::Circle(Circle {
+            frame: Frame::new(Vec3::Y * delta, Vec3::Z, Vec3::X).unwrap(),
+            radius,
+        });
+        along_curve_with(&profile, &sketch, &path, (0.0, angle), options, "s").unwrap()
+    };
+
+    let delta = 0.054;
+    let r_out = (radius + hw).hypot(delta);
+    let r_in = (radius - hw).hypot(delta);
+
+    let half = sweep(delta, PI, &SweepOptions::default());
+    assert_turned(&half, PI * radius * area);
+    assert_eq!(surface_counts(&half), (4, 2, 0, 0, 4, 0));
+    let mut cyl_radii: Vec<f64> = half
+        .face_ids()
+        .filter_map(|f| match &half.face(f).surface {
+            Surface::Cylinder(c) => Some(c.radius),
+            _ => None,
+        })
+        .collect();
+    cyl_radii.sort_by(f64::total_cmp);
+    assert!((cyl_radii[0] - r_in).abs() < 1e-12);
+    assert!((cyl_radii[1] - r_out).abs() < 1e-12);
+    let bb = measure::bbox(&half);
+    assert!((bb.min - Vec3::new(-(radius + hw), 0.0, -hh)).max_abs() < tol::LINEAR);
+    assert!((bb.max - Vec3::new(r_out, delta + r_out, hh)).max_abs() < tol::LINEAR);
+
+    let other_side = sweep(-delta, PI, &SweepOptions::default());
+    assert_turned(&other_side, PI * radius * area);
+    assert_eq!(surface_counts(&other_side), (4, 2, 0, 0, 4, 0));
+    let bb = measure::bbox(&other_side);
+    assert!((bb.min - Vec3::new(-r_out, -2.0 * delta, -hh)).max_abs() < tol::LINEAR);
+    assert!((bb.max - Vec3::new(radius + hw, -delta + r_out, hh)).max_abs() < tol::LINEAR);
+
+    let full = sweep(delta, TAU, &SweepOptions::default());
+    assert_turned(&full, TAU * radius * area);
+    assert_eq!(caps(&full), 0);
+    assert_eq!(surface_counts(&full), (2, 2, 0, 0, 4, 0));
+    let bb = measure::bbox(&full);
+    assert!((bb.min - Vec3::new(-r_out, delta - r_out, -hh)).max_abs() < tol::LINEAR);
+    assert!((bb.max - Vec3::new(r_out, delta + r_out, hh)).max_abs() < tol::LINEAR);
+
+    let frenet = sweep(delta, PI, &SweepOptions::default().frame(FrameMode::Frenet));
+    assert_turned(&frenet, PI * radius * area);
+    assert_eq!(surface_counts(&frenet), (4, 2, 0, 0, 4, 0));
+}
+
+#[test]
+fn an_off_plane_arc_sweep_keeps_slanted_walls_revolved_and_refuses_axis_crossings() {
+    let radius = 25.0;
+    let delta = 0.5;
+    let sketch = Frame::new(Vec3::X * radius, Vec3::Y, Vec3::X).unwrap();
+    let path = Curve::Circle(Circle {
+        frame: Frame::new(Vec3::Y * delta, Vec3::Z, Vec3::X).unwrap(),
+        radius,
+    });
+    let opts = SweepOptions::default();
+
+    // Right trapezoid: [22, 26] × [-2, 2] plus right triangle from x = 26 to 28 at y = -2.
+    let line = |a, b, n| NamedSegment::new(Segment::Line { a, b }, n);
+    let trapezoid = Profile {
+        loops: vec![ProfileLoop {
+            segments: vec![
+                line(Vec2::new(-3.0, -2.0), Vec2::new(3.0, -2.0), "b"),
+                line(Vec2::new(3.0, -2.0), Vec2::new(1.0, 2.0), "s"),
+                line(Vec2::new(1.0, 2.0), Vec2::new(-3.0, 2.0), "t"),
+                line(Vec2::new(-3.0, 2.0), Vec2::new(-3.0, -2.0), "l"),
+            ],
+        }],
+    }
+    .normalized()
+    .unwrap();
+    let quarter =
+        along_curve_with(&trapezoid, &sketch, &path, (0.0, FRAC_PI_2), &opts, "s").unwrap();
+    assert_turned(
+        &quarter,
+        FRAC_PI_2 * (16.0 * 24.0 + 4.0 * (26.0 + 2.0 / 3.0)),
+    );
+    // Slanted line off the axis sweeps a hyperboloid of revolution, not a cone or NURBS.
+    assert_eq!(surface_counts(&quarter), (4, 1, 0, 0, 1, 0));
+
+    let disc = Profile::circle(Vec2::ZERO, 4.0);
+    let half_disc = along_curve_with(&disc, &sketch, &path, (0.0, PI), &opts, "s").unwrap();
+    assert_turned(&half_disc, PI * radius * (4.0 * PI));
+    assert_eq!(surface_counts(&half_disc), (2, 0, 0, 0, 1, 0));
+    let full_disc = along_curve_with(&disc, &sketch, &path, (0.0, TAU), &opts, "s").unwrap();
+    assert_turned(&full_disc, TAU * radius * (4.0 * PI));
+    assert_eq!(surface_counts(&full_disc), (0, 0, 0, 0, 1, 0));
+
+    let square = Profile::rect(Vec2::ZERO, 4.0, 4.0);
+    for (sk, angle) in [
+        (sketch, TAU + 0.5),
+        (Frame::new(Vec3::X, Vec3::Y, Vec3::X).unwrap(), FRAC_PI_2),
+        (
+            Frame::new(Vec3::X * 2.0, Vec3::Y, Vec3::X).unwrap(),
+            FRAC_PI_2,
+        ),
+    ] {
+        let r = along_curve_with(&square, &sk, &path, (0.0, angle), &opts, "s");
+        assert!(matches!(r, Err(Error::InvalidInput(_))), "{r:?}");
+    }
+    let direct = revolve(&square, &sketch, Vec3::Y * delta, Vec3::Z, PI, "r");
+    assert!(matches!(direct, Err(Error::InvalidInput(_))), "{direct:?}");
 }
 
 #[test]
