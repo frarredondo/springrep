@@ -230,10 +230,9 @@ impl Search {
             return;
         }
         for along_u in [true, false] {
-            if clear(net.derivative_range(!along_u))
-                && let Some(arcs) = arcs(&net, lo, hi, along_u, self.negligible)
-            {
-                self.arcs.extend(arcs);
+            if clear(net.derivative_range(!along_u)) {
+                self.arcs
+                    .extend(arcs(&net, lo, hi, along_u, self.negligible));
                 return;
             }
         }
@@ -254,11 +253,12 @@ impl Search {
 }
 
 /// The arcs where `net` is zero over its piece `lo`–`hi`, where it is monotone across `v` if
-/// `along_u`, and across `u` otherwise: each line across meets it at most once, so its crossings
-/// of the piece's sides, in order along it, pair off as the ends of the arcs. `None` where they
-/// do not pair off. A side along which it is zero within `negligible` is itself the arc, which
-/// the piece on its high side draws and the one on its low side leaves to it.
-fn arcs(net: &Net, lo: Vec2, hi: Vec2, along_u: bool, negligible: f64) -> Option<Vec<Vec<Vec2>>> {
+/// `along_u`, and across `u` otherwise, so each line across meets it at most once. An arc runs
+/// along the piece wherever the two sides across differ in sign, between the piece's ends and
+/// the roots of those sides, so a zero at a corner ends an arc as one inside a side does. A side
+/// along which it is zero within `negligible` is itself the arc, which the piece on its high side
+/// draws and the one on its low side leaves to it.
+fn arcs(net: &Net, lo: Vec2, hi: Vec2, along_u: bool, negligible: f64) -> Vec<Vec<Vec2>> {
     // `(i, j)` along and across.
     let (count, depth) = if along_u {
         (net.rows, net.cols)
@@ -276,51 +276,49 @@ fn arcs(net: &Net, lo: Vec2, hi: Vec2, along_u: bool, negligible: f64) -> Option
     };
     let zero = |j: usize| (0..count).all(|i| at(i, j).abs() <= negligible);
     if zero(depth - 1) {
-        return Some(Vec::new());
+        return Vec::new();
     }
     if zero(0) {
         let side = (0..=STEPS).map(|k| place(k as f64 / STEPS as f64, 0.0));
-        return Some(vec![side.collect()]);
+        return vec![side.collect()];
     }
-    let mut ends: Vec<(f64, f64)> = Vec::new();
-    for (t, j) in [(0.0, 0), (1.0, depth - 1)] {
+    let mut cuts = vec![0.0, 1.0];
+    for j in [0, depth - 1] {
         let side: Vec<f64> = (0..count).map(|i| at(i, j)).collect();
-        let mut found = Vec::new();
-        bernstein_roots(&side, 0.0, 1.0, 32, &mut found);
-        ends.extend(found.into_iter().map(|s| (s, t)));
+        bernstein_roots(&side, 0.0, 1.0, 32, &mut cuts);
     }
-    for (s, i) in [(0.0, 0), (1.0, count - 1)] {
-        let side: Vec<f64> = (0..depth).map(|j| at(i, j)).collect();
-        let mut found = Vec::new();
-        bernstein_roots(&side, 0.0, 1.0, 32, &mut found);
-        ends.extend(found.into_iter().map(|t| (s, t)));
+    cuts.sort_by(f64::total_cmp);
+    cuts.dedup();
+    let differ = |s: f64| (value(s, 0.0) < 0.0) != (value(s, 1.0) < 0.0);
+    let mut spans: Vec<(f64, f64)> = Vec::new();
+    for w in cuts.windows(2).filter(|w| differ(w[0].midpoint(w[1]))) {
+        match spans.last_mut() {
+            Some(span) if span.1 == w[0] => span.1 = w[1],
+            _ => spans.push((w[0], w[1])),
+        }
     }
-    ends.sort_by(|a, b| a.0.total_cmp(&b.0));
-    // A crossing at a corner is found on both of its sides.
-    ends.dedup_by(|b, a| (b.0 - a.0).abs() + (b.1 - a.1).abs() <= 1e-12);
-    if !ends.len().is_multiple_of(2) {
-        return None;
-    }
-    let traced = ends
-        .chunks(2)
-        .map(|pair| {
-            let ((s0, t0), (s1, t1)) = (pair[0], pair[1]);
-            let mut path = vec![place(s0, t0)];
-            for k in 1..STEPS {
-                let s = s0 + (s1 - s0) * k as f64 / STEPS as f64;
-                let (a, z) = (value(s, 0.0), value(s, 1.0));
-                let t = if (a < 0.0) != (z < 0.0) {
-                    bisect(&mut |t| value(s, t), 0.0, 1.0)
-                } else {
-                    t0 + (t1 - t0) * k as f64 / STEPS as f64
-                };
-                path.push(place(s, t));
-            }
-            path.push(place(s1, t1));
-            path
+    // Where the sides agree in sign, at an end, the zero is on the side nearer it.
+    let across = |s: f64| {
+        let (a, z) = (value(s, 0.0), value(s, 1.0));
+        if (a < 0.0) != (z < 0.0) && a != 0.0 && z != 0.0 {
+            bisect(&mut |t| value(s, t), 0.0, 1.0)
+        } else if a.abs() <= z.abs() {
+            0.0
+        } else {
+            1.0
+        }
+    };
+    spans
+        .into_iter()
+        .map(|(s0, s1)| {
+            (0..=STEPS)
+                .map(|k| {
+                    let s = s0 + (s1 - s0) * k as f64 / STEPS as f64;
+                    place(s, across(s))
+                })
+                .collect()
         })
-        .collect();
-    Some(traced)
+        .collect()
 }
 
 /// The arcs joined end to end where their ends lie within `near` of each other.
