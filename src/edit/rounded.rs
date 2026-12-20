@@ -13,7 +13,7 @@ use crate::{
     error::{Error, Result},
     geom::Surface,
     math::Point3,
-    pick::{concave_edges_in, convex_edges_in},
+    pick::{concave_edges, concave_edges_in, convex_edges, convex_edges_in},
     tol,
     topo::{Brep, EdgeId, FaceId, FaceName},
 };
@@ -33,10 +33,8 @@ fn concave_apex(s: &Brep, f: FaceId) -> bool {
 /// edge rounded at `d`, or, where that cannot be followed, `s` less the points within `d` of its
 /// faces, concave edges and concave corners. A solid the distance splits keeps every piece.
 pub(super) fn shrunk(ctx: &Ctx, s: &Brep, d: f64, feature: &str) -> Result<Brep> {
-    moved_and_rounded(ctx, s, &[], -d, feature).or_else(|e| match e {
-        Error::Canceled => Err(Error::Canceled),
-        _ => near_inside(ctx, s, &[], d, feature).map_err(crate::error::unless_canceled(e)),
-    })
+    moved_and_rounded(ctx, s, &[], -d, feature)
+        .or_else(|e| near_inside(ctx, s, &[], d, feature).map_err(crate::error::unless_canceled(e)))
 }
 
 /// `s` with every face but those of `open` moved `by` along its outward normal, the faces of
@@ -64,9 +62,9 @@ fn moved_and_rounded(ctx: &Ctx, s: &Brep, open: &[FaceId], by: f64, feature: &st
         ));
     }
     let turned = if by > 0.0 {
-        convex_edges_in(ctx, s)?
+        convex_edges(s)?
     } else {
-        concave_edges_in(ctx, s)?
+        concave_edges(s)?
     };
     let mut rounded = Vec::new();
     for &e in &turned {
@@ -114,9 +112,9 @@ fn moved_and_rounded(ctx: &Ctx, s: &Brep, open: &[FaceId], by: f64, feature: &st
             .any(|&c| b.face(b.coedge_face(c)).names.contains(&opening()))
     };
     let edges: Vec<EdgeId> = if by > 0.0 {
-        convex_edges_in(ctx, &moved)?
+        convex_edges(&moved)?
     } else {
-        concave_edges_in(ctx, &moved)?
+        concave_edges(&moved)?
     }
     .into_iter()
     .filter(|&e| !on_opening(&moved, e))
@@ -141,10 +139,13 @@ pub(super) fn near_inside(
     feature: &str,
 ) -> Result<Brep> {
     let kept = |f: FaceId| !open.contains(&f);
-    let concave: Vec<EdgeId> = concave_edges_in(ctx, s)?
-        .into_iter()
-        .filter(|&e| edge_faces(s, e).is_some_and(|(f, g)| kept(f) || kept(g)))
-        .collect();
+    let mut concave = Vec::new();
+    for e in concave_edges_in(ctx, s)? {
+        ctx.poll()?;
+        if edge_faces(s, e).is_some_and(|(f, g)| kept(f) || kept(g)) {
+            concave.push(e);
+        }
+    }
     let mut parts = near::slabs(ctx, s, s.face_ids().filter(|&f| kept(f)), -t, feature)?;
     for &e in &concave {
         ctx.poll()?;

@@ -52,7 +52,7 @@ pub(crate) fn slabs(
     feature: &str,
 ) -> Result<Vec<Brep>> {
     let mut out = Vec::new();
-    for g in slab_groups(s, fs) {
+    for g in slab_groups_in(ctx, s, fs)? {
         ctx.poll()?;
         if g.len() == 1 {
             out.push(slab(ctx, s, g[0], by, feature)?);
@@ -86,8 +86,18 @@ pub(crate) fn slabs(
 /// extrusion, facing one way, together (an ellipse drawn in two halves), whose parallel past the
 /// curve's radius of curvature is trimmed only as a whole; every other face alone.
 pub(crate) fn slab_groups(s: &Brep, fs: impl IntoIterator<Item = FaceId>) -> Vec<Vec<FaceId>> {
+    slab_groups_in(&Ctx::NONE, s, fs).expect("a context never canceled")
+}
+
+/// [`slab_groups`], polling `ctx` once per face as it forms the groups.
+pub(crate) fn slab_groups_in(
+    ctx: &Ctx,
+    s: &Brep,
+    fs: impl IntoIterator<Item = FaceId>,
+) -> Result<Vec<Vec<FaceId>>> {
     let mut groups: Vec<Vec<FaceId>> = Vec::new();
     for f in fs {
+        ctx.poll()?;
         let face = s.face(f);
         let closed = matches!(&face.surface, Surface::Extrusion(e) if e.curve.period().is_some());
         let with = groups.iter_mut().find(|g| {
@@ -99,7 +109,7 @@ pub(crate) fn slab_groups(s: &Brep, fs: impl IntoIterator<Item = FaceId>) -> Vec
             None => groups.push(vec![f]),
         }
     }
-    groups
+    Ok(groups)
 }
 
 /// The slab of a set of faces [`slab_groups`] gives, its faces named as the pieces it is built

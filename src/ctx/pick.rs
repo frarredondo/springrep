@@ -19,7 +19,7 @@ pub fn faces_named(ctx: &Ctx, body: &Brep, name: &str) -> Result<BTreeSet<FaceId
 /// [`crate::pick::convex_edges`], under `ctx`.
 pub fn convex_edges(ctx: &Ctx, b: &Brep) -> Result<Vec<EdgeId>> {
     ctx.poll()?;
-    ctx.finish(crate::pick::convex_edges_in(ctx, b))
+    ctx.finish(crate::pick::convex_edges(b))
 }
 
 /// [`crate::pick::edges_named`], under `ctx`.
