@@ -411,4 +411,128 @@ mod tests {
         );
         assert!((d.unwrap().distance - 20.0).abs() <= 1e-9);
     }
+
+    #[test]
+    fn checked_solid_clone_does_not_pin_rays_cache_on_original() {
+        use std::f64::consts::PI;
+
+        let b = primitive::block(&Frame::WORLD, Vec3::new(40.0, 20.0, 15.0), "box").unwrap();
+        let edges: Vec<_> = b.edge_ids().collect();
+        let fb = crate::blend::fillet_edges(&b, &edges, 3.0, "f").unwrap();
+        let hole = primitive::cylinder(
+            &Frame::new(Point3::new(20.0, 10.0, -2.0), Vec3::Z, Vec3::X).unwrap(),
+            4.0,
+            20.0,
+            "h",
+        )
+        .unwrap();
+        let body = crate::boolean::difference(&fb, &hole).unwrap();
+        assert!(crate::check::check(&body).is_empty());
+        assert!(
+            body.arena.0.get().is_none(),
+            "check must not initialise ArenaMemo before a query runs"
+        );
+
+        let probe = Point3::new(20.0, 10.0, 7.5);
+        let (clone_side, clone_content) = {
+            let clone = body.clone();
+            assert!(crate::check::check(&clone).is_empty());
+            let rays = Rays::new(&clone).unwrap();
+            let s = rays.side(probe);
+            assert!(clone.arena.0.get().is_some());
+            (s, clone.content())
+        };
+        assert!(
+            body.arena.0.get().is_none(),
+            "dropping a queried clone must not leave ArenaMemo populated on an unqueried original"
+        );
+        assert_eq!(body.content(), clone_content);
+        assert_eq!(body.face_count(), 27);
+        assert_eq!(clone_side, Side::Outside);
+        // Steiner volume of (34 x 14 x 9) + ball(r=3), less the through cylinder(r=4, h=15).
+        let expected_vol = 9732.0 + 309.0 * PI;
+        assert!((crate::measure::volume(&body) - expected_vol).abs() <= 1e-5);
+
+        let rays = Rays::new(&body).unwrap();
+        assert_eq!(rays.side(probe), clone_side);
+        let shared = body.clone();
+        assert!(Arc::ptr_eq(
+            body.arena.0.get().unwrap(),
+            shared.arena.0.get().unwrap()
+        ));
+        assert_eq!(Rays::new(&shared).unwrap().side(probe), clone_side);
+    }
+
+    #[test]
+    fn multi_loop_face_poles_do_not_pin_rays_cache_on_original() {
+        use crate::math::Vec2;
+        use crate::profile::{NamedSegment as S, Profile, ProfileLoop};
+        use std::f64::consts::PI;
+
+        let mut loops = Vec::with_capacity(10);
+        let corners = [
+            Vec2::new(0.0, 0.0),
+            Vec2::new(30.0, 0.0),
+            Vec2::new(30.0, 30.0),
+            Vec2::new(0.0, 30.0),
+        ];
+        loops.push(ProfileLoop {
+            segments: (0..4)
+                .map(|i| S::line(corners[i], corners[(i + 1) % 4], &format!("e{i}")))
+                .collect(),
+        });
+        for iy in 0..3 {
+            for ix in 0..3 {
+                let c = Vec2::new(5.0 + ix as f64 * 10.0, 5.0 + iy as f64 * 10.0);
+                loops.push(ProfileLoop {
+                    segments: vec![
+                        S::arc(c, 2.0, 0.0, -PI, &format!("h_{ix}_{iy}_a")),
+                        S::arc(c, 2.0, -PI, -PI, &format!("h_{ix}_{iy}_b")),
+                    ],
+                });
+            }
+        }
+        let body = crate::sweep::extrude(&Profile { loops }, &Frame::WORLD, 4.0, "plate").unwrap();
+        let multi = body
+            .face_ids()
+            .find(|&f| body.face(f).loops.len() > 8)
+            .unwrap();
+        assert!(body.face_poles(multi).is_empty());
+        assert!(
+            body.arena.0.get().is_none(),
+            "face_poles on a multi-loop face must not initialise ArenaMemo"
+        );
+
+        let probe_in = Point3::new(10.0, 10.0, 2.0);
+        let probe_out = Point3::new(15.0, 15.0, 2.0);
+        let (clone_sides, clone_content) = {
+            let clone = body.clone();
+            let rays = Rays::new(&clone).unwrap();
+            let s = (rays.side(probe_in), rays.side(probe_out));
+            assert!(clone.arena.0.get().is_some());
+            (s, clone.content())
+        };
+        assert!(
+            body.arena.0.get().is_none(),
+            "dropping a queried clone of a multi-loop solid must not populate original's ArenaMemo"
+        );
+        assert_eq!(body.content(), clone_content);
+        assert_eq!(body.face_count(), 24);
+        assert_eq!(clone_sides, (Side::Inside, Side::Outside));
+        let expected_vol = 4.0 * (30.0 * 30.0 - 9.0 * PI * 4.0);
+        assert!((crate::measure::volume(&body) - expected_vol).abs() <= 1e-6);
+
+        let rays = Rays::new(&body).unwrap();
+        assert_eq!((rays.side(probe_in), rays.side(probe_out)), clone_sides);
+        let shared = body.clone();
+        assert!(Arc::ptr_eq(
+            body.arena.0.get().unwrap(),
+            shared.arena.0.get().unwrap()
+        ));
+        let shared_rays = Rays::new(&shared).unwrap();
+        assert_eq!(
+            (shared_rays.side(probe_in), shared_rays.side(probe_out)),
+            clone_sides
+        );
+    }
 }
