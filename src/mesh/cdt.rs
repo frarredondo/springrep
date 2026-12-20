@@ -136,26 +136,34 @@ impl Cdt {
 
     /// The triangle and edge index of the directed edge `a → b`, if it exists.
     pub(super) fn find_edge(&self, a: u32, b: u32) -> Option<(u32, usize)> {
-        self.around(a)
-            .into_iter()
-            .find_map(|(t, i)| (self.tri[t as usize][nx(i)] == b).then_some((t, i)))
+        let mut found = None;
+        self.for_each_around(a, |t, i| {
+            if self.tri[t as usize][nx(i)] == b {
+                found = Some((t, i));
+                return false;
+            }
+            true
+        });
+        found
     }
 
-    /// Every triangle at `v`, with `v`'s corner index in it.
-    pub(super) fn around(&self, v: u32) -> Vec<(u32, usize)> {
+    /// Visits every triangle at `v` with `v`'s corner index in it, stopping when `f` returns
+    /// `false`.
+    fn for_each_around(&self, v: u32, mut f: impl FnMut(u32, usize) -> bool) {
         let start = self.vt[v as usize];
-        let mut out = Vec::new();
         let mut t = start;
         // Clockwise: across the edge leaving `v`.
         loop {
             let i = self.corner(t, v).expect("vertex triangle holds it");
-            out.push((t, i));
+            if !f(t, i) {
+                return;
+            }
             let n = self.nbr[t as usize][i];
             if n == NONE {
                 break;
             }
             if n == start {
-                return out;
+                return;
             }
             t = n;
         }
@@ -165,12 +173,24 @@ impl Cdt {
             let i = self.corner(t, v).expect("vertex triangle holds it");
             let n = self.nbr[t as usize][pv(i)];
             if n == NONE {
-                return out;
+                return;
             }
             t = n;
             let j = self.corner(t, v).expect("fan triangle holds it");
-            out.push((t, j));
+            if !f(t, j) {
+                return;
+            }
         }
+    }
+
+    /// Every triangle at `v`, with `v`'s corner index in it.
+    pub(super) fn around(&self, v: u32) -> Vec<(u32, usize)> {
+        let mut out = Vec::new();
+        self.for_each_around(v, |t, i| {
+            out.push((t, i));
+            true
+        });
+        out
     }
 
     /// Walks from `start` to the triangle holding `q`, never across a constraint.
@@ -212,11 +232,15 @@ impl Cdt {
 
     fn classify_in(&self, t: u32, q: Vec2) -> Located {
         let tri = self.tri[t as usize];
-        let o: Vec<f64> = (0..3)
-            .map(|k| orient(self.at(tri[k]), self.at(tri[nx(k)]), q))
-            .collect();
-        let zeros: Vec<usize> = (0..3).filter(|&k| o[k] == 0.0).collect();
-        match zeros.len() {
+        let mut zeros = [0; 3];
+        let mut n = 0;
+        for k in 0..3 {
+            if orient(self.at(tri[k]), self.at(tri[nx(k)]), q) == 0.0 {
+                zeros[n] = k;
+                n += 1;
+            }
+        }
+        match n {
             0 => Located::Inside(t),
             1 => Located::OnEdge(t, zeros[0]),
             // On two edges: the corner they share.
@@ -431,32 +455,47 @@ impl Cdt {
         if a == b {
             return Ok(());
         }
+        enum Start {
+            Edge(u32, usize),
+            Cross(u32, u32, u32),
+            Collinear,
+        }
         let (pa, pb) = (self.at(a), self.at(b));
-        let mut first = None;
-        for (t, i) in self.around(a) {
+        let mut start = None;
+        self.for_each_around(a, |t, i| {
             let tri = self.tri[t as usize];
             let (c1, c2) = (tri[nx(i)], tri[pv(i)]);
             if c1 == b {
-                self.mark(t, i);
-                return Ok(());
+                start = Some(Start::Edge(t, i));
+                return false;
             }
             if c2 == b {
-                self.mark(t, pv(i));
-                return Ok(());
+                start = Some(Start::Edge(t, pv(i)));
+                return false;
             }
             let (o1, o2) = (orient(pa, self.at(c1), pb), orient(pa, self.at(c2), pb));
             for (o, c) in [(o1, c1), (o2, c2)] {
                 if o == 0.0 && (self.at(c) - pa).dot(pb - pa) > 0.0 {
-                    return Err("a face boundary runs through another boundary point");
+                    start = Some(Start::Collinear);
+                    return false;
                 }
             }
             if o1 > 0.0 && o2 < 0.0 {
-                first = Some((t, c1, c2));
-                break;
+                start = Some(Start::Cross(t, c1, c2));
+                return false;
             }
-        }
-        let Some((mut t, mut r, mut l)) = first else {
-            return Err("a face boundary segment has no way out of its start");
+            true
+        });
+        let (mut t, mut r, mut l) = match start {
+            Some(Start::Edge(t, k)) => {
+                self.mark(t, k);
+                return Ok(());
+            }
+            Some(Start::Collinear) => {
+                return Err("a face boundary runs through another boundary point");
+            }
+            Some(Start::Cross(t, r, l)) => (t, r, l),
+            None => return Err("a face boundary segment has no way out of its start"),
         };
         let mut crossed = VecDeque::new();
         loop {
