@@ -2666,6 +2666,10 @@ const PARALLEL_SPLINE_WORK: usize = 16_384;
 /// bounding speculative work ahead of an early stop.
 const BATCH_PER_THREAD: usize = 16;
 
+/// Maximum candidate face pairs examined while gathering one deferred spline batch, bounding
+/// lookahead across non-spline faces in an overlapping `x` cluster.
+const COLLECT_PAIR_LIMIT: usize = 1024;
+
 /// [`crossings`], spreading spline `(edge, face)` checks over at most `threads` threads with the
 /// same result on any number.
 fn crossings_on(
@@ -2806,9 +2810,11 @@ fn crossings_on(
                             let mut tasks: Vec<(EdgeId, Aabb, FaceId, Aabb)> = Vec::new();
                             let mut seen: IdSet<(EdgeId, FaceId)> = IdSet::default();
                             let mut work = 0usize;
+                            let mut examined = 0usize;
                             let mut cluster_max = boxes[i].max.x;
                             let mut stopped_at = order.len();
                             'collect: for (bk, &bi) in order[k..].iter().enumerate() {
+                                ctx.poll()?;
                                 if bk > 0 && boxes[bi].min.x > cluster_max {
                                     stopped_at = k + bk;
                                     break;
@@ -2818,6 +2824,11 @@ fn crossings_on(
                                 for &bj in &order[k + bk + 1 + start..] {
                                     if boxes[bj].min.x > boxes[bi].max.x {
                                         break;
+                                    }
+                                    examined += 1;
+                                    if examined > COLLECT_PAIR_LIMIT {
+                                        stopped_at = k + bk + 1;
+                                        break 'collect;
                                     }
                                     let (p_a, p_b) = (faces[bi], faces[bj]);
                                     if (!matches!(b.face(p_a).surface, Surface::Nurbs(_))
