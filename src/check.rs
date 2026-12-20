@@ -2906,11 +2906,12 @@ fn near_ranges_by(
 /// told apart by one such test where the ball about its middle needs its length halved to the gap.
 fn apart_along(c: &Curve, (t0, t1): (f64, f64), bb: &Aabb, n: &NurbsSurface, d: Vec3) -> bool {
     let mut high = f64::NEG_INFINITY;
-    for z in n.beziers() {
-        if boxes_meet(bb, &z.bbox()) {
-            for q in z.points() {
-                high = high.max(d.dot(Vec3::new(q[0] / q[3], q[1] / q[3], q[2] / q[3])));
-            }
+    let mut near = Vec::new();
+    n.bezier_tree().query(bb, &mut near);
+    let beziers = n.beziers();
+    for k in near {
+        for q in beziers[k].points() {
+            high = high.max(d.dot(Vec3::new(q[0] / q[3], q[1] / q[3], q[2] / q[3])));
         }
     }
     let ends = d.dot(c.eval(t0)).min(d.dot(c.eval(t1)));
@@ -3660,11 +3661,7 @@ mod tests {
         }
     }
 
-    // Faces two steps apart along a tooth's bent side, screwed as a helical gear's flank is, run
-    // 0.04 apart all the way up: where the line to the surface tells a stretch apart, halving down
-    // to the gap keeps nothing more of it, and both find the same stretches.
-    #[test]
-    fn a_stretch_told_apart_along_the_line_to_the_surface_is_one_halving_drops_too() {
+    fn helical_tooth() -> Brep {
         let mut pts = vec![Vec2::new(16.0, -1.0)];
         pts.extend((0..=6).map(|k| {
             let a = 0.04 / 3.0 * k as f64;
@@ -3679,7 +3676,15 @@ mod tests {
             sign: 1.0,
         };
         let p = crate::profile::Profile::polygon(&pts, &["side"]);
-        let b = crate::sweep::helix(&p, &Frame::WORLD, &screw, twist, "tooth").unwrap();
+        crate::sweep::helix(&p, &Frame::WORLD, &screw, twist, "tooth").unwrap()
+    }
+
+    // Faces two steps apart along a tooth's bent side, screwed as a helical gear's flank is, run
+    // 0.04 apart all the way up: where the line to the surface tells a stretch apart, halving down
+    // to the gap keeps nothing more of it, and both find the same stretches.
+    #[test]
+    fn a_stretch_told_apart_along_the_line_to_the_surface_is_one_halving_drops_too() {
+        let b = helical_tooth();
         let mut cache = PairCache::default();
         let mut pairs = 0;
         for e in b.edge_ids() {
@@ -5390,6 +5395,249 @@ mod tests {
                 .map(|w| curve.eval(w[0]).dist(curve.eval(w[1])))
                 .sum();
             assert_eq!(chords_length(&curve, (a, z)).to_bits(), before.to_bits());
+        }
+    }
+
+    #[test]
+    fn apart_along_matches_scanning_every_bezier_patch() {
+        let b = helical_tooth();
+        let scan_apart = |c: &Curve, (t0, t1): (f64, f64), bb: &Aabb, n: &NurbsSurface, d: Vec3| {
+            let mut high = f64::NEG_INFINITY;
+            for z in n.beziers() {
+                if boxes_meet(bb, &z.bbox()) {
+                    for q in z.points() {
+                        high = high.max(d.dot(Vec3::new(q[0] / q[3], q[1] / q[3], q[2] / q[3])));
+                    }
+                }
+            }
+            let ends = d.dot(c.eval(t0)).min(d.dot(c.eval(t1)));
+            if high + tol::LINEAR >= ends {
+                return false;
+            }
+            let h = (bb.max - bb.min) * 0.5;
+            let boxed = d.dot((bb.min + bb.max) * 0.5)
+                - (d.x.abs() * h.x + d.y.abs() * h.y + d.z.abs() * h.z);
+            boxed - tol::LINEAR > high
+                || c.extremes(d, t0, t1)
+                    .into_iter()
+                    .all(|t| d.dot(c.eval(t)) - tol::LINEAR > high)
+        };
+        let mut cache = PairCache::default();
+        let (mut apart, mut near) = (0usize, 0usize);
+        for e in b.edge_ids() {
+            let edge = b.edge(e);
+            let Some(curve) = edge.curve.as_ref() else {
+                continue;
+            };
+            let whole = cache.edge_box(&b, e).unwrap();
+            let (t0, t1) = edge.range;
+            let m = 0.5 * (t0 + t1);
+            let spans = [(t0, t1), (t0, m), (m, t1)];
+            for y in b.face_ids() {
+                let Surface::Nurbs(n) = &b.face(y).surface else {
+                    continue;
+                };
+                let bound = cache.face_box(&b, y);
+                if !boxes_meet(&whole, &bound) {
+                    continue;
+                }
+                let mid = curve.eval(m);
+                let uv = n.project(mid);
+                let Some(d) = (mid - n.eval(uv.x, uv.y)).unit() else {
+                    continue;
+                };
+                for r in spans {
+                    let bb = padded_box(curve.bbox(r.0, r.1));
+                    let got = apart_along(curve, r, &bb, n, d);
+                    let want = scan_apart(curve, r, &bb, n, d);
+                    assert_eq!(got, want, "{r:?}");
+                    if got {
+                        apart += 1;
+                    } else {
+                        near += 1;
+                    }
+                }
+            }
+        }
+        assert!(apart > 50 && near > 50, "{apart} {near}");
+    }
+
+    #[test]
+    fn near_ranges_keeps_crossings_when_nurbs_bbox_undershoots_a_dip() {
+        // C(t) = (t, t, t^3 / 3 - 0.04 t^2 + 0.0007 t) on [0, 1] has z turning points at 0.01
+        // and 0.07, both inside the first 1/12 of the span; its minimum z is -3.26667e-5.
+        let curve = Curve::Nurbs(Box::new(
+            crate::geom::NurbsCurve::new(
+                3,
+                vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+                vec![
+                    Vec3::new(0.0, 0.0, 0.0),
+                    Vec3::new(1.0 / 3.0, 1.0 / 3.0, 0.0007 / 3.0),
+                    Vec3::new(2.0 / 3.0, 2.0 / 3.0, (0.0014 - 0.04) / 3.0),
+                    Vec3::new(1.0, 1.0, 1.0 / 3.0 - 0.04 + 0.0007),
+                ],
+                None,
+            )
+            .unwrap(),
+        ));
+        let whole = padded_box(curve.bbox(0.0, 1.0));
+
+        let flat = Surface::Nurbs(Box::new(
+            NurbsSurface::new(
+                (1, 1),
+                (vec![0.0, 0.0, 1.0, 1.0], vec![0.0, 0.0, 1.0, 1.0]),
+                (2, 2),
+                vec![
+                    Vec3::new(-1.0, -1.0, -1.5e-7),
+                    Vec3::new(-1.0, 2.0, -1.5e-7),
+                    Vec3::new(1.5, -1.0, -1.5e-7),
+                    Vec3::new(1.5, 2.0, -1.5e-7),
+                ],
+                None,
+            )
+            .unwrap(),
+        ));
+        let flat_bound = padded_box(Aabb {
+            min: Vec3::new(-1.0, -1.0, -1.5e-7),
+            max: Vec3::new(1.5, 2.0, -1.5e-7),
+        });
+
+        let ramped = Surface::Nurbs(Box::new(
+            NurbsSurface::new(
+                (1, 1),
+                (vec![0.0, 0.0, 1.0, 2.0, 2.0], vec![0.0, 0.0, 1.0, 1.0]),
+                (3, 2),
+                vec![
+                    Vec3::new(-1.0, -1.0, -1e-5),
+                    Vec3::new(-1.0, 2.0, -1e-5),
+                    Vec3::new(1.5, -1.0, -1e-5),
+                    Vec3::new(1.5, 2.0, -1e-5),
+                    Vec3::new(2.0, -1.0, 1.0),
+                    Vec3::new(2.0, 2.0, 1.0),
+                ],
+                None,
+            )
+            .unwrap(),
+        ));
+        let ramped_bound = padded_box(Aabb {
+            min: Vec3::new(-1.0, -1.0, -1e-5),
+            max: Vec3::new(2.0, 2.0, 1.0),
+        });
+
+        for (s, bound, z0) in [
+            (&flat, &flat_bound, -1.5e-7),
+            (&ramped, &ramped_bound, -1e-5),
+        ] {
+            let mut boxes = CurveBoxes::default();
+            let ranges = near_ranges(&curve, (0.0, 1.0), whole, s, bound, &mut boxes);
+            assert!(!ranges.is_empty(), "z0={z0}: dropped all ranges");
+            let mut ts = Vec::new();
+            for r in ranges {
+                ts.extend(curve_surface_in(&curve, r, s, &mut boxes).ts);
+            }
+            ts.sort_by(f64::total_cmp);
+            assert_eq!(ts.len(), 2, "z0={z0}: {ts:?}");
+            assert!(ts[0] > 0.01 && ts[0] < 0.07, "z0={z0}: {ts:?}");
+            assert!(ts[1] > 0.07 && ts[1] < 0.12, "z0={z0}: {ts:?}");
+            for t in ts {
+                let z = t * t * t / 3.0 - 0.04 * t * t + 0.0007 * t;
+                assert!((z - z0).abs() < 1e-12, "z0={z0}, t={t}, z={z}");
+            }
+        }
+    }
+
+    #[test]
+    fn near_ranges_keeps_a_line_within_tolerance_across_patch_knot_rounding() {
+        let s = Surface::Nurbs(Box::new(
+            NurbsSurface::new(
+                (1, 1),
+                (vec![0.0, 0.0, 1.0, 1.0], vec![0.0, 0.0, 1.0, 1.0]),
+                (2, 2),
+                vec![
+                    Vec3::new(0.0, 0.0, 0.7),
+                    Vec3::new(0.0, 0.02, 0.7),
+                    Vec3::new(1.0, 0.0, 0.7),
+                    Vec3::new(1.0, 0.02, 0.7),
+                ],
+                None,
+            )
+            .unwrap(),
+        ));
+        let bound = padded_box(Aabb {
+            min: Vec3::new(0.0, 0.0, 0.7),
+            max: Vec3::new(1.0, 0.02, 0.7),
+        });
+        let line = Curve::Line(crate::geom::Line {
+            origin: Vec3::new(0.19, 0.01, 0.6999999),
+            dir: Vec3::Y,
+        });
+        let range = (-0.001, 0.001);
+        let whole = padded_box(line.bbox(range.0, range.1));
+        let mut boxes = CurveBoxes::default();
+        assert_eq!(
+            near_ranges(&line, range, whole, &s, &bound, &mut boxes),
+            vec![range]
+        );
+    }
+
+    #[test]
+    fn half_span_must_keep_both_crossings_of_a_degree_elevated_plane() {
+        let p = 13;
+        let z = 5.3;
+        let mut ku = vec![0.0; p + 1];
+        ku.extend(vec![1.0; p]);
+        ku.extend(vec![2.0; p + 1]);
+        let mut kv = vec![0.0; p + 1];
+        kv.extend(vec![1.0; p + 1]);
+        let mut pts = Vec::new();
+        for i in 0..=2 * p {
+            for j in 0..=p {
+                let u = i as f64 / p as f64;
+                let v = j as f64 / p as f64;
+                pts.push(Vec3::new(
+                    -0.1 + 1.5 * u,
+                    -0.1 + 1.5 * v,
+                    z + (u - 1.0).max(0.0),
+                ));
+            }
+        }
+        let n = NurbsSurface::new((p, p), (ku, kv), (2 * p + 1, p + 1), pts, None).unwrap();
+        let bound = padded_box(n.hull_box());
+        let s = Surface::Nurbs(Box::new(n));
+        let a = z + 1e-6;
+        let c = Curve::Nurbs(Box::new(
+            crate::geom::NurbsCurve::new(
+                3,
+                vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+                vec![
+                    Vec3::new(0.0, 0.0, a),
+                    Vec3::new(1.0 / 3.0, 1.0 / 3.0, a + 0.0007 * 2.0 / 3.0),
+                    Vec3::new(2.0 / 3.0, 2.0 / 3.0, a + (0.0014 * 2.0 - 0.04 * 4.0) / 3.0),
+                    Vec3::new(1.0, 1.0, a + 8.0 / 3.0 - 0.04 * 4.0 + 0.0007 * 2.0),
+                ],
+                None,
+            )
+            .unwrap(),
+        ));
+        let mut boxes = CurveBoxes::default();
+        let ranges = near_ranges(
+            &c,
+            (0.0, 1.0),
+            padded_box(c.bbox(0.0, 1.0)),
+            &s,
+            &bound,
+            &mut boxes,
+        );
+        let mut ts = Vec::new();
+        for &r in &ranges {
+            let hits = crate::boolean::csi::proved_curve_surface(&c, r, &s)
+                .unwrap_or_else(|| curve_surface_in(&c, r, &s, &mut boxes));
+            ts.extend(hits.ts);
+        }
+        assert_eq!(ts.len(), 2, "ranges={ranges:?} roots={ts:?}");
+        assert!(ts[0] > 0.005 && ts[0] < 0.035 && ts[1] > 0.035 && ts[1] < 0.06);
+        for t in ts {
+            assert!((c.eval(t).z - z).abs() < 1e-12);
         }
     }
 }
