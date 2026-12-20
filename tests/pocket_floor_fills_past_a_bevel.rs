@@ -58,7 +58,8 @@ fn gain(r: f64, d: f64, round: bool, length: impl Fn(f64) -> f64, kinks: &[f64])
     cuts.windows(2)
         .map(|w| {
             // Taken just inside the stretch at its ends, where the length may step.
-            let length = |u: f64| length(r - u.clamp(w[0] + 1e-9, w[1] - 1e-9));
+            let inside = 1e-9_f64.min(0.25 * (w[1] - w[0]));
+            let length = |u: f64| length(r - u.clamp(w[0] + inside, w[1] - inside));
             if round {
                 let phi = |u: f64| (1.0 - u / d).acos();
                 simpson(
@@ -338,40 +339,77 @@ fn a_pocket_floor_fill_meets_the_flat_a_hair_short_of_a_keyway() {
     fills(pocket(5.0, a, &corners), 5.0, 0.615, want);
 }
 
-#[test]
-fn a_pocket_floor_fill_runs_into_a_shallow_notch_beside_the_flat() {
-    // A notch runs 0.1 into the flat x = 4 between y = 0.1 and 1.2 (issue #788). Circles farther
-    // out than the corner of its mouth, √(4² + 1.2²) from the axis, end on the flat above it; nearer
-    // ones run on into it to its back x = 4.1 or its side y = 0.1. That leaves a step at the mouth's
-    // radius inside the notch, which parts the floor beyond it from the rest. A fill 0.7 wide meets
-    // the flat above the notch.
-    let a = 0.7435_f64;
-    let end = (5.0 * a.cos(), 5.0 * a.sin());
-    let (foot, mouth, back) = (4_f64.hypot(2.25), 4_f64.hypot(1.2), 4.1_f64.hypot(0.1));
-    let length = |q: f64| {
-        let flat = (4.0 / q).acos();
-        let above = if q > foot {
-            crossing(q, (4.0, 2.25), end)
-        } else if q > mouth {
-            flat
-        } else {
-            (0.1 / q).asin().max((4.1 / q).min(1.0).acos())
-        };
-        let below = if q > foot { above } else { flat };
-        q * (TAU - above - below)
-    };
+/// The bevels' ends on the arc of the pockets with a notch in their flat.
+const NOTCHED: f64 = 0.7435;
+
+/// A pocket of radius 5 whose bevels lead to the flat x = 4, with a notch 0.1 deep in the flat from
+/// y = `lo` to `hi`.
+fn notched(lo: f64, hi: f64) -> Brep {
     let corners = [
         (4.0, -2.25),
-        (4.0, 0.1),
-        (4.1, 0.1),
-        (4.1, 1.2),
-        (4.0, 1.2),
+        (4.0, lo),
+        (4.1, lo),
+        (4.1, hi),
+        (4.0, hi),
         (4.0, 2.25),
     ];
+    pocket(5.0, NOTCHED, &corners)
+}
+
+/// The length of a fill along [`notched`] at each radius, and the radii where it turns from one
+/// wall to the next or steps. Each end follows its circle from the bevel down the flat. Circles
+/// farther out than the corner of the notch's mouth end on the flat beside it; nearer ones run on
+/// into the notch to its back x = 4.1 or its far side.
+fn notch_length(lo: f64, hi: f64) -> (impl Fn(f64) -> f64, [f64; 5]) {
+    let end = (5.0 * NOTCHED.cos(), 5.0 * NOTCHED.sin());
+    let foot = 4_f64.hypot(2.25);
+    // The angle above the x axis where the circle of radius `q` coming down from the bevel ends, a
+    // notch from `lo` to `hi` in the flat.
+    let first = move |q: f64, lo: f64, hi: f64| {
+        if q > foot {
+            crossing(q, (4.0, 2.25), end)
+        } else if q > 4_f64.hypot(hi) {
+            (4.0 / q).acos()
+        } else {
+            (lo / q).asin().max((4.1 / q).min(1.0).acos())
+        }
+    };
+    let kinks = [
+        foot,
+        4_f64.hypot(hi),
+        4_f64.hypot(lo),
+        4.1_f64.hypot(lo),
+        4.1_f64.hypot(hi),
+    ];
+    (
+        move |q: f64| q * (TAU - first(q, lo, hi) - first(q, -hi, -lo)),
+        kinks,
+    )
+}
+
+#[test]
+fn a_pocket_floor_fill_runs_into_a_shallow_notch_beside_the_flat() {
+    // A notch runs 0.1 into the flat between y = 0.1 and 1.2 (issue #788). Only circles nearer the
+    // axis than the corner of its mouth, √(4² + 1.2²), reach into it, to its back or its side
+    // y = 0.1. That leaves a step at the mouth's radius inside the notch, which parts the floor
+    // beyond it from the rest. A fill 0.7 wide meets the flat above the notch.
+    let (length, kinks) = notch_length(0.1, 1.2);
     for (d, chamfer, round, faces) in [(0.7, 5.866401, 2.517158, 1), (0.9, 9.694812, 4.161180, 3)] {
-        let want = [false, true].map(|round| gain(5.0, d, round, length, &[foot, mouth, back]));
+        let want = [false, true].map(|round| gain(5.0, d, round, &length, &kinks));
         assert!((want[0] - chamfer).abs() < 1e-6 && (want[1] - round).abs() < 1e-6);
-        fills_adding(pocket(5.0, a, &corners), 5.0, d, want, faces);
+        fills_adding(notched(0.1, 1.2), 5.0, d, want, faces);
+    }
+}
+
+#[test]
+fn a_pocket_floor_fill_runs_into_a_notch_past_the_axis() {
+    // The notch runs on down past the axis to y = −1.1, or to −1.2, where the lower end of the fill
+    // runs into it too. A fill 0.85 wide meets the notch's back at y = √(4.15² − 4.1²) = 0.6423,
+    // and below the axis its circle comes back across the back at −0.6423.
+    for (lo, faces) in [(-1.1, 3), (-1.2, 5)] {
+        let (length, kinks) = notch_length(lo, 1.2);
+        let want = [false, true].map(|round| gain(5.0, 0.85, round, &length, &kinks));
+        fills_adding(notched(lo, 1.2), 5.0, 0.85, want, faces);
     }
 }
 
