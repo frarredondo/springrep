@@ -653,16 +653,17 @@ pub(crate) fn assemble(
             .map(|i| {
                 ctx.poll()?;
                 let curve = helix(corners[i])?;
-                Ok((0..pieces)
+                (0..pieces)
                     .map(|c| {
-                        b.add_edge(
+                        ctx.poll()?;
+                        Ok(b.add_edge(
                             curve.clone(),
                             (cuts[c], cuts[c + 1]),
                             verts[i][c],
                             verts[i][c + 1],
-                        )
+                        ))
                     })
-                    .collect())
+                    .collect()
             })
             .collect::<Result<_>>()?;
         let mut e0 = Vec::with_capacity(k);
@@ -711,28 +712,31 @@ pub(crate) fn assemble(
                 let z = sc.axis * sc.sign;
                 let (sign, rise) = (sc.sign, sc.rise);
                 let seps: Vec<EdgeId> = (0..=pieces)
-                    .map(|c| match c {
-                        0 => Ok(e0[i]),
-                        c if c == pieces => Ok(e1[i]),
-                        c if round == 0.0 => Ok(b.add_edge(
-                            line(at(corners[i], c), at(corners[j], c))?,
-                            (0.0, 1.0),
-                            verts[i][c],
-                            verts[j][c],
-                        )),
-                        c => {
-                            let turned: Vec<Hom> =
-                                r.pw.iter()
-                                    .map(|&h| hom(sc.at(point(h), cuts[c]), h[3]))
-                                    .collect();
-                            let (ctrl, wts) = split(&turned);
-                            let arc = NurbsCurve::new(r.degree, r.knots.clone(), ctrl, wts)?;
-                            Ok(b.add_edge(
-                                Curve::Nurbs(Box::new(arc)),
+                    .map(|c| {
+                        ctx.poll()?;
+                        match c {
+                            0 => Ok(e0[i]),
+                            c if c == pieces => Ok(e1[i]),
+                            c if round == 0.0 => Ok(b.add_edge(
+                                line(at(corners[i], c), at(corners[j], c))?,
                                 (0.0, 1.0),
                                 verts[i][c],
                                 verts[j][c],
-                            ))
+                            )),
+                            c => {
+                                let turned: Vec<Hom> =
+                                    r.pw.iter()
+                                        .map(|&h| hom(sc.at(point(h), cuts[c]), h[3]))
+                                        .collect();
+                                let (ctrl, wts) = split(&turned);
+                                let arc = NurbsCurve::new(r.degree, r.knots.clone(), ctrl, wts)?;
+                                Ok(b.add_edge(
+                                    Curve::Nurbs(Box::new(arc)),
+                                    (0.0, 1.0),
+                                    verts[i][c],
+                                    verts[j][c],
+                                ))
+                            }
                         }
                     })
                     .collect::<Result<_>>()?;
