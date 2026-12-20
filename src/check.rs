@@ -902,6 +902,7 @@ fn checked(
     let mut outward: IdSet<SolidId> = IdSet::default();
     if out.is_empty() {
         for s in b.solid_ids() {
+            ctx.poll()?;
             if rays && faces_outward(b, &domains, &mut cache, s) {
                 outward.insert(s);
                 continue;
@@ -909,7 +910,7 @@ fn checked(
             if !signed {
                 continue;
             }
-            let v = measure::solid_volume_sign(b, s);
+            let v = measure::enclosed_volume_sign_in(ctx, b, &b.solid_faces(s))?;
             if v.is_nan() || v <= 0.0 {
                 out.push(Issue {
                     message: format!("solid {} has volume {v}", s.index()),
@@ -963,12 +964,12 @@ fn checked(
         })?;
         // A solid a ray settled, two of whose faces could not be searched for a crossing no edge
         // shows, is settled by its volume after all.
-        let unproven = |s: &SolidId| {
-            let v = measure::solid_volume_sign(b, *s);
-            v.is_nan() || v <= 0.0
-        };
-        if outward.intersection(&open).any(unproven) {
-            return checked(ctx, b, each, crossing, sheet, false, first, signed);
+        for &s in outward.intersection(&open) {
+            ctx.poll()?;
+            let v = measure::enclosed_volume_sign_in(ctx, b, &b.solid_faces(s))?;
+            if v.is_nan() || v <= 0.0 {
+                return checked(ctx, b, each, crossing, sheet, false, first, signed);
+            }
         }
         for x in found.into_iter().filter(|x| !touching(x)) {
             out.push(Issue {
@@ -2661,6 +2662,7 @@ fn crossings(
     let mut by_edge: IdMap<EdgeId, Vec<FaceId>> = IdMap::default();
     let mut verts: IdMap<FaceId, Vec<VertexId>> = IdMap::default();
     for &f in &faces {
+        ctx.poll()?;
         let vs = verts.entry(f).or_default();
         for &lp in &b.face(f).loops {
             for &c in &b.lp(lp).coedges {

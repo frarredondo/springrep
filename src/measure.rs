@@ -2056,6 +2056,7 @@ pub(crate) fn enclosed_volume_sign_in(ctx: &Ctx, b: &Brep, faces: &[FaceId]) -> 
     let (c, scale) = reference(b);
     let mut rough = 0.0;
     for &f in faces {
+        ctx.poll()?;
         let fv = rough_volume_in(ctx, b, f)?;
         rough += fv.volume + (fv.anchor - c).dot(fv.vector_area) / 3.0;
     }
@@ -2064,6 +2065,7 @@ pub(crate) fn enclosed_volume_sign_in(ctx: &Ctx, b: &Brep, faces: &[FaceId]) -> 
     }
     let mut exact = 0.0;
     for &f in faces {
+        ctx.poll()?;
         exact += face_integrals_in(ctx, b, f, c, scale, EXACT)?.1;
     }
     Ok(exact)

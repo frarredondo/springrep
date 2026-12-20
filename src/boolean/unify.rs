@@ -28,6 +28,7 @@ pub fn unify(b: &Brep) -> Result<Brep> {
 
 /// [`unify`], polling `ctx` as it goes.
 pub(crate) fn unify_in(ctx: &Ctx, b: &Brep) -> Result<Brep> {
+    ctx.poll()?;
     let solids: Vec<SolidId> = b.solid_ids().collect();
     if solids.len() < 2 {
         return Ok(unify_solid(ctx, b)?.unwrap_or_else(|| b.clone()));
@@ -54,11 +55,13 @@ pub(crate) fn unify_in(ctx: &Ctx, b: &Brep) -> Result<Brep> {
 /// on exact surfaces, so an imported solid's local tolerances only follow the edges and vertices
 /// that remain.
 fn unify_solid(ctx: &Ctx, b: &Brep) -> Result<Option<Brep>> {
-    let (faces, pool, vtol, pieces) = sewing_parts(b);
+    let (faces, pool, vtol, pieces) = sewing_parts(ctx, b)?;
     let n = faces.len();
     let partners = sew::pair_uses(&faces, &pieces)?;
-    let merged = sew::merge_same_domain(faces, &pieces, &vtol, &partners, &Sampler::default());
+    let merged =
+        sew::merge_same_domain(ctx, faces, &pieces, &vtol, &partners, &Sampler::default())?;
     if merged.len() == n {
+        ctx.poll()?;
         return Ok(None);
     }
     sew::assemble_in(ctx, merged, &pool, &vtol, &pieces).map(Some)
@@ -66,7 +69,11 @@ fn unify_solid(ctx: &Ctx, b: &Brep) -> Result<Option<Brep>> {
 
 /// The faces of `b` as a boolean keeps them, with the vertices, their tolerances and the edges
 /// they are sewn from: each edge is its own piece.
-fn sewing_parts(b: &Brep) -> (Vec<OutFace>, Vec<Point3>, Vec<f64>, Vec<PieceGeom>) {
+#[allow(clippy::type_complexity)]
+fn sewing_parts(
+    ctx: &Ctx,
+    b: &Brep,
+) -> Result<(Vec<OutFace>, Vec<Point3>, Vec<f64>, Vec<PieceGeom>)> {
     let pool: Vec<Point3> = b.vertex_ids().map(|v| b.vertex(v).point).collect();
     let vtol: Vec<f64> = b.vertex_ids().map(|v| b.vertex_tolerance(v)).collect();
     let curves: Vec<_> = b
@@ -89,6 +96,7 @@ fn sewing_parts(b: &Brep) -> (Vec<OutFace>, Vec<Point3>, Vec<f64>, Vec<PieceGeom
     let mut faces: Vec<OutFace> = Vec::with_capacity(b.face_count());
     for s in b.solid_ids() {
         for f in b.solid_faces(s) {
+            ctx.poll()?;
             let face = b.face(f);
             let loops = face
                 .loops
@@ -111,7 +119,7 @@ fn sewing_parts(b: &Brep) -> (Vec<OutFace>, Vec<Point3>, Vec<f64>, Vec<PieceGeom
             });
         }
     }
-    (faces, pool, vtol, pieces)
+    Ok((faces, pool, vtol, pieces))
 }
 
 /// A coedge as a whole trim of its own edge, the edge's index its piece.
@@ -209,7 +217,7 @@ mod tests {
             boolean::union(&cube(0.0), &ball).unwrap(),
         ];
         for r in &results {
-            let (mut faces, pool, vtol, pieces) = sewing_parts(r);
+            let (mut faces, pool, vtol, pieces) = sewing_parts(&Ctx::NONE, r).unwrap();
             let sewn = sew::assemble(faces.clone(), &pool, &vtol, &pieces).unwrap();
             assert_eq!(sewn.face_count(), r.face_count());
             // Every face turned over: the sheet still closes, each edge used twice in opposite
@@ -235,7 +243,7 @@ mod tests {
         };
         let mut both = cube(0.0, 10.0);
         both.append(&cube(20.0, 0.5));
-        let (mut faces, pool, vtol, pieces) = sewing_parts(&both);
+        let (mut faces, pool, vtol, pieces) = sewing_parts(&Ctx::NONE, &both).unwrap();
         // The small cube's faces each turned against their loops: every face's area is negative,
         // though it is far wider than the tolerance and its edges still pair.
         for f in &mut faces[6..] {

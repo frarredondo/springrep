@@ -496,12 +496,13 @@ fn on_surface(s: &Surface, t: &Trim, within: f64) -> bool {
 
 /// Faces on one surface, facing one way, that share an edge become one face.
 pub(super) fn merge_same_domain(
+    ctx: &Ctx,
     faces: Vec<OutFace>,
     pieces: &[PieceGeom],
     vtol: &[f64],
     partners: &HashMap<Use, Use>,
     sampler: &Sampler,
-) -> Vec<OutFace> {
+) -> Result<Vec<OutFace>> {
     let n = faces.len();
     let mut parent: Vec<usize> = (0..n).collect();
     let domains: Vec<std::cell::OnceCell<Domain>> = (0..n).map(|_| Default::default()).collect();
@@ -532,6 +533,7 @@ pub(super) fn merge_same_domain(
     let mut pairs: Vec<(usize, Use, Use)> = Vec::new();
     let mut contact: BTreeSet<usize> = BTreeSet::new();
     for (piece, us) in uses(&faces) {
+        ctx.poll()?;
         let one_surface = us.iter().all(|u| same(us[0].0, u.0));
         if us.len() > 2 && !one_surface {
             contact.insert(piece);
@@ -551,6 +553,7 @@ pub(super) fn merge_same_domain(
     }
     pairs.sort_unstable();
     for (piece, x, y) in pairs {
+        ctx.poll()?;
         let (f, g) = (x.0, y.0);
         if !same(f, g) || pieces[piece].curve.is_none() {
             continue;
@@ -584,6 +587,7 @@ pub(super) fn merge_same_domain(
     roots.sort_unstable();
     let mut out = Vec::new();
     for r in roots {
+        ctx.poll()?;
         let g = &groups[&r];
         if g.len() == 1 {
             out.push(faces[g[0]].clone());
@@ -594,7 +598,7 @@ pub(super) fn merge_same_domain(
             None => out.extend(g.iter().map(|&i| faces[i].clone())),
         }
     }
-    out
+    Ok(out)
 }
 
 /// Whether two faces on one surface use a piece at different parameters of it: where the surface
@@ -848,7 +852,7 @@ fn assemble_checked(
     // Pair first: faces on one surface that meet only where pieces of the result touch must not
     // merge across the contact.
     let partners = pair_uses(&faces, pieces)?;
-    let mut faces = merge_same_domain(faces, pieces, vtol, &partners, sampler);
+    let mut faces = merge_same_domain(ctx, faces, pieces, vtol, &partners, sampler)?;
     let (partners, beside) = around_uses(&faces, pieces)?;
     check_uses(&faces, pieces, &partners)?;
     let n = faces.len();
@@ -893,7 +897,11 @@ fn assemble_checked(
         let mut volumes = Vec::with_capacity(sheets.len());
         for s in trial.solid_ids() {
             ctx.poll()?;
-            volumes.push(measure::solid_volume_sign(&trial, s));
+            volumes.push(measure::enclosed_volume_sign_in(
+                ctx,
+                &trial,
+                &trial.solid_faces(s),
+            )?);
         }
         // The trial's faces are the result's, laid out alike: what measuring them worked out
         // holds for the result's.

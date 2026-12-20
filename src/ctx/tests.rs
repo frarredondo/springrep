@@ -1106,8 +1106,12 @@ fn a_shell_canceled_at_any_poll_is_canceled_or_the_plain_shell() {
     let top = crate::measure::face_at(&rounded, Vec3::new(5.0, 4.0, 6.0))
         .unwrap()
         .0;
+    let plain = edit::shell(&Ctx::NONE, &rounded, &[top], 0.5, Wall::Inward, "s").unwrap();
     let counting = Ctx::canceling_at(u64::MAX);
-    let plain = edit::shell(&counting, &rounded, &[top], 0.5, Wall::Inward, "s").unwrap();
+    assert_eq!(
+        edit::shell(&counting, &rounded, &[top], 0.5, Wall::Inward, "s").unwrap(),
+        plain
+    );
     assert!(done(&counting));
     let polls = counting.polls();
     assert!(polls > 8, "shell rounded opening: {polls} polls");
