@@ -7665,13 +7665,17 @@ fn fill_past_short_edge(
     // The nearest circle may come back in across the same edge, where a fill past the far end
     // meets that edge, and the ring stops well short of there.
     let stop = farthest + back.map_or(1e-2, |t| (0.25 * (t - farthest)).min(1e-2));
-    if stop <= farthest || stop >= PI {
+    if stop - farthest <= tol::ANGULAR || stop >= PI {
         return None;
     }
     let turned = |t: f64, r: f64| {
         let (sin, cos) = (way * t).sin_cos();
         Vec2::new(start.x * cos - start.y * sin, start.x * sin + start.y * cos) * (r / start.norm())
     };
+    // Too short a turn past the edge leaves no room for the prism's side across it.
+    if (m * 0.5).dist(turned(stop, 0.5 * inner)) <= tol::LINEAR {
+        return None;
+    }
     let close = turned(stop, 1.0);
     // Whether the floor's edge from `p` to `q` reaches outside the nearest circle within the turn.
     let within = |mut p: Vec2, mut q: Vec2| {
