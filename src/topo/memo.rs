@@ -229,14 +229,18 @@ pub(crate) struct LightMemo {
     pub poles: OnceLock<PoleMap>,
 }
 
-/// One arena's memos: a lightweight record (`sound`, `poles`) and a separate heavy query memo
-/// ([`ArenaMemo`]). Copies share the lightweight record once a check, multi-loop pole lookup, or
+/// One arena's memos: a separate heavy query memo ([`ArenaMemo`]) and a lightweight record
+/// (`sound`, `poles`). Copies share the lightweight record once a check, multi-loop pole lookup, or
 /// heavy query has run, and share the heavy memo only if it was already initialised before
 /// cloning; any change detaches both. Never part of equality.
+///
+/// Field order matters: `Brep::arena` publishes `light` before `heavy`, and `#[derive(Clone)]`
+/// reads fields in declaration order. Reading `heavy` first ensures any clone that observes a
+/// populated `heavy` also observes the `light` already published ahead of it.
 #[derive(Clone, Default)]
 pub(crate) struct Arena {
-    pub light: OnceLock<Arc<LightMemo>>,
     pub heavy: OnceLock<Arc<ArenaMemo>>,
+    pub light: OnceLock<Arc<LightMemo>>,
 }
 
 impl PartialEq for Arena {
