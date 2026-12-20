@@ -247,7 +247,10 @@ pub fn along_curve(
 /// Sweeps `profile` on `sketch` along `path` over `range`. The sketch keeps its placement in the
 /// starting frame and may lie anywhere unless its plane contains the start tangent's direction.
 /// An untwisted circular path at unit scale in [`FrameMode::Minimal`] or [`FrameMode::Frenet`] whose
-/// axis lies in the sketch's plane gives [`revolve`]'s solid.
+/// axis lies in the sketch's plane gives [`revolve`]'s solid. When the axis is parallel to and
+/// offset from the sketch's plane, analytic profiles (lines, arcs, circles and ellipses) that stay
+/// clear of the axis plane sweep exact revolved walls, while marginal, touching-loop and spline
+/// profiles fall back to the fitted sweep.
 pub fn along_curve_with(
     profile: &Profile,
     sketch: &Frame,
@@ -299,16 +302,20 @@ pub fn along_curve_with(
         && twist.abs() <= tol::ANGULAR
         && let Curve::Circle(circle) = path
         && circle.frame.z.dot(sketch.z).abs() <= tol::ANGULAR
-        && (circle.frame.origin - sketch.origin).dot(sketch.z).abs() <= tol::LINEAR
     {
-        return revolve(
-            profile,
-            sketch,
-            circle.frame.origin,
-            circle.frame.z,
-            u1 - u0,
-            feature,
-        );
+        if (circle.frame.origin - sketch.origin).dot(sketch.z).abs() <= tol::LINEAR {
+            return revolve(
+                profile,
+                sketch,
+                circle.frame.origin,
+                circle.frame.z,
+                u1 - u0,
+                feature,
+            );
+        }
+        if let Some(res) = super::try_revolve_off_plane(profile, sketch, circle, range, feature) {
+            return res;
+        }
     }
     let length = arc_length(path, u0, u1);
     let mut breaks = vec![u0];

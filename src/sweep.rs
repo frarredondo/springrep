@@ -32,7 +32,7 @@ use crate::{
     },
     math::{Frame, Point3, Transform, Vec2, Vec3},
     profile::{
-        NamedSegment, PlacedSegment, Profile,
+        NamedSegment, PlacedSegment, Profile, Segment,
         region::{Op, Region},
     },
     tol,
@@ -1124,6 +1124,7 @@ enum Sweep {
 struct Axis {
     origin: Point3,
     frame: Frame,
+    off_plane: bool,
 }
 
 impl Axis {
@@ -1139,6 +1140,22 @@ impl Axis {
     fn at_height(&self, h: f64) -> Frame {
         self.frame.translated(self.frame.z * h)
     }
+
+    fn frame_at(&self, p: Point3) -> Frame {
+        let h = self.height(p);
+        if !self.off_plane {
+            return self.at_height(h);
+        }
+        let d = p - self.origin;
+        let radial = self.frame.x * d.dot(self.frame.x) + self.frame.y * d.dot(self.frame.y);
+        let x = radial.unit().unwrap_or(self.frame.x);
+        Frame {
+            origin: self.origin + self.frame.z * h,
+            x,
+            y: self.frame.z.cross(x),
+            z: self.frame.z,
+        }
+    }
 }
 
 fn classify(axis: &Axis, s: &PlacedSegment) -> Sweep {
@@ -1147,19 +1164,25 @@ fn classify(axis: &Axis, s: &PlacedSegment) -> Sweep {
         Curve::Line(l) => {
             let (rho, h) = (axis.radius(l.origin), axis.height(l.origin));
             let (dr, dh) = (l.dir.dot(e_rho), l.dir.dot(a));
-            let frame = axis.at_height(h);
             if dr.abs() <= tol::ANGULAR {
                 Sweep::Curved {
-                    surface: Surface::Cylinder(Cylinder { frame, radius: rho }),
+                    surface: Surface::Cylinder(Cylinder {
+                        frame: axis.frame_at(l.origin),
+                        radius: rho,
+                    }),
                     v0: 0.0,
                     dv: dh,
                 }
             } else if dh.abs() <= tol::ANGULAR {
+                let frame = axis.at_height(h);
                 Sweep::Plane {
                     surface: Surface::Plane(Plane { frame }),
                     frame,
                 }
+            } else if axis.off_plane {
+                revolution(axis, &s.curve)
             } else {
+                let frame = axis.at_height(h);
                 let cone = Cone {
                     frame,
                     radius: rho,
@@ -1172,7 +1195,7 @@ fn classify(axis: &Axis, s: &PlacedSegment) -> Sweep {
                 }
             }
         }
-        Curve::Circle(c) => {
+        Curve::Circle(c) if !axis.off_plane => {
             let (rho, h) = (axis.radius(c.frame.origin), axis.height(c.frame.origin));
             let x = c.frame.x;
             let phi0 = x.dot(a).atan2(x.dot(e_rho));
@@ -1300,6 +1323,7 @@ fn turning(
             y: a.cross(e_rho),
             z: a,
         },
+        off_plane: false,
     };
     if let Some(p) = touches
         .iter()
@@ -1311,6 +1335,84 @@ fn turning(
         )));
     }
     Ok(axis)
+}
+
+/// Exact revolution for a circular path sweep whose axis is parallel to, and offset from,
+/// `frame`'s plane. Returns `None` to fall back to the general path for non-analytic segments,
+/// touching loops, sections failing the starting curvature-centre check, or sections within
+/// [`tol::LINEAR`] of the axis plane.
+fn try_revolve_off_plane(
+    profile: &Profile,
+    frame: &Frame,
+    circle: &Circle,
+    (u0, u1): (f64, f64),
+    feature: &str,
+) -> Option<Result<Brep>> {
+    let analytic = profile.loops.iter().flat_map(|lp| &lp.segments).all(|s| {
+        matches!(
+            s.segment,
+            Segment::Line { .. }
+                | Segment::Arc { .. }
+                | Segment::Circle { .. }
+                | Segment::Ellipse { .. }
+        )
+    });
+    if !analytic {
+        return None;
+    }
+    let mut angle = u1 - u0;
+    if angle > TAU + tol::ANGULAR {
+        return Some(invalid("revolve angle must be in (0, 360°]"));
+    }
+    if angle <= tol::ANGULAR {
+        return None;
+    }
+    if angle >= TAU - tol::ANGULAR {
+        angle = TAU;
+    }
+    let Ok((clean, touches)) = profile.normalized_touches() else {
+        return None;
+    };
+    if !touches.is_empty() {
+        return None;
+    }
+    let origin = circle.frame.origin;
+    let a = circle.frame.z;
+    let inward = -circle.frame.radial(u0);
+    let n_in = Vec2::new(inward.dot(frame.x), inward.dot(frame.y));
+    let c_in = inward.dot(frame.origin - origin);
+    if !matches!(
+        across::sides(&clean, n_in, c_in + 2.0 * tol::LINEAR),
+        Ok((false, _))
+    ) {
+        return None;
+    }
+    let mut e_rho = frame.z.cross(a);
+    let n = Vec2::new(frame.x.dot(e_rho), frame.y.dot(e_rho));
+    let c = (frame.origin - origin).dot(e_rho);
+    let Ok((near_or_above, _)) = across::sides(&clean, n, c + 2.0 * tol::LINEAR) else {
+        return None;
+    };
+    let Ok((_, near_or_below)) = across::sides(&clean, n, c - 2.0 * tol::LINEAR) else {
+        return None;
+    };
+    if near_or_above && near_or_below {
+        return None;
+    }
+    if !near_or_above {
+        e_rho = -e_rho;
+    }
+    let axis = Axis {
+        origin,
+        frame: Frame {
+            origin,
+            x: e_rho,
+            y: a.cross(e_rho),
+            z: a,
+        },
+        off_plane: true,
+    };
+    Some(revolve_prepared(clean, &touches, frame, axis, angle, feature).and_then(finish))
 }
 
 /// [`revolve`] without the check of its result, as [`extrude_unchecked`].
@@ -1326,10 +1428,28 @@ pub(crate) fn revolve_unchecked(
     let full = angle == TAU;
     let (mut profile, touches) = profile.normalized_touches()?;
     let axis = turning(&mut profile, frame, origin, a, full, &touches)?;
-    let (e_rho, e_theta) = (axis.frame.x, axis.frame.y);
+    revolve_prepared(profile, &touches, frame, axis, angle, feature)
+}
+
+fn revolve_prepared(
+    profile: Profile,
+    touches: &[Vec2],
+    frame: &Frame,
+    axis: Axis,
+    angle: f64,
+    feature: &str,
+) -> Result<Brep> {
+    let (origin, a, e_rho, e_theta, off_plane) = (
+        axis.origin,
+        axis.frame.z,
+        axis.frame.x,
+        axis.frame.y,
+        axis.off_plane,
+    );
+    let full = angle == TAU;
     // Cut where the loops touch, and the caps' chains round the region, read with the outline
     // counter-clockwise; then the loops turned to run with the turn about the axis.
-    let touching = profile.cut_at(&touches)?;
+    let touching = profile.cut_at(touches)?;
     let mut caps = cap_faces(&touching);
     let touching = if frame.z.dot(e_theta) < 0.0 {
         for cap in &mut caps {
@@ -1356,7 +1476,7 @@ pub(crate) fn revolve_unchecked(
 
     let mut b = Brep::new();
     let start_frame = Frame {
-        origin,
+        origin: if off_plane { frame.origin } else { origin },
         x: e_rho,
         y: a,
         z: e_rho.cross(a),
@@ -1558,7 +1678,7 @@ impl RevolutionBuilder {
         feature: &str,
     ) -> Revolved {
         let axis = &self.axis;
-        let (origin, a, e_rho, e_theta) = (axis.origin, axis.frame.z, axis.frame.x, axis.frame.y);
+        let (origin, a, e_theta) = (axis.origin, axis.frame.z, axis.frame.y);
         let (angle, full, turn) = (self.angle, self.full, self.turn);
         let on_axis = |p: Point3| axis.radius(p) <= tol::LINEAR;
         let k = lp.segs.len();
@@ -1580,9 +1700,8 @@ impl RevolutionBuilder {
             .map(|i| {
                 *self.made_rings[ids[i]].get_or_insert_with(|| {
                     (!on_axis(pts[i])).then(|| {
-                        let h = axis.height(pts[i]);
                         let circle = crate::geom::Circle {
-                            frame: axis.at_height(h),
+                            frame: axis.frame_at(pts[i]),
                             radius: axis.radius(pts[i]),
                         };
                         b.add_edge(Curve::Circle(circle), (0.0, angle), v0[i], v1[i])
@@ -1635,10 +1754,15 @@ impl RevolutionBuilder {
             let j = (i + 1) % corners;
             let (ta, tb) = traversal(s);
             let tm = 0.5 * (s.range.0 + s.range.1);
-            let (_, tangent) = s.curve.d1(tm);
+            let (pm, tangent) = s.curve.d1(tm);
             let tangent = if s.forward { tangent } else { -tangent };
             let half = Transform::rotation(origin, a, 0.5 * angle);
-            let outward = half.vector(tangent.cross(e_theta));
+            let along = if axis.off_plane {
+                a.cross(pm - origin)
+            } else {
+                e_theta
+            };
+            let outward = half.vector(tangent.cross(along));
             match sweep {
                 Sweep::Curved {
                     surface,
@@ -1727,21 +1851,17 @@ impl RevolutionBuilder {
                             b.add_loop(face, vec![c]);
                         }
                     } else {
-                        let start = s.curve.eval(s.range.0);
-                        let sr = axis.radius(start);
-                        let (_, d) = s.curve.d1(s.range.0);
-                        let dr = d.dot(e_rho);
-                        let (c, sn) = (angle.cos(), angle.sin());
+                        let c1 = s.curve.transformed(&turn);
                         let mut l = vec![coedge(
                             e0[i].expect("partial sweep has edges"),
                             !s.forward,
-                            affine(Vec2::new(sr, 0.0), Vec2::new(dr, 0.0)),
+                            plane_pcurve(pf, &s.curve, s.curve.eval(ta)),
                         )];
                         l.extend(ring_coedge(j, false));
                         l.push(coedge(
                             e1[i].expect("partial sweep has edges"),
                             s.forward,
-                            affine(Vec2::new(sr * c, sr * sn), Vec2::new(dr * c, dr * sn)),
+                            plane_pcurve(pf, &c1, c1.eval(tb)),
                         ));
                         l.extend(ring_coedge(i, true));
                         b.add_loop(face, l);

@@ -32,7 +32,7 @@ use crate::{
     geom::{Curve, IsoLine, NurbsSurface, Patch, Surface, revolution_poles},
     math::{Aabb, Frame, Point3, Vec2, Vec3},
     numeric::{KRONROD_7, KRONROD_15, gauss, solve2},
-    threads,
+    threads, tol,
     topo::{
         Brep, CoedgeId, FaceId, FaceVolume, IntegralKey, LoopId, PCurve, SolidId, VertexId,
         pcurve::{spline_rate, spline_uv},
@@ -3038,47 +3038,55 @@ fn stationary(s: &Surface, polys: &[Vec<Vec2>], e: Vec3, starts: Option<Vec<Vec2
         }
         Surface::Revolution(_) | Surface::Ruled(_) | Surface::Nurbs(_) => {
             let (lo, hi) = uv_bounds(polys);
-            let n = 12;
-            let starts = starts.unwrap_or_else(|| {
-                (0..=n)
-                    .flat_map(|i| {
-                        (0..=n).map(move |j| {
-                            Vec2::new(
-                                lo.x + (hi.x - lo.x) * i as f64 / n as f64,
-                                lo.y + (hi.y - lo.y) * j as f64 / n as f64,
-                            )
+            if let Surface::Revolution(r) = s
+                && let Some(found) = revolution_stationary(r, lo, hi, e)
+            {
+                cands.extend(found);
+            } else {
+                let n = 12;
+                let starts = starts.unwrap_or_else(|| {
+                    (0..=n)
+                        .flat_map(|i| {
+                            (0..=n).map(move |j| {
+                                Vec2::new(
+                                    lo.x + (hi.x - lo.x) * i as f64 / n as f64,
+                                    lo.y + (hi.y - lo.y) * j as f64 / n as f64,
+                                )
+                            })
                         })
-                    })
-                    .collect()
-            });
-            for start in starts {
-                let mut uv = start;
-                let grad = |uv: Vec2| {
-                    let (_, su, sv) = s.d1(uv.x, uv.y);
-                    Vec2::new(su.dot(e), sv.dot(e))
-                };
-                let mut ok = false;
-                for _ in 0..40 {
-                    let g = grad(uv);
-                    let h = 1e-6;
-                    let gu = (grad(Vec2::new(uv.x + h, uv.y)) - grad(Vec2::new(uv.x - h, uv.y)))
-                        / (2.0 * h);
-                    let gv = (grad(Vec2::new(uv.x, uv.y + h)) - grad(Vec2::new(uv.x, uv.y - h)))
-                        / (2.0 * h);
-                    let Some((du, dv)) = solve2(gu.x, gv.x, gu.y, gv.y, -g.x, -g.y) else {
-                        break;
+                        .collect()
+                });
+                for start in starts {
+                    let mut uv = start;
+                    let grad = |uv: Vec2| {
+                        let (_, su, sv) = s.d1(uv.x, uv.y);
+                        Vec2::new(su.dot(e), sv.dot(e))
                     };
-                    uv = Vec2::new(uv.x + du, uv.y + dv);
-                    // Converged once the step is lost in the rounding of the parameters
-                    // themselves. A profile parametrised by its length runs to hundreds or
-                    // thousands, where a step never falls below a fixed 1e-13.
-                    if du.abs() + dv.abs() < 1e-13 * (1.0 + uv.x.abs() + uv.y.abs()) {
-                        ok = true;
-                        break;
+                    let mut ok = false;
+                    for _ in 0..40 {
+                        let g = grad(uv);
+                        let h = 1e-6;
+                        let gu = (grad(Vec2::new(uv.x + h, uv.y))
+                            - grad(Vec2::new(uv.x - h, uv.y)))
+                            / (2.0 * h);
+                        let gv = (grad(Vec2::new(uv.x, uv.y + h))
+                            - grad(Vec2::new(uv.x, uv.y - h)))
+                            / (2.0 * h);
+                        let Some((du, dv)) = solve2(gu.x, gv.x, gu.y, gv.y, -g.x, -g.y) else {
+                            break;
+                        };
+                        uv = Vec2::new(uv.x + du, uv.y + dv);
+                        // Converged once the step is lost in the rounding of the parameters
+                        // themselves. A profile parametrised by its length runs to hundreds or
+                        // thousands, where a step never falls below a fixed 1e-13.
+                        if du.abs() + dv.abs() < 1e-13 * (1.0 + uv.x.abs() + uv.y.abs()) {
+                            ok = true;
+                            break;
+                        }
                     }
-                }
-                if ok {
-                    cands.push(uv);
+                    if ok {
+                        cands.push(uv);
+                    }
                 }
             }
         }
@@ -3088,6 +3096,111 @@ fn stationary(s: &Surface, polys: &[Vec<Vec2>], e: Vec3, starts: Option<Vec<Vec2
         .into_iter()
         .filter_map(|uv| in_face(s, polys, uv))
         .collect()
+}
+
+/// Closed-form stationary points of `S(u, v)·e` on an off-plane analytic revolution (`Line`,
+/// `Circle` or `Ellipse` in a plane parallel to, and strictly offset from, the axis) when `e` is
+/// exactly along or square to the axis; returns `None` to keep the general 2D search otherwise.
+///
+/// With `e = e_a·a + perp·e_hat` (`e_hat ⊥ a`), an axial query (`perp == 0`) depends only on
+/// `h(v) = (C(v) − O)·a`, and an axis-square query (`e_a == 0`) with `x(v) = (C(v) − O)·m_rad`
+/// strictly away from zero satisfies `ρ(v)² = x(v)² + offset²`, so `ρ′(v) = 0` iff `x′(v) = 0`,
+/// with `u = −φ(v)` and `π − φ(v)` in closed form.
+fn revolution_stationary(
+    r: &crate::geom::Revolution,
+    lo: Vec2,
+    hi: Vec2,
+    e: Vec3,
+) -> Option<Vec<Vec2>> {
+    if !lo.y.is_finite() || !hi.y.is_finite() || lo.y >= hi.y {
+        return Some(Vec::new());
+    }
+    let a = r.axis.unit()?;
+    let pad = 0.05 * (hi.y - lo.y);
+    let (v0, v1) = if r.curve.period().is_some() {
+        (lo.y - pad, hi.y + pad)
+    } else {
+        let (d0, d1) = r.curve.domain();
+        ((lo.y - pad).max(d0), (hi.y + pad).min(d1))
+    };
+    let m_rad = off_plane_analytic_radial(r, a, (v0, v1))?;
+    let e_a = e.dot(a);
+    let e_perp = e - a * e_a;
+    let perp = e_perp.norm();
+    if perp == 0.0 {
+        let mut out = Vec::new();
+        for v in r.curve.extremes(a, v0, v1) {
+            for k in 0..4 {
+                let u = lo.x + (hi.x - lo.x) * (k as f64 + 0.5) / 4.0;
+                out.push(Vec2::new(u, v));
+            }
+        }
+        return Some(out);
+    }
+    if e_a != 0.0 {
+        return None;
+    }
+    let e_hat = e_perp * (1.0 / perp);
+    let b_hat = a.cross(e_hat);
+    let mut out = Vec::new();
+    for v in r.curve.extremes(m_rad, v0, v1) {
+        let q = r.curve.eval(v) - r.origin;
+        let (x, y) = (q.dot(e_hat), q.dot(b_hat));
+        if x.hypot(y) <= tol::LINEAR {
+            continue;
+        }
+        let phi = y.atan2(x);
+        out.push(Vec2::new(-phi, v));
+        out.push(Vec2::new(std::f64::consts::PI - phi, v));
+    }
+    Some(out)
+}
+
+/// For a `Line`, `Circle` or `Ellipse` lying in a plane parallel to, and strictly offset from,
+/// unit axis `a`, staying clear of `(p − r.origin)·m_rad = 0` over `(v0, v1)`, returns the unit
+/// direction `m_rad` in that plane square to `a`.
+fn off_plane_analytic_radial(
+    r: &crate::geom::Revolution,
+    a: Vec3,
+    (v0, v1): (f64, f64),
+) -> Option<Vec3> {
+    match &r.curve {
+        Curve::Line(l) => {
+            let side = a.cross(l.dir).unit()?;
+            if (l.origin - r.origin).dot(side).abs() <= tol::LINEAR {
+                return None;
+            }
+            let m_rad = a.cross(side);
+            let x0 = (l.origin + l.dir * v0 - r.origin).dot(m_rad);
+            let x1 = (l.origin + l.dir * v1 - r.origin).dot(m_rad);
+            ((x0 > tol::LINEAR && x1 > tol::LINEAR) || (x0 < -tol::LINEAR && x1 < -tol::LINEAR))
+                .then_some(m_rad)
+        }
+        Curve::Circle(c) => {
+            if c.frame.z.dot(a).abs() > tol::ANGULAR {
+                return None;
+            }
+            let side = (c.frame.z - a * c.frame.z.dot(a)).unit()?;
+            if (c.frame.origin - r.origin).dot(side).abs() <= tol::LINEAR {
+                return None;
+            }
+            let m_rad = a.cross(side);
+            ((c.frame.origin - r.origin).dot(m_rad).abs() > c.radius + tol::LINEAR).then_some(m_rad)
+        }
+        Curve::Ellipse(c) => {
+            if c.frame.z.dot(a).abs() > tol::ANGULAR {
+                return None;
+            }
+            let side = (c.frame.z - a * c.frame.z.dot(a)).unit()?;
+            if (c.frame.origin - r.origin).dot(side).abs() <= tol::LINEAR {
+                return None;
+            }
+            let m_rad = a.cross(side);
+            ((c.frame.origin - r.origin).dot(m_rad).abs() > c.major.max(c.minor) + tol::LINEAR)
+                .then_some(m_rad)
+        }
+        _ => None,
+    }
 }
 
 /// Where to look for a B-spline face's stationary points along axis `i`: a few points in each

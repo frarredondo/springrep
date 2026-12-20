@@ -13,7 +13,7 @@ use springrep::{
     mesh::{self, MeshOptions},
     profile::{NamedSegment, PointsInterp, Profile, ProfileLoop, Segment},
     sheet::{self, Corners},
-    sweep::{along_curve, extrude, revolve},
+    sweep::{FrameMode, SweepOptions, along_curve, along_curve_with, extrude, revolve},
     tol,
     topo::{Brep, FaceName},
 };
@@ -625,6 +625,629 @@ fn a_circle_sweep_refuses_more_than_a_turn() {
         "{:?}",
         result.as_ref().map(measure::volume)
     );
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct SurfaceCounts {
+    planes: usize,
+    cylinders: usize,
+    cones: usize,
+    tori: usize,
+    revolutions: usize,
+    nurbs: usize,
+}
+
+fn surface_counts(b: &Brep) -> SurfaceCounts {
+    let mut counts = SurfaceCounts {
+        planes: 0,
+        cylinders: 0,
+        cones: 0,
+        tori: 0,
+        revolutions: 0,
+        nurbs: 0,
+    };
+    for f in b.face_ids() {
+        match &b.face(f).surface {
+            Surface::Plane(_) => counts.planes += 1,
+            Surface::Cylinder(_) => counts.cylinders += 1,
+            Surface::Cone(_) => counts.cones += 1,
+            Surface::Torus(_) => counts.tori += 1,
+            Surface::Revolution(_) => counts.revolutions += 1,
+            Surface::Nurbs(_) => counts.nurbs += 1,
+            _ => {}
+        }
+    }
+    counts
+}
+
+#[test]
+fn an_off_plane_arc_sweep_emits_exact_revolved_walls() {
+    let (w, h, r) = (6.0, 4.0, 1.0);
+    let (hw, hh) = (0.5 * w, 0.5 * h);
+    let line = |a, b, n| NamedSegment::new(Segment::Line { a, b }, n);
+    let arc = |c, s, n| {
+        NamedSegment::new(
+            Segment::Arc {
+                center: c,
+                radius: r,
+                start: s,
+                sweep: FRAC_PI_2,
+            },
+            n,
+        )
+    };
+    let profile = Profile {
+        loops: vec![ProfileLoop {
+            segments: vec![
+                line(Vec2::new(-hw + r, -hh), Vec2::new(hw - r, -hh), "b"),
+                arc(Vec2::new(hw - r, -hh + r), -FRAC_PI_2, "br"),
+                line(Vec2::new(hw, -hh + r), Vec2::new(hw, hh - r), "r"),
+                arc(Vec2::new(hw - r, hh - r), 0.0, "tr"),
+                line(Vec2::new(hw - r, hh), Vec2::new(-hw + r, hh), "t"),
+                arc(Vec2::new(-hw + r, hh - r), FRAC_PI_2, "tl"),
+                line(Vec2::new(-hw, hh - r), Vec2::new(-hw, -hh + r), "l"),
+                arc(Vec2::new(-hw + r, -hh + r), PI, "bl"),
+            ],
+        }],
+    }
+    .normalized()
+    .unwrap();
+    let radius = 25.0;
+    let area = w * h - (4.0 - PI) * r * r;
+    let sketch = Frame::new(Vec3::X * radius, Vec3::Y, Vec3::X).unwrap();
+    let sweep = |p: &Profile, delta: f64, angle: f64, options: &SweepOptions| {
+        let path = Curve::Circle(Circle {
+            frame: Frame::new(Vec3::Y * delta, Vec3::Z, Vec3::X).unwrap(),
+            radius,
+        });
+        along_curve_with(p, &sketch, &path, (0.0, angle), options, "s").unwrap()
+    };
+
+    let delta = 0.054;
+    let r_out = (radius + hw).hypot(delta);
+    let r_in = (radius - hw).hypot(delta);
+
+    let on_plane = sweep(&profile, 0.0, PI, &SweepOptions::default());
+    assert_turned(&on_plane, PI * radius * area);
+    assert_eq!(
+        surface_counts(&on_plane),
+        SurfaceCounts {
+            planes: 4,
+            cylinders: 2,
+            cones: 0,
+            tori: 4,
+            revolutions: 0,
+            nurbs: 0,
+        }
+    );
+
+    let off_plane_half = SurfaceCounts {
+        planes: 4,
+        cylinders: 2,
+        cones: 0,
+        tori: 0,
+        revolutions: 4,
+        nurbs: 0,
+    };
+
+    let half = sweep(&profile, delta, PI, &SweepOptions::default());
+    assert_turned(&half, PI * radius * area);
+    assert_eq!(surface_counts(&half), off_plane_half);
+    let mut cyl_radii: Vec<f64> = half
+        .face_ids()
+        .filter_map(|f| match &half.face(f).surface {
+            Surface::Cylinder(c) => Some(c.radius),
+            _ => None,
+        })
+        .collect();
+    cyl_radii.sort_by(f64::total_cmp);
+    assert!((cyl_radii[0] - r_in).abs() < 1e-12);
+    assert!((cyl_radii[1] - r_out).abs() < 1e-12);
+    let bb = measure::bbox(&half);
+    assert!((bb.min - Vec3::new(-(radius + hw), 0.0, -hh)).max_abs() < tol::LINEAR);
+    assert!((bb.max - Vec3::new(r_out, delta + r_out, hh)).max_abs() < tol::LINEAR);
+
+    let other_side = sweep(&profile, -delta, PI, &SweepOptions::default());
+    assert_turned(&other_side, PI * radius * area);
+    assert_eq!(surface_counts(&other_side), off_plane_half);
+    let bb = measure::bbox(&other_side);
+    assert!((bb.min - Vec3::new(-r_out, -2.0 * delta, -hh)).max_abs() < tol::LINEAR);
+    assert!((bb.max - Vec3::new(radius + hw, -delta + r_out, hh)).max_abs() < tol::LINEAR);
+
+    let full = sweep(&profile, delta, TAU, &SweepOptions::default());
+    assert_turned(&full, TAU * radius * area);
+    assert_eq!(caps(&full), 0);
+    assert_eq!(
+        surface_counts(&full),
+        SurfaceCounts {
+            planes: 2,
+            cylinders: 2,
+            cones: 0,
+            tori: 0,
+            revolutions: 4,
+            nurbs: 0,
+        }
+    );
+    let bb = measure::bbox(&full);
+    assert!((bb.min - Vec3::new(-r_out, delta - r_out, -hh)).max_abs() < tol::LINEAR);
+    assert!((bb.max - Vec3::new(r_out, delta + r_out, hh)).max_abs() < tol::LINEAR);
+
+    let frenet = sweep(
+        &profile,
+        delta,
+        PI,
+        &SweepOptions::default().frame(FrameMode::Frenet),
+    );
+    assert_turned(&frenet, PI * radius * area);
+    assert_eq!(surface_counts(&frenet), off_plane_half);
+
+    let ellipse = Profile {
+        loops: vec![ProfileLoop {
+            segments: vec![NamedSegment::new(
+                Segment::Ellipse {
+                    center: Vec2::ZERO,
+                    rotation: 0.0,
+                    major: 3.0,
+                    minor: 2.0,
+                    start: 0.0,
+                    sweep: TAU,
+                },
+                "ell",
+            )],
+        }],
+    }
+    .normalized()
+    .unwrap();
+    let half_ell = sweep(&ellipse, delta, PI, &SweepOptions::default());
+    assert_turned(&half_ell, PI * radius * (6.0 * PI));
+    assert_eq!(
+        surface_counts(&half_ell),
+        SurfaceCounts {
+            planes: 2,
+            cylinders: 0,
+            cones: 0,
+            tori: 0,
+            revolutions: 1,
+            nurbs: 0,
+        }
+    );
+    let bb = measure::bbox(&half_ell);
+    assert!((bb.max.y - (delta + r_out)).abs() < tol::LINEAR);
+    let full_ell = sweep(&ellipse, delta, TAU, &SweepOptions::default());
+    assert_turned(&full_ell, TAU * radius * (6.0 * PI));
+    assert_eq!(
+        surface_counts(&full_ell),
+        SurfaceCounts {
+            planes: 0,
+            cylinders: 0,
+            cones: 0,
+            tori: 0,
+            revolutions: 1,
+            nurbs: 0,
+        }
+    );
+}
+
+#[test]
+fn an_off_plane_arc_sweep_keeps_slanted_walls_revolved_and_refuses_axis_crossings() {
+    let radius = 25.0;
+    let delta = 0.5;
+    let sketch = Frame::new(Vec3::X * radius, Vec3::Y, Vec3::X).unwrap();
+    let path = Curve::Circle(Circle {
+        frame: Frame::new(Vec3::Y * delta, Vec3::Z, Vec3::X).unwrap(),
+        radius,
+    });
+    let opts = SweepOptions::default();
+
+    // Right trapezoid: [22, 26] × [-2, 2] plus right triangle from x = 26 to 28 at y = -2.
+    let line = |a, b, n| NamedSegment::new(Segment::Line { a, b }, n);
+    let trapezoid = Profile {
+        loops: vec![ProfileLoop {
+            segments: vec![
+                line(Vec2::new(-3.0, -2.0), Vec2::new(3.0, -2.0), "b"),
+                line(Vec2::new(3.0, -2.0), Vec2::new(1.0, 2.0), "s"),
+                line(Vec2::new(1.0, 2.0), Vec2::new(-3.0, 2.0), "t"),
+                line(Vec2::new(-3.0, 2.0), Vec2::new(-3.0, -2.0), "l"),
+            ],
+        }],
+    }
+    .normalized()
+    .unwrap();
+    let quarter =
+        along_curve_with(&trapezoid, &sketch, &path, (0.0, FRAC_PI_2), &opts, "s").unwrap();
+    assert_turned(
+        &quarter,
+        FRAC_PI_2 * (16.0 * 24.0 + 4.0 * (26.0 + 2.0 / 3.0)),
+    );
+    // Slanted line off the axis sweeps a hyperboloid of revolution, not a cone or NURBS.
+    assert_eq!(
+        surface_counts(&quarter),
+        SurfaceCounts {
+            planes: 4,
+            cylinders: 1,
+            cones: 0,
+            tori: 0,
+            revolutions: 1,
+            nurbs: 0,
+        }
+    );
+
+    let disc = Profile::circle(Vec2::ZERO, 4.0);
+    let half_disc = along_curve_with(&disc, &sketch, &path, (0.0, PI), &opts, "s").unwrap();
+    assert_turned(&half_disc, PI * radius * (4.0 * PI));
+    assert_eq!(
+        surface_counts(&half_disc),
+        SurfaceCounts {
+            planes: 2,
+            cylinders: 0,
+            cones: 0,
+            tori: 0,
+            revolutions: 1,
+            nurbs: 0,
+        }
+    );
+    let full_disc = along_curve_with(&disc, &sketch, &path, (0.0, TAU), &opts, "s").unwrap();
+    assert_turned(&full_disc, TAU * radius * (4.0 * PI));
+    assert_eq!(
+        surface_counts(&full_disc),
+        SurfaceCounts {
+            planes: 0,
+            cylinders: 0,
+            cones: 0,
+            tori: 0,
+            revolutions: 1,
+            nurbs: 0,
+        }
+    );
+
+    let square = Profile::rect(Vec2::ZERO, 4.0, 4.0);
+    for (sk, angle) in [
+        (sketch, TAU + 0.5),
+        (Frame::new(Vec3::X, Vec3::Y, Vec3::X).unwrap(), FRAC_PI_2),
+        (
+            Frame::new(Vec3::X * 2.0, Vec3::Y, Vec3::X).unwrap(),
+            FRAC_PI_2,
+        ),
+    ] {
+        let r = along_curve_with(&square, &sk, &path, (0.0, angle), &opts, "s");
+        assert!(matches!(r, Err(Error::InvalidInput(_))), "{r:?}");
+    }
+    let direct = revolve(&square, &sketch, Vec3::Y * delta, Vec3::Z, PI, "r");
+    assert!(matches!(direct, Err(Error::InvalidInput(_))), "{direct:?}");
+}
+
+#[test]
+fn a_revolved_cubic_with_close_extremes_keeps_its_tight_box() {
+    use springrep::geom::BSpline;
+
+    // Cubic radial profile on [0, 1] whose derivative is 300(t − 0.93)(t − 0.994), placing both
+    // stationary points inside the last twelfth; the maximum radius at t = 0.93 is 98.73874.
+    let rs = [10.0, 102.442, 98.684, 98.726];
+    let zs = [-45.0, -15.0, 15.0, 45.0];
+    let t = 0.93_f64;
+    let s = 1.0 - t;
+    let r_max = [s * s * s, 3.0 * t * s * s, 3.0 * t * t * s, t * t * t]
+        .iter()
+        .zip(rs)
+        .map(|(b, r)| b * r)
+        .sum::<f64>();
+    let curve = BSpline::new(
+        3,
+        vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+        (0..4).map(|i| Vec3::new(rs[i], zs[i], 0.0)).collect(),
+    )
+    .unwrap();
+    let profile_closed_at = |x_close: f64| {
+        let mut segments = vec![NamedSegment::new(
+            Segment::Spline {
+                curve: curve.clone(),
+                reversed: false,
+            },
+            "side",
+        )];
+        let corners = [
+            Vec2::new(rs[3], zs[3]),
+            Vec2::new(x_close, zs[3]),
+            Vec2::new(x_close, zs[0]),
+            Vec2::new(rs[0], zs[0]),
+        ];
+        for w in corners.windows(2) {
+            segments.push(NamedSegment::new(Segment::Line { a: w[0], b: w[1] }, "cap"));
+        }
+        Profile {
+            loops: vec![ProfileLoop { segments }],
+        }
+    };
+
+    let xz = Frame::new(Vec3::ZERO, -Vec3::Y, Vec3::X).unwrap();
+    let barrel = revolve(&profile_closed_at(0.0), &xz, Vec3::ZERO, Vec3::Z, TAU, "b").unwrap();
+    let side = barrel
+        .face_ids()
+        .find(|&f| matches!(barrel.face(f).surface, Surface::Revolution(_)))
+        .unwrap();
+    for bb in [
+        measure::bbox(&barrel),
+        measure::loose_bbox(&barrel),
+        measure::face_bbox(&barrel, side),
+    ] {
+        assert!((bb.min.x + r_max).abs() < tol::LINEAR, "{bb:?}");
+        assert!((bb.max.x - r_max).abs() < tol::LINEAR, "{bb:?}");
+        assert!((bb.min.y + r_max).abs() < tol::LINEAR, "{bb:?}");
+        assert!((bb.max.y - r_max).abs() < tol::LINEAR, "{bb:?}");
+    }
+
+    let delta = 0.054;
+    let path = Curve::Circle(Circle {
+        frame: Frame::new(Vec3::Y * delta, Vec3::Z, Vec3::X).unwrap(),
+        radius: 25.0,
+    });
+    let offset = along_curve_with(
+        &profile_closed_at(5.0),
+        &xz,
+        &path,
+        (0.0, PI),
+        &SweepOptions::default(),
+        "s",
+    )
+    .unwrap();
+    assert!(check::check(&offset).is_empty());
+    let want_max_y = delta + r_max.hypot(delta);
+    let bb = measure::bbox(&offset);
+    assert!(
+        (bb.max.y - want_max_y).abs() < tol::LINEAR,
+        "max.y {} vs {want_max_y}",
+        bb.max.y
+    );
+    assert!(measure::loose_bbox(&offset).max.y >= want_max_y - tol::LINEAR);
+}
+
+#[test]
+fn revolved_box_handles_repeated_knots_narrow_spans_and_near_axial_queries() {
+    use springrep::geom::{BSpline, NurbsCurve};
+    use springrep::math::Transform;
+
+    let delta = 0.054;
+    let radius = 25.0;
+    let xz = Frame::new(Vec3::ZERO, -Vec3::Y, Vec3::X).unwrap();
+    let path = Curve::Circle(Circle {
+        frame: Frame::new(Vec3::Y * delta, Vec3::Z, Vec3::X).unwrap(),
+        radius,
+    });
+    let opts = SweepOptions::default();
+
+    // 1. Degree-2 B-spline with a repeated internal knot: first span has r(t) = 10 + 20t − 15t²,
+    // peaking at r = 50/3 at t = 2/3.
+    let join_pts = [
+        (10.0, -4.0),
+        (20.0, -2.0),
+        (15.0, 0.0),
+        (12.5, 1.0),
+        (10.0, 4.0),
+    ];
+    let join_curve = BSpline::new(
+        2,
+        vec![0.0, 0.0, 0.0, 1.0, 1.0, 2.0, 2.0, 2.0],
+        join_pts
+            .iter()
+            .map(|&(x, y)| Vec3::new(x, y, 0.0))
+            .collect(),
+    )
+    .unwrap();
+    let join_profile = |x_close: f64| {
+        let mut segments = vec![NamedSegment::new(
+            Segment::Spline {
+                curve: join_curve.clone(),
+                reversed: false,
+            },
+            "side",
+        )];
+        let corners = [
+            Vec2::new(10.0, 4.0),
+            Vec2::new(x_close, 4.0),
+            Vec2::new(x_close, -4.0),
+            Vec2::new(10.0, -4.0),
+        ];
+        for w in corners.windows(2) {
+            segments.push(NamedSegment::new(Segment::Line { a: w[0], b: w[1] }, "cap"));
+        }
+        Profile {
+            loops: vec![ProfileLoop { segments }],
+        }
+    };
+    let r_peak = 50.0 / 3.0;
+    let join_rev = revolve(&join_profile(0.0), &xz, Vec3::ZERO, Vec3::Z, TAU, "j").unwrap();
+    let side = join_rev
+        .face_ids()
+        .find(|&f| matches!(join_rev.face(f).surface, Surface::Revolution(_)))
+        .unwrap();
+    for bb in [
+        measure::bbox(&join_rev),
+        measure::loose_bbox(&join_rev),
+        measure::face_bbox(&join_rev, side),
+    ] {
+        assert!((bb.min.x + r_peak).abs() < tol::LINEAR, "{bb:?}");
+        assert!((bb.max.x - r_peak).abs() < tol::LINEAR, "{bb:?}");
+        assert!((bb.min.y + r_peak).abs() < tol::LINEAR, "{bb:?}");
+        assert!((bb.max.y - r_peak).abs() < tol::LINEAR, "{bb:?}");
+    }
+    let join_off = along_curve_with(&join_profile(5.0), &xz, &path, (0.0, PI), &opts, "j").unwrap();
+    assert!(check::check(&join_off).is_empty());
+    let want_join_y = delta + r_peak.hypot(delta);
+    let bb = measure::bbox(&join_off);
+    assert!(
+        (bb.max.y - want_join_y).abs() < tol::LINEAR,
+        "join_off max.y {} vs {want_join_y}",
+        bb.max.y
+    );
+    assert!(measure::loose_bbox(&join_off).max.y >= want_join_y - tol::LINEAR);
+
+    // 2. Narrow-span cubic NURBS (unit and rational weights) and tilted multi-span B-spline.
+    let knots = vec![
+        0.0, 0.0, 0.0, 0.0, 0.43, 0.445, 0.46, 0.475, 0.49, 1.0, 1.0, 1.0, 1.0,
+    ];
+    let peak_ctrl: Vec<Vec3> = (0..9)
+        .map(|i| {
+            let z = 8.0 * (knots[i + 1] + knots[i + 2] + knots[i + 3]) / 3.0 - 4.0;
+            let x = if i == 4 { 10.3 } else { 10.0 };
+            Vec3::new(x, z, 0.0)
+        })
+        .collect();
+    let close_at_5 = |seg: Segment| {
+        let mut segments = vec![NamedSegment::new(seg, "side")];
+        let corners = [
+            Vec2::new(10.0, 4.0),
+            Vec2::new(5.0, 4.0),
+            Vec2::new(5.0, -4.0),
+            Vec2::new(10.0, -4.0),
+        ];
+        for w in corners.windows(2) {
+            segments.push(NamedSegment::new(Segment::Line { a: w[0], b: w[1] }, "cap"));
+        }
+        Profile {
+            loops: vec![ProfileLoop { segments }],
+        }
+    };
+    for (w4, r_true) in [(1.0_f64, 10.2_f64), (2.0, 10.24)] {
+        let mut weights = vec![1.0; 9];
+        weights[4] = w4;
+        let nc = NurbsCurve::new(3, knots.clone(), peak_ctrl.clone(), Some(weights)).unwrap();
+        let prof = close_at_5(Segment::Nurbs {
+            curve: nc,
+            reversed: false,
+        });
+        let solid = along_curve_with(&prof, &xz, &path, (0.0, PI), &opts, "p").unwrap();
+        assert!(check::check(&solid).is_empty());
+        let want_y = delta + r_true.hypot(delta);
+        let bb = measure::bbox(&solid);
+        assert!(
+            (bb.max.y - want_y).abs() < tol::LINEAR,
+            "w4={w4} max.y {} vs {want_y}",
+            bb.max.y
+        );
+        assert!(measure::loose_bbox(&solid).max.y >= want_y - tol::LINEAR);
+    }
+
+    let bs = BSpline::new(3, knots, peak_ctrl).unwrap();
+    let peak_bs_prof = close_at_5(Segment::Spline {
+        curve: bs.clone(),
+        reversed: false,
+    });
+    let tilt = Transform::rotation(Vec3::ZERO, Vec3::X, -0.01);
+    let tilted_xz = xz.transformed(&tilt);
+    let tilted_path = Curve::Circle(Circle {
+        frame: Frame::new(Vec3::Y * delta, Vec3::Z, Vec3::X)
+            .unwrap()
+            .transformed(&tilt),
+        radius,
+    });
+    let tilted = along_curve_with(
+        &peak_bs_prof,
+        &tilted_xz,
+        &tilted_path,
+        (0.0, PI),
+        &opts,
+        "t",
+    )
+    .unwrap();
+    assert!(check::check(&tilted).is_empty());
+    let p_mid = bs.eval(0.46);
+    let world_mid = tilted_xz.at(p_mid.x, p_mid.y);
+    let axis_origin = tilt.point(Vec3::Y * delta);
+    let axis_dir = tilt.vector(Vec3::Z);
+    let mut best_y = f64::NEG_INFINITY;
+    for k in 0..=180 {
+        let ang = PI * k as f64 / 180.0;
+        let q = Transform::rotation(axis_origin, axis_dir, ang).point(world_mid);
+        best_y = best_y.max(q.y);
+    }
+    let bb = measure::bbox(&tilted);
+    assert!(
+        bb.max.y >= best_y - tol::LINEAR,
+        "tilted max.y {} below sample {best_y}",
+        bb.max.y
+    );
+
+    // 3. Near-axial revolution query at R = 5000 mm must not lose the true azimuth.
+    let a = Vec3::new(9e-11, 0.0, 1.0).unit().unwrap();
+    let sk = Frame::new(Vec3::ZERO, Vec3::Y.cross(a), Vec3::Y).unwrap();
+    let r_big = 5000.0;
+    let ell = Profile {
+        loops: vec![ProfileLoop {
+            segments: vec![NamedSegment::new(
+                Segment::Ellipse {
+                    center: Vec2::new(r_big, 0.0),
+                    rotation: 0.0,
+                    major: 2.0,
+                    minor: 1.0,
+                    start: 0.0,
+                    sweep: TAU,
+                },
+                "ell",
+            )],
+        }],
+    }
+    .normalized()
+    .unwrap();
+    let ring = revolve(&ell, &sk, Vec3::ZERO, a, TAU, "a").unwrap();
+    let face = ring
+        .face_ids()
+        .find(|&f| matches!(ring.face(f).surface, Surface::Revolution(_)))
+        .unwrap();
+    let actual_z = ring.face(face).surface.eval(FRAC_PI_2, FRAC_PI_2).z;
+    for bb in [
+        measure::bbox(&ring),
+        measure::loose_bbox(&ring),
+        measure::face_bbox(&ring, face),
+    ] {
+        assert!(
+            bb.max.z >= actual_z - 1e-12,
+            "near-axial max.z {} below {actual_z}",
+            bb.max.z
+        );
+    }
+}
+
+#[test]
+fn an_off_plane_arc_sweep_preserves_marginal_starts_and_prior_validation() {
+    let delta = 0.054;
+    let radius = 25.0;
+    let path = Curve::Circle(Circle {
+        frame: Frame::new(Vec3::Y * delta, Vec3::Z, Vec3::X).unwrap(),
+        radius,
+    });
+    let opts = SweepOptions::default();
+
+    // Nonzero start (−π/4, π/4) with profile touching or just inside X = 0 stays valid.
+    let square = Profile::rect(Vec2::ZERO, 4.0, 4.0);
+    let disc = Profile::circle(Vec2::ZERO, 4.0);
+    let range = (-0.25 * PI, 0.25 * PI);
+    for shift in [0.0, 9e-8] {
+        let sk = Frame::new(Vec3::X * (2.0 + shift), Vec3::Y, Vec3::X).unwrap();
+        let b_sq = along_curve_with(&square, &sk, &path, range, &opts, "s").unwrap();
+        assert_turned(&b_sq, FRAC_PI_2 * (2.0 + shift) * 16.0);
+        let b_dc = along_curve_with(&disc, &sk, &path, range, &opts, "s").unwrap();
+        assert_turned(&b_dc, FRAC_PI_2 * (2.0 + shift) * (4.0 * PI));
+    }
+
+    // Touching hole stays Unsupported; section on the opposite side at u0 = 0 stays InvalidInput.
+    let sketch = Frame::new(Vec3::X * radius, Vec3::Y, Vec3::X).unwrap();
+    let mut holed = Profile::rect(Vec2::ZERO, 4.0, 4.0);
+    holed.loops.push(ProfileLoop {
+        segments: vec![NamedSegment::new(
+            Segment::Circle {
+                center: Vec2::new(1.0, 0.0),
+                radius: 1.0,
+                ccw: false,
+            },
+            "hole",
+        )],
+    });
+    let r_touch = along_curve_with(&holed, &sketch, &path, (0.0, FRAC_PI_2), &opts, "s");
+    assert!(matches!(r_touch, Err(Error::Unsupported(_))), "{r_touch:?}");
+
+    let opposite = Frame::new(Vec3::X * -radius, Vec3::Y, Vec3::X).unwrap();
+    let r_opp = along_curve_with(&square, &opposite, &path, (0.0, 0.7), &opts, "s");
+    assert!(matches!(r_opp, Err(Error::InvalidInput(_))), "{r_opp:?}");
 }
 
 #[test]
