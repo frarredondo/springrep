@@ -359,8 +359,14 @@ fn a_smaller_solid_that_reaches_out_of_the_larger_is_not_laid() {
             same: same.clone(),
             kept: true,
         };
-        assert!(between(&pairing(&grown, b)).is_some());
-        between(&pairing(b, &grown)).is_none()
+        assert!(
+            between(&crate::ctx::Ctx::NONE, &pairing(&grown, b))
+                .unwrap()
+                .is_some()
+        );
+        between(&crate::ctx::Ctx::NONE, &pairing(b, &grown))
+            .unwrap()
+            .is_none()
     };
     // A corner of the smaller past the larger's, on the edge that leads up to both.
     let b = block();

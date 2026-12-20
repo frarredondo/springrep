@@ -372,16 +372,20 @@ fn followed(
                 for f in cavity.face_ids().collect::<Vec<_>>() {
                     cavity.set_face_names(f, std::iter::once(inner.clone()).collect());
                 }
-                let wall = paired.and_then(|(own_big, own_small, same)| {
-                    between(&Pairing {
-                        big: s,
-                        small: &cavity,
-                        own_big,
-                        own_small,
-                        same,
-                        kept,
-                    })
-                });
+                let wall = match paired {
+                    Some((own_big, own_small, same)) => between(
+                        ctx,
+                        &Pairing {
+                            big: s,
+                            small: &cavity,
+                            own_big,
+                            own_small,
+                            same,
+                            kept,
+                        },
+                    )?,
+                    None => None,
+                };
                 match wall {
                     Some(out) => Ok(out),
                     None => boolean::twins::difference_in(ctx, s, &cavity),
@@ -426,7 +430,11 @@ fn followed(
                 same: open.iter().map(|&f| (f, f)).collect(),
                 kept,
             });
-            match wall.and_then(|p| between(&p)) {
+            let wall = match wall {
+                Some(p) => between(ctx, &p)?,
+                None => None,
+            };
+            match wall {
                 Some(out) => Ok(out),
                 None => boolean::twins::difference_in(ctx, &outer, &cavity),
             }
@@ -1120,7 +1128,11 @@ pub(crate) fn thicken_in(ctx: &Ctx, s: &Brep, faces: &[FaceId], thickness: f64) 
             .collect(),
         kept,
     });
-    match slab.and_then(|p| between(&p)) {
+    let out = match slab {
+        Some(p) => between(ctx, &p)?,
+        None => None,
+    };
+    match out {
         Some(out) => Ok(out),
         None => boolean::twins::difference_in(ctx, big, small),
     }

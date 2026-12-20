@@ -785,15 +785,18 @@ pub(crate) fn assemble(
     vtol: &[f64],
     pieces: &[PieceGeom],
 ) -> Result<Brep> {
-    assemble_checked(
-        &Ctx::NONE,
-        faces,
-        pool,
-        vtol,
-        pieces,
-        false,
-        &Sampler::default(),
-    )
+    assemble_in(&Ctx::NONE, faces, pool, vtol, pieces)
+}
+
+/// [`assemble`], polling `ctx` as it goes.
+pub(crate) fn assemble_in(
+    ctx: &Ctx,
+    faces: Vec<OutFace>,
+    pool: &[Point3],
+    vtol: &[f64],
+    pieces: &[PieceGeom],
+) -> Result<Brep> {
+    assemble_checked(ctx, faces, pool, vtol, pieces, false, &Sampler::default())
 }
 
 /// As [`assemble`], the faces' domains built with `sampler`, which built domains of the faces'

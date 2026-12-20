@@ -14,6 +14,7 @@ use super::{
 use crate::{
     Result,
     check::coedge_params,
+    ctx::Ctx,
     math::{Point3, Vec2},
     topo::{Brep, CoedgeId, PCurve, SolidId},
 };
@@ -22,15 +23,21 @@ use crate::{
 /// result passes the checker or is an error. Faces merge only within a solid, so the solids of
 /// several are unified one by one: they may touch, as an import's parts seated on a board do.
 pub fn unify(b: &Brep) -> Result<Brep> {
+    unify_in(&Ctx::NONE, b)
+}
+
+/// [`unify`], polling `ctx` as it goes.
+pub(crate) fn unify_in(ctx: &Ctx, b: &Brep) -> Result<Brep> {
     let solids: Vec<SolidId> = b.solid_ids().collect();
     if solids.len() < 2 {
-        return Ok(unify_solid(b)?.unwrap_or_else(|| b.clone()));
+        return Ok(unify_solid(ctx, b)?.unwrap_or_else(|| b.clone()));
     }
     let mut out = Brep::new();
     let mut merged = false;
     for s in solids {
+        ctx.poll()?;
         let one = solids_of(b, &[s]);
-        match unify_solid(&one)? {
+        match unify_solid(ctx, &one)? {
             Some(u) => {
                 merged = true;
                 out.append(&u);
@@ -46,7 +53,7 @@ pub fn unify(b: &Brep) -> Result<Brep> {
 /// One solid with its same-domain neighbours merged; `None` where no two faces merge. Faces merge
 /// on exact surfaces, so an imported solid's local tolerances only follow the edges and vertices
 /// that remain.
-fn unify_solid(b: &Brep) -> Result<Option<Brep>> {
+fn unify_solid(ctx: &Ctx, b: &Brep) -> Result<Option<Brep>> {
     let (faces, pool, vtol, pieces) = sewing_parts(b);
     let n = faces.len();
     let partners = sew::pair_uses(&faces, &pieces)?;
@@ -54,7 +61,7 @@ fn unify_solid(b: &Brep) -> Result<Option<Brep>> {
     if merged.len() == n {
         return Ok(None);
     }
-    sew::assemble(merged, &pool, &vtol, &pieces).map(Some)
+    sew::assemble_in(ctx, merged, &pool, &vtol, &pieces).map(Some)
 }
 
 /// The faces of `b` as a boolean keeps them, with the vertices, their tolerances and the edges

@@ -18,7 +18,7 @@ mod splits;
 use super::{move_faces_pinned_in, near_uv, pole_v};
 use crate::{
     Error, Result,
-    boolean::{csi::signed_distance, unify},
+    boolean::{csi::signed_distance, unify_in},
     ctx::Ctx,
     geom::{Cone, Surface},
     math::{Frame, Point3, Vec2},
@@ -201,7 +201,7 @@ pub(crate) fn through(
             Ok(out) if changed => {
                 let kept: HashSet<FaceId> = from.values().copied().collect();
                 let closed = b.face_ids().filter(|f| !kept.contains(f)).collect();
-                return Ok((unify(&out)?, closed));
+                return Ok((unify_in(ctx, &out)?, closed));
             }
             Ok(out) => return Ok((out, Vec::new())),
             Err(Error::Canceled) => return Err(Error::Canceled),
@@ -360,7 +360,9 @@ pub(crate) fn through(
                 Err(Error::Canceled) => return Err(Error::Canceled),
                 Err(_) => None,
             };
-            if near.is_some_and(|near| passing(&near, path_of)) {
+            if let Some(near) = near
+                && passing(ctx, &near, path_of)?
+            {
                 return Err(Error::InvalidInput(
                     "faces moved through each other: nothing of the solid is left".into(),
                 ));
@@ -385,7 +387,11 @@ pub(crate) fn through(
 /// left that faces another face head on, their outward normals opposite: the two would pass
 /// through each other. A face that closes onto its own axis or apex, as a cone's side shrinking
 /// to its apex, passes no other face. `path_of` gives the path of each face that moves.
-fn passing<'a>(near: &Brep, path_of: impl Fn(FaceId) -> Option<&'a Path<'a>>) -> bool {
+fn passing<'a>(
+    ctx: &Ctx,
+    near: &Brep,
+    path_of: impl Fn(FaceId) -> Option<&'a Path<'a>>,
+) -> Result<bool> {
     let outward = |f: FaceId, p: Point3| {
         let face = near.face(f);
         let uv = crate::measure::face_params(near, f, p);
@@ -409,19 +415,28 @@ fn passing<'a>(near: &Brep, path_of: impl Fn(FaceId) -> Option<&'a Path<'a>>) ->
         Surface::Torus(t) => t.minor <= CLOSED,
         _ => false,
     };
-    near.face_ids().any(|f| {
+    for f in near.face_ids() {
+        ctx.poll()?;
         let Some(path) = path_of(f).filter(|_| !closed_on_itself(f)) else {
-            return false;
+            continue;
         };
         let Some(p) = point(f) else {
-            return false;
+            continue;
         };
-        let left = path(1.0).map_or(0.0, |end| signed_distance(&end, p).abs());
-        left > CLOSED
+        let left = match path(1.0) {
+            Ok(end) => signed_distance(&end, p).abs(),
+            Err(Error::Canceled) => return Err(Error::Canceled),
+            Err(_) => 0.0,
+        };
+        if left > CLOSED
             && near
                 .face_ids()
                 .any(|g| g != f && outward(f, p).dot(outward(g, p)) < -1.0 + tol::TANGENT)
-    })
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// The most corners of four faces [`pulled_apart`] tries every way to pull apart together.

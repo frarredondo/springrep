@@ -383,6 +383,7 @@ fn slabbed(ctx: &Ctx, b: &Brep, by: &HashMap<FaceId, f64>) -> Result<Brep> {
         if b.face(f).reversed { -n } else { n }
     };
     for e in b.edge_ids() {
+        ctx.poll()?;
         let uses: Vec<FaceId> = b
             .coedge_ids()
             .filter(|&c| b.coedge(c).edge == e)
