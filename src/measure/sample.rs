@@ -8,7 +8,7 @@ use crate::{
     ctx::Ctx,
     geom::Surface,
     math::{Aabb, Point3, Vec2, Vec3},
-    numeric::integrate,
+    numeric::integrate_in,
     topo::{Brep, EdgeId, FaceId, SolidId},
 };
 
@@ -33,7 +33,7 @@ pub(crate) fn edge_length_in(ctx: &Ctx, b: &Brep, e: EdgeId) -> Result<f64> {
     let mut total = 0.0;
     for w in cuts.windows(2) {
         ctx.poll()?;
-        total += integrate(&mut speed, w[0], w[1], 1e-10);
+        total += integrate_in(ctx, &mut speed, w[0], w[1], 1e-10)?;
     }
     Ok(total)
 }
