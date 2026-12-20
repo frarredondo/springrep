@@ -423,6 +423,18 @@ fn angle_axis(s: &Surface) -> Option<(Point3, Vec3)> {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many times this thread entered [`azimuth_lift`].
+    static AZIMUTH_LIFTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// How many times this thread has entered [`azimuth_lift`].
+#[cfg(test)]
+pub(crate) fn azimuth_lifts() -> usize {
+    AZIMUTH_LIFTS.with(std::cell::Cell::get)
+}
+
 /// The `u` of the image of curve `c` at `end`, where its image at `tm` is `mid` and `u` is the
 /// angle about the surface's axis ([`angle_axis`]), followed exactly along the curve rather than
 /// step by step: `None` for any other surface, where the curve meets the plane below within
@@ -441,6 +453,8 @@ fn angle_axis(s: &Surface) -> Option<(Point3, Vec3)> {
 /// one way or the other as the surface's `∂S/∂u` turns about the axis. A curve that ends on the
 /// opposite half-plane ends at φ = ±π on the side it arrives from.
 pub(crate) fn azimuth_lift(s: &Surface, c: &Curve, tm: f64, mid: Vec2, end: f64) -> Option<f64> {
+    #[cfg(test)]
+    AZIMUTH_LIFTS.with(|n| n.set(n.get() + 1));
     let (o, z) = angle_axis(s)?;
     let radial = |t: f64| {
         let d = c.eval(t) - o;
