@@ -5936,4 +5936,106 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn near_ranges_keeps_crossings_on_closely_spaced_folded_nurbs_sheets() {
+        use crate::geom::Line;
+        // A degree (2, 1) surface folded back on itself with flat sheets at z = 0 and z = 0.05
+        // over x in [0, 3], y in [0, 4], joined by a bend near x = 4.
+        let profile = [
+            (0.0, 0.0),
+            (2.0, 0.0),
+            (4.0, 0.0),
+            (4.0, 0.05),
+            (2.0, 0.05),
+            (0.0, 0.05),
+        ];
+        let mut pts = Vec::with_capacity(profile.len() * 2);
+        for &(x, z) in &profile {
+            pts.push(Point3::new(x, 0.0, z));
+            pts.push(Point3::new(x, 4.0, z));
+        }
+        let surface = Surface::Nurbs(Box::new(
+            NurbsSurface::new(
+                (2, 1),
+                (
+                    vec![0.0, 0.0, 0.0, 0.25, 0.5, 0.75, 1.0, 1.0, 1.0],
+                    vec![0.0, 0.0, 1.0, 1.0],
+                ),
+                (profile.len(), 2),
+                pts,
+                None,
+            )
+            .unwrap(),
+        ));
+        let Surface::Nurbs(n) = &surface else {
+            unreachable!()
+        };
+        let bound = padded_box(n.hull_box());
+        let search = |curve: &Curve, range: (f64, f64), along: bool| {
+            let mut boxes = CurveBoxes::default();
+            let whole = padded_box(boxes.bbox(curve, range.0, range.1));
+            let ranges = near_ranges_by(curve, range, whole, &surface, &bound, along, &mut boxes);
+            let mut ts = Vec::new();
+            let mut on_surface = false;
+            for &r in &ranges {
+                let hits = crate::boolean::csi::proved_curve_surface(curve, r, &surface)
+                    .unwrap_or_else(|| curve_surface_in(curve, r, &surface, &mut boxes));
+                on_surface |= hits.on_surface;
+                ts.extend(hits.ts);
+            }
+            ts.sort_by(f64::total_cmp);
+            (ranges, ts, on_surface)
+        };
+
+        // 1. Transverse line piercing both closely spaced sheets at z = 0 and z = 0.05.
+        let both = Curve::Line(Line {
+            origin: Point3::new(1.0, 2.0, -1.0),
+            dir: Vec3::Z,
+        });
+        for along in [true, false] {
+            let (_, ts, on_surface) = search(&both, (0.0, 2.0), along);
+            assert!(!on_surface);
+            assert_eq!(ts.len(), 2, "along={along} ts={ts:?}");
+            assert!((ts[0] - 1.0).abs() < 1e-9, "ts={ts:?}");
+            assert!((ts[1] - 1.05).abs() < 1e-9, "ts={ts:?}");
+        }
+
+        // 2. Line stopping in the gap between the sheets after crossing only the bottom sheet.
+        for along in [true, false] {
+            let (_, ts, on_surface) = search(&both, (0.0, 1.025), along);
+            assert!(!on_surface);
+            assert_eq!(ts.len(), 1, "along={along} ts={ts:?}");
+            assert!((ts[0] - 1.0).abs() < 1e-9, "ts={ts:?}");
+        }
+
+        // 3. Line lying inside the bottom sheet directly beneath the second sheet 0.05 above it.
+        let on_bottom = Curve::Line(Line {
+            origin: Point3::new(0.2, 2.0, 0.0),
+            dir: Vec3::X,
+        });
+        for along in [true, false] {
+            let (ranges, _, on_surface) = search(&on_bottom, (0.0, 2.0), along);
+            assert_eq!(ranges, vec![(0.0, 2.0)], "along={along}");
+            assert!(on_surface, "along={along}");
+        }
+
+        // 4. Line running through the gap between the sheets has no crossing.
+        let in_gap = Curve::Line(Line {
+            origin: Point3::new(0.2, 2.0, 0.025),
+            dir: Vec3::X,
+        });
+        for along in [true, false] {
+            let (_, ts, on_surface) = search(&in_gap, (0.0, 2.0), along);
+            assert!(!on_surface && ts.is_empty(), "along={along} ts={ts:?}");
+        }
+
+        // 5. Line well clear of both sheets drops its entire stretch.
+        let far = Curve::Line(Line {
+            origin: Point3::new(0.2, 2.0, 5.0),
+            dir: Vec3::X,
+        });
+        let (ranges, _, _) = search(&far, (0.0, 2.0), true);
+        assert!(ranges.is_empty(), "ranges={ranges:?}");
+    }
 }
