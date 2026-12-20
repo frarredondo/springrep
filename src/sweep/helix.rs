@@ -794,14 +794,27 @@ pub(crate) fn assemble(
             }
             let nv = pts.len();
             let mut net = Vec::with_capacity(nv * (m.knots.len() - m.degree - 1));
-            let cols: Vec<Vec<Point3>> = pts.iter().map(|&p| (m.column)(p)).collect();
-            for row in 0..cols[0].len() {
-                net.extend(cols.iter().map(|c| c[row]));
+            let mut cols: Vec<Vec<Point3>> = Vec::with_capacity(nv);
+            for &p in &pts {
+                ctx.poll()?;
+                cols.push((m.column)(p));
             }
             let nu = cols[0].len();
-            let weights = w
-                .as_ref()
-                .map(|w| (0..nu).flat_map(|_| w.iter().copied()).collect());
+            for row in 0..nu {
+                ctx.poll()?;
+                net.extend(cols.iter().map(|c| c[row]));
+            }
+            let weights = match &w {
+                Some(w) => {
+                    let mut out = Vec::with_capacity(nu * w.len());
+                    for _ in 0..nu {
+                        ctx.poll()?;
+                        out.extend(w.iter().copied());
+                    }
+                    Some(out)
+                }
+                None => None,
+            };
             let mut spline = NurbsSurface::new(
                 (m.degree, r.degree),
                 (m.knots.clone(), r.knots.clone()),
