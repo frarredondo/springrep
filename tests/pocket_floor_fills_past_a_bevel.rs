@@ -414,6 +414,58 @@ fn a_pocket_floor_fill_runs_into_a_notch_past_the_axis() {
 }
 
 #[test]
+fn a_pocket_floor_fill_leaves_a_notch_by_a_corner_on_the_circle_through_its_mouth() {
+    // The notch's sides slant out from (4, 0.1) and back from (4.2, 1.2) to meet at x = 4.1 on the
+    // circle through the corner of its mouth, so the walk leaves the notch just at that corner.
+    // Nearer circles run into the notch to its lower side.
+    let end = (5.0 * NOTCHED.cos(), 5.0 * NOTCHED.sin());
+    let (foot, mouth) = (4_f64.hypot(2.25), 4_f64.hypot(1.2));
+    let corner = (4.1, (mouth * mouth - 4.1 * 4.1).sqrt());
+    let length = |q: f64| {
+        let (above, below) = if q > foot {
+            let bevel = crossing(q, (4.0, 2.25), end);
+            (bevel, bevel)
+        } else if q > mouth {
+            ((4.0 / q).acos(), (4.0 / q).acos())
+        } else {
+            (crossing(q, (4.0, 0.1), corner), (4.0 / q).acos())
+        };
+        q * (TAU - above - below)
+    };
+    let want = [false, true].map(|round| gain(5.0, 0.9, round, length, &[foot, mouth]));
+    let corners = [
+        (4.0, -2.25),
+        (4.0, 0.1),
+        corner,
+        (4.2, 1.2),
+        (4.0, 1.2),
+        (4.0, 2.25),
+    ];
+    fills_adding(pocket(5.0, NOTCHED, &corners), 5.0, 0.9, want, 3);
+}
+
+#[test]
+fn a_pocket_floor_fill_a_hair_past_a_notch_mouth_is_refused_as_a_blend() {
+    // Fills a hair wider than reach the corner of the notch's mouth meet its back under 1e-7 from
+    // where the circle through the mouth crosses it, too close for a step between.
+    let mouth = 5.0 - 4_f64.hypot(1.2);
+    for (b, arc) in placed(notched(0.1, 1.2), 5.0) {
+        for d in [mouth + 1e-12, mouth + 1e-8] {
+            for out in [
+                chamfer_edges(&b, &[arc], d, "fill"),
+                fillet_edges(&b, &[arc], d, "fill"),
+            ] {
+                let err = out.expect_err("a step within the tolerance");
+                assert!(
+                    err.to_string().contains("a blend on a circle"),
+                    "{d}: {err}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn a_pocket_floor_fill_leaves_what_lies_behind_the_walls_past_the_bevel() {
     // The fill turns on into the walls past each bevel. Behind them lie the back of a plate 0.27
     // behind a flat at x = 4.38, or a second pocket there, or holes through the rib of the first
