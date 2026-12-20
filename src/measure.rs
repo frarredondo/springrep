@@ -3036,7 +3036,11 @@ fn stationary(s: &Surface, polys: &[Vec<Vec2>], e: Vec3, starts: Option<Vec<Vec2
                 }
             }
         }
-        Surface::Revolution(_) | Surface::Ruled(_) | Surface::Nurbs(_) => {
+        Surface::Revolution(r) => {
+            let (lo, hi) = uv_bounds(polys);
+            cands.extend(revolution_stationary(r, lo, hi, e));
+        }
+        Surface::Ruled(_) | Surface::Nurbs(_) => {
             let (lo, hi) = uv_bounds(polys);
             let n = 12;
             let starts = starts.unwrap_or_else(|| {
@@ -3088,6 +3092,168 @@ fn stationary(s: &Surface, polys: &[Vec<Vec2>], e: Vec3, starts: Option<Vec<Vec2
         .into_iter()
         .filter_map(|uv| in_face(s, polys, uv))
         .collect()
+}
+
+/// Stationary points of `S(u, v)·e` on a surface of revolution over `v ∈ [lo.y, hi.y]`.
+///
+/// Decomposing `e = e_a·a + perp·e_hat` with `e_hat ⊥ a`, each point of the generator at `v`
+/// traces `O·e + e_a·h(v) + perp·ρ(v)·cos(u + φ(v))`, so `∂/∂u = 0` fixes `u = −φ(v)` or
+/// `π − φ(v)` in closed form and `∂/∂v = 0` reduces to the 1D root `e_a·h′(v) ± perp·ρ′(v) = 0`.
+fn revolution_stationary(r: &crate::geom::Revolution, lo: Vec2, hi: Vec2, e: Vec3) -> Vec<Vec2> {
+    if !lo.y.is_finite() || !hi.y.is_finite() || lo.y >= hi.y {
+        return Vec::new();
+    }
+    let Some(a) = r.axis.unit() else {
+        return Vec::new();
+    };
+    let e_a = e.dot(a);
+    let e_perp = e - a * e_a;
+    let perp = e_perp.norm();
+    if perp <= 1e-12 {
+        let mut out = Vec::new();
+        for v in r.curve.extremes(a, lo.y, hi.y) {
+            for k in 0..4 {
+                let u = lo.x + (hi.x - lo.x) * (k as f64 + 0.5) / 4.0;
+                out.push(Vec2::new(u, v));
+            }
+        }
+        return out;
+    }
+    let e_hat = e_perp * (1.0 / perp);
+    let b_hat = a.cross(e_hat);
+    let eval = |v: f64| -> Option<(f64, f64, f64, f64, f64)> {
+        let (p, dq, ddq) = r.curve.d2(v);
+        let q = p - r.origin;
+        let (x, y) = (q.dot(e_hat), q.dot(b_hat));
+        let rho = x.hypot(y);
+        if rho <= 1e-12 {
+            return None;
+        }
+        let (dx, dy, dh) = (dq.dot(e_hat), dq.dot(b_hat), dq.dot(a));
+        let (ddx, ddy, ddh) = (ddq.dot(e_hat), ddq.dot(b_hat), ddq.dot(a));
+        let rho1 = (x * dx + y * dy) / rho;
+        let rho2 = (dx * dx + dy * dy + x * ddx + y * ddy - rho1 * rho1) / rho;
+        Some((y.atan2(x), dh, ddh, rho1, rho2))
+    };
+    let mut cuts = vec![lo.y];
+    cuts.extend(r.curve.breakpoints(lo.y, hi.y));
+    cuts.push(hi.y);
+    cuts.sort_by(f64::total_cmp);
+    cuts.dedup();
+    let per = if cuts.len() > 2 { 8 } else { 12 };
+    let mut vs = Vec::with_capacity((cuts.len() - 1) * per + 1);
+    for w in cuts.windows(2) {
+        for k in 0..per {
+            vs.push(w[0] + (w[1] - w[0]) * k as f64 / per as f64);
+        }
+    }
+    vs.push(hi.y);
+    let samples: Vec<_> = vs.iter().map(|&v| eval(v)).collect();
+    let mut out = Vec::new();
+    for sign in [1.0_f64, -1.0] {
+        let g_of = |st: (f64, f64, f64, f64, f64)| {
+            (
+                e_a * st.1 + sign * perp * st.3,
+                e_a * st.2 + sign * perp * st.4,
+            )
+        };
+        let push = |out: &mut Vec<Vec2>, v: f64, phi: f64| {
+            let u = if sign > 0.0 {
+                -phi
+            } else {
+                std::f64::consts::PI - phi
+            };
+            out.push(Vec2::new(u, v));
+        };
+        let gs: Vec<Option<f64>> = samples.iter().map(|s| s.map(|st| g_of(st).0)).collect();
+        for k in 0..vs.len().saturating_sub(1) {
+            let (Some(ga), Some(gb)) = (gs[k], gs[k + 1]) else {
+                continue;
+            };
+            if ga == 0.0
+                && let Some(st) = samples[k]
+            {
+                push(&mut out, vs[k], st.0);
+                continue;
+            }
+            if ga * gb > 0.0 {
+                continue;
+            }
+            let (mut a_v, mut b_v, mut fa) = (vs[k], vs[k + 1], ga);
+            let mut v = 0.5 * (a_v + b_v);
+            for _ in 0..52 {
+                let tol = 1e-13 * (1.0 + a_v.abs() + b_v.abs());
+                if (b_v - a_v).abs() <= tol {
+                    break;
+                }
+                let Some(st) = eval(v) else {
+                    v = 0.5 * (a_v + b_v);
+                    break;
+                };
+                let (fv, dfv) = g_of(st);
+                if fv == 0.0 {
+                    break;
+                }
+                if fa * fv <= 0.0 {
+                    b_v = v;
+                } else {
+                    a_v = v;
+                    fa = fv;
+                }
+                let cand = if dfv.abs() > 1e-15 {
+                    v - fv / dfv
+                } else {
+                    f64::NAN
+                };
+                let next = if cand > a_v && cand < b_v {
+                    cand
+                } else {
+                    0.5 * (a_v + b_v)
+                };
+                if (next - v).abs() <= 1e-13 * (1.0 + v.abs()) {
+                    v = next;
+                    break;
+                }
+                v = next;
+            }
+            if let Some(st) = eval(v) {
+                push(&mut out, v, st.0);
+            }
+        }
+        // Catch tangent roots where `g` touches zero without changing sign.
+        for k in 0..vs.len() {
+            let Some(gk) = gs[k] else {
+                continue;
+            };
+            let prev = k == 0 || gs[k - 1].is_none_or(|g| gk.abs() <= g.abs());
+            let next = k + 1 == vs.len() || gs[k + 1].is_none_or(|g| gk.abs() <= g.abs());
+            if !(prev && next) {
+                continue;
+            }
+            let mut v = vs[k];
+            for _ in 0..30 {
+                let Some(st) = eval(v) else {
+                    break;
+                };
+                let (fv, dfv) = g_of(st);
+                if dfv.abs() <= 1e-15 {
+                    break;
+                }
+                let dv = -fv / dfv;
+                let nv = (v + dv).clamp(lo.y, hi.y);
+                if dv.abs() < 1e-13 * (1.0 + nv.abs()) {
+                    if let Some(end) = eval(nv)
+                        && g_of(end).0.abs() <= 1e-9 * (1.0 + end.1.abs() + end.3.abs())
+                    {
+                        push(&mut out, nv, end.0);
+                    }
+                    break;
+                }
+                v = nv;
+            }
+        }
+    }
+    out
 }
 
 /// Where to look for a B-spline face's stationary points along axis `i`: a few points in each
