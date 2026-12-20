@@ -7612,6 +7612,7 @@ fn fill_past_short_edge(
     let (mut turn, mut farthest) = (0.0, 0.0_f64);
     let mut walked = Vec::new();
     let mut rest = None;
+    let mut back = None;
     for step in 1..n {
         let c = lp.coedges[if forward {
             (at + step) % n
@@ -7649,15 +7650,22 @@ fn fill_past_short_edge(
         }
         farthest = farthest.max(turn);
         path.push(e);
-        if meets.is_some() {
+        if let Some(t) = meets {
+            let again = t + 2.0 * gap.sqrt();
+            if again <= length {
+                let x = a + u * again;
+                back = Some(turn + way * e.cross(x).atan2(e.dot(x)));
+            }
             rest = Some((c, b));
             break;
         }
     }
     let (last, b) = rest?;
     let m = path[path.len() - 1];
-    let stop = farthest + 1e-2;
-    if stop >= PI {
+    // The nearest circle may come back in across the same edge, where a fill past the far end
+    // meets that edge, and the ring stops well short of there.
+    let stop = farthest + back.map_or(1e-2, |t| (0.25 * (t - farthest)).min(1e-2));
+    if stop <= farthest || stop >= PI {
         return None;
     }
     let turned = |t: f64, r: f64| {
