@@ -9,7 +9,7 @@
 //! stations double until every column stays within a tenth of the tolerance of its track between them.
 
 use super::frenet;
-use super::helix::{Helix, Motion, Seg, assemble, helix, segs};
+use super::helix::{Helix, Motion, Seg, assemble, helix, nodes, reach, screwed, segs, walls};
 use crate::{
     Error, Result,
     ctx::Ctx,
@@ -17,8 +17,8 @@ use crate::{
     geom::{Circle, Curve},
     loft::rail::{Across, Hom, hom, interpolation_pieces, point},
     math::{Frame, Point3, Vec2, Vec3},
-    profile::Profile,
-    sweep::{extrude, revolve},
+    profile::{NamedSegment, Profile},
+    sweep::{extrude, extrude_run, revolve, revolve_run},
     tol,
 };
 
@@ -311,6 +311,71 @@ pub fn along_curve_with(
         .collect::<Result<_>>()?;
     let motion = track.fitted(&profile, &loops, &frame, length, &breaks)?;
     assemble(&Ctx::NONE, &loops, frame, &motion, feature)
+}
+
+/// The walls `run`, drawn on `sketch`, sweeps along `path` over `range` as [`along_curve_with`]
+/// sweeps a profile, added to `b`. Each face fronts along its segment's tangent crossed with the
+/// sketch normal, carried along the path; a straight untwisted path square to the sketch extrudes
+/// the run either way.
+pub(crate) fn along_curve_run(
+    b: &mut Brep,
+    run: &[NamedSegment],
+    sketch: &Frame,
+    path: &Curve,
+    range: (f64, f64),
+    options: &SweepOptions,
+    feature: &str,
+) -> Result<Vec<FaceId>> {
+    let ctx = &Ctx::NONE;
+    let (profile, closed) = Profile::run(run)?;
+    let track = Track::new(sketch, path, range, options)?;
+    let Track {
+        start,
+        t0,
+        on_start,
+        ..
+    } = track;
+    let twist = options.twist;
+    let ahead = sketch.z.dot(t0) > 0.0;
+    let normal = sketch.z;
+    let mut faces = Vec::new();
+    if let Some(length) = track.straight() {
+        let origin = if on_start { start } else { sketch.origin };
+        if twist.abs() <= tol::ANGULAR {
+            let (z, distance) = if ahead { (t0, length) } else { (-t0, -length) };
+            let placed = Frame::new(origin, z, sketch.x)?;
+            return extrude_run(b, run, &placed, distance, feature);
+        }
+        if ahead {
+            let screw = track.screw(length);
+            if screw.rise <= tol::LINEAR {
+                return invalid("a twisted extrusion must rise");
+            }
+            let placed = Frame::new(origin, t0, sketch.x)?;
+            let loops = [segs(ctx, &profile.loops[0], &placed)?];
+            let nodes = nodes(twist.abs(), reach(&loops, &screw, 0.0));
+            let motion = Motion {
+                velocity: Box::new(move |_| normal),
+                ..screwed(&screw, twist.abs(), &nodes, &placed)
+            };
+            walls(ctx, b, &loops[0], closed, &motion, feature, &mut faces)?;
+            return Ok(faces);
+        }
+    }
+    if let Some(circle) = track.turning()
+        && (circle.frame.origin - sketch.origin).dot(sketch.z).abs() <= tol::LINEAR
+    {
+        let (origin, axis) = (circle.frame.origin, circle.frame.z);
+        return revolve_run(b, run, sketch, origin, axis, range.1 - range.0, feature);
+    }
+    let (length, breaks) = track.spans()?;
+    let loops = [segs(ctx, &profile.loops[0], sketch)?];
+    let motion = Motion {
+        velocity: Box::new(move |_| normal),
+        ..track.fitted(&profile, &loops, sketch, length, &breaks)?
+    };
+    walls(ctx, b, &loops[0], closed, &motion, feature, &mut faces)?;
+    Ok(faces)
 }
 
 /// A path sweep's sketch, path, range and options, checked, and the path's start.
@@ -622,7 +687,7 @@ fn arc_length(path: &Curve, a: f64, b: f64) -> f64 {
         .sum()
 }
 
-use crate::topo::Brep;
+use crate::topo::{Brep, FaceId};
 
 #[cfg(test)]
 mod tests {
