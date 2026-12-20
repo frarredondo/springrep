@@ -1797,10 +1797,8 @@ fn wedge(floor: Surface, wall: Surface) -> Brep {
 /// strip of 8 × 1 over the run of 8; inside, less the two triangles past the bisector of the 60°
 /// wedge, each of area t²·cot 30° / 2; outside, the sector of 120° between the normals of area
 /// t²·π/3, or the kite of the moved faces' meeting of area t²·cot 30°, each to within 1e-9 of
-/// itself. Unless `sharp_outside`, the sharp corner outside is expected refused as
-/// unsupported: it carries each moved face 1·cot 30° past its edge, further than the offset fitted
-/// over the face's parameters reaches.
-fn thickened_wedge(sheet: &Brep, sharp_outside: bool) {
+/// itself. The sharp corner outside carries each moved face 1·cot 30° past its edge.
+fn thickened_wedge(sheet: &Brep) {
     let (t, run) = (1.0, RUN.1 - RUN.0);
     let strips = 2.0 * WIDTH * t;
     let s3 = 3f64.sqrt();
@@ -1810,11 +1808,6 @@ fn thickened_wedge(sheet: &Brep, sharp_outside: bool) {
         (0.0, t, Corners::Rounded, run * (strips + t * t * PI / 3.0)),
         (0.0, t, Corners::Sharp, run * (strips + t * t * s3)),
     ] {
-        if back > 0.0 && corners == Corners::Sharp && !sharp_outside {
-            let refused = thicken(sheet, front, back, corners, "t");
-            assert!(matches!(refused, Err(Error::Unsupported(_))), "{refused:?}");
-            continue;
-        }
         let out = thicken(sheet, front, back, corners, "t")
             .unwrap_or_else(|e| panic!("{front} {back} {corners:?}: {e}"));
         let issues = check::check(&out);
@@ -1854,7 +1847,7 @@ fn a_wedge_of_turned_planes_thickens_across_its_crease_on_a_meridian() {
     let floor = turned_plane(Vec3::Z);
     let wall = turned_plane(Vec3::X.cross(up_wall()));
     let sheet = wedge(floor, wall);
-    thickened_wedge(&sheet, true);
+    thickened_wedge(&sheet);
 }
 
 /// The ruled surface between the lines from (2, 0, 0) and (10, 0, 0) along `across`, each run 8:
@@ -1878,7 +1871,7 @@ fn ruled_plane(across: Vec3) -> Surface {
 #[test]
 fn a_wedge_of_ruled_planes_thickens_across_its_crease_on_a_ruling() {
     let sheet = wedge(ruled_plane(Vec3::Y), ruled_plane(up_wall()));
-    thickened_wedge(&sheet, false);
+    thickened_wedge(&sheet);
 }
 
 /// The biquadratic Bézier patch of the plane through the x axis holding `across`, its net at
@@ -1895,7 +1888,7 @@ fn b_spline_plane(across: Vec3) -> Surface {
 #[test]
 fn a_wedge_of_b_spline_planes_thickens_across_its_crease_on_an_isoparametric_line() {
     let sheet = wedge(b_spline_plane(Vec3::Y), b_spline_plane(up_wall()));
-    thickened_wedge(&sheet, false);
+    thickened_wedge(&sheet);
 }
 
 /// `sheet` thickened 1 to either side, rounded or sharp, is refused as unsupported every way, for

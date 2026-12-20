@@ -322,8 +322,8 @@ impl Basis {
     }
 
     // The normal costs one derivative at each inner knot. Keep at least continuity of position.
-    fn offset_knots(&self, p: usize) -> Vec<f64> {
-        let (a, b) = self.domain();
+    // The knots run over `(a, b)`, the domain or the domain carried on past its ends.
+    fn offset_knots(&self, p: usize, (a, b): (f64, f64)) -> Vec<f64> {
         let mut knots = vec![a; p + 1];
         for run in self.knots[self.degree + 1..self.n].chunk_by(|x, y| x == y) {
             if a < run[0] && run[0] < b {
@@ -2226,13 +2226,16 @@ impl NurbsSurface {
     }
 
     /// Fit the offset at the Greville abscissae in homogeneous coordinates. The weight
-    /// function is already in this basis, so a circular section can stay exact.
+    /// function is already in this basis, so a circular section can stay exact. The fit runs over
+    /// `reach`, the domain or, along a parameter that is not periodic, the domain carried on past
+    /// its ends, where the end spans' polynomials continue.
     pub(crate) fn offset_in_own_basis(
         &self,
         at: &dyn Fn(f64, f64) -> Point3,
         accuracy: f64,
+        reach: ((f64, f64), (f64, f64)),
     ) -> Option<Self> {
-        self.offset_fit(at, accuracy, self.degrees())
+        self.offset_fit(at, accuracy, self.degrees(), reach)
     }
 
     fn offset_fit(
@@ -2240,10 +2243,11 @@ impl NurbsSurface {
         at: &dyn Fn(f64, f64) -> Point3,
         accuracy: f64,
         (pu, pv): (usize, usize),
+        (ru, rv): ((f64, f64), (f64, f64)),
     ) -> Option<Self> {
         let elevated = (pu, pv) != self.degrees();
         let mut try_higher = !elevated && self.weights.is_none() && (pu == 3 || pv == 3);
-        let (mut ku, mut kv) = (self.bu.offset_knots(pu), self.bv.offset_knots(pv));
+        let (mut ku, mut kv) = (self.bu.offset_knots(pu, ru), self.bv.offset_knots(pv, rv));
         for pass in 0..=12 {
             let (nu, nv) = (ku.len() - pu - 1, kv.len() - pv - 1);
             // Allow a few more local splits at tight bends, within the
@@ -2336,11 +2340,11 @@ impl NurbsSurface {
             // try degree six from the original breaks. Keep the original fit
             // as a fallback and never raise an axis which needs no refinement.
             if try_higher && pass >= 2 {
-                let degree = |basis: &Basis, count: usize, finer: &[bool]| {
+                let degree = |basis: &Basis, count: usize, finer: &[bool], reach| {
                     let splits = finer.iter().filter(|&&f| f).count();
                     if basis.degree == 3
                         && splits > 0
-                        && count + splits > basis.offset_knots(6).len() - 7
+                        && count + splits > basis.offset_knots(6, reach).len() - 7
                     {
                         6
                     } else {
@@ -2348,12 +2352,12 @@ impl NurbsSurface {
                     }
                 };
                 let raised = (
-                    degree(&self.bu, nu, &finer_u),
-                    degree(&self.bv, nv, &finer_v),
+                    degree(&self.bu, nu, &finer_u, ru),
+                    degree(&self.bv, nv, &finer_v, rv),
                 );
                 if raised != (pu, pv) {
                     try_higher = false;
-                    if let Some(smaller) = self.offset_fit(at, accuracy, raised) {
+                    if let Some(smaller) = self.offset_fit(at, accuracy, raised, (ru, rv)) {
                         return Some(smaller);
                     }
                 }

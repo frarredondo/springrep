@@ -344,7 +344,7 @@ fn a_spline_sphere_octant_offset_is_the_octant_of_the_grown_sphere() {
 }
 
 #[test]
-fn a_spline_quarter_cylinder_offset_keeps_its_arc_exact_in_its_domain() {
+fn a_spline_quarter_cylinder_offset_keeps_its_arc_exact_in_and_past_its_domain() {
     use std::f64::consts::FRAC_1_SQRT_2 as H;
     let arc = [(5., 0.), (5., 5.), (0., 5.)];
     let ctrl = arc
@@ -355,23 +355,17 @@ fn a_spline_quarter_cylinder_offset_keeps_its_arc_exact_in_its_domain() {
     let weights = Some(vec![1., 1., H, H, 1., 1.]);
     let n = crate::geom::NurbsSurface::new((2, 1), knots, (3, 2), ctrl, weights).unwrap();
     let s = crate::geom::Surface::Nurbs(Box::new(n));
-    for (v, error) in [((0., 1.), 1e-12), ((-0.1, 1.1), 2.0 * OFFSET_FIT)] {
+    for v in [(0., 1.), (-0.1, 1.1)] {
         let off = offset_fitted(&s, 1.0, ((0., 1.), v)).unwrap();
         let crate::geom::Surface::Nurbs(n) = &off else {
             panic!("the offset is a spline")
         };
-        if v == (0., 1.) {
-            assert_eq!(n.span_counts(), (1, 1));
-        } else {
-            // Past the domain the blocks need refinement only round the arc.
-            let (u_spans, v_spans) = n.span_counts();
-            assert_eq!(v_spans, 8);
-            assert!(u_spans > 8);
-        }
+        // Past the domain the fit runs on in the spline's own basis, its end spans continued.
+        assert_eq!(n.span_counts(), (1, 1));
         for i in 0..=37 {
             for j in 0..=37 {
                 let p = n.eval(i as f64 / 37.0, v.0 + (v.1 - v.0) * j as f64 / 37.0);
-                assert!((p.x.hypot(p.y) - 6.0).abs() <= error, "{p:?}");
+                assert!((p.x.hypot(p.y) - 6.0).abs() <= 1e-12, "{p:?}");
             }
         }
     }

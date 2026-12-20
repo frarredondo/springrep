@@ -318,9 +318,9 @@ fn moved(ctx: &Ctx, sheet: &Brep, d: f64, feature: &str) -> Result<Brep> {
         ));
     }
     // A surface with no exact offset is moved onto one fitted over its face's parameters
-    // with a margin; where the sharp corner carries the moved face further than that, or
-    // past the end of a B-spline surface's domain, the move fails. That is the limit of
-    // the fit, not a fault in the sheet, and is refused as unsupported.
+    // with a margin, reaching past where its edges go; where the sharp corner still carries
+    // the moved face beyond the fit, the move fails. That is the limit of the fit, not a
+    // fault in the sheet, and is refused as unsupported.
     edit::thicken_in(ctx, &behind, &faces, d).map_err(|e| match e {
         Error::InvalidInput(_) | Error::InvalidResult(_) if fitted(sheet) => {
             Error::Unsupported(format!(

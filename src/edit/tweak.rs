@@ -490,6 +490,70 @@ fn slabbed(ctx: &Ctx, b: &Brep, by: &HashMap<FaceId, f64>) -> Result<Brep> {
     crate::boolean::twins::difference_in(ctx, &grown, &cut)
 }
 
+/// Where points of `f`'s edges go in its surface's parameters, to first order, as each face moves
+/// `by` it along its outward normal: each point's parameters, then where it goes. At a point `p`
+/// of an edge between `f` and `g`, the moved surfaces meet at `p + α·n_f + β·n_g`, with
+/// `α + β·c = d_f` and `α·c + β = d_g` for `c = n_f·n_g`. That lies over the point
+/// `p + β·(n_g − c·n_f)` of `f`'s surface. Only points that move off the face across their edge
+/// are given, and none where the faces are tangent or the surface's parameters degenerate.
+fn edges_moved_onto(b: &Brep, f: FaceId, by: &HashMap<FaceId, f64>) -> Vec<(Vec2, Vec2)> {
+    let outward = |g: FaceId, p: Point3| {
+        let s = &b.face(g).surface;
+        let uv = crate::measure::face_params(b, g, p);
+        let n = s.normal(uv.x, uv.y);
+        if b.face(g).reversed { -n } else { n }
+    };
+    let s = &b.face(f).surface;
+    let d_f = by.get(&f).copied().unwrap_or(0.0);
+    let mut out = Vec::new();
+    for &lp in &b.face(f).loops {
+        for &c in &b.lp(lp).coedges {
+            let e = b.coedge(c).edge;
+            let Some(curve) = &b.edge(e).curve else {
+                continue;
+            };
+            let Some(g) = b
+                .edge_uses(e)
+                .iter()
+                .map(|&k| b.coedge_face(k))
+                .find(|&g| g != f)
+            else {
+                continue;
+            };
+            let d_g = by.get(&g).copied().unwrap_or(0.0);
+            let ts = check::coedge_params(b, c, 4);
+            for (&t, uv) in ts.iter().zip(b.coedge_uvs(c, &ts)) {
+                let (p, su, sv) = s.d1(uv.x, uv.y);
+                let n_f = s.normal(uv.x, uv.y);
+                let n_f = if b.face(f).reversed { -n_f } else { n_f };
+                let n_g = outward(g, p);
+                let cos = n_f.dot(n_g);
+                let sin2 = 1.0 - cos * cos;
+                if sin2 <= tol::TANGENT * tol::TANGENT {
+                    continue;
+                }
+                let w = (n_g - n_f * cos) * ((d_g - cos * d_f) / sin2);
+                // The loop keeps the face on its left, seen from outside: off it is `T × n_f`.
+                let along = curve.d1(t).1;
+                let along = if b.coedge(c).reversed { -along } else { along };
+                if w.dot(along.cross(n_f)) <= 0.0 {
+                    continue;
+                }
+                // `w` in the surface's parameters, through its first fundamental form.
+                let (uu, uv_, vv) = (su.dot(su), su.dot(sv), sv.dot(sv));
+                let det = uu * vv - uv_ * uv_;
+                if det <= tol::LINEAR * tol::LINEAR {
+                    continue;
+                }
+                let (wu, wv) = (su.dot(w), sv.dot(w));
+                let step = Vec2::new(vv * wu - uv_ * wv, uu * wv - uv_ * wu) / det;
+                out.push((uv, uv + step));
+            }
+        }
+    }
+    out
+}
+
 /// [`offset_faces`] with the solid's topology kept.
 fn offset_kept(b: &Brep, by: &HashMap<FaceId, f64>) -> Result<Brep> {
     let mut planes = HashMap::default();
@@ -530,6 +594,26 @@ fn offset_kept(b: &Brep, by: &HashMap<FaceId, f64>) -> Result<Brep> {
                     let (l, h) = face_params(b, f);
                     lo = Vec2::new(lo.x.min(l.x), lo.y.min(l.y));
                     hi = Vec2::new(hi.x.max(h.x), hi.y.max(h.y));
+                }
+                // An edge where a face meets a neighbour at a slant moves across the face's
+                // surface, and can pass the room of a box held to a spline's domain: where an
+                // edge leaves the box, the box reaches a tenth past where it goes.
+                let whole = |(a, z): (f64, f64), period: Option<f64>| {
+                    period.is_some_and(|p| z - a >= p - 1e-9 * p)
+                };
+                let (whole_u, whole_v) =
+                    (whole(u, surface.u_period()), whole(v, surface.v_period()));
+                for (from, to) in faces.iter().flat_map(|&f| edges_moved_onto(b, f, by)) {
+                    let q = to + (to - from) * 0.1;
+                    if !whole_u && (to.x < u.0 || to.x > u.1) {
+                        u = (u.0.min(q.x), u.1.max(q.x));
+                    }
+                    if !whole_v && (to.y < v.0 || to.y > v.1) {
+                        v = (v.0.min(q.y), v.1.max(q.y));
+                    }
+                }
+                if let Surface::Revolution(r) = surface {
+                    v = short_of_poles(r, (lo.y, hi.y), v);
                 }
                 // The faces' own stretch of the curve they bend along, short of a whole period
                 // (round which [`offset_fitted`] looks itself): its offset must not cross itself.
@@ -976,13 +1060,17 @@ pub(crate) fn offset_fitted(
         }
         _ => {
             if let Surface::Nurbs(n) = s {
-                let covered = |(a, b): (f64, f64), (lo, hi): (f64, f64), period: Option<f64>| {
-                    a >= lo && b <= hi || period.is_some_and(|p| b >= a + p)
-                };
+                // Along a period the fit runs over the domain, which the box must lie in or wrap;
+                // along any other parameter over the domain carried on to take in the box.
+                let reach =
+                    |(a, b): (f64, f64), (lo, hi): (f64, f64), period: Option<f64>| match period {
+                        Some(p) => (a >= lo && b <= hi || b >= a + p).then_some((lo, hi)),
+                        None => Some((lo.min(a), hi.max(b))),
+                    };
                 let (du, dv) = n.domain();
-                if covered(u, du, n.u_period())
-                    && covered(v, dv, n.v_period())
-                    && let Some(fit) = n.offset_in_own_basis(&at, OFFSET_FIT)
+                if let (Some(ru), Some(rv)) =
+                    (reach(u, du, n.u_period()), reach(v, dv, n.v_period()))
+                    && let Some(fit) = n.offset_in_own_basis(&at, OFFSET_FIT, (ru, rv))
                 {
                     return Ok(Surface::Nurbs(Box::new(fit)));
                 }
@@ -1248,28 +1336,35 @@ pub(crate) fn face_box(b: &Brep, f: FaceId) -> ((f64, f64), (f64, f64)) {
         side(lo.x, hi.x, s.u_period(), du),
         side(lo.y, hi.y, s.v_period(), dv),
     );
-    // A revolution's meridian is not carried past a pole, where it crosses the axis: beyond it the
-    // meridian turns round the axis's other side, where the surface's normal turns over and its
-    // offset jumps, which no spline follows. No edge of the face lies past a pole to need room.
     if let Surface::Revolution(r) = s {
-        let span = (hi.y - lo.y).abs().max(1e-12);
-        let near = 1e-9 * span;
-        for pole in revolution_poles(r) {
-            let copies = match s.v_period() {
-                Some(p) => (-2..=2).map(|k| pole + k as f64 * p).collect(),
-                None => vec![pole],
-            };
-            for q in copies {
-                if q <= lo.y + near && q > v.0 {
-                    v.0 = q;
-                }
-                if q >= hi.y - near && q < v.1 {
-                    v.1 = q;
-                }
+        v = short_of_poles(r, (lo.y, hi.y), v);
+    }
+    (u, v)
+}
+
+/// `v`, a box along `r`'s meridian round faces that span `lo..hi` of it, held short of the poles
+/// beyond them. A revolution's meridian is not carried past a pole, where it crosses the axis:
+/// beyond it the meridian turns round the axis's other side, where the surface's normal turns over
+/// and its offset jumps, which no spline follows. No edge of the face lies past a pole to need
+/// room.
+fn short_of_poles(r: &Revolution, (lo, hi): (f64, f64), mut v: (f64, f64)) -> (f64, f64) {
+    let span = (hi - lo).abs().max(1e-12);
+    let near = 1e-9 * span;
+    for pole in revolution_poles(r) {
+        let copies = match r.curve.period() {
+            Some(p) => (-2..=2).map(|k| pole + k as f64 * p).collect(),
+            None => vec![pole],
+        };
+        for q in copies {
+            if q <= lo + near && q > v.0 {
+                v.0 = q;
+            }
+            if q >= hi - near && q < v.1 {
+                v.1 = q;
             }
         }
     }
-    (u, v)
+    v
 }
 
 /// `s` moved `d` along its natural normal: for planes and the analytic surfaces of revolution the
@@ -1881,9 +1976,14 @@ fn move_faces_carried(
                 // grown, its corner moving down the groove): the run is taken between them.
                 let (lo, hi) = c.domain();
                 let span = (v1 - v0).abs();
-                let near = |p: Point3, v: f64| {
-                    let w = c.project(p, (v - span).max(lo), (v + span).min(hi));
+                let on = |p: Point3, (from, to): (f64, f64)| {
+                    let w = c.project(p, from, to);
                     (c.eval(w).dist(p) <= tol::LINEAR).then_some(w)
+                };
+                // Near its old parameter first, else anywhere on the meridian, as far as a face
+                // moved past where its edges go can carry a vertex up it.
+                let near = |p: Point3, v: f64| {
+                    on(p, ((v - span).max(lo), (v + span).min(hi))).or_else(|| on(p, (lo, hi)))
                 };
                 let range = match (near(a, v0), near(z, v1)) {
                     (Some(w0), Some(w1)) if w0 < w1 => (w0, w1),
