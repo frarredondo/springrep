@@ -153,6 +153,9 @@ fn segment_box(segment: &Segment) -> Aabb {
     }
 }
 
+/// How many inner X-overlapping box checks pass between periodic cancellation polls.
+const BOX_SCAN_POLL_INTERVAL: usize = 4096;
+
 /// The pairs `(i, j)`, `i < j`, of `boxes` that meet, sorted.
 fn pairs_of_meeting_boxes_in(ctx: &Ctx, boxes: &[Aabb]) -> Result<Vec<(usize, usize)>> {
     let mut by_left: Vec<usize> = (0..boxes.len()).collect();
@@ -166,7 +169,7 @@ fn pairs_of_meeting_boxes_in(ctx: &Ctx, boxes: &[Aabb]) -> Result<Vec<(usize, us
             .take_while(|&&j| boxes[j].min.x <= reach)
             .enumerate()
         {
-            if (m & 4095) == 4095 {
+            if (m + 1).is_multiple_of(BOX_SCAN_POLL_INTERVAL) {
                 ctx.poll()?;
             }
             if boxes_meet(&boxes[i], &boxes[j]) {
@@ -347,5 +350,49 @@ impl Spline {
             }
             Segment::Line { .. } => unreachable!("a line is met in closed form"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Error;
+
+    #[test]
+    fn pairs_of_meeting_boxes_in_polls_outer_and_inner_box_scans() {
+        // Boxes overlap along X (all spanning [0, 1]) but are disjoint along Y so the inner sweep
+        // runs past `BOX_SCAN_POLL_INTERVAL` checks without quadratic pair output.
+        let n = BOX_SCAN_POLL_INTERVAL + 16;
+        let boxes: Vec<Aabb> = (0..n)
+            .map(|i| {
+                let y = 10.0 * i as f64;
+                box_of([Vec2::new(0.0, y), Vec2::new(1.0, y + 1.0)])
+            })
+            .collect();
+        let plain = pairs_of_meeting_boxes_in(&Ctx::NONE, &boxes).unwrap();
+        assert!(plain.is_empty());
+
+        let counting = Ctx::canceling_at(u64::MAX);
+        assert_eq!(pairs_of_meeting_boxes_in(&counting, &boxes).unwrap(), plain);
+        let polls = counting.polls();
+        // Outer loop polls `n` times, plus at least one periodic inner poll when k = 0 scans
+        // `n - 1 >= BOX_SCAN_POLL_INTERVAL` X-overlapping boxes.
+        assert!(
+            polls > n as u64,
+            "expected outer + periodic inner box-scan polls (> {n}), got {polls}"
+        );
+        for k in [1, 2, n as u64, polls] {
+            assert!(
+                matches!(
+                    pairs_of_meeting_boxes_in(&Ctx::canceling_at(k), &boxes),
+                    Err(Error::Canceled)
+                ),
+                "poll {k} of {polls}"
+            );
+        }
+        assert_eq!(
+            pairs_of_meeting_boxes_in(&Ctx::canceling_at(polls + 1), &boxes).unwrap(),
+            plain
+        );
     }
 }

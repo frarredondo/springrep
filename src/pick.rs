@@ -89,3 +89,53 @@ fn turned_edges(ctx: &Ctx, b: &Brep, convex: bool) -> Result<Vec<EdgeId>> {
 pub fn edges_named(body: &Brep, pair: &EdgeName) -> Result<Vec<EdgeId>> {
     blend::picked_edges(body, pair)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        Error,
+        math::{Frame, Vec2},
+        profile::Profile,
+        sweep::extrude,
+    };
+
+    #[test]
+    fn turned_edges_polls_once_per_edge() {
+        let pts = [
+            Vec2::new(0.0, 0.0),
+            Vec2::new(10.0, 0.0),
+            Vec2::new(10.0, 4.0),
+            Vec2::new(4.0, 4.0),
+            Vec2::new(4.0, 10.0),
+            Vec2::new(0.0, 10.0),
+        ];
+        let names = ["e0", "e1", "e2", "e3", "e4", "e5"];
+        let l = extrude(&Profile::polygon(&pts, &names), &Frame::WORLD, 5.0, "l").unwrap();
+        let edges = l.edge_ids().count() as u64;
+        for (label, plain, run) in [
+            (
+                "convex",
+                convex_edges(&l).unwrap(),
+                convex_edges_in as fn(&Ctx, &Brep) -> Result<Vec<EdgeId>>,
+            ),
+            (
+                "concave",
+                concave_edges(&l).unwrap(),
+                concave_edges_in as fn(&Ctx, &Brep) -> Result<Vec<EdgeId>>,
+            ),
+        ] {
+            assert!(!plain.is_empty(), "{label} should be nonempty");
+            let counting = Ctx::canceling_at(u64::MAX);
+            assert_eq!(run(&counting, &l).unwrap(), plain, "{label}");
+            assert_eq!(counting.polls(), edges, "{label} polls");
+            for n in 1..=edges {
+                assert!(
+                    matches!(run(&Ctx::canceling_at(n), &l), Err(Error::Canceled)),
+                    "{label} poll {n} of {edges}"
+                );
+            }
+            assert_eq!(run(&Ctx::canceling_at(edges + 1), &l).unwrap(), plain);
+        }
+    }
+}
