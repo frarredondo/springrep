@@ -303,6 +303,35 @@ fn a_pocket_floor_fill_meets_the_flat_short_of_a_keyway() {
 }
 
 #[test]
+fn a_pocket_floor_fill_meets_the_flat_a_hair_short_of_a_keyway() {
+    // A keyway runs out from the flat x = 4.25 between y = 0.5689 and 1.043 (issue #787). The
+    // fill's contact, 4.385 from the axis, meets the flat at y = √(4.385² − 4.25²) = 1.07969, only
+    // 0.037 above the keyway.
+    let a = 0.654677_f64;
+    let end = (5.0 * a.cos(), 5.0 * a.sin());
+    let foot = 4.25_f64.hypot(1.8964);
+    let length = |q: f64| {
+        let wall = if q > foot {
+            crossing(q, (4.25, 1.8964), end)
+        } else {
+            (4.25 / q).acos()
+        };
+        q * (TAU - 2.0 * wall)
+    };
+    let want = [false, true].map(|round| gain(5.0, 0.615, round, length, &[foot]));
+    assert!((want[0] - 4.727721).abs() < 1e-6 && (want[1] - 2.023419).abs() < 1e-6);
+    let corners = [
+        (4.25, -1.8964),
+        (4.25, 0.5689),
+        (7.0, 0.5689),
+        (7.0, 1.043),
+        (4.25, 1.043),
+        (4.25, 1.8964),
+    ];
+    fills(pocket(5.0, a, &corners), 5.0, 0.615, want);
+}
+
+#[test]
 fn a_pocket_floor_fill_leaves_what_lies_behind_the_walls_past_the_bevel() {
     // The fill turns on into the walls past each bevel. Behind them lie the back of a plate 0.27
     // behind a flat at x = 4.38, or a second pocket there, or holes through the rib of the first
