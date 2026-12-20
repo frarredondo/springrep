@@ -233,15 +233,21 @@ for two rows. A free end then takes the natural condition of zero second derivat
 A tangent end takes one surface for each segment of the section's loops, the outline's first and
 then each hole's as the profile lists them, found on the normalized loops by their segments. Each
 column's derivative at its control points on that row is set by collocation at the Greville points
-of its rail there: at an inner one square to the section in the tangent plane beside it, at a vertex
-along the line where the surfaces on either side meet, or square to the section in their tangent
-plane where they agree within `ANGULAR`. Each is the magnitude times the same mean length long, in
+of its rail there. At a vertex it runs along the line where the surfaces on either side meet, or
+square to the section in their tangent plane where they agree within `ANGULAR`. At an inner point it
+lies in the tangent plane beside it, turned from square to the section by an angle running linearly
+in the rail's parameter from the vertex direction's turn at one end to the other's: square all along
+where the vertices are, and with no jump at a vertex whose meeting line leans along the segment,
+which no spline could follow to `ANGULAR`. Each is the magnitude times the same mean length long, in
 homogeneous form with the weight's derivative zero, so a control point off the curve takes its
 derivative from the curve's points. Midway between Greville points the derivative must lie in the
-tangent plane within `ANGULAR`; where it does not, every rail of the column takes a knot there, for
-at most sixteen rounds. A straight segment on a plane and a circle on a cone or cylinder about its
-axis take none, as the derivative wanted there is affine in the point. Guides with a tangent end are
-unsupported.
+tangent plane within `ANGULAR`. Where it does not, the column's rails are first raised to cubics, as
+below that the collocation holds the direction only to second order, and then each knot span
+holding such a point is halved on every rail of the column, for at most sixteen rounds. Halving the
+spans rather than inserting at the failing points never doubles a knot and keeps the spans even, so
+the direction settles at fourth order. A straight segment on a plane and a circle on a cone or
+cylinder about its axis need no refining, as the derivative wanted there is affine in the point.
+Guides with a tangent end are unsupported.
 
 Connections replace the default matching. They split outlines at given points, reusing the first
 point as the seam of a whole circle or ellipse. They then match edges in order from the first

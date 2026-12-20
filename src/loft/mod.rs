@@ -617,7 +617,9 @@ pub fn loft_to_point(
 /// A [`Tangent`](EndCondition::Tangent) end sets each control point's derivative so that the
 /// sides leave as the condition says at the section's Greville points, then refines the section
 /// by knot insertion until between them too the derivative lies in the tangent plane beside it
-/// within the angular tolerance.
+/// within the angular tolerance. Where a vertex's direction leans along a segment, the
+/// derivative inside the segment turns from square to it by an angle running between the two
+/// vertices' turns, so it has no jump to follow.
 ///
 /// Returns [`Error::InvalidInput`] for a condition on a ruled loft or at the apex, if the
 /// magnitude is not finite and positive, for a tangent end without one surface for each of its
