@@ -45,7 +45,7 @@ fn simpson(f: impl Fn(f64) -> f64, a: f64, b: f64) -> f64 {
 }
 
 /// What a fill `d` wide on the arc of radius `r` adds, `length` its length at each radius and
-/// `kinks` the radii where that turns from one wall to the next.
+/// `kinks` the radii where that turns from one wall to the next, or steps.
 fn gain(r: f64, d: f64, round: bool, length: impl Fn(f64) -> f64, kinks: &[f64]) -> f64 {
     let mut cuts: Vec<f64> = kinks
         .iter()
@@ -57,15 +57,17 @@ fn gain(r: f64, d: f64, round: bool, length: impl Fn(f64) -> f64, kinks: &[f64])
     cuts.push(d);
     cuts.windows(2)
         .map(|w| {
+            // Taken just inside the stretch at its ends, where the length may step.
+            let length = |u: f64| length(r - u.clamp(w[0] + 1e-9, w[1] - 1e-9));
             if round {
                 let phi = |u: f64| (1.0 - u / d).acos();
                 simpson(
-                    |p| length(r - d * (1.0 - p.cos())) * d * (1.0 - p.sin()) * d * p.sin(),
+                    |p| length(d * (1.0 - p.cos())) * d * (1.0 - p.sin()) * d * p.sin(),
                     phi(w[0]),
                     phi(w[1]),
                 )
             } else {
-                simpson(|u| length(r - u) * (d - u), w[0], w[1])
+                simpson(|u| length(u) * (d - u), w[0], w[1])
             }
         })
         .sum()
@@ -126,7 +128,12 @@ fn placed(body: Brep, r: f64) -> Vec<(Brep, springrep::topo::EdgeId)> {
 }
 
 /// Both fills `d` wide on the floor arc add what `chamfer` and `round` say, wherever it lies.
-fn fills(body: Brep, r: f64, d: f64, [chamfer, round]: [f64; 2]) {
+fn fills(body: Brep, r: f64, d: f64, want: [f64; 2]) {
+    fills_adding(body, r, d, want, 1);
+}
+
+/// [`fills`], each leaving `faces` more faces.
+fn fills_adding(body: Brep, r: f64, d: f64, [chamfer, round]: [f64; 2], faces: usize) {
     for (b, arc) in placed(body, r) {
         for (out, want) in [
             (chamfer_edges(&b, &[arc], d, "fill"), chamfer),
@@ -137,7 +144,7 @@ fn fills(body: Brep, r: f64, d: f64, [chamfer, round]: [f64; 2]) {
             assert!(issues.is_empty(), "{issues:?}");
             let got = volume(&out) - volume(&b);
             assert!((got - want).abs() < 1e-6, "added {got}, want {want}");
-            assert_eq!(out.face_ids().count(), b.face_ids().count() + 1);
+            assert_eq!(out.face_ids().count(), b.face_ids().count() + faces);
         }
     }
 }
@@ -329,6 +336,43 @@ fn a_pocket_floor_fill_meets_the_flat_a_hair_short_of_a_keyway() {
         (4.25, 1.8964),
     ];
     fills(pocket(5.0, a, &corners), 5.0, 0.615, want);
+}
+
+#[test]
+fn a_pocket_floor_fill_runs_into_a_shallow_notch_beside_the_flat() {
+    // A notch runs 0.1 into the flat x = 4 between y = 0.1 and 1.2 (issue #788). Circles farther
+    // out than the corner of its mouth, √(4² + 1.2²) from the axis, end on the flat above it; nearer
+    // ones run on into it to its back x = 4.1 or its side y = 0.1. That leaves a step at the mouth's
+    // radius inside the notch, which parts the floor beyond it from the rest. A fill 0.7 wide meets
+    // the flat above the notch.
+    let a = 0.7435_f64;
+    let end = (5.0 * a.cos(), 5.0 * a.sin());
+    let (foot, mouth, back) = (4_f64.hypot(2.25), 4_f64.hypot(1.2), 4.1_f64.hypot(0.1));
+    let length = |q: f64| {
+        let flat = (4.0 / q).acos();
+        let above = if q > foot {
+            crossing(q, (4.0, 2.25), end)
+        } else if q > mouth {
+            flat
+        } else {
+            (0.1 / q).asin().max((4.1 / q).min(1.0).acos())
+        };
+        let below = if q > foot { above } else { flat };
+        q * (TAU - above - below)
+    };
+    let corners = [
+        (4.0, -2.25),
+        (4.0, 0.1),
+        (4.1, 0.1),
+        (4.1, 1.2),
+        (4.0, 1.2),
+        (4.0, 2.25),
+    ];
+    for (d, chamfer, round, faces) in [(0.7, 5.866401, 2.517158, 1), (0.9, 9.694812, 4.161180, 3)] {
+        let want = [false, true].map(|round| gain(5.0, d, round, length, &[foot, mouth, back]));
+        assert!((want[0] - chamfer).abs() < 1e-6 && (want[1] - round).abs() < 1e-6);
+        fills_adding(pocket(5.0, a, &corners), 5.0, d, want, faces);
+    }
 }
 
 #[test]
