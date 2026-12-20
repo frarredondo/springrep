@@ -128,3 +128,13 @@ fn spans_must_be_finite_stretches_of_their_curves() {
         assert!(matches!(result, Err(Error::InvalidInput(_))), "{result:?}");
     }
 }
+
+#[test]
+fn circles_paired_to_collapse_between_runs_are_refused() {
+    let low = [arc(5.0, 0.0, 0.0, TAU)];
+    // A half turn pinches the sheet to a point halfway up; the other way round, to a line.
+    for high in [[arc(5.0, 10.0, PI, PI + TAU)], [arc(5.0, 10.0, TAU, 0.0)]] {
+        let result = sheet::loft(&[&low, &high], true, "l");
+        assert!(matches!(result, Err(Error::InvalidResult(_))), "{result:?}");
+    }
+}
