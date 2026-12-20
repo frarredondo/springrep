@@ -2432,3 +2432,24 @@ fn a_drum_turned_while_slid_sweeps_the_strip_about_its_axis_s_path() {
         assert!(rel(got, want) <= 1e-6, "{got} against {want}");
     }
 }
+
+// A ball turned half a turn about the z axis while it slides along x: in the ball's own frame
+// its center's way turns half a turn and more, so no one axis of the ball keeps its grazing
+// circle off the poles. The sweep is a tube about the center's path, which bends less tightly
+// than the radius throughout, with half a ball at each end: `πr²L + 4πr³/3`, `L` the path's
+// length, read here by Simpson's rule.
+#[test]
+fn a_ball_turned_while_slid_is_a_tube_about_its_centers_path() {
+    let r = 1.0;
+    let ball = sphere(
+        &Frame::WORLD.translated(Vec3::new(5.0, 0.0, 0.0)),
+        r,
+        "ball",
+    )
+    .unwrap();
+    let b = solid(&ball, &turned_while_slid(), "sw").unwrap();
+    assert!(check::check(&b).is_empty());
+    let want = PI * r * r * trochoid_length() + 4.0 * PI * r * r * r / 3.0;
+    let got = measure::volume(&b);
+    assert!(rel(got, want) < 1e-7, "{got} {want}");
+}

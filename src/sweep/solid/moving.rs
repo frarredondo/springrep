@@ -49,6 +49,24 @@ const DEPTH: usize = 2;
 /// The solid `body` passes through as `motion` carries it, its booleans run under `run`. The
 /// sweep's own context, [`Ctx`], is what it builds the faces with.
 pub(super) fn sweep(run: &Run, body: &Brep, motion: &Motion, feature: &str) -> Result<Brep> {
+    // A ball whose center turns far round its axis is swept stretch by stretch, its axis along
+    // the center's way in each.
+    if let Some(parts) = seams::ball_spans(body, motion) {
+        let mut out: Option<Brep> = None;
+        for (at, ball) in &parts {
+            run.poll()?;
+            let span = Span {
+                at: *at,
+                held: (false, false),
+            };
+            let part = within(run, ball, motion, feature, span, 0)?;
+            out = Some(match out {
+                None => part,
+                Some(o) => union(run, &o, &part)?,
+            });
+        }
+        return out.ok_or_else(|| Error::Numerical("a sweep over no motion".into()));
+    }
     let turned;
     let body = match seams::turned_off(body, motion) {
         Some(b) => {

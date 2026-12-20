@@ -847,3 +847,51 @@ fn a_cube_turned_about_two_skew_lines_has_each_side_made() {
         ctx.laterals("test").unwrap();
     }
 }
+
+// A ball 5 from the z axis turned half a turn about it while it slides 25 along x: in the ball's
+// own frame its center's way turns more than its axis's cone holds. The stretches the motion is
+// cut into run end to end over the whole of it, each ball is the same ball about another axis,
+// and at a thousand instants of each stretch the center's way lies within the cone about that
+// stretch's axis: what the bounds proved, read here from the motion itself. A ball slid straight
+// along its axis has one way throughout and is left alone.
+#[test]
+fn a_balls_stretches_each_keep_its_centers_way_within_the_cone_about_its_axis() {
+    let motion = Motion::Then(
+        Box::new(Motion::Turn {
+            origin: crate::math::Point3::ZERO,
+            axis: Vec3::Z,
+            from: 0.0,
+            to: PI,
+        }),
+        Box::new(Motion::Slide(Vec3::new(25.0, 0.0, 0.0))),
+    );
+    let center = crate::math::Point3::new(5.0, 0.0, 0.0);
+    let ball = crate::primitive::sphere(
+        &Frame::WORLD.translated(center - crate::math::Point3::ZERO),
+        1.0,
+        "ball",
+    )
+    .unwrap();
+    let parts = super::seams::ball_spans(&ball, &motion).expect("the way leaves the axis's cone");
+    assert!(parts.len() > 1);
+    assert_eq!(parts[0].0.0, 0.0);
+    assert_eq!(parts[parts.len() - 1].0.1, 1.0);
+    for w in parts.windows(2) {
+        assert_eq!(w[0].0.1, w[1].0.0);
+    }
+    for ((lo, hi), turned) in &parts {
+        let f = turned.face_ids().next().unwrap();
+        let crate::geom::Surface::Sphere(s) = &turned.face(f).surface else {
+            panic!("a ball turned is a ball");
+        };
+        assert!(s.frame.origin.dist(center) <= 1e-12);
+        for k in 0..=1000 {
+            let way = motion
+                .body_twist(lo + (hi - lo) * k as f64 / 1000.0)
+                .at(center);
+            assert!(s.frame.z.dot(way) >= 0.5 * way.norm(), "{lo} {hi} {k}");
+        }
+    }
+    let slid = Motion::Slide(Vec3::new(0.0, 0.0, 7.0));
+    assert!(super::seams::ball_spans(&ball, &slid).is_none());
+}

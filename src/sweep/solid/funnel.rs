@@ -1022,7 +1022,7 @@ fn pose<T: Ad>(m: &Motion, tau: T) -> Option<Pose<T>> {
 
 /// The body twist `(ω, v)` over the span `tau` runs over, with its derivatives: `None` for a
 /// frame along a path. As [`Motion::body_twist_jet`], which it bounds.
-fn twist(m: &Motion, tau: D) -> Option<(D3, D3)> {
+pub(crate) fn twist(m: &Motion, tau: D) -> Option<(D3, D3)> {
     let (o, v) = twist_of(m, tau)?;
     Some((D3(o), D3(v)))
 }

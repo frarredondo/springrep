@@ -35,6 +35,12 @@ parametrised by its length in mm does, is boxed whole. Its box held only its
 edges, so a STEP read refused a void inside such a shell as lying outside it,
 and a difference refused or dropped one (#802).
 
+`sweep::solid` sweeps a ball along a motion that turns the way its center moves,
+read in the ball itself, by more than its axis can stay clear of: the motion is
+cut into stretches and the ball is swept over each with its axis along the way
+the center moves there. Such a sweep was refused before, naming a sphere whose
+grazing circle runs over a pole.
+
 `step::read` reads a ball with a hole in its side, such as a flat cut or a bite
 taken out by another ball, when the file marks a pole with a vertex loop. It is
 the whole sphere less its holes. It was read as a cap closing on that pole
