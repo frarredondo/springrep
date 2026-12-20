@@ -6055,7 +6055,7 @@ mod tests {
             (2.0, 0.0),
             (4.0, 0.0),
             (4.0, 0.05),
-            (2.0, 0.05),
+            (1.0, 0.05),
             (0.0, 0.05),
         ];
         let mut pts = Vec::with_capacity(profile.len() * 2);
@@ -6128,14 +6128,18 @@ mod tests {
             assert!(on_surface, "along={along}");
         }
 
-        // 4. Line running through the gap between the sheets has no crossing.
+        // 4. Line running through the gap between the sheets has no crossing, and leaves no
+        // ranges even with `along = false` (a bounded `point_within` miss inside `bound`).
         let in_gap = Curve::Line(Line {
             origin: Point3::new(0.2, 2.0, 0.025),
             dir: Vec3::X,
         });
         for along in [true, false] {
-            let (_, ts, on_surface) = search(&in_gap, (0.0, 2.0), along);
+            let (ranges, ts, on_surface) = search(&in_gap, (0.0, 2.0), along);
             assert!(!on_surface && ts.is_empty(), "along={along} ts={ts:?}");
+            if !along {
+                assert!(ranges.is_empty(), "along={along} ranges={ranges:?}");
+            }
         }
 
         // 5. Line well clear of both sheets drops its entire stretch.
@@ -6145,26 +6149,58 @@ mod tests {
         });
         let (ranges, _, _) = search(&far, (0.0, 2.0), true);
         assert!(ranges.is_empty(), "ranges={ranges:?}");
+
+        // 6. Oblique line whose midpoint lies on the top sheet while a seed witness lands on the
+        // bottom sheet 0.05 away; halving must still recover both exact roots (-0.0625 and 0.0).
+        let oblique = Curve::Line(Line {
+            origin: Point3::new(0.63, 2.0, 0.05),
+            dir: Vec3::new(0.6, 0.0, 0.8),
+        });
+        for along in [true, false] {
+            let (_, ts, on_surface) = search(&oblique, (-0.5, 0.5), along);
+            assert!(!on_surface);
+            assert_eq!(ts.len(), 2, "along={along} ts={ts:?}");
+            assert!((ts[0] + 0.0625).abs() < 1e-9, "along={along} ts={ts:?}");
+            assert!(ts[1].abs() < 1e-9, "along={along} ts={ts:?}");
+        }
+    }
+
+    fn crossing_sigs(xs: &[Crossing]) -> Vec<(FaceId, FaceId, [u64; 3], bool)> {
+        xs.iter()
+            .map(|x| {
+                (
+                    x.a,
+                    x.b,
+                    [x.at.x.to_bits(), x.at.y.to_bits(), x.at.z.to_bits()],
+                    x.through,
+                )
+            })
+            .collect()
     }
 
     fn wavy_slab(origin: Point3, size: [f64; 2], peak_left: bool, tag: &str) -> Brep {
-        // 20 x 20 cubic control net (400 control points per spline face), so pairing two slabs
-        // exceeds `PARALLEL_SPLINE_WORK` and exercises the parallel crossing path.
-        let n = 20usize;
-        let spans = n - 3;
-        let mut knots = vec![0.0; 4];
-        for i in 1..spans {
-            knots.push(i as f64 / spans as f64);
-        }
-        knots.extend([1.0; 4]);
-        let heights: Vec<Vec<f64>> = (0..n)
+        // 256 x 9 cubic control net (2304 control points per spline face), so a single interacting
+        // spline cluster exceeds `PARALLEL_SPLINE_WORK` while building quickly.
+        let make_knots = |n: usize| {
+            let spans = n - 3;
+            let mut knots = vec![0.0; 4];
+            for i in 1..spans {
+                knots.push(i as f64 / spans as f64);
+            }
+            knots.extend([1.0; 4]);
+            knots
+        };
+        let (nu, nv) = (256usize, 9usize);
+        let ku = make_knots(nu);
+        let kv = make_knots(nv);
+        let heights: Vec<Vec<f64>> = (0..nu)
             .map(|i| {
-                (0..n)
+                (0..nv)
                     .map(|j| {
-                        let u = i as f64 / (n - 1) as f64;
-                        let v = j as f64 / (n - 1) as f64;
+                        let u = i as f64 / (nu - 1) as f64;
+                        let v = j as f64 / (nv - 1) as f64;
                         if peak_left {
-                            let ridge = if i < 3 { 4.0 } else { 1.0 };
+                            let ridge = if i < 48 { 4.0 } else { 1.0 };
                             ridge + 0.1 * (std::f64::consts::TAU * v).cos()
                         } else {
                             2.0 + 0.4
@@ -6176,23 +6212,22 @@ mod tests {
             })
             .collect();
         let frame = Frame::new(origin, Vec3::Z, Vec3::X).unwrap();
-        crate::primitive::slab(&frame, size, (&knots, &knots), &heights, tag).unwrap()
+        crate::primitive::slab(&frame, size, (&ku, &kv), &heights, tag).unwrap()
+    }
+
+    fn crossing_slabs(offset_x: f64) -> Brep {
+        let mut raw = wavy_slab(Point3::new(offset_x, 0.0, 0.0), [8.0, 6.0], false, "a");
+        raw.append(&wavy_slab(
+            Point3::new(offset_x + 0.5, 0.5, 0.0),
+            [8.0, 6.0],
+            false,
+            "b",
+        ));
+        raw
     }
 
     #[test]
     fn parallel_crossings_match_single_thread_on_sound_and_crossing_spline_solids() {
-        let sig = |xs: &[Crossing]| -> Vec<(FaceId, FaceId, [u64; 3], bool)> {
-            xs.iter()
-                .map(|x| {
-                    (
-                        x.a,
-                        x.b,
-                        [x.at.x.to_bits(), x.at.y.to_bits(), x.at.z.to_bits()],
-                        x.through,
-                    )
-                })
-                .collect()
-        };
         let memo_sets = |b: &Brep| -> (Vec<Vec<usize>>, Vec<Vec<usize>>) {
             let by_memo: HashMap<u64, usize> =
                 b.face_ids().map(|f| (b.memo(f).id, f.index())).collect();
@@ -6222,9 +6257,9 @@ mod tests {
             (apart, clear)
         };
 
-        // Sound pair: slab A rises to z ~ 4 on the left (x < 2) and sits at z ~ 1 on the right,
-        // while slab B sits over the right half at z >= 2.2 so their boxes overlap without
-        // touching. Crossing pair: two wavy slabs intersecting each other.
+        // Sound pair: slab A rises to z ~ 4 on the left and sits at z ~ 1 on the right, while
+        // slab B sits over the right half at z >= 2.2 so their boxes overlap without touching.
+        // Crossing pair: two wavy slabs intersecting each other.
         let mut sound_raw = wavy_slab(Point3::ZERO, [8.0, 6.0], true, "a");
         sound_raw.append(&wavy_slab(
             Point3::new(4.0, 0.0, 2.2),
@@ -6232,13 +6267,7 @@ mod tests {
             false,
             "b",
         ));
-        let mut crossing_raw = wavy_slab(Point3::ZERO, [8.0, 6.0], false, "a");
-        crossing_raw.append(&wavy_slab(
-            Point3::new(0.5, 0.5, 0.0),
-            [8.0, 6.0],
-            false,
-            "b",
-        ));
+        let crossing_raw = crossing_slabs(0.0);
 
         for (label, raw, expect_crossing) in [
             ("sound", &sound_raw, false),
@@ -6246,7 +6275,6 @@ mod tests {
         ] {
             for stop_early in [false, true] {
                 let mut baseline = None;
-                let mut single_meetings = 0;
                 for threads in [1, 2, 4, usize::MAX] {
                     let cold = rebuilt(raw, |_| false, false);
                     let mut cache = PairCache::default();
@@ -6264,19 +6292,10 @@ mod tests {
                     assert_eq!(!found.is_empty(), expect_crossing, "{label}");
                     if expect_crossing && stop_early {
                         assert_eq!(found.len(), 1, "{label}");
-                        if threads == 1 {
-                            single_meetings = cache.meetings.len();
-                        } else {
-                            assert!(
-                                cache.meetings.len() > single_meetings,
-                                "{label} threads={threads} did not precompute spline tasks: par={} single={single_meetings}",
-                                cache.meetings.len()
-                            );
-                        }
                     }
                     let mut open_ids: Vec<usize> = open.iter().map(|s| s.index()).collect();
                     open_ids.sort_unstable();
-                    let state = (sig(&found), open_ids, memo_sets(&cold));
+                    let state = (crossing_sigs(&found), open_ids, memo_sets(&cold));
                     match &baseline {
                         None => baseline = Some(state),
                         Some(want) => assert_eq!(
@@ -6290,26 +6309,96 @@ mod tests {
     }
 
     #[test]
-    fn parallel_crossings_poll_and_cancel_cleanly_on_spline_solids() {
-        let mut raw = wavy_slab(Point3::ZERO, [8.0, 6.0], false, "a");
-        raw.append(&wavy_slab(
-            Point3::new(0.5, 0.5, 0.0),
-            [8.0, 6.0],
-            false,
-            "b",
-        ));
-        let sig = |xs: &[Crossing]| -> Vec<(FaceId, FaceId, [u64; 3], bool)> {
-            xs.iter()
-                .map(|x| {
-                    (
-                        x.a,
-                        x.b,
-                        [x.at.x.to_bits(), x.at.y.to_bits(), x.at.z.to_bits()],
-                        x.through,
-                    )
-                })
-                .collect()
+    fn early_exit_skips_later_spline_work() {
+        // 1. Two overlapping blocks placed before a spline pair fail on planar faces alone, so
+        // early-stop checking must not touch any spline face.
+        let mut blocks_first = block([-9.0, 0.0, 0.0], [4.0, 4.0, 4.0]);
+        blocks_first.append(&block([-7.0, 2.0, 2.0], [4.0, 4.0, 4.0]));
+        blocks_first.append(&crossing_slabs(0.0));
+        let cold = rebuilt(&blocks_first, |_| false, false);
+        let mut cache = PairCache::default();
+        let found = crossings_on(&Ctx::NONE, 4, &cold, false, &mut cache, None, &|_| true).unwrap();
+        assert_eq!(found.len(), 1);
+        assert!(
+            cache
+                .meetings
+                .keys()
+                .all(|&(_, f)| !matches!(cold.face(f).surface, Surface::Nurbs(_))),
+            "earlier block failure should skip later spline meetings, got {} cached",
+            cache.meetings.len()
+        );
+
+        // 2. Two disjoint crossing spline clusters at x = 0 and x = 20: stopping at the first
+        // crossing in the first cluster must not evaluate meetings in the second cluster.
+        let mut two_clusters = crossing_slabs(0.0);
+        two_clusters.append(&crossing_slabs(20.0));
+        let cold = rebuilt(&two_clusters, |_| false, false);
+        let mut cache = PairCache::default();
+        let found = crossings_on(&Ctx::NONE, 4, &cold, false, &mut cache, None, &|_| true).unwrap();
+        assert_eq!(found.len(), 1);
+        let later_meetings = cache
+            .meetings
+            .keys()
+            .filter(|&&(_, f)| PairCache::default().face_box(&cold, f).min.x >= 15.0)
+            .count();
+        assert_eq!(
+            later_meetings, 0,
+            "early stop in first cluster evaluated {later_meetings} meetings in later cluster"
+        );
+
+        // 3. Two disjoint spline-only crossing clusters (planar faces are all clear of each
+        // other, so the first crossing requires spline work): stopping in the first cluster runs
+        // a parallel batch for the first cluster while skipping the second cluster completely.
+        let spline_only_cluster = |offset_x: f64| {
+            let mut b = wavy_slab(Point3::new(offset_x, 0.0, 0.0), [8.0, 6.0], false, "a");
+            b.append(&wavy_slab(
+                Point3::new(offset_x + 1.0, 1.0, 2.1),
+                [6.0, 4.0],
+                false,
+                "b",
+            ));
+            b
         };
+        let mut two_spline_only = spline_only_cluster(0.0);
+        two_spline_only.append(&spline_only_cluster(20.0));
+        let cold_1 = rebuilt(&two_spline_only, |_| false, false);
+        let mut cache_1 = PairCache::default();
+        let found_1 =
+            crossings_on(&Ctx::NONE, 1, &cold_1, false, &mut cache_1, None, &|_| true).unwrap();
+        assert_eq!(found_1.len(), 1);
+
+        let cold_4 = rebuilt(&two_spline_only, |_| false, false);
+        let mut cache_4 = PairCache::default();
+        let found_4 =
+            crossings_on(&Ctx::NONE, 4, &cold_4, false, &mut cache_4, None, &|_| true).unwrap();
+        assert_eq!(crossing_sigs(&found_4), crossing_sigs(&found_1));
+        let first_cluster_spline = cache_4
+            .meetings
+            .keys()
+            .filter(|&&(_, f)| {
+                matches!(cold_4.face(f).surface, Surface::Nurbs(_))
+                    && PairCache::default().face_box(&cold_4, f).min.x < 15.0
+            })
+            .count();
+        let second_cluster_meetings = cache_4
+            .meetings
+            .keys()
+            .filter(|&&(_, f)| PairCache::default().face_box(&cold_4, f).min.x >= 15.0)
+            .count();
+        assert!(
+            first_cluster_spline > cache_1.meetings.len(),
+            "first spline-only cluster should dispatch parallel batch: par={first_cluster_spline} single={}",
+            cache_1.meetings.len()
+        );
+        assert_eq!(
+            second_cluster_meetings, 0,
+            "second spline cluster should not be evaluated on early stop: got {second_cluster_meetings}"
+        );
+    }
+
+    #[test]
+    fn parallel_crossings_poll_and_cancel_cleanly_on_spline_solids() {
+        let raw = crossing_slabs(0.0);
 
         let plain = crossings_on(
             &Ctx::NONE,
@@ -6322,19 +6411,8 @@ mod tests {
         )
         .unwrap();
         assert!(!plain.is_empty());
-        let plain_sig = sig(&plain);
+        let plain_sig = crossing_sigs(&plain);
 
-        let counting_1 = Ctx::canceling_at(u64::MAX);
-        crossings_on(
-            &counting_1,
-            1,
-            &rebuilt(&raw, |_| false, false),
-            false,
-            &mut PairCache::default(),
-            None,
-            &|_| false,
-        )
-        .unwrap();
         let counting_par = Ctx::canceling_at(u64::MAX);
         let par_out = crossings_on(
             &counting_par,
@@ -6346,16 +6424,15 @@ mod tests {
             &|_| false,
         )
         .unwrap();
-        assert_eq!(sig(&par_out), plain_sig);
+        assert_eq!(crossing_sigs(&par_out), plain_sig);
         let polls = counting_par.polls();
-        // Parallel task collection + worker polls add polls past the single-thread count.
+        let faces = raw.face_count() as u64;
         assert!(
-            polls > counting_1.polls(),
-            "expected parallel pass polls ({polls}) > single-thread ({})",
-            counting_1.polls()
+            polls > 3 * faces,
+            "expected pair and spline worker polls (> {}), got {polls}",
+            3 * faces
         );
 
-        let faces = raw.face_count() as u64;
         for n in [
             1,
             faces,
@@ -6390,7 +6467,11 @@ mod tests {
                 &|_| false,
             )
             .unwrap();
-            assert_eq!(sig(&after), plain_sig, "mismatch after cancel at poll {n}");
+            assert_eq!(
+                crossing_sigs(&after),
+                plain_sig,
+                "mismatch after cancel at poll {n}"
+            );
         }
     }
 }
