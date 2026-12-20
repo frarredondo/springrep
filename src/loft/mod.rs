@@ -580,6 +580,21 @@ pub(crate) fn run_sides(
         .collect();
     let columns = columns_of(&pieces)?;
     let bands = plain_bands(&pieces, &columns, closed, ruled, None)?;
+    let whole_conics = closed
+        && columns.len() == 1
+        && pieces
+            .iter()
+            .all(|row| matches!(row[0].curve, Curve::Circle(_) | Curve::Ellipse(_)));
+    for band in bands.iter().filter(|_| whole_conics) {
+        if let [Some(Surface::Nurbs(surface))] = band.surfaces.as_slice() {
+            check_conic_band(surface, None).map_err(|e| match e {
+                Error::InvalidInput(_) => Error::InvalidResult(vec![
+                    "a loft's side crosses itself where a conic collapses between runs".into(),
+                ]),
+                other => other,
+            })?;
+        }
+    }
     let names = vec![Names::new(); columns.len()];
     let sides = skin::add_sides(b, &pieces, &columns, &bands, &names, closed, feature)?;
     Ok(sides.faces)
