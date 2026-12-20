@@ -194,7 +194,8 @@ fn fit(
 /// Whether the derivative `d` fails to lie in the tangent plane of unit `normal` within the angular
 /// tolerance.
 fn leaves_plane(d: Vec3, normal: Vec3) -> bool {
-    d.unit_or_zero().dot(normal).abs() > tol::ANGULAR
+    d.unit()
+        .is_none_or(|dir| dir.dot(normal).abs() > tol::ANGULAR)
 }
 
 /// The unit normal of `surface` at `p`, which must lie on it.
