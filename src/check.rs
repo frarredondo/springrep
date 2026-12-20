@@ -2807,10 +2807,9 @@ fn clear_of(bb: &Aabb, s: &Surface) -> bool {
 
 /// The stretches of `range` along which `curve`, whose box over all of it is `whole`, may come
 /// within the tolerance of `s`, inside the box `bound`. A stretch is dropped where its box misses
-/// `bound`, misses every patch of a spline surface, is [`clear_of`] the surface, or lies
-/// [`apart_along`] the line from the surface to an enclosing stretch's middle. Kept stretches are
-/// halved, so a curve that only passes near the surface costs a few distances, not the sampling a
-/// crossing is found by.
+/// `bound` or is [`clear_of`] the surface, or where it lies [`apart_along`] the line from the
+/// surface to an enclosing stretch's middle. Kept stretches are halved, so a curve that only passes
+/// near the surface costs a few distances, not the sampling a crossing is found by.
 fn near_ranges(
     curve: &Curve,
     range: (f64, f64),
@@ -2846,11 +2845,6 @@ fn near_ranges_by(
         out: &mut Vec<(f64, f64)>,
     ) {
         if !boxes_meet(&bb, bound) || (analytic(s) && clear_of(&bb, s)) {
-            return;
-        }
-        if let Surface::Nurbs(n) = s
-            && !n.patch_tree().any(|q| boxes_meet(&bb, q))
-        {
             return;
         }
         if let (Surface::Nurbs(n), Some(d)) = (s, away)
@@ -2913,7 +2907,9 @@ fn near_ranges_by(
 fn apart_along(c: &Curve, (t0, t1): (f64, f64), bb: &Aabb, n: &NurbsSurface, d: Vec3) -> bool {
     let mut high = f64::NEG_INFINITY;
     let mut near = Vec::new();
-    n.patch_tree().within(bb, tol::LINEAR, &mut near);
+    let scale = bb.min.max_abs().max(bb.max.max_abs());
+    n.patch_tree()
+        .within(bb, tol::LINEAR.max(1e-8 * scale), &mut near);
     let beziers = n.beziers();
     for k in near {
         let z = &beziers[k];
@@ -3673,11 +3669,7 @@ mod tests {
         }
     }
 
-    // Faces two steps apart along a tooth's bent side, screwed as a helical gear's flank is, run
-    // 0.04 apart all the way up: where the line to the surface tells a stretch apart, halving down
-    // to the gap keeps nothing more of it, and both find the same stretches.
-    #[test]
-    fn a_stretch_told_apart_along_the_line_to_the_surface_is_one_halving_drops_too() {
+    fn helical_tooth() -> Brep {
         let mut pts = vec![Vec2::new(16.0, -1.0)];
         pts.extend((0..=6).map(|k| {
             let a = 0.04 / 3.0 * k as f64;
@@ -3692,7 +3684,15 @@ mod tests {
             sign: 1.0,
         };
         let p = crate::profile::Profile::polygon(&pts, &["side"]);
-        let b = crate::sweep::helix(&p, &Frame::WORLD, &screw, twist, "tooth").unwrap();
+        crate::sweep::helix(&p, &Frame::WORLD, &screw, twist, "tooth").unwrap()
+    }
+
+    // Faces two steps apart along a tooth's bent side, screwed as a helical gear's flank is, run
+    // 0.04 apart all the way up: where the line to the surface tells a stretch apart, halving down
+    // to the gap keeps nothing more of it, and both find the same stretches.
+    #[test]
+    fn a_stretch_told_apart_along_the_line_to_the_surface_is_one_halving_drops_too() {
+        let b = helical_tooth();
         let mut cache = PairCache::default();
         let mut pairs = 0;
         for e in b.edge_ids() {
@@ -5408,21 +5408,7 @@ mod tests {
 
     #[test]
     fn apart_along_matches_scanning_every_bezier_patch() {
-        let mut pts = vec![Vec2::new(16.0, -1.0)];
-        pts.extend((0..=6).map(|k| {
-            let a = 0.04 / 3.0 * k as f64;
-            Vec2::new(19.0 + 3.0 * a.sin(), 2.0 - 3.0 * a.cos())
-        }));
-        pts.extend([Vec2::new(19.5, 1.5), Vec2::new(16.0, 1.5)]);
-        let twist = 10.0 * 15f64.to_radians().tan() / 18.0;
-        let screw = crate::sweep::Helix {
-            origin: Vec3::ZERO,
-            axis: Vec3::Z,
-            rise: 10.0 / twist,
-            sign: 1.0,
-        };
-        let p = crate::profile::Profile::polygon(&pts, &["side"]);
-        let b = crate::sweep::helix(&p, &Frame::WORLD, &screw, twist, "tooth").unwrap();
+        let b = helical_tooth();
         let scan_apart = |c: &Curve, (t0, t1): (f64, f64), bb: &Aabb, n: &NurbsSurface, d: Vec3| {
             let mut high = f64::NEG_INFINITY;
             for z in n.beziers() {
@@ -5482,59 +5468,6 @@ mod tests {
             }
         }
         assert!(apart > 50 && near > 50, "{apart} {near}");
-    }
-
-    #[test]
-    fn near_ranges_drops_stretches_clear_of_every_patch_and_keeps_crossings() {
-        let p = crate::profile::Profile::rect(Vec2::new(5.0, 0.0), 1.0, 1.0);
-        let screw = crate::sweep::Helix {
-            origin: Vec3::ZERO,
-            axis: Vec3::Z,
-            rise: 4.0 / std::f64::consts::TAU,
-            sign: 1.0,
-        };
-        let b =
-            crate::sweep::helix(&p, &Frame::WORLD, &screw, std::f64::consts::TAU, "coil").unwrap();
-        let mut cache = PairCache::default();
-        let (face, surf) = b
-            .face_ids()
-            .find_map(|f| match &b.face(f).surface {
-                s @ Surface::Nurbs(_) => Some((f, s)),
-                _ => None,
-            })
-            .unwrap();
-        let Surface::Nurbs(n) = surf else {
-            unreachable!()
-        };
-        let bound = cache.face_box(&b, face);
-        // Along the helix axis: inside the face's overall box, clear of every patch's box.
-        let axis = Curve::Line(
-            crate::geom::Line::through(Vec3::new(0.0, 0.0, 0.5), Vec3::new(0.0, 0.0, 3.5))
-                .unwrap()
-                .0,
-        );
-        let axis_box = padded_box(axis.bbox(0.0, 3.0));
-        assert!(boxes_meet(&axis_box, &bound));
-        assert!(!n.patch_tree().any(|q| boxes_meet(&axis_box, q)));
-        let mut boxes = CurveBoxes::default();
-        assert!(near_ranges(&axis, (0.0, 3.0), axis_box, surf, &bound, &mut boxes).is_empty());
-
-        // Through a point on the surface: the crossing parameter stays inside the returned ranges.
-        let ((u0, u1), (v0, v1)) = n.domain();
-        let hit = n.eval(0.5 * (u0 + u1), 0.5 * (v0 + v1));
-        let dir = Vec3::new(hit.x, hit.y, 0.0).unit().unwrap();
-        let chord = Curve::Line(
-            crate::geom::Line::through(hit - dir * 3.0, hit + dir * 3.0)
-                .unwrap()
-                .0,
-        );
-        let chord_box = padded_box(chord.bbox(0.0, 6.0));
-        let mut boxes = CurveBoxes::default();
-        let ranges = near_ranges(&chord, (0.0, 6.0), chord_box, surf, &bound, &mut boxes);
-        assert!(
-            ranges.iter().any(|&(a, b)| a <= 3.0 && 3.0 <= b),
-            "{ranges:?}"
-        );
     }
 
     #[test]

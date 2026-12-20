@@ -304,13 +304,16 @@ impl Basis {
                 let end = ((t1 - a) / p).ceil() as i64;
                 for w in start..=end {
                     let shift = w as f64 * p;
+                    if !shift.is_finite() {
+                        continue;
+                    }
                     let from = inner.partition_point(|&k| k + shift <= t0);
                     for &k in &inner[from..] {
                         let shifted = k + shift;
                         if shifted >= t1 {
                             break;
                         }
-                        if out.last().is_none_or(|&l| shifted > l) {
+                        if shifted > t0 && out.last().is_none_or(|&l| shifted > l) {
                             out.push(shifted);
                         }
                     }
