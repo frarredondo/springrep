@@ -23,6 +23,11 @@ pub fn loft(runs: &[&[Span]], ruled: bool, feature: &str) -> Result<Brep> {
         let (Some(first), Some(last)) = (run.first(), run.last()) else {
             return invalid(format!("a loft's run {r} has no spans"));
         };
+        if let Some(i) = run.iter().position(|s| !followable(s)) {
+            return invalid(format!(
+                "a loft's run {r} has span {i} off its curve, not finite or within the tolerance"
+            ));
+        }
         for (i, pair) in run.windows(2).enumerate() {
             let gap = pair[0].end().dist(pair[1].start());
             if !gap.is_finite() || gap > tol::LINEAR {
@@ -45,4 +50,26 @@ pub fn loft(runs: &[&[Span]], ruled: bool, feature: &str) -> Result<Brep> {
     let mut b = Brep::new();
     let faces = run_sides(&mut b, runs, closed == Some(true), ruled, feature)?;
     finish(b, &faces)
+}
+
+/// Whether `s` is a finite stretch of its curve longer than the tolerance: at most once round a
+/// periodic curve, and within the domain of any other.
+fn followable(s: &Span) -> bool {
+    let (lo, hi) = (s.t0.min(s.t1), s.t0.max(s.t1));
+    if !(lo.is_finite() && hi.is_finite()) {
+        return false;
+    }
+    let on_curve = match s.curve.period() {
+        Some(period) => hi - lo <= period * (1.0 + tol::ANGULAR),
+        None => {
+            let (a, z) = s.curve.domain();
+            a <= lo && hi <= z
+        }
+    };
+    on_curve
+        && s.samples(8)
+            .windows(2)
+            .map(|w| w[0].dist(w[1]))
+            .sum::<f64>()
+            > tol::LINEAR
 }
