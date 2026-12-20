@@ -184,12 +184,17 @@ fn fit(
         for (b, h) in b.iter().zip(&x) {
             d += Vec3::new(h[0], h[1], h[2]) * *b;
         }
-        let normal = normal_at(surface, curve.eval(u))?;
-        if d.unit_or_zero().dot(normal).abs() > tol::ANGULAR {
+        if leaves_plane(d, normal_at(surface, curve.eval(u))?) {
             wanting.push(u);
         }
     }
     Ok((x, wanting))
+}
+
+/// Whether the derivative `d` fails to lie in the tangent plane of unit `normal` within the angular
+/// tolerance.
+fn leaves_plane(d: Vec3, normal: Vec3) -> bool {
+    d.unit_or_zero().dot(normal).abs() > tol::ANGULAR
 }
 
 /// The unit normal of `surface` at `p`, which must lie on it.
@@ -216,4 +221,16 @@ fn along_loft(dir: Vec3, along: Vec3) -> Result<Vec3> {
         return invalid("the surface beside a tangent loft end runs along its section's plane");
     }
     Ok(if lean < 0.0 { -dir } else { dir })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_vanishing_derivative_does_not_lie_in_the_tangent_plane() {
+        assert!(leaves_plane(Vec3::ZERO, Vec3::Z));
+        assert!(!leaves_plane(Vec3::X, Vec3::Z));
+        assert!(leaves_plane(Vec3::new(1.0, 0.0, 1e-9), Vec3::Z));
+    }
 }
