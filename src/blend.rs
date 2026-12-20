@@ -7686,8 +7686,12 @@ fn ring_past_short_edge(
 /// the floor past that stretch of its edge, within the turn. Measured at the edge as [`piece`]
 /// turns it. None unless that stretch is straight, between plane walls parallel to the axis that
 /// stand on the floor to above the section, and comes nearer the axis all the way, so that each
-/// circle meets it once, without turning back behind `v`; and None where another edge of the floor
-/// lies outside the nearest circle short of the farthest point, as at a boss in the fill's way.
+/// circle meets it once, without turning back behind `v`, but where it turns away into a notch
+/// and back out within the arc's circle: circles farther out than the notch's mouth have met the
+/// edge short of it, so the prism also takes in the notch beyond the circle through its mouth, and
+/// the nearer ones run on into the notch. None where the edge leads out past the arc's circle, as
+/// into a keyway the fill would dam; and None where another edge of the floor lies outside the
+/// nearest circle short of the farthest point, as at a boss in the fill's way.
 /// Past that point the prism takes all the ring turns on, so an edge there, as of a keyway just
 /// past where the nearest circle meets the flat, is in no fill's way.
 fn fill_past_short_edge(
@@ -7770,6 +7774,11 @@ fn fill_past_short_edge(
     let mut walked = Vec::new();
     let mut rest = None;
     let mut back = None;
+    let mut a = start;
+    // The circle through the mouth of the notch the walk is in.
+    let mut notch = None;
+    // Where the outline runs round the axis from one point to the next.
+    let mut arcs = Vec::new();
     for step in 1..n {
         let c = lp.coedges[if forward {
             (at + step) % n
@@ -7785,7 +7794,6 @@ fn fill_past_short_edge(
         } else {
             body.coedge_start(c)
         };
-        let a = path[path.len() - 1];
         let b = flat(body.vertex(w).point);
         let length = a.dist(b);
         if length <= tol::LINEAR {
@@ -7798,14 +7806,33 @@ fn fill_past_short_edge(
             .then(|| -a.dot(u) - gap.sqrt())
             .filter(|t| (0.0..=length).contains(t));
         let e = meets.map_or(b, |t| a + u * t);
-        if (e - a).dot(e) > tol::LINEAR * length {
-            return None;
+        let away = (e - a).dot(e) > tol::LINEAR * length;
+        if away {
+            if a.dot(u) < -tol::LINEAR || b.norm() > s.p.x {
+                return None;
+            }
+            notch.get_or_insert(a.norm());
         }
         turn += way * a.cross(e).atan2(a.dot(e));
         if turn < -tol::ANGULAR {
             return None;
         }
         farthest = farthest.max(turn);
+        if let Some(r) = notch {
+            if away || b.norm() > r {
+                a = b;
+                continue;
+            }
+            // Where the edge comes back out of the notch to the circle through its mouth.
+            let p = a + u * (-a.dot(u) - (r * r - a.cross(u).powi(2)).max(0.0).sqrt());
+            let mouth = path[path.len() - 1];
+            if way * mouth.cross(p).atan2(mouth.dot(p)) <= tol::ANGULAR {
+                return None;
+            }
+            arcs.push(path.len() - 1);
+            path.push(p);
+            notch = None;
+        }
         path.push(e);
         if let Some(t) = meets {
             // The turn on round the nearest circle from where it meets the edge to where it comes
@@ -7816,6 +7843,7 @@ fn fill_past_short_edge(
             rest = Some((c, b));
             break;
         }
+        a = b;
     }
     let (last, b) = rest?;
     let m = path[path.len() - 1];
@@ -7887,9 +7915,22 @@ fn fill_past_short_edge(
         .sum();
     if area < 0.0 {
         path.reverse();
+        for i in &mut arcs {
+            *i = path.len() - 2 - *i;
+        }
     }
     let frame = circle.translated(circle.z * (s.p.y - 2.0 * top));
-    let behind = Profile::polygon(&path, &["behind"]);
+    let sides = (0..path.len())
+        .map(|i| {
+            let (p, q) = (path[i], path[(i + 1) % path.len()]);
+            if arcs.contains(&i) {
+                arc(Vec2::ZERO, p.norm(), p, q, "behind")
+            } else {
+                line(p, q, "behind")
+            }
+        })
+        .collect();
+    let behind = Profile::outline(sides);
     Some((stop * s.p.x, (frame, behind, 4.0 * top)))
 }
 
