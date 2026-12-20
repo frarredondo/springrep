@@ -67,36 +67,26 @@ pub fn shell(s: &Brep, open: &[FaceId], thickness: f64, wall: Wall, feature: &st
             "a shell's wall must be thicker than the tolerance".into(),
         ));
     }
-    let by = match wall {
-        Wall::Inward => -thickness,
-        Wall::Outward => thickness,
-    };
-    let rounded = rounded_into(s, open, by);
-    let direct = rounded.separates && local::direct_allowed();
+    let direct = wall == Wall::Inward
+        && local::direct_allowed()
+        && inward_rounded_plane_opening(s, open, thickness);
     if direct && let Ok(out) = opened(s, open, thickness, wall, feature) {
         #[cfg(test)]
         local::count_direct();
         return Ok(out);
     }
     followed(s, open, thickness, wall, feature).or_else(|e| match e {
-        Error::Unsupported(_) if rounded.ok && !direct => {
+        Error::Unsupported(_) if !direct && rounded_into(s, open) => {
             opened(s, open, thickness, wall, feature).map_err(|_| e)
         }
         _ => Err(e),
     })
 }
 
-struct TangentOpening {
-    ok: bool,
-    separates: bool,
-}
-
-/// Signed normal curvature of `f` at `p` along tangent direction `dir`, positive when the surface
-/// curves away from its outward normal (convex).
-fn normal_curvature(s: &Brep, f: FaceId, p: Point3, dir: Vec3) -> Option<f64> {
-    let face = s.face(f);
-    let uv = measure::face_params(s, f, p);
-    let (_, su, sv) = face.surface.d1(uv.x, uv.y);
+/// Signed normal curvature of `surface` at `uv` with unit outward normal `out` along tangent
+/// direction `dir`, positive when the surface curves away from `out` (convex).
+fn normal_curvature_at(surface: &Surface, uv: Vec2, out: Vec3, dir: Vec3) -> Option<f64> {
+    let (_, su, sv) = surface.d1(uv.x, uv.y);
     let (e, fg, g) = (su.dot(su), su.dot(sv), sv.dot(sv));
     let det = e * g - fg * fg;
     if det <= f64::EPSILON * e * g {
@@ -108,26 +98,88 @@ fn normal_curvature(s: &Brep, f: FaceId, p: Point3, dir: Vec3) -> Option<f64> {
     if w2 <= f64::EPSILON {
         return None;
     }
-    let (suu, suv, svv) = face.surface.d2(uv.x, uv.y);
+    let (suu, suv, svv) = surface.d2(uv.x, uv.y);
     let d2 = suu * (du * du) + suv * (2.0 * du * dv) + svv * (dv * dv);
-    let n = face.surface.normal(uv.x, uv.y);
-    let out = if face.reversed { -n } else { n };
     Some(-d2.dot(out) / w2)
 }
 
-/// Whether [`opened`] builds the shell open at `open`, and whether a tangent wall pulls away from
-/// its opening when moved by `by`: a wall runs into an opening tangentially, and every other wall
-/// beside one does too or meets it square, where the wall followed to the opening ends along the
-/// opening's normal as well. Two openings may only meet tangentially: cut straight out, each
-/// leaves the corner between them standing.
-fn rounded_into(s: &Brep, open: &[FaceId], by: f64) -> TangentOpening {
-    let none = TangentOpening {
-        ok: false,
-        separates: false,
-    };
+/// Whether every face of `open` is planar and every boundary edge meets a convex wall tangentially
+/// (with any edge between two open faces also tangent). Moving those walls inward by `thickness`
+/// pulls every wall away from the stationary opening, and leaves no perpendicular wall-opening edge
+/// that [`followed`] could treat differently, so [`opened`] can run before [`followed`].
+fn inward_rounded_plane_opening(s: &Brep, open: &[FaceId], thickness: f64) -> bool {
     if open.is_empty() {
-        return none;
+        return false;
     }
+    let plane_normal = |f: FaceId| match &s.face(f).surface {
+        Surface::Plane(p) => Some(if s.face(f).reversed {
+            -p.frame.z
+        } else {
+            p.frame.z
+        }),
+        _ => None,
+    };
+    let mut has_wall = false;
+    for &f in open {
+        let Some(nf) = plane_normal(f) else {
+            return false;
+        };
+        for &lp in &s.face(f).loops {
+            for &co in &s.lp(lp).coedges {
+                let e = s.coedge(co).edge;
+                let &[a, b] = s.edge_uses(e) else {
+                    return false;
+                };
+                let (fa, fb) = (s.coedge_face(a), s.coedge_face(b));
+                let g = if fa == f { fb } else { fa };
+                if g == f {
+                    continue;
+                }
+                if open.contains(&g) {
+                    let Some(ng) = plane_normal(g) else {
+                        return false;
+                    };
+                    if !(nf.dot(ng) > 0.0 && nf.cross(ng).norm() <= tol::TANGENT) {
+                        return false;
+                    }
+                    continue;
+                }
+                let x = s.edge(e);
+                let Some(c) = &x.curve else {
+                    return false;
+                };
+                has_wall = true;
+                let wall = s.face(g);
+                let tangent_convex = [0.25, 0.5, 0.75].iter().all(|&k| {
+                    let (p, dir) = c.d1(x.range.0 + (x.range.1 - x.range.0) * k);
+                    let uv = measure::face_params(s, g, p);
+                    let n = wall.surface.normal(uv.x, uv.y);
+                    let ng = if wall.reversed { -n } else { n };
+                    if !(nf.dot(ng) > 0.0 && nf.cross(ng).norm() <= tol::TANGENT) {
+                        return false;
+                    }
+                    let Some(across) = nf.cross(dir).unit() else {
+                        return false;
+                    };
+                    let Some(kw) = normal_curvature_at(&wall.surface, uv, ng, across) else {
+                        return false;
+                    };
+                    thickness * kw > tol::TANGENT
+                });
+                if !tangent_convex {
+                    return false;
+                }
+            }
+        }
+    }
+    has_wall
+}
+
+/// Whether [`opened`] builds the shell open at `open`: a wall runs into an opening tangentially,
+/// and every other wall beside one does too or meets it square, where the wall followed to the
+/// opening ends along the opening's normal as well. Two openings may only meet tangentially: cut
+/// straight out, each leaves the corner between them standing.
+fn rounded_into(s: &Brep, open: &[FaceId]) -> bool {
     let outward = |f: FaceId, p: Point3| {
         let sf = &s.face(f).surface;
         let uv = measure::face_params(s, f, p);
@@ -135,7 +187,6 @@ fn rounded_into(s: &Brep, open: &[FaceId], by: f64) -> TangentOpening {
         if s.face(f).reversed { -n } else { n }
     };
     let mut tangent = false;
-    let mut separates = false;
     for e in s.edge_ids() {
         let Some((f, g)) = edge_faces(s, e) else {
             continue;
@@ -146,42 +197,20 @@ fn rounded_into(s: &Brep, open: &[FaceId], by: f64) -> TangentOpening {
             continue;
         }
         let walls = open.contains(&f) != open.contains(&g);
-        let samples = [0.25, 0.5, 0.75].map(|k| {
-            let (p, dir) = c.d1(x.range.0 + (x.range.1 - x.range.0) * k);
-            (p, dir, outward(f, p), outward(g, p))
+        let normals = [0.25, 0.5, 0.75].map(|k| {
+            let p = c.eval(x.range.0 + (x.range.1 - x.range.0) * k);
+            (outward(f, p), outward(g, p))
         });
-        if samples
+        if normals
             .iter()
-            .all(|&(_, _, n, m)| n.dot(m) > 0.0 && n.cross(m).norm() <= tol::TANGENT)
+            .all(|(n, m)| n.dot(*m) > 0.0 && n.cross(*m).norm() <= tol::TANGENT)
         {
             tangent |= walls;
-            if walls {
-                let (open_face, wall_face) = if open.contains(&f) { (f, g) } else { (g, f) };
-                separates |= samples.iter().all(|&(p, dir, n, _)| {
-                    let Some(across) = n.cross(dir).unit() else {
-                        return false;
-                    };
-                    let (Some(ko), Some(kw)) = (
-                        normal_curvature(s, open_face, p, across),
-                        normal_curvature(s, wall_face, p, across),
-                    ) else {
-                        return false;
-                    };
-                    by * (kw - ko) < -tol::TANGENT
-                });
-            }
-        } else if !walls
-            || samples
-                .iter()
-                .any(|&(_, _, n, m)| n.dot(m).abs() > tol::TANGENT)
-        {
-            return none;
+        } else if !walls || normals.iter().any(|(n, m)| n.dot(*m).abs() > tol::TANGENT) {
+            return false;
         }
     }
-    TangentOpening {
-        ok: tangent,
-        separates: tangent && separates,
-    }
+    tangent
 }
 
 /// A shell open at faces its walls run into through rounds, which the walls leave as they move:
@@ -409,26 +438,20 @@ fn hollowed(s: &Brep, open: &[FaceId], t: f64, feature: &str) -> Result<Brep> {
     if rounded::square_openings(s, open).is_err() {
         return refuse();
     }
-    let concave = concave_edges(s)?;
-    if !concave.is_empty() {
-        let by: HashMap<FaceId, f64> = s
-            .face_ids()
-            .filter(|f| !open.contains(f))
-            .map(|f| (f, -t))
-            .collect();
-        let closed = tweak::offset_faces_closing(&Ctx::NONE, s, &by)
-            .map(|(_, closed)| closed)
-            .unwrap_or_default();
-        for &e in &concave {
-            let Some((f, g)) = edge_faces(s, e) else {
-                return refuse();
-            };
-            if open.contains(&f)
-                || open.contains(&g)
-                || !(closed.contains(&f) || closed.contains(&g))
-            {
-                return refuse();
-            }
+    let by: HashMap<FaceId, f64> = s
+        .face_ids()
+        .filter(|f| !open.contains(f))
+        .map(|f| (f, -t))
+        .collect();
+    let closed = tweak::offset_faces_closing(&Ctx::NONE, s, &by)
+        .map(|(_, closed)| closed)
+        .unwrap_or_default();
+    for &e in &concave_edges(s)? {
+        let Some((f, g)) = edge_faces(s, e) else {
+            return refuse();
+        };
+        if open.contains(&f) || open.contains(&g) || !(closed.contains(&f) || closed.contains(&g)) {
+            return refuse();
         }
     }
     let mut cavity = rounded::near_inside(&Ctx::NONE, s, open, t, feature)?;
@@ -1765,6 +1788,7 @@ mod tests {
             .unwrap()
             .0;
 
+        assert!(inward_rounded_plane_opening(&filleted, &[top], 1.0));
         let (fast, direct) =
             local::counted(|| shell(&filleted, &[top], 1.0, Wall::Inward, "s").unwrap());
         assert_eq!(direct, 1, "should open directly without following");
@@ -1797,6 +1821,11 @@ mod tests {
     fn tangent_openings_only_skip_following_when_walls_pull_away() {
         let same_as_general =
             |s: &Brep, open: &[FaceId], t: f64, wall: Wall, expect_direct: bool| {
+                let will_skip = wall == Wall::Inward && inward_rounded_plane_opening(s, open, t);
+                assert_eq!(
+                    will_skip, expect_direct,
+                    "unexpected direct-opening routing for {wall:?}"
+                );
                 let (fast, direct) = local::counted(|| shell(s, open, t, wall, "s").unwrap());
                 let slow = local::general(|| shell(s, open, t, wall, "s").unwrap());
                 local::assert_same(&fast, &slow);
@@ -1806,9 +1835,8 @@ mod tests {
                 fast
             };
 
-        // A cylinder R5 × 10 capped by a hemisphere R5, open at the dome: inward, the moved
-        // cylinder R4 runs up into the stationary dome to z = 13, leaving 124π; outward, the
-        // cylinder R6 pulls away from the dome and opens straight out, leaving 146π.
+        // A cylinder R5 × 10 capped by a hemisphere R5, open at the dome: curved opening stays on
+        // the followed-first path both ways (124π inward via followed, 146π outward via fallback).
         let half = Profile::outline(vec![
             NamedSegment::line(Vec2::new(0.0, 0.0), Vec2::new(5.0, 0.0), "base"),
             NamedSegment::line(Vec2::new(5.0, 0.0), Vec2::new(5.0, 10.0), "side"),
@@ -1822,12 +1850,12 @@ mod tests {
             .collect();
         let cap_in = same_as_general(&capsule, &dome, 1.0, Wall::Inward, false);
         close(measure::volume(&cap_in), 124.0 * PI);
-        let cap_out = same_as_general(&capsule, &dome, 1.0, Wall::Outward, true);
+        let cap_out = same_as_general(&capsule, &dome, 1.0, Wall::Outward, false);
         close(measure::volume(&cap_out), 146.0 * PI);
 
-        // A can R10 × 10 with its top rim filleted R2, open at the flat top: inward, the rim
-        // shrinks away from the top and opens directly; outward, the rim grows into the stationary
-        // top and is followed to it.
+        // A can R10 × 10 with its top rim filleted R2, open at the flat top: inward, the convex
+        // rim surrounds the planar top and opens directly; outward, the rim grows into the
+        // stationary top and is followed to it.
         let can = crate::primitive::cylinder(&Frame::WORLD, 10.0, 10.0, "can").unwrap();
         let rounded_can = blend::fillet(&can, &[("can.end", "can.side")], 2.0, "rim").unwrap();
         let can_top: Vec<FaceId> = crate::pick::faces_named(&rounded_can, "can.end")
@@ -1848,8 +1876,8 @@ mod tests {
         assert!(measure::volume(&can_out) > can_vol(-0.5) - can_vol(0.0) - PI * 64.0 * 0.5 + 1.0);
 
         // A plate with a boss joined by a concave R1 root fillet, open at the plate's top: inward,
-        // the concave fillet grows into the stationary top and is followed; outward, it shrinks
-        // away from the top and opens directly.
+        // the concave fillet grows into the stationary top and is followed; outward stays on the
+        // original fallback.
         let boss_half = Profile::outline(vec![
             NamedSegment::line(Vec2::new(0.0, 0.0), Vec2::new(10.0, 0.0), "base"),
             NamedSegment::line(Vec2::new(10.0, 0.0), Vec2::new(10.0, 4.0), "rim"),
@@ -1873,7 +1901,7 @@ mod tests {
             measure::volume(&boss_in)
                 > boss_vol(0.0) - boss_vol(0.5) - PI * (9.5 * 9.5 - 25.0) * 0.5 + 1.0
         );
-        let boss_out = same_as_general(&boss, &boss_top, 0.5, Wall::Outward, true);
+        let boss_out = same_as_general(&boss, &boss_top, 0.5, Wall::Outward, false);
         close(
             measure::volume(&boss_out),
             boss_vol(-0.5) - boss_vol(0.0) - PI * (10.5 * 10.5 - 25.0) * 0.5,
@@ -1884,8 +1912,12 @@ mod tests {
         let boss_wall: Vec<FaceId> = crate::pick::faces_named(&boss, "p.wall")
             .into_iter()
             .collect();
+        assert!(!inward_rounded_plane_opening(&boss, &boss_wall, 0.5));
         let err = shell(&boss, &boss_wall, 0.5, Wall::Outward, "s").unwrap_err();
+        let slow_err =
+            local::general(|| shell(&boss, &boss_wall, 0.5, Wall::Outward, "s")).unwrap_err();
         assert!(matches!(err, Error::InvalidInput(_)), "{err:?}");
+        assert_eq!(err.to_string(), slow_err.to_string());
 
         // Inward counterpart: a cylinder R10 × 10 with a R4 recess down to z = 4 and a R1 round at
         // its mouth, opened on the recess's cylindrical wall 0.5 mm inward.
@@ -1902,7 +1934,11 @@ mod tests {
         let recess_wall: Vec<FaceId> = crate::pick::faces_named(&recess, "r.recess")
             .into_iter()
             .collect();
+        assert!(!inward_rounded_plane_opening(&recess, &recess_wall, 0.5));
         let err = shell(&recess, &recess_wall, 0.5, Wall::Inward, "s").unwrap_err();
+        let slow_err =
+            local::general(|| shell(&recess, &recess_wall, 0.5, Wall::Inward, "s")).unwrap_err();
         assert!(matches!(err, Error::InvalidInput(_)), "{err:?}");
+        assert_eq!(err.to_string(), slow_err.to_string());
     }
 }
