@@ -3013,35 +3013,78 @@ fn principal(s: &Surface, uv: Vec2, reversed: bool) -> Option<[f64; 2]> {
 }
 
 pub(crate) fn in_face(s: &Surface, polys: &[Vec<Vec2>], uv: Vec2) -> Option<Vec2> {
+    in_face_in_bounds(s, polys, uv_bounds(polys), uv)
+}
+
+/// [`in_face`] with the parameter box `(lo, hi)` of `polys` already computed.
+pub(crate) fn in_face_in_bounds(
+    s: &Surface,
+    polys: &[Vec<Vec2>],
+    (lo, hi): (Vec2, Vec2),
+    uv: Vec2,
+) -> Option<Vec2> {
     // Every whole-period shift that lands within the outline's own extent: a face can wind round
     // its surface several times (a bore's wall left between a thread's turns), its outline
     // running on across the parameter plane.
-    let (mut lo, mut hi) = (
-        Vec2::new(f64::INFINITY, f64::INFINITY),
-        Vec2::new(f64::NEG_INFINITY, f64::NEG_INFINITY),
-    );
-    for q in polys.iter().flatten() {
-        lo = Vec2::new(lo.x.min(q.x), lo.y.min(q.y));
-        hi = Vec2::new(hi.x.max(q.x), hi.y.max(q.y));
+    if !lo.x.is_finite() || !hi.x.is_finite() || !lo.y.is_finite() || !hi.y.is_finite() {
+        return None;
     }
-    let shifts = |p: Option<f64>, x: f64, lo: f64, hi: f64| match p {
-        Some(t) if lo.is_finite() => {
-            let (k0, k1) = (((lo - x) / t).floor() as i64, ((hi - x) / t).ceil() as i64);
-            let mut out: Vec<f64> = (k0..=k1).map(|k| k as f64 * t).collect();
-            out.sort_by(|a, b| a.abs().total_cmp(&b.abs()));
-            out
-        }
-        _ => vec![0.0],
+    if !uv.x.is_finite() || !uv.y.is_finite() {
+        return None;
+    }
+    let range = |period: Option<f64>, x: f64, lo: f64, hi: f64| match period {
+        Some(t) if t.is_finite() && t > 0.0 => (
+            t,
+            ((lo - x) / t).floor() as i64,
+            ((hi - x) / t).ceil() as i64,
+        ),
+        _ => (0.0, 0, 0),
     };
-    for du in shifts(s.u_period(), uv.x, lo.x, hi.x) {
-        for dv in shifts(s.v_period(), uv.y, lo.y, hi.y) {
-            let q = Vec2::new(uv.x + du, uv.y + dv);
+    let (pu, u0, u1) = range(s.u_period(), uv.x, lo.x, hi.x);
+    let (pv, v0, v1) = range(s.v_period(), uv.y, lo.y, hi.y);
+    if pv == 0.0 && !(lo.y - tol::LINEAR..=hi.y + tol::LINEAR).contains(&uv.y) {
+        return None;
+    }
+    for ku in shifts_by_magnitude(u0, u1) {
+        let x = uv.x + ku as f64 * pu;
+        if !(lo.x - tol::LINEAR..=hi.x + tol::LINEAR).contains(&x) {
+            continue;
+        }
+        for kv in shifts_by_magnitude(v0, v1) {
+            let y = uv.y + kv as f64 * pv;
+            if !(lo.y - tol::LINEAR..=hi.y + tol::LINEAR).contains(&y) {
+                continue;
+            }
+            let q = Vec2::new(x, y);
             if winding(polys, q) != 0 {
                 return Some(q);
             }
         }
     }
     None
+}
+
+fn shifts_by_magnitude(k0: i64, k1: i64) -> impl Iterator<Item = i64> {
+    let (lo, hi) = if k0 <= k1 {
+        let min_a = if k0 > 0 {
+            k0.unsigned_abs()
+        } else if k1 < 0 {
+            k1.unsigned_abs()
+        } else {
+            0
+        };
+        (min_a, k0.unsigned_abs().max(k1.unsigned_abs()))
+    } else {
+        (1, 0)
+    };
+    (lo..=hi).flat_map(move |a| {
+        let neg = (a != 0).then(|| a.wrapping_neg() as i64);
+        let pos = i64::try_from(a).ok();
+        [neg, pos]
+            .into_iter()
+            .flatten()
+            .filter(move |&k| k >= k0 && k <= k1)
+    })
 }
 
 /// Points of the face where its coordinate along `e` is stationary and that a boundary need not
