@@ -1355,6 +1355,111 @@ fn a_colliding_helix_polls_during_self_contact() {
     }
 }
 
+#[test]
+fn a_shell_polls_during_edge_classification_before_offsetting() {
+    use crate::edit::Wall;
+    use std::f64::consts::TAU;
+    // Two blocks touching along one edge (a contact that `offset_faces_traced` refuses
+    // immediately via `clear_of_contacts`) plus a 24-gon prism whose edges `convex_edges` must
+    // classify before `offset_faces_traced` even starts.
+    let a = primitive::block(&at(0.0, 0.0, 0.0), Vec3::new(2.0, 2.0, 2.0), "a").unwrap();
+    let b = primitive::block(&at(2.0, 2.0, 0.0), Vec3::new(2.0, 2.0, 2.0), "b").unwrap();
+    let mut part = crate::boolean::union(&a, &b).unwrap();
+    let sides = 24;
+    let pts: Vec<Vec2> = (0..sides)
+        .map(|k| {
+            let ang = TAU * k as f64 / sides as f64;
+            Vec2::new(20.0 + 5.0 * ang.cos(), 5.0 * ang.sin())
+        })
+        .collect();
+    let names: Vec<String> = (0..sides).map(|k| format!("s{k}")).collect();
+    let name_refs: Vec<&str> = names.iter().map(String::as_str).collect();
+    let prism = extrude(
+        &Profile::polygon(&pts, &name_refs),
+        &Frame::WORLD,
+        10.0,
+        "p",
+    )
+    .unwrap();
+    part.append(&prism);
+    let top = faces_named(&part, &["end"])[0];
+    let plain = crate::edit::shell(&part, &[top], 0.5, Wall::Outward, "s");
+    assert!(
+        matches!(plain, Err(Error::Unsupported(_))),
+        "expected contact refusal, got {plain:?}"
+    );
+
+    let counting = Ctx::canceling_at(u64::MAX);
+    assert_eq!(
+        edit::shell(&counting, &part, &[top], 0.5, Wall::Outward, "s"),
+        plain
+    );
+    let edges = part.edge_ids().count() as u64;
+    let polls = counting.polls();
+    assert!(
+        polls > edges,
+        "expected per-edge classification polls (> {edges}), got {polls}"
+    );
+    for n in [2, edges / 2] {
+        let stopped = Ctx::canceling_at(n);
+        assert!(
+            matches!(
+                edit::shell(&stopped, &part, &[top], 0.5, Wall::Outward, "s"),
+                Err(Error::Canceled)
+            ),
+            "poll {n} of {polls}"
+        );
+        assert_eq!(stopped.progress().stage, Stage::Offsetting, "poll {n}");
+    }
+}
+
+#[test]
+fn a_self_crossing_helix_profile_polls_during_normalization() {
+    use crate::math::Point3;
+    use std::f64::consts::TAU;
+    let n = 64;
+    let mut pts: Vec<Vec2> = (0..n)
+        .map(|i| Vec2::new(4.0 + 2.0 * (i % 2) as f64, i as f64 / n as f64))
+        .collect();
+    pts.push(Vec2::new(3.0, 1.0));
+    pts.push(Vec2::new(5.0, 0.0));
+    let names: Vec<String> = (0..pts.len()).map(|_| "groove".to_string()).collect();
+    let name_refs: Vec<&str> = names.iter().map(String::as_str).collect();
+    let profile = Profile::polygon(&pts, &name_refs);
+    let frame = Frame::new(Point3::ZERO, Vec3::Y, Vec3::X).unwrap();
+    let screw = crate::sweep::Helix {
+        origin: Point3::ZERO,
+        axis: Vec3::Z,
+        rise: 1.2 / TAU,
+        sign: 1.0,
+    };
+    let angle = 2.0 * TAU;
+    let plain = crate::sweep::helix(&profile, &frame, &screw, angle, "th");
+    assert!(matches!(plain, Err(Error::InvalidInput(_))), "{plain:?}");
+
+    let counting = Ctx::canceling_at(u64::MAX);
+    assert_eq!(
+        sweep::helix(&counting, &profile, &frame, &screw, angle, "th"),
+        plain
+    );
+    let polls = counting.polls();
+    assert!(
+        polls > n as u64,
+        "expected profile normalization polls (> {n}), got {polls}"
+    );
+    for n_poll in [2, polls / 2, polls] {
+        let stopped = Ctx::canceling_at(n_poll);
+        assert!(
+            matches!(
+                sweep::helix(&stopped, &profile, &frame, &screw, angle, "th"),
+                Err(Error::Canceled)
+            ),
+            "poll {n_poll} of {polls}"
+        );
+        assert_eq!(stopped.progress().stage, Stage::Sweeping, "poll {n_poll}");
+    }
+}
+
 /// Where a child process puts what it gave, between these lines.
 const BEGIN: &str = "<<< springrep canceled: begin >>>";
 const END: &str = "<<< springrep canceled: end >>>";

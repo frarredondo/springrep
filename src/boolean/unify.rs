@@ -247,4 +247,28 @@ mod tests {
             Err(Error::InvalidResult(_))
         ));
     }
+
+    #[test]
+    fn unify_in_polls_even_when_no_faces_merge() {
+        use crate::{Error, math::Vec3, primitive};
+        let b = primitive::block(&Frame::WORLD, Vec3::new(10.0, 8.0, 6.0), "b").unwrap();
+        assert!(matches!(
+            unify_in(&Ctx::canceling_at(1), &b),
+            Err(Error::Canceled)
+        ));
+        let counting = Ctx::canceling_at(u64::MAX);
+        assert_eq!(unify_in(&counting, &b).unwrap(), b);
+        let polls = counting.polls();
+        assert!(
+            polls >= b.face_count() as u64,
+            "expected at least one poll per face (>= {}), got {polls}",
+            b.face_count()
+        );
+        for n in [1, polls / 2, polls] {
+            assert!(
+                matches!(unify_in(&Ctx::canceling_at(n), &b), Err(Error::Canceled)),
+                "poll {n} of {polls}"
+            );
+        }
+    }
 }

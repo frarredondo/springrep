@@ -5761,6 +5761,18 @@ mod tests {
             }
             cold
         };
+        let sig = |xs: &[Crossing]| -> Vec<(FaceId, FaceId, [u64; 3], bool)> {
+            xs.iter()
+                .map(|x| {
+                    (
+                        x.a,
+                        x.b,
+                        [x.at.x.to_bits(), x.at.y.to_bits(), x.at.z.to_bits()],
+                        x.through,
+                    )
+                })
+                .collect()
+        };
         let plain_cold = make_cold();
         let plain = crossings(
             &Ctx::NONE,
@@ -5772,6 +5784,8 @@ mod tests {
         )
         .unwrap();
         assert!(!plain.is_empty());
+        let plain_sig = sig(&plain);
+        let plain_issues = check(&make_cold());
 
         let counting_cold = make_cold();
         let faces = counting_cold.face_count() as u64;
@@ -5785,41 +5799,49 @@ mod tests {
             &|_| false,
         )
         .unwrap();
-        assert_eq!(got.len(), plain.len());
+        assert_eq!(sig(&got), plain_sig);
         let polls = counting.polls();
-        // More polls than box construction + outer scan alone proves pair/edge polls ran.
+        // More polls than box construction + adjacency + outer scan alone proves pair/edge polls
+        // ran.
         assert!(
-            polls > 2 * faces,
+            polls > 3 * faces,
             "expected pair/edge polls (> {}), got {polls}",
-            2 * faces
+            3 * faces
         );
 
-        let rerun_cold = make_cold();
-        for n in [2 * faces + 1, polls] {
-            assert!(matches!(
-                crossings(
-                    &Ctx::canceling_at(n),
-                    &rerun_cold,
-                    false,
-                    &mut PairCache::default(),
-                    None,
-                    &|_| false,
+        // Cancel at every single poll ordinal on a freshly rebuilt cold input, then rerun that
+        // same input uncanceled and verify exact crossing identities and checker issues.
+        for n in 1..=polls {
+            let rerun_cold = make_cold();
+            assert!(
+                matches!(
+                    crossings(
+                        &Ctx::canceling_at(n),
+                        &rerun_cold,
+                        false,
+                        &mut PairCache::default(),
+                        None,
+                        &|_| false,
+                    ),
+                    Err(Error::Canceled)
                 ),
-                Err(Error::Canceled)
-            ));
+                "poll {n} of {polls}"
+            );
+            let after = crossings(
+                &Ctx::NONE,
+                &rerun_cold,
+                false,
+                &mut PairCache::default(),
+                None,
+                &|_| false,
+            )
+            .unwrap();
+            assert_eq!(sig(&after), plain_sig, "crossing mismatch after poll {n}");
+            assert_eq!(
+                check(&rerun_cold),
+                plain_issues,
+                "check issues mismatch after poll {n}"
+            );
         }
-        // Re-running uncanceled on the exact same Brep after mid-pair cancellation gives the same
-        // crossings and check issues.
-        let after = crossings(
-            &Ctx::NONE,
-            &rerun_cold,
-            false,
-            &mut PairCache::default(),
-            None,
-            &|_| false,
-        )
-        .unwrap();
-        assert_eq!(after.len(), plain.len());
-        assert_eq!(check(&rerun_cold), check(&make_cold()));
     }
 }
