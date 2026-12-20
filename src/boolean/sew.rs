@@ -19,7 +19,7 @@ use crate::{
     geom::{Curve, Surface},
     math::{Aabb, Point3, Vec2, Vec3},
     measure, tol,
-    topo::{Brep, CoedgeId, CoedgeSpec, EdgeId, FaceId, FaceMemo, FaceName, VertexId, radial},
+    topo::{Brep, CoedgeId, CoedgeSpec, EdgeId, FaceMemo, FaceName, VertexId, radial},
 };
 
 /// An edge piece's geometry, by piece id.
@@ -924,22 +924,31 @@ fn assemble_checked(
                 continue;
             }
             let faces = trial.solid_faces(s);
-            let area = |&f: &FaceId| measure::face_area(&trial, f);
-            let narrow = |f: &FaceId| {
-                let rim: f64 = trial
-                    .face(*f)
-                    .loops
-                    .iter()
-                    .flat_map(|&lp| &trial.lp(lp).coedges)
-                    .map(|&c| measure::edge_length(&trial, trial.coedge(c).edge))
-                    .sum();
-                2.0 * area(f).abs() <= THIN * rim
+            let vol = measure::solid_volume_in(ctx, &trial, s)?;
+            let mut total_area = 0.0;
+            for &f in &faces {
+                total_area += measure::face_area_in(ctx, &trial, f)?;
+            }
+            let is_flat = if 2.0 * vol.abs() <= THIN * total_area {
+                true
+            } else {
+                let mut all_narrow = true;
+                for &f in &faces {
+                    ctx.poll()?;
+                    let mut rim = 0.0;
+                    for &lp in &trial.face(f).loops {
+                        for &c in &trial.lp(lp).coedges {
+                            rim += measure::edge_length_in(ctx, &trial, trial.coedge(c).edge)?;
+                        }
+                    }
+                    if 2.0 * measure::face_area_in(ctx, &trial, f)?.abs() > THIN * rim {
+                        all_narrow = false;
+                        break;
+                    }
+                }
+                all_narrow
             };
-            flat.push(
-                2.0 * measure::solid_volume(&trial, s).abs()
-                    <= THIN * faces.iter().map(area).sum::<f64>()
-                    || faces.iter().all(narrow),
-            );
+            flat.push(is_flat);
         }
         if flat.iter().any(|&x| x) && !flat.iter().all(|&x| x) {
             let kept = faces

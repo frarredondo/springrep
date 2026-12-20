@@ -14,6 +14,7 @@ mod section;
 mod slice;
 pub(crate) mod twins;
 
+pub(crate) use sample::edge_length_in;
 pub use sample::{
     edge_length, extent, face_extent, face_samples, face_uv_bounds, solid_area, solid_bbox,
 };
@@ -1886,8 +1887,14 @@ pub(crate) fn loop_area(b: &Brep, lp: LoopId) -> f64 {
 }
 
 pub fn face_area(b: &Brep, f: FaceId) -> f64 {
+    face_area_in(&Ctx::NONE, b, f).expect("a context never canceled")
+}
+
+/// [`face_area`] under `ctx`, using the exact face integral.
+pub(crate) fn face_area_in(ctx: &Ctx, b: &Brep, f: FaceId) -> Result<f64> {
+    ctx.poll()?;
     let (c, scale) = reference(b);
-    face_integrals(b, f, c, scale, EXACT).0
+    Ok(face_integrals_in(ctx, b, f, c, scale, EXACT)?.0)
 }
 
 /// The signed volume of the cone from `apex` over face `f`: `⅓∬ (p − apex)·n dA`, `n` the face's
@@ -2019,6 +2026,17 @@ fn solid_volume_to(b: &Brep, s: SolidId, rel: f64) -> f64 {
 /// The enclosed volume: positive for an outward-oriented solid.
 pub fn solid_volume(b: &Brep, s: SolidId) -> f64 {
     solid_volume_to(b, s, EXACT)
+}
+
+/// [`solid_volume`] under `ctx`, using the exact face integrals in face order.
+pub(crate) fn solid_volume_in(ctx: &Ctx, b: &Brep, s: SolidId) -> Result<f64> {
+    let (c, scale) = reference(b);
+    let mut total = 0.0;
+    for f in b.solid_faces(s) {
+        ctx.poll()?;
+        total += face_integrals_in(ctx, b, f, c, scale, EXACT)?.1;
+    }
+    Ok(total)
 }
 
 /// The enclosed volume where its sign is all that matters: a rough integral when that is far

@@ -3,7 +3,9 @@
 
 use super::{face_area, face_box, reached_patches, stationary, uv_polygons};
 use crate::{
+    Result,
     boolean::face_domain,
+    ctx::Ctx,
     geom::Surface,
     math::{Aabb, Point3, Vec2, Vec3},
     numeric::integrate,
@@ -12,18 +14,28 @@ use crate::{
 
 /// The length of edge `e`, from its exact curve.
 pub fn edge_length(b: &Brep, e: EdgeId) -> f64 {
+    edge_length_in(&Ctx::NONE, b, e).expect("a context never canceled")
+}
+
+/// [`edge_length`], polling `ctx` as it goes.
+pub(crate) fn edge_length_in(ctx: &Ctx, b: &Brep, e: EdgeId) -> Result<f64> {
+    ctx.poll()?;
     let edge = b.edge(e);
-    let Some(c) = &edge.curve else { return 0.0 };
+    let Some(c) = &edge.curve else {
+        return Ok(0.0);
+    };
     let (t0, t1) = edge.range;
     let mut cuts = vec![t0];
     cuts.extend(c.breakpoints(t0.min(t1), t0.max(t1)));
     cuts.push(t1);
     cuts.sort_by(f64::total_cmp);
     let mut speed = |t: f64| c.d1(t).1.norm();
-    let pieces = cuts.windows(2);
-    pieces
-        .map(|w| integrate(&mut speed, w[0], w[1], 1e-10))
-        .sum()
+    let mut total = 0.0;
+    for w in cuts.windows(2) {
+        ctx.poll()?;
+        total += integrate(&mut speed, w[0], w[1], 1e-10);
+    }
+    Ok(total)
 }
 
 /// The box of face `f`'s parameters: the least and greatest `(u, v)` its outline reaches.
