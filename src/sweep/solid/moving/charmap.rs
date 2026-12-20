@@ -139,7 +139,7 @@ impl<'c, 'a> CharMap<'c, 'a> {
         let face = &ctx.faces[f];
         let (span, len) = (ctx.span, ctx.span.1 - ctx.span.0);
         let end = |held: bool, tau: f64, len: f64| {
-            (held && super::held(ctx.body, ctx.motion, face.id, tau))
+            (held && super::held(ctx.body, ctx.motion, ctx.size, face.id, tau))
                 .then(|| super::turning(ctx.motion, tau, len))
         };
         let ends = [

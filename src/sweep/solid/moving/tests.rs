@@ -201,7 +201,10 @@ fn no_moving_candidate_face_holds_a_fold_inside_it() {
         stops.extend(stills(body, motion));
         stops.push(1.0);
         let last = stops.len() - 2;
-        let held_at = |tau: f64| body.face_ids().any(|f| held(body, motion, f, tau));
+        let held_at = |tau: f64| {
+            body.face_ids()
+                .any(|f| held(body, motion, crate::measure::bbox(body).diagonal(), f, tau))
+        };
         let ends = (held_at(0.0), held_at(1.0));
         for (i, w) in stops.windows(2).enumerate() {
             let span = Span {
@@ -490,7 +493,7 @@ fn a_fold_search_toward_a_held_end_reads_alike_either_way_and_only_where_the_fac
             if ctx.faces[f].still {
                 continue;
             }
-            let holds = super::held(&body, &motion, ctx.faces[f].id, tau_e);
+            let holds = super::held(&body, &motion, ctx.size, ctx.faces[f].id, tau_e);
             for map in CharMap::of(&ctx, f).unwrap() {
                 let ends = map.still_ends();
                 assert_eq!(ends[1 - end], None, "face {f}");
@@ -823,7 +826,17 @@ fn a_cube_turned_about_two_skew_lines_has_each_side_made() {
     stops.extend(stills(&cube, &motion));
     stops.push(1.0);
     let last = stops.len() - 2;
-    let held_at = |tau: f64| cube.face_ids().any(|f| held(&cube, &motion, f, tau));
+    let held_at = |tau: f64| {
+        cube.face_ids().any(|f| {
+            held(
+                &cube,
+                &motion,
+                crate::measure::bbox(&cube).diagonal(),
+                f,
+                tau,
+            )
+        })
+    };
     let ends = (held_at(0.0), held_at(1.0));
     for (i, w) in stops.windows(2).enumerate() {
         let span = Span {

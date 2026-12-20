@@ -91,7 +91,8 @@ fn by_spans(run: &Run, body: &Brep, motion: &Motion, feature: &str) -> Result<Br
     let mut out: Option<Brep> = None;
     let last = stops.len() - 2;
     // A face may move within its own surface where the motion starts or stops, too.
-    let held_at = |tau: f64| body.face_ids().any(|f| held(body, motion, f, tau));
+    let size = measure::bbox(body).diagonal();
+    let held_at = |tau: f64| body.face_ids().any(|f| held(body, motion, size, f, tau));
     let ends = (held_at(0.0), held_at(1.0));
     for (i, w) in stops.windows(2).enumerate() {
         let span = Span {
@@ -120,7 +121,8 @@ fn trimmed(run: &Run, body: &Brep, motion: &Motion, feature: &str) -> Result<Bre
     stops.extend(stills(body, motion));
     stops.push(1.0);
     let last = stops.len() - 2;
-    let held_at = |tau: f64| body.face_ids().any(|f| held(body, motion, f, tau));
+    let size = measure::bbox(body).diagonal();
+    let held_at = |tau: f64| body.face_ids().any(|f| held(body, motion, size, f, tau));
     let ends = (held_at(0.0), held_at(1.0));
     let mut spans: Vec<Ctx> = Vec::new();
     for (i, w) in stops.windows(2).enumerate() {
@@ -722,10 +724,11 @@ pub(super) fn turning(motion: &Motion, tau: f64, len: f64) -> Twist {
     out
 }
 
-/// Whether the motion keeps face `f` of `body` in its own surface at `tau`.
-pub(super) fn held(body: &Brep, motion: &Motion, f: FaceId, tau: f64) -> bool {
+/// Whether the motion keeps face `f` of `body`, whose box is `size` across, in its own surface
+/// at `tau`. The size is the caller's to measure, once: a body of many spline faces costs far
+/// more to box than a face costs to ask about.
+pub(super) fn held(body: &Brep, motion: &Motion, size: f64, f: FaceId, tau: f64) -> bool {
     let tw = motion.body_twist(tau);
-    let size = measure::bbox(body).diagonal();
     let speed = tw.omega.norm() * size + tw.v.norm();
     face_samples(body, f)
         .iter()
@@ -743,6 +746,7 @@ fn end_cut(
     first: bool,
 ) -> Result<Cut> {
     let (tau, dir) = if first { (span.0, 1.0) } else { (span.1, -1.0) };
+    let size = measure::bbox(body).diagonal();
     let tw = motion.body_twist(tau);
     let change = turning(motion, tau, dir * (span.1 - span.0));
     let plain = move |p: Point3| tw.at(p);
@@ -750,7 +754,7 @@ fn end_cut(
     let fields: Vec<&dyn Fn(Point3) -> Vec3> = faces
         .iter()
         .map(|f| {
-            if !f.still && held(body, motion, f.id, tau) {
+            if !f.still && held(body, motion, size, f.id, tau) {
                 &turned as &dyn Fn(Point3) -> Vec3
             } else {
                 &plain as &dyn Fn(Point3) -> Vec3
@@ -836,7 +840,7 @@ impl<'a> Ctx<'a> {
                     let f = &faces[part.face];
                     if f.still {
                         part.front = false;
-                    } else if held(body, motion, f.id, span.0) {
+                    } else if held(body, motion, size, f.id, span.0) {
                         part.front = !part.front;
                     }
                 }
@@ -1059,7 +1063,7 @@ impl<'a> Ctx<'a> {
                     Cap::All => true,
                     Cap::Held => {
                         let f = &self.faces[part.face];
-                        !f.still && held(self.body, self.motion, f.id, tau)
+                        !f.still && held(self.body, self.motion, self.size, f.id, tau)
                     }
                     Cap::None => false,
                 };

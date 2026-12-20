@@ -57,7 +57,7 @@ pub(super) fn turned_off(body: &Brep, motion: &Motion) -> Option<Brep> {
             let turn = Transform::rotation(frame.origin, frame.z, angle);
             let mut least = f64::INFINITY;
             for &tau in &stops {
-                if held(body, motion, f, tau) {
+                if held(body, motion, size, f, tau) {
                     continue;
                 }
                 let tw = motion.body_twist(tau);
