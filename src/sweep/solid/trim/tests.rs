@@ -645,3 +645,59 @@ fn trimmed_hypoid_pinion_tooth() {
     let issues = check::check(&swept);
     assert!(issues.is_empty(), "{issues:?}");
 }
+
+// A prism that is not convex has its depth in closed form: the distance to its nearest side or
+// end inside, less than zero outside by no more than the distance.
+#[test]
+fn a_prism_that_is_not_convex_has_a_closed_form_depth() {
+    use crate::math::Vec2;
+    let (a, w) = (30.0, 4.0);
+    let pts: Vec<Vec2> = [
+        (a, -w),
+        (a, w),
+        (w, w),
+        (w, a),
+        (-w, a),
+        (-w, w),
+        (-a, w),
+        (-a, -w),
+        (-w, -w),
+        (-w, -a),
+        (w, -a),
+        (w, -w),
+    ]
+    .iter()
+    .map(|&(x, y)| Vec2::new(x, y))
+    .collect();
+    let plus = crate::profile::Profile::polygon(&pts, &["plus"]);
+    let low = crate::math::Frame::WORLD.translated(crate::math::Vec3::new(0.0, 0.0, -10.0));
+    let b = crate::sweep::extrude(&plus, &low, 10.0, "tool").unwrap();
+    let shape = Shape::of(&b).unwrap();
+    assert!(matches!(shape, Shape::Prism(_)));
+    let depth = |x: f64, y: f64, z: f64| shape.depth(crate::math::Point3::new(x, y, z));
+    // Its middle is nearest its ends; a point along an arm, the arm's sides.
+    assert!((depth(0.0, 0.0, -5.0) - 5.0).abs() < 1e-12);
+    assert!((depth(0.0, 0.0, -1.0) - 1.0).abs() < 1e-12);
+    assert!((depth(20.0, 1.0, -5.0) - 3.0).abs() < 1e-12);
+    // Beside an arm, and in the corner between two arms.
+    assert!((depth(20.0, 6.0, -5.0) + 2.0).abs() < 1e-12);
+    assert!((depth(10.0, 10.0, -5.0) + 6.0).abs() < 1e-12);
+    // Past an end over the middle.
+    assert!((depth(0.0, 0.0, 2.0) + 2.0).abs() < 1e-12);
+    // Each side of the outline runs with the inside on its left, seen along the axis.
+    let Shape::Prism(prism) = &shape else {
+        unreachable!();
+    };
+    assert_eq!(prism.sides.len(), 12);
+    for &(a, b) in &prism.sides {
+        let left = (b - a).perp() * (1e-3 / (b - a).norm());
+        let at = |q: Vec2| {
+            crate::math::Point3::ZERO
+                + prism.x * q.x
+                + prism.y * q.y
+                + prism.axis * (0.5 * (prism.low + prism.high))
+        };
+        assert!(shape.depth(at(a.lerp(b, 0.5) + left)) > 0.0);
+        assert!(shape.depth(at(a.lerp(b, 0.5) - left)) < 0.0);
+    }
+}

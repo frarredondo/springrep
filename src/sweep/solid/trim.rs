@@ -23,6 +23,7 @@ use std::rc::Rc;
 
 pub(super) use crossed::{ImageCurve, Images, crossed};
 pub(crate) use reach::Reach;
+pub(super) use section::prism;
 
 /// Why a sweep's faces are trimmed.
 #[derive(Clone, Copy, Debug, PartialEq)]

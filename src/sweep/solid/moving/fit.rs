@@ -533,7 +533,10 @@ fn local_basis(degree: usize, knots: &[f64], t: f64) -> (usize, Vec<f64>) {
 /// The cubic B-spline through `at` over `range` at its own parameter, its points refined until it
 /// lies within [`FIT`] of `at` halfway between them. A cubic, as the points nearest a cubic's
 /// extrusion are found along it directly.
-pub(super) fn fit_curve(at: &dyn Fn(f64) -> Point3, range: (f64, f64)) -> Result<Curve> {
+pub(in crate::sweep::solid) fn fit_curve(
+    at: &dyn Fn(f64) -> Point3,
+    range: (f64, f64),
+) -> Result<Curve> {
     let mut n = 16usize;
     while n <= 1 << 14 {
         let xs: Vec<f64> = (0..=n)

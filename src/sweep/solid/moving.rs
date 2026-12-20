@@ -12,9 +12,10 @@ mod edges;
 mod faces;
 mod fins;
 mod fit;
+pub(super) use fit::fit_curve;
 pub(super) mod graph;
 mod region;
-mod roots;
+pub(super) mod roots;
 mod seams;
 mod tails;
 #[cfg(test)]

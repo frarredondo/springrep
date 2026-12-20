@@ -287,7 +287,7 @@ pub(super) fn fold(patch: &Patch, tw: &Twist, toward: Option<&Twist>) -> D {
 /// Bounds of one function `G` of a segment's parameter, and of its rate along it, over a piece of
 /// the segment: as many as there are ways to bound it, each in one sign convention, each holding
 /// where it is given. A test any of them passes is passed.
-pub(super) trait Bound {
+pub(in crate::sweep::solid) trait Bound {
     fn over(&self, s: Iv) -> Vec<D>;
 }
 
@@ -377,7 +377,7 @@ fn root_at(g: &dyn Bound, e: f64, rate: Iv) -> Option<(bool, i8)> {
 
 /// What the search along a segment proves, in order along it.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(super) enum Event {
+pub(in crate::sweep::solid) enum Event {
     /// A piece where `G` keeps this sign.
     Sign(i8),
     /// One simple root of `G` at this place, `G` changing sign across it.
@@ -390,7 +390,7 @@ pub(super) enum Event {
 /// Where the bound of `g` at an end of a piece on which `g` is proved monotone holds zero, the
 /// root there is proved, or ruled out, by [`root_at`]: a root is placed at a point only where one
 /// is proved within a few times the rounding of `g` there, divided by its rate.
-pub(super) fn isolate(g: &dyn Bound) -> std::result::Result<Vec<Event>, f64> {
+pub(in crate::sweep::solid) fn isolate(g: &dyn Bound) -> std::result::Result<Vec<Event>, f64> {
     let mut events: Vec<Event> = Vec::new();
     let push = |events: &mut Vec<Event>, e: Event| {
         // A root at the end of one piece is found again at the start of the next.

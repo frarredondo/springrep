@@ -2453,3 +2453,118 @@ fn a_ball_turned_while_slid_is_a_tube_about_its_centers_path() {
     let got = measure::volume(&b);
     assert!(rel(got, want) < 1e-7, "{got} {want}");
 }
+
+/// A plus-shaped prism from z = −3 to 0, its four arms 9 long and 2 wide about the z axis, and
+/// how deep it holds a point: the deeper of its two crossed bars.
+fn plus_prism() -> (Brep, impl Fn(Point3) -> f64) {
+    use crate::math::Vec2;
+    let (a, w) = (9.0, 1.0);
+    let pts: Vec<Vec2> = [
+        (a, -w),
+        (a, w),
+        (w, w),
+        (w, a),
+        (-w, a),
+        (-w, w),
+        (-a, w),
+        (-a, -w),
+        (-w, -w),
+        (-w, -a),
+        (w, -a),
+        (w, -w),
+    ]
+    .iter()
+    .map(|&(x, y)| Vec2::new(x, y))
+    .collect();
+    let plus = crate::profile::Profile::polygon(&pts, &["plus"]);
+    let low = Frame::WORLD.translated(Vec3::new(0.0, 0.0, -3.0));
+    let tool = crate::sweep::extrude(&plus, &low, 3.0, "tool").unwrap();
+    let inside = move |p: Point3| {
+        let bar = |hx: f64, hy: f64| (hx - p.x.abs()).min(hy - p.y.abs());
+        bar(a, w).max(bar(w, a)).min(-p.z).min(p.z + 3.0)
+    };
+    (tool, inside)
+}
+
+/// The plus turned by `3π·f` about its own axis while that axis is carried by `2π·f` about the
+/// upright line through (−14, 0), as a shaper's cutter turns in mesh with its wheel.
+fn in_mesh(f: f64) -> Motion {
+    Motion::Then(
+        Box::new(Motion::Turn {
+            origin: Point3::ZERO,
+            axis: Vec3::Z,
+            from: 0.0,
+            to: 3.0 * PI * f,
+        }),
+        Box::new(Motion::Turn {
+            origin: Point3::new(-14.0, 0.0, 0.0),
+            axis: Vec3::Z,
+            from: 0.0,
+            to: 2.0 * PI * f,
+        }),
+    )
+}
+
+// A prism that is not convex, turned about two upright lines at once: a tenth of the way round,
+// where its arms' sweeps already run into one another, the solid is bounded where the plus never
+// holds a point.
+#[test]
+fn a_plus_turned_in_mesh_is_bounded_where_it_never_holds_a_point() {
+    let (tool, inside) = plus_prism();
+    let motion = in_mesh(0.1);
+    let b = solid(&tool, &motion, "cut").unwrap();
+    bounded_where_never_held(&b, &motion, &inside);
+}
+
+// The same all the way round, where the plus ends on itself as it started: a closed ring of
+// flat ends and upright sides, a hole through its middle.
+#[test]
+fn a_plus_turned_in_mesh_all_the_way_round_is_a_ring() {
+    let (tool, inside) = plus_prism();
+    let motion = in_mesh(1.0);
+    let b = solid(&tool, &motion, "cut").unwrap();
+    let flat = b
+        .face_ids()
+        .filter(|&f| matches!(b.face(f).surface, crate::geom::Surface::Plane(_)))
+        .count();
+    assert_eq!(flat, 2);
+    bounded_where_never_held(&b, &motion, &inside);
+}
+
+// A square 2 wide and 2 tall turned three times backward about its own upright axis while that
+// axis is carried once round the z axis, 5 away, as a planet on its carrier: the solid is bounded
+// where the square never holds a point. Its corners' paths run into one another, a quarter of
+// the motion apart.
+#[test]
+fn a_square_on_a_planet_carrier_is_bounded_where_it_never_holds_a_point() {
+    use crate::math::Vec2;
+    let pts: Vec<Vec2> = [(4.0, -1.0), (6.0, -1.0), (6.0, 1.0), (4.0, 1.0)]
+        .iter()
+        .map(|&(x, y)| Vec2::new(x, y))
+        .collect();
+    let square = crate::profile::Profile::polygon(&pts, &["square"]);
+    let tool = crate::sweep::extrude(&square, &Frame::WORLD, 2.0, "tool").unwrap();
+    let inside = |p: Point3| {
+        (1.0 - (p.x - 5.0).abs())
+            .min(1.0 - p.y.abs())
+            .min(p.z)
+            .min(2.0 - p.z)
+    };
+    let hub = Point3::new(5.0, 0.0, 0.0);
+    let motion = Motion::Then(
+        Box::new(Motion::Turn {
+            origin: hub,
+            axis: Vec3::Z,
+            from: 0.0,
+            to: -6.0 * PI,
+        }),
+        Box::new(Motion::Turn {
+            origin: Point3::ZERO,
+            axis: Vec3::Z,
+            from: 0.0,
+            to: 2.0 * PI,
+        }),
+    );
+    let b = solid(&tool, &motion, "cut").unwrap();
+    bounded_where_never_held(&b, &motion, &inside);
+}

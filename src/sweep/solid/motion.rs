@@ -348,6 +348,88 @@ impl Motion {
         }
     }
 
+    /// The direction of a line the motion turns about, read from the motion as it is written:
+    /// the axis of its first turn or screw, or the `up` of its first frame along a path that is
+    /// no line. `None` for a motion of slides alone.
+    pub(crate) fn turns_about(&self) -> Option<Vec3> {
+        match self {
+            Motion::Slide(_) => None,
+            Motion::Turn { axis, .. } => axis.unit(),
+            Motion::Screw { screw, .. } => screw.axis.unit(),
+            Motion::Along { path, up, .. } => match path {
+                Curve::Line(_) => None,
+                _ => up.unit(),
+            },
+            Motion::Then(a, b) => a.turns_about().or_else(|| b.turns_about()),
+        }
+    }
+
+    /// How fast the motion turns the body about the unit vector `k`, in radians over the whole
+    /// motion, where that is the same at every instant and read from the motion as it is
+    /// written: the sum of its turns' and screws' angles, each signed by its axis against `k`. For
+    /// a motion that [keeps the planes](Motion::keeps_planes_across) across `k` this is its whole
+    /// rate of turn. `None` where a frame along a path takes part, whose turn follows the path's
+    /// bend.
+    pub(crate) fn steady_turn_about(&self, k: Vec3) -> Option<f64> {
+        match self {
+            Motion::Slide(_) => Some(0.0),
+            Motion::Turn { axis, from, to, .. } => Some((to - from) * axis.dot(k).signum()),
+            Motion::Screw { screw, from, to } => {
+                Some(screw.sign * (to - from) * screw.axis.dot(k).signum())
+            }
+            Motion::Along { .. } => None,
+            Motion::Then(a, b) => Some(a.steady_turn_about(k)? + b.steady_turn_about(k)?),
+        }
+    }
+
+    /// Whether every pose of the motion keeps each plane square to the unit vector `k` in
+    /// itself, to the tolerances: decided from the motion as it is written, at no instant.
+    ///
+    /// A slide does where it runs across `k`, and a turn where its axis runs along `k`. A screw
+    /// does where its axis runs along `k` and it rises by less than the tolerance over its turn.
+    /// A frame along a path does where `up` runs along `k` and the path lies in a plane square to
+    /// `k`: the frame's z is then `up` all along, and its origin stays in the plane. A spline
+    /// lies in the plane its control points lie in (their weights positive), by the convex hull
+    /// property. One motion after another does where both do, for the first keeps `k` where it
+    /// is. It is `false` for any other motion, though some of those keep the planes too.
+    pub(crate) fn keeps_planes_across(&self, k: Vec3) -> bool {
+        let along = |a: Vec3| a.unit().is_some_and(|a| a.cross(k).norm() <= tol::ANGULAR);
+        match self {
+            Motion::Slide(d) => d.dot(k).abs() <= tol::LINEAR,
+            Motion::Turn { axis, .. } => along(*axis),
+            Motion::Screw { screw, from, to } => {
+                along(screw.axis) && (screw.rise * (to - from)).abs() <= tol::LINEAR
+            }
+            Motion::Along { path, range, up } => {
+                let level = |heights: Vec<f64>| {
+                    heights
+                        .iter()
+                        .all(|h| (h - heights[0]).abs() <= tol::LINEAR)
+                };
+                along(*up)
+                    && match path {
+                        Curve::Line(l) => (l.dir.dot(k) * (range.1 - range.0)).abs() <= tol::LINEAR,
+                        Curve::Circle(c) => along(c.frame.z),
+                        Curve::Ellipse(e) => along(e.frame.z),
+                        Curve::BSpline(s) => {
+                            level(s.control_points().iter().map(|p| p.dot(k)).collect())
+                        }
+                        Curve::Nurbs(n) => {
+                            n.weights().is_none_or(|w| w.iter().all(|&w| w > 0.0))
+                                && level(
+                                    n.control_points()
+                                        .iter()
+                                        .map(|p| (*p - Point3::ZERO).dot(k))
+                                        .collect(),
+                                )
+                        }
+                        Curve::Intersection(_) => false,
+                    }
+            }
+            Motion::Then(a, b) => a.keeps_planes_across(k) && b.keeps_planes_across(k),
+        }
+    }
+
     /// The velocity at `τ` of each point of the body as drawn, in the body's own frame: the
     /// world velocity of its image, turned back by the pose.
     pub(crate) fn body_twist(&self, tau: f64) -> Twist {
@@ -363,6 +445,127 @@ impl Motion {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn turn(origin: Point3, axis: Vec3, to: f64) -> Motion {
+        Motion::Turn {
+            origin,
+            axis,
+            from: 0.0,
+            to,
+        }
+    }
+
+    fn round_a_circle(normal: Vec3, up: Vec3) -> Motion {
+        let frame = crate::math::Frame::new(Point3::new(1.0, 2.0, 0.5), normal, Vec3::X).unwrap();
+        Motion::Along {
+            path: Curve::Circle(crate::geom::Circle { frame, radius: 3.0 }),
+            range: (0.2, 1.7),
+            up,
+        }
+    }
+
+    // A motion told to keep the planes square to z does: at instants along it, its pose leaves z
+    // where it is and each point at its height. The kinds are a slide across z, a turn about an
+    // upright line, a screw that does not rise, a frame round a level circle with `up` upright,
+    // and one after another.
+    #[test]
+    fn a_motion_told_to_keep_its_planes_keeps_them() {
+        let flat_screw = Motion::Screw {
+            screw: Helix {
+                origin: Point3::new(0.5, -1.0, 2.0),
+                axis: Vec3::Z,
+                rise: 0.0,
+                sign: -1.0,
+            },
+            from: 0.3,
+            to: 2.0,
+        };
+        let motions = [
+            Motion::Slide(Vec3::new(2.0, -1.0, 0.0)),
+            turn(Point3::new(3.0, 1.0, 7.0), -Vec3::Z, 2.5),
+            flat_screw.clone(),
+            round_a_circle(Vec3::Z, -Vec3::Z),
+            Motion::Then(
+                Box::new(turn(Point3::ZERO, Vec3::Z, 4.0)),
+                Box::new(Motion::Then(
+                    Box::new(round_a_circle(Vec3::Z, Vec3::Z)),
+                    Box::new(flat_screw),
+                )),
+            ),
+        ];
+        let p = Point3::new(0.7, -0.4, 1.3);
+        for m in &motions {
+            assert!(m.keeps_planes_across(Vec3::Z), "{m:?}");
+            let h0 = m.rate(0.0).0.point(p).z;
+            for k in 0..=10 {
+                let pose = m.rate(k as f64 / 10.0).0;
+                assert!((pose.vector(Vec3::Z) - Vec3::Z).norm() < 1e-12, "{m:?}");
+                assert!((pose.point(p).z - h0).abs() < 1e-12, "{m:?}");
+            }
+        }
+    }
+
+    // A motion that takes a plane square to z out of itself is told so, whichever part of it
+    // does: a slide with a rise, a turn about a leaning line, a screw that rises, a frame round a
+    // leaning circle or with a leaning `up`, and any of those after a motion that keeps them.
+    #[test]
+    fn a_motion_that_leaves_its_planes_is_told() {
+        let lean = Vec3::new(0.0, 1e-3, 1.0).unit().unwrap();
+        let rising = Motion::Screw {
+            screw: Helix {
+                origin: Point3::ZERO,
+                axis: Vec3::Z,
+                rise: 1e-3,
+                sign: 1.0,
+            },
+            from: 0.0,
+            to: 1.0,
+        };
+        let out = [
+            Motion::Slide(Vec3::new(2.0, 0.0, 1e-3)),
+            turn(Point3::ZERO, lean, 1.0),
+            rising,
+            round_a_circle(lean, Vec3::Z),
+            round_a_circle(Vec3::Z, lean),
+        ];
+        for m in &out {
+            assert!(!m.keeps_planes_across(Vec3::Z), "{m:?}");
+            let after = Motion::Then(
+                Box::new(turn(Point3::ZERO, Vec3::Z, 1.0)),
+                Box::new(m.clone()),
+            );
+            assert!(!after.keeps_planes_across(Vec3::Z));
+            let before = Motion::Then(
+                Box::new(m.clone()),
+                Box::new(turn(Point3::ZERO, Vec3::Z, 1.0)),
+            );
+            assert!(!before.keeps_planes_across(Vec3::Z));
+        }
+        // The line a motion turns about, as it is written; slides alone turn about none.
+        assert!(Motion::Slide(Vec3::X).turns_about().is_none());
+        let about = turn(Point3::ZERO, lean * 3.0, 1.0).turns_about().unwrap();
+        assert!((about - lean).norm() < 1e-15);
+        let then = Motion::Then(Box::new(Motion::Slide(Vec3::X)), Box::new(out[1].clone()));
+        assert_eq!(then.turns_about(), Some(lean));
+        // Two turns that cancel carry the body round without turning it; a frame along a path
+        // turns it as the path bends, at no one rate.
+        let carried = Motion::Then(
+            Box::new(turn(Point3::ZERO, Vec3::Z, 0.7)),
+            Box::new(turn(Point3::new(0.0, 5.0, 0.0), -Vec3::Z, 0.7)),
+        );
+        assert_eq!(carried.steady_turn_about(Vec3::Z), Some(0.0));
+        assert!(carried.body_twist(0.3).omega.norm() < 1e-15);
+        let twice = Motion::Then(
+            Box::new(turn(Point3::ZERO, Vec3::Z, 0.7)),
+            Box::new(carried),
+        );
+        assert_eq!(twice.steady_turn_about(Vec3::Z), Some(0.7));
+        assert!((twice.body_twist(0.3).omega - Vec3::Z * 0.7).norm() < 1e-15);
+        assert_eq!(
+            round_a_circle(Vec3::Z, Vec3::Z).steady_turn_about(Vec3::Z),
+            None
+        );
+    }
 
     /// A tumble: a turn about z, then a turn about a skew axis, then a screw.
     fn tumble() -> Motion {

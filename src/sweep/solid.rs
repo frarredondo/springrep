@@ -7,6 +7,7 @@
 
 mod contour;
 mod cut;
+mod flat;
 // The moving sweep builds its faces on the funnel from the next stage of its rework on.
 #[cfg(test)]
 mod catalogue;
@@ -122,6 +123,9 @@ fn sweep(ctx: &Ctx, body: &Brep, motion: &Motion, feature: &str, depth: usize) -
         return boolean::boolean_in(ctx, &a, &b, boolean::Op::Union, &facts);
     }
     let (Some(steady), Some(twist)) = (sheet::Steady::of(motion), motion.steady()) else {
+        if let Some(flat) = flat::sweep(body, motion, feature)? {
+            return Ok(flat);
+        }
         return moving::sweep(ctx, body, motion, feature);
     };
     let field = move |p| twist.at(p);
