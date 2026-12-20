@@ -6,6 +6,8 @@
 //! every branch and closed loop, since a loop inside a piece would hold a point where both of
 //! the polynomial's derivatives vanish.
 
+use std::rc::Rc;
+
 use super::{StrokeCurve, grazing};
 use crate::{
     geom::{
@@ -33,10 +35,10 @@ const STEPS: usize = 8;
 /// tangent runs square to that gradient at the polyline's speed.
 #[derive(Clone, Debug)]
 pub(super) struct SplineOutline {
-    surface: Surface,
+    surface: Rc<Surface>,
     view: Vec3,
-    path: Vec<Vec2>,
-    lengths: Vec<f64>,
+    path: Rc<[Vec2]>,
+    lengths: Rc<[f64]>,
 }
 
 impl SplineOutline {
@@ -73,7 +75,7 @@ impl SplineOutline {
         let (_, g_u, g_v) = grazing(&self.surface, self.view, start.x, start.y);
         let normal = Vec2::new(g_u, g_v);
         let mut reach = 0.0;
-        for _ in 0..30 {
+        for _ in 0..8 {
             let q = start + normal * reach;
             let (g, g_u, g_v) = grazing(&self.surface, self.view, q.x, q.y);
             let slope = Vec2::new(g_u, g_v).dot(normal);
@@ -123,6 +125,7 @@ pub(super) fn outlines(
         search.split(net, bz.lo, bz.hi, 0);
     }
     let near = 1e-8 * (hi - lo).norm();
+    let surface = Rc::new(s.clone());
     chains(search.arcs, near)
         .into_iter()
         .filter_map(|path| {
@@ -132,10 +135,10 @@ pub(super) fn outlines(
             }
             let length = lengths[lengths.len() - 1];
             let outline = SplineOutline {
-                surface: s.clone(),
+                surface: surface.clone(),
                 view: d,
-                path,
-                lengths,
+                path: path.into(),
+                lengths: lengths.into(),
             };
             (length > 0.0).then(|| (StrokeCurve::SplineOutline(outline), 0.0, length))
         })
@@ -144,9 +147,10 @@ pub(super) fn outlines(
 
 /// The numerator of `g` over the patch `bz`, with `x` and `y` square to the view: `g` depends
 /// only on the patch's projection `P = X·x`, `Q = X·y`, taken about the middle of its box. With
-/// it, the size below which a coefficient counts as zero: `tol::ANGULAR` times a bound on the
-/// numerator of `|S_u × S_v|`, so that where the view lies within that angle of the surface
-/// throughout, as along a flat face seen edge on, nothing is drawn.
+/// it, the size below which a coefficient counts as zero: `tol::TANGENT` times a bound on the
+/// numerator of `|S_u × S_v|`, the angle within which the drawing takes an edge as grazed, so
+/// that where the view lies within it of the surface throughout, as along a flat face seen edge
+/// on or beside a round's tangent edge, nothing is drawn.
 fn numerator(bz: &Bezier, rational: bool, x: Vec3, y: Vec3) -> Option<(Net, f64)> {
     let (rows, cols) = bz.shape();
     let points = bz.points();
@@ -199,7 +203,7 @@ fn numerator(bz: &Bezier, rational: bool, x: Vec3, y: Vec3) -> Option<(Net, f64)
             )
         });
     let scale = size(&w) * sx_u * sx_v + size(&w_u) * sx * sx_v + size(&w_v) * sx_u * sx;
-    Some((numerator, tol::ANGULAR * scale))
+    Some((numerator, tol::TANGENT * scale))
 }
 
 struct Search {

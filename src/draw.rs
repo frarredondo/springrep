@@ -435,7 +435,8 @@ fn draw(
         sample(&|t| s.curve.eval(t), s.t0, s.t1, tolerance, 0, &mut ts);
         ts.push(s.t1);
         let projected: Vec<Vec2> = ts.iter().map(|&t| flat(s.curve.eval(t))).collect();
-        boxes.push(stroke_box(s, &projected, &view, &flat, pad, scene_reach));
+        let bb = stroke_box(s, &projected, &view, &flat, pad, scene_reach, tolerance);
+        boxes.push(bb);
         flats.push(projected);
         samples.push(ts);
     }
@@ -1517,8 +1518,9 @@ impl Box2 {
 /// A conservative 2D box for `s` in the view plane, padded by `pad` and a rounding margin scaled
 /// from world coordinates and analytic evaluation inputs: endpoints, extrema, and projected
 /// samples for lines, circles, and ellipses, the control-point hull and projected samples for
-/// splines within their knot domain, and `None` for extended open splines or curves without a
-/// cheap enclosure (which are never pruned).
+/// splines within their knot domain, the projected samples padded by the `tolerance` their chords
+/// keep for an outline traced on a revolution, ruled or spline face, and `None` for extended open
+/// splines or curves without a cheap enclosure (which are never pruned).
 fn stroke_box(
     s: &Stroke,
     projected: &[Vec2],
@@ -1526,9 +1528,22 @@ fn stroke_box(
     flat: &dyn Fn(Point3) -> Vec2,
     pad: f64,
     scene_reach: f64,
+    tolerance: f64,
 ) -> Option<Box2> {
-    let StrokeCurve::Kernel(curve) = &s.curve else {
-        return None;
+    let curve = match &s.curve {
+        StrokeCurve::Kernel(curve) => curve,
+        StrokeCurve::TorusOutline(_) => return None,
+        StrokeCurve::RevolutionOutline(_)
+        | StrokeCurve::RuledOutline(_)
+        | StrokeCurve::SplineOutline(_) => {
+            let mut bb = Box2::EMPTY;
+            for &q in projected {
+                bb.add(q);
+            }
+            let reach = scene_reach.max(bb.min.x.abs().max(bb.min.y.abs()));
+            let reach = reach.max(bb.max.x.abs().max(bb.max.y.abs()));
+            return Some(bb.padded(pad + tolerance + 16.0 * f64::EPSILON * reach));
+        }
     };
     let (lo, hi) = (s.t0.min(s.t1), s.t0.max(s.t1));
     let mut bb = Box2::EMPTY;
