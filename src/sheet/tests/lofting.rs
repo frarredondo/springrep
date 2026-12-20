@@ -1,7 +1,10 @@
 use std::f64::consts::FRAC_PI_4;
 
 use super::*;
-use crate::{geom::Circle, sew::Span};
+use crate::{
+    geom::{BSpline, Circle},
+    sew::Span,
+};
 
 /// The counter-clockwise arc of `radius` about the z axis at `height`, from angle `a` to `b`.
 fn arc(radius: f64, height: f64, a: f64, b: f64) -> Span {
@@ -103,4 +106,25 @@ fn runs_must_join_and_pair_up() {
     }
     let result = sheet::loft(&[&quarter, &halves], true, "l");
     assert!(matches!(result, Err(Error::Unsupported(_))), "{result:?}");
+}
+
+#[test]
+fn spans_must_be_finite_stretches_of_their_curves() {
+    let quarter = [arc(10.0, 0.0, 0.0, FRAC_PI_2)];
+    let line = BSpline::new(
+        1,
+        vec![0.0, 0.0, 1.0, 1.0],
+        vec![Vec3::new(0.0, 0.0, 10.0), Vec3::new(5.0, 0.0, 10.0)],
+    )
+    .unwrap();
+    for span in [
+        arc(5.0, 10.0, 0.0, f64::INFINITY),
+        arc(5.0, 10.0, f64::NAN, 1.0),
+        arc(5.0, 10.0, 1.0, 1.0),
+        arc(5.0, 10.0, 0.0, 2.0 * TAU),
+        Span::new(Curve::BSpline(line), 0.0, 2.0),
+    ] {
+        let result = sheet::loft(&[&quarter, &[span]], true, "l");
+        assert!(matches!(result, Err(Error::InvalidInput(_))), "{result:?}");
+    }
 }
