@@ -88,6 +88,27 @@ pub struct Import {
     /// The STEP instance each face was read from (`ADVANCED_FACE` or `FACE_SURFACE`), by face
     /// id in `brep`. Zero for a face the read made, as in a tessellated solid.
     pub face_sources: Vec<u64>,
+    /// The `EDGE_CURVE`s each edge was read from, by edge id in `brep`, each with whether the edge
+    /// runs the way that `EDGE_CURVE` does: from its `edge_start` to its `edge_end`, its curve's way
+    /// where `same_sense` is true and against it otherwise. Where the read joined coincident edges,
+    /// as along a line where a solid touches itself, the kept one comes first; each piece of an edge
+    /// the read split lists it. Empty for an edge the read made: a seam, a degenerate edge, a
+    /// polygon's side or a tessellated solid's.
+    pub edge_sources: Vec<Vec<(u64, bool)>>,
+    /// The `VERTEX_POINT` each vertex was read from, by vertex id in `brep`: the kept one where the
+    /// read joined coincident vertices. Zero for a vertex the read made: a pole, the point where it
+    /// split an edge, a polygon's corner or a tessellated solid's.
+    pub vertex_sources: Vec<u64>,
+}
+
+/// The STEP instances one body's faces, edges and vertices were read from, by id in its own arena,
+/// as [`Import::face_sources`], [`Import::edge_sources`] and [`Import::vertex_sources`] give them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Sources {
+    pub faces: Vec<u64>,
+    pub edges: Vec<Vec<(u64, bool)>>,
+    pub vertices: Vec<u64>,
 }
 
 impl Import {
@@ -96,10 +117,34 @@ impl Import {
     ///
     /// Panics if `body`, its solid id, or a copied face's source index is out of range.
     pub fn body(&self, body: usize) -> (Brep, Vec<u64>) {
-        let (part, _, faces) = crate::boolean::copy_solids(&self.brep, &[self.bodies[body].solid]);
+        let (part, _, faces, _) =
+            crate::boolean::copy_solids(&self.brep, &[self.bodies[body].solid]);
         let mut sources = vec![0; part.face_count()];
         for (from, to) in faces {
             sources[to.index()] = self.face_sources[from.index()];
+        }
+        (part, sources)
+    }
+
+    /// [`Self::body`], with the sources of the copy's edges and vertices as well.
+    ///
+    /// Panics if `body`, its solid id, or a copied entity's source index is out of range.
+    pub fn body_sources(&self, body: usize) -> (Brep, Sources) {
+        let (part, edges, faces, vertices) =
+            crate::boolean::copy_solids(&self.brep, &[self.bodies[body].solid]);
+        let mut sources = Sources {
+            faces: vec![0; part.face_count()],
+            edges: vec![Vec::new(); part.edge_ids().count()],
+            vertices: vec![0; part.vertex_ids().count()],
+        };
+        for (from, to) in faces {
+            sources.faces[to.index()] = self.face_sources[from.index()];
+        }
+        for (from, to) in edges {
+            sources.edges[to.index()].clone_from(&self.edge_sources[from.index()]);
+        }
+        for (from, to) in vertices {
+            sources.vertices[to.index()] = self.vertex_sources[from.index()];
         }
         (part, sources)
     }
@@ -1016,11 +1061,13 @@ pub(super) fn read_in(
     let mut bodies = Vec::new();
     let mut face_colours = Vec::new();
     let mut face_sources = Vec::new();
+    let mut edge_sources = Vec::new();
+    let mut vertex_sources = Vec::new();
     for pl in ctx.counting(Stage::Checking, placements.into_iter()) {
         ctx.poll()?;
         match &built[&pl.key()] {
             Err(e) => rejected.push(format!("#{}: {e}", pl.solid)),
-            Ok((b, names, heal, stated, turned)) => {
+            Ok((b, names, (edges, vertices), heal, stated, turned)) => {
                 let found = crossings
                     .entry(pl.key())
                     .or_insert_with(|| check::self_crossings(b))
@@ -1109,6 +1156,11 @@ pub(super) fn read_in(
                     };
                     counter += 1;
                 }
+                let (n, m) = (edge_sources.len(), vertex_sources.len());
+                edge_sources.extend(edges.iter().cloned());
+                edge_sources.resize(n + copy.edge_ids().count(), Vec::new());
+                vertex_sources.extend(vertices);
+                vertex_sources.resize(m + copy.vertex_ids().count(), 0);
                 let solids = out.append(&copy);
                 let ids: Vec<FaceId> = out.face_ids().skip(first).collect();
                 face_colours.extend(own_colours.into_iter().map(|(k, c)| (ids[k], c)));
@@ -1163,6 +1215,8 @@ pub(super) fn read_in(
         bodies,
         face_colours,
         face_sources,
+        edge_sources,
+        vertex_sources,
     })
 }
 
@@ -1318,14 +1372,15 @@ fn colours(file: &File) -> HashMap<u64, [f64; 3]> {
     out
 }
 
-/// A solid, its faces' ids and names, how far healing moved each of its solids it moved, by the
-/// solid's position, the uncertainty its file states, and the faces whose bounds the read turned,
-/// as
+/// A solid, its faces' ids and names, its edges' and vertices' sources, how far healing moved each
+/// of its solids it moved, by the solid's position, the uncertainty its file states, and the faces
+/// whose bounds the read turned, as
 /// [`topology::ReadSolid`].
 type Built = std::result::Result<
     (
         Brep,
         Vec<(u64, String)>,
+        topology::EdgeVertexSources,
         Vec<(usize, Healed)>,
         Option<f64>,
         Vec<(usize, usize)>,
@@ -1453,8 +1508,8 @@ fn build_all(ctx: &Ctx, file: &File, keys: &[Key], strict: bool) -> Result<HashM
                 |geo| {
                     geo.use_scaled(context, f64::from_bits(scale))
                         .and_then(|_| topology::solid(&inner, geo, solid, strict))
-                        .map(|(b, names, healed, turned)| {
-                            (b, names, healed, geo.uncertainty(), turned)
+                        .map(|(b, names, sources, healed, turned)| {
+                            (b, names, sources, healed, geo.uncertainty(), turned)
                         })
                         .map_err(|e| e.to_string())
                 },

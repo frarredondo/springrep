@@ -16,6 +16,15 @@ its id, so faces that carry the same names, or none, can be named apart.
 `Brep::rename_faces` can't do that, since its closure sees a name and not the
 face (#770).
 
+`step::Import` has `edge_sources` and `vertex_sources` beside `face_sources`:
+the `EDGE_CURVE`s each edge was read from, each with whether the edge runs from
+that one's `edge_start` to its `edge_end`, and the `VERTEX_POINT` each vertex
+was read from. An edge the read joins from the two sides of a contact lists
+both, the kept one first, and both halves of an edge it splits list it. An edge
+or vertex the read makes, such as a seam or a pole, has none.
+`Import::body_sources` copies one body with a `step::Sources` that gives its
+faces', edges' and vertices' sources by the copy's ids (#772).
+
 `step::Body` has `material`, a `step::Material` with an `id` and a `name`: the
 material of the product whose shape holds the solid. It is read from a
 representation named `material name` of a property of the product's definition

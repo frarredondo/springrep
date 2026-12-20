@@ -24,7 +24,7 @@ use crate::{
 
 pub use heal::{Healed, MAX_HEAL};
 pub use read::{
-    Body, Crossed, Healing, Import, Material, PlacementAdjustment, ReadOptions, Separated,
+    Body, Crossed, Healing, Import, Material, PlacementAdjustment, ReadOptions, Separated, Sources,
     Tolerant, TurnedBound,
 };
 pub(crate) use topology::{PartFace, Parts, parts_of, rebuilt, sewn, solid_of};

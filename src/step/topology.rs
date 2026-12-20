@@ -47,6 +47,9 @@ pub(super) struct RawEdge {
     pub end: usize,
     /// The faces that use it, once per use.
     pub faces: Vec<usize>,
+    /// The `EDGE_CURVE`s it was read from, each with whether it runs the way that one does: one,
+    /// more where the read joined coincident edges, none for an edge the read made.
+    pub sources: Vec<(u64, bool)>,
 }
 
 #[derive(Clone, Debug)]
@@ -65,8 +68,10 @@ pub(super) struct RawFace {
 #[derive(Clone, Debug, Default)]
 pub(super) struct Raw {
     pub points: Vec<Point3>,
-    /// Each point's `VERTEX_POINT` instance.
+    /// The instance each point was read from, or that the read made it for.
     pub vertex_ids: Vec<u64>,
+    /// Each point's `VERTEX_POINT` instance, or 0 for a point the read made.
+    pub vertex_sources: Vec<u64>,
     pub edges: Vec<RawEdge>,
     pub faces: Vec<RawFace>,
     pub shells: Vec<Vec<usize>>,
@@ -284,8 +289,16 @@ fn join_contacts(mut raw: Raw) -> Raw {
             }
         }
         let at: Vec<usize> = (0..n).map(|i| index[root(&mut parent, i)]).collect();
+        // The kept point's `VERTEX_POINT`, or the first joined to it where the read made it.
+        let mut sources = vec![0; points.len()];
+        for (i, &to) in at.iter().enumerate() {
+            if sources[to] == 0 {
+                sources[to] = raw.vertex_sources[i];
+            }
+        }
         raw.points = points;
         raw.vertex_ids = ids;
+        raw.vertex_sources = sources;
         for e in &mut raw.edges {
             e.start = at[e.start];
             e.end = at[e.end];
@@ -352,10 +365,15 @@ fn join_contacts(mut raw: Raw) -> Raw {
             edges.push(raw.edges[i].clone());
         }
     }
-    for (i, &(to, _)) in into.iter().enumerate() {
+    for (i, &(to, flip)) in into.iter().enumerate() {
         if to != i {
             let faces = raw.edges[i].faces.clone();
             edges[kept[to]].faces.extend(faces);
+            let sources = raw.edges[i]
+                .sources
+                .iter()
+                .map(|&(id, along)| (id, along != flip));
+            edges[kept[to]].sources.extend(sources);
         }
     }
     raw.edges = edges;
@@ -483,6 +501,7 @@ impl<'g, 'a> Reader<'g, 'a> {
         let p = self.geo.point(self.geo.reference(id, a.get(1))?)?;
         self.raw.points.push(p);
         self.raw.vertex_ids.push(id);
+        self.raw.vertex_sources.push(id);
         let v = self.raw.points.len() - 1;
         self.vertices.insert(id, v);
         Ok(v)
@@ -516,6 +535,7 @@ impl<'g, 'a> Reader<'g, 'a> {
             start,
             end,
             faces: Vec::new(),
+            sources: vec![(id, !flip)],
         });
         let e = (self.raw.edges.len() - 1, flip);
         self.edges.insert(id, e);
@@ -531,6 +551,7 @@ impl<'g, 'a> Reader<'g, 'a> {
         }
         self.raw.points.push(p);
         self.raw.vertex_ids.push(id);
+        self.raw.vertex_sources.push(0);
         let v = self.raw.points.len() - 1;
         self.corners.insert(key, v);
         Ok(v)
@@ -565,6 +586,7 @@ impl<'g, 'a> Reader<'g, 'a> {
                         start: a,
                         end: b,
                         faces: Vec::new(),
+                        sources: Vec::new(),
                     });
                     let e = self.raw.edges.len() - 1;
                     self.sides.insert((a.min(b), a.max(b)), e);
@@ -655,6 +677,7 @@ impl<'g, 'a> Reader<'g, 'a> {
             start: from,
             end: apex,
             faces: Vec::new(),
+            sources: Vec::new(),
         });
         Ok(self.raw.edges.len() - 1)
     }
@@ -686,6 +709,7 @@ impl<'g, 'a> Reader<'g, 'a> {
         let p = edge.curve.eval(t);
         self.raw.points.push(p);
         self.raw.vertex_ids.push(edge.id);
+        self.raw.vertex_sources.push(0);
         let v = self.raw.points.len() - 1;
         self.raw.edges.push(RawEdge {
             end: v,
@@ -1025,6 +1049,7 @@ impl<'g, 'a> Reader<'g, 'a> {
             start: va,
             end: vb,
             faces: Vec::new(),
+            sources: Vec::new(),
         });
         let seam = self.raw.edges.len() - 1;
         let mut out: Vec<Use> = a[ia..].iter().chain(&a[..ia]).copied().collect();
@@ -1148,6 +1173,7 @@ impl<'g, 'a> Reader<'g, 'a> {
             start,
             end,
             faces: Vec::new(),
+            sources: Vec::new(),
         });
         let edge = self.raw.edges.len() - 1;
         let mut out: Vec<Use> = a[ia..].iter().chain(&a[..ia]).copied().collect();
@@ -1228,6 +1254,7 @@ impl<'g, 'a> Reader<'g, 'a> {
         let from = self.seam_start(id, surface, pole, bounds, k)?;
         self.raw.points.push(pole);
         self.raw.vertex_ids.push(id);
+        self.raw.vertex_sources.push(0);
         let apex = self.raw.points.len() - 1;
         let seam = self.seam(id, surface, from, apex)?;
         for reversed in [false, true] {
@@ -1362,6 +1389,7 @@ impl<'g, 'a> Reader<'g, 'a> {
         }
         self.raw.points.push(q);
         self.raw.vertex_ids.push(id);
+        self.raw.vertex_sources.push(0);
         self.raw.points.len() - 1
     }
 
@@ -1372,6 +1400,7 @@ impl<'g, 'a> Reader<'g, 'a> {
             start,
             end,
             faces: Vec::new(),
+            sources: Vec::new(),
         });
         self.raw.edges.len() - 1
     }
@@ -1414,6 +1443,7 @@ impl<'g, 'a> Reader<'g, 'a> {
                 [] => {
                     self.raw.points.push(other);
                     self.raw.vertex_ids.push(id);
+                    self.raw.vertex_sources.push(0);
                     self.raw.points.len() - 1
                 }
                 // Each loop lies at a pole; a second one is the other end of the seam only where
@@ -1440,6 +1470,7 @@ impl<'g, 'a> Reader<'g, 'a> {
                 start: from,
                 end: *apex,
                 faces: Vec::new(),
+                sources: Vec::new(),
             });
             let seam = self.raw.edges.len() - 1;
             for (outer, _) in bounds.iter_mut() {
@@ -2204,21 +2235,30 @@ fn file_track(
     })
 }
 
-/// A solid read, its faces' STEP ids and names in order, how far healing moved the geometry of
-/// each of its solids it moved, by the solid's position, and the faces whose bounds it read against the file's flags ([`agree_senses`]): each
-/// face's position among its faces and how many of its bounds.
+/// The `EDGE_CURVE`s each edge of a solid read comes from, each with whether the edge runs its
+/// way, and the `VERTEX_POINT` each vertex comes from, by id, as [`super::Sources`] gives them. An
+/// edge or vertex past the end of either, as the degenerate edges the arena adds itself, has none.
+pub(super) type EdgeVertexSources = (Vec<Vec<(u64, bool)>>, Vec<u64>);
+
+/// A solid read, its faces' STEP ids and names in order, its edges' and vertices' sources, how far
+/// healing moved the geometry of each of its solids it moved, by the solid's position, and the
+/// faces whose bounds it read against the file's flags ([`agree_senses`]): each face's position
+/// among its faces and how many of its bounds.
 pub(super) type ReadSolid = (
     Brep,
     Vec<(u64, String)>,
+    EdgeVertexSources,
     Vec<(usize, heal::Healed)>,
     Vec<(usize, usize)>,
 );
 
-/// A solid read from some of a solid's shells, its faces' STEP ids and names in order, how far
-/// healing moved its geometry, and the faces whose bounds it read against the file's flags.
+/// A solid read from some of a solid's shells, its faces' STEP ids and names in order, its edges'
+/// and vertices' sources, how far healing moved its geometry, and the faces whose bounds it read
+/// against the file's flags.
 type Shells = (
     Brep,
     Vec<(u64, String)>,
+    EdgeVertexSources,
     Option<heal::Healed>,
     Vec<(usize, usize)>,
 );
@@ -2569,6 +2609,7 @@ fn split_read_edge(raw: &mut Raw, e: usize, t: f64) -> (usize, usize) {
     let edge = raw.edges[e].clone();
     raw.points.push(edge.curve.eval(t));
     raw.vertex_ids.push(edge.id);
+    raw.vertex_sources.push(0);
     let v = raw.points.len() - 1;
     raw.edges[e].end = v;
     raw.edges.push(RawEdge { start: v, ..edge });
@@ -2772,7 +2813,7 @@ pub(super) fn solid(ctx: &Ctx, geo: &mut Geometry, id: u64, strict: bool) -> Res
     {
         return tessellated(geo, id).map(|b| {
             let names = vec![(0, String::new()); b.face_count()];
-            (b, names, Vec::new(), Vec::new())
+            (b, names, (Vec::new(), Vec::new()), Vec::new(), Vec::new())
         });
     }
     let mut rd = Reader {
@@ -2791,7 +2832,8 @@ pub(super) fn solid(ctx: &Ctx, geo: &mut Geometry, id: u64, strict: bool) -> Res
     let read = |raw: Raw| built(ctx, raw, uncertainty, ours, strict);
     let first = |healed: Option<heal::Healed>| healed.map(|h| (0, h)).into_iter().collect();
     if raw.shells.len() == 1 {
-        return read(raw).map(|(b, names, healed, turned)| (b, names, first(healed), turned));
+        return read(raw)
+            .map(|(b, names, sources, healed, turned)| (b, names, sources, first(healed), turned));
     }
     // A void lies inside the outer shell, so one with a point outside it, beyond the tolerance, is
     // no void: it lies beside the outer shell, touching it or not, or passes through it, as one
@@ -2807,7 +2849,7 @@ pub(super) fn solid(ctx: &Ctx, geo: &mut Geometry, id: u64, strict: bool) -> Res
             .collect()
     };
     let outside = match &whole {
-        Ok((b, names, _, _)) => {
+        Ok((b, names, _, _, _)) => {
             let ids: HashSet<u64> = raw.shells[0].iter().map(|&f| raw.faces[f].id).collect();
             let faces: Vec<FaceId> = b
                 .face_ids()
@@ -2817,11 +2859,12 @@ pub(super) fn solid(ctx: &Ctx, geo: &mut Geometry, id: u64, strict: bool) -> Res
         }
         Err(_) => read(shells_of(&raw, &[0])).map_or_else(
             |_| Vec::new(),
-            |(b, _, _, _)| against(&b, &b.face_ids().collect::<Vec<_>>()),
+            |(b, _, _, _, _)| against(&b, &b.face_ids().collect::<Vec<_>>()),
         ),
     };
     if outside.is_empty() {
-        return whole.map(|(b, names, healed, turned)| (b, names, first(healed), turned));
+        return whole
+            .map(|(b, names, sources, healed, turned)| (b, names, sources, first(healed), turned));
     }
     // Its shells bound no solid: a void outside them takes away material the solid never held,
     // and read as a body of its own it would add material the file takes away.
@@ -2846,6 +2889,7 @@ fn shells_of(raw: &Raw, keep: &[usize]) -> Raw {
             point_at[p] = out.points.len();
             out.points.push(raw.points[p]);
             out.vertex_ids.push(raw.vertex_ids[p]);
+            out.vertex_sources.push(raw.vertex_sources[p]);
         }
         point_at[p]
     };
@@ -2874,6 +2918,7 @@ fn shells_of(raw: &Raw, keep: &[usize]) -> Raw {
                             .map(|&g| face_at[g])
                             .filter(|&g| g != usize::MAX)
                             .collect(),
+                        sources: e.sources.clone(),
                     });
                 }
                 u.edge = edge_at[u.edge];
@@ -2990,6 +3035,10 @@ fn built(
     let turned = agree_senses(&mut file)?;
     file.stated = uncertainty.filter(|&u| u > tol::LINEAR);
     let names = || file.faces.iter().map(|f| (f.id, f.name.clone())).collect();
+    let sources = || {
+        let edges = file.edges.iter().map(|e| e.sources.clone()).collect();
+        (edges, file.vertex_sources.clone())
+    };
     #[cfg(test)]
     LOOSE_PROBE.with_borrow_mut(|probe| {
         if let Some(found) = probe {
@@ -3008,7 +3057,7 @@ fn built(
         // A file that agrees with itself is left exactly as it is.
         let mut raw = file.clone();
         let (ranges, _) = heal::heal(&mut raw)?;
-        return assemble(ctx, &raw, &ranges, None).map(|b| (b, names(), None, turned));
+        return assemble(ctx, &raw, &ranges, None).map(|b| (b, names(), sources(), None, turned));
     }
     // What healing found where faces touch, for each time it is tried.
     let mut memo = heal::Held::default();
@@ -3032,7 +3081,7 @@ fn built(
                 if !only_loose()
                     && within.is_none_or(|w| healed.as_ref().is_none_or(|h| h.moved <= w)) =>
             {
-                return Ok((b, names(), healed, turned));
+                return Ok((b, names(), sources(), healed, turned));
             }
             why => Some(why),
         }
@@ -3053,13 +3102,13 @@ fn built(
             })
     };
     let t = match tolerant(&file) {
-        Ok((b, moved)) if !only_loose() => return Ok((b, names(), moved, turned)),
+        Ok((b, moved)) if !only_loose() => return Ok((b, names(), sources(), moved, turned)),
         Ok(_) => String::from("kept as the file has it, which the test sets aside"),
         Err(t) => t,
     };
     ctx.poll()?;
     match why.unwrap_or_else(exact) {
-        Ok((b, healed)) if !only_loose() => Ok((b, names(), healed, turned)),
+        Ok((b, healed)) if !only_loose() => Ok((b, names(), sources(), healed, turned)),
         last => {
             let e = last.err().map_or_else(
                 || String::from("healed, which the test sets aside"),
@@ -3071,7 +3120,9 @@ fn built(
             // A move past what the file states is reported, as an exact heal's is: only
             // [`heal::MAX_HEAL`] refuses one.
             let l = match tolerant(&loose) {
-                Ok((b, moved)) => return Ok((b, names(), farther(healed, moved), turned)),
+                Ok((b, moved)) => {
+                    return Ok((b, names(), sources(), farther(healed, moved), turned));
+                }
                 Err(l) => l,
             };
             Err(Error::InvalidInput(format!(
@@ -3552,13 +3603,14 @@ fn sew_raw(ctx: &Ctx, mut raw: Raw, tolerance: f64) -> Result<Brep> {
         }
     }
     let mut point_at = vec![usize::MAX; raw.points.len()];
-    let (mut points, mut ids) = (Vec::new(), Vec::new());
+    let (mut points, mut ids, mut sources) = (Vec::new(), Vec::new(), Vec::new());
     for e in &mut raw.edges {
         for v in [&mut e.start, &mut e.end] {
             if point_at[*v] == usize::MAX {
                 point_at[*v] = points.len();
                 points.push(raw.points[*v]);
                 ids.push(raw.vertex_ids[*v]);
+                sources.push(raw.vertex_sources[*v]);
             }
             *v = point_at[*v];
         }
@@ -3570,12 +3622,14 @@ fn sew_raw(ctx: &Ctx, mut raw: Raw, tolerance: f64) -> Result<Brep> {
                 point_at[*p] = points.len();
                 points.push(raw.points[*p]);
                 ids.push(raw.vertex_ids[*p]);
+                sources.push(raw.vertex_sources[*p]);
             }
             *p = point_at[*p];
         }
     }
     raw.points = points;
     raw.vertex_ids = ids;
+    raw.vertex_sources = sources;
     raw.edges.iter_mut().for_each(|e| e.faces.clear());
     for (fi, f) in raw.faces.iter().enumerate() {
         for (_, us) in &f.bounds {
@@ -3601,6 +3655,7 @@ pub(crate) fn rebuilt(
 ) -> Result<Brep> {
     let mut raw = Raw {
         vertex_ids: (0..points.len() as u64).collect(),
+        vertex_sources: vec![0; points.len()],
         points,
         ..Raw::default()
     };
@@ -3615,6 +3670,7 @@ pub(crate) fn rebuilt(
                 start: x.start.index(),
                 end: x.end.index(),
                 faces: Vec::new(),
+                sources: Vec::new(),
             });
         }
     }
@@ -3794,6 +3850,7 @@ fn raw_of(parts: &Parts) -> (Raw, Vec<usize>) {
                         if point_at[*v] == usize::MAX {
                             point_at[*v] = raw.points.len();
                             raw.vertex_ids.push(raw.points.len() as u64);
+                            raw.vertex_sources.push(0);
                             raw.points.push(parts.points[*v]);
                         }
                         *v = point_at[*v];
@@ -3805,6 +3862,7 @@ fn raw_of(parts: &Parts) -> (Raw, Vec<usize>) {
                         start: ends[0],
                         end: ends[1],
                         faces: Vec::new(),
+                        sources: Vec::new(),
                     });
                 }
                 raw.edges[edge_at[e]].faces.push(fi);
