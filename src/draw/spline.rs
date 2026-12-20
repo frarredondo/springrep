@@ -108,6 +108,7 @@ pub(super) fn outlines(
         lo,
         hi,
         periodic: (n.u_period().is_some(), n.v_period().is_some()),
+        patch: (lo, hi),
         negligible: 0.0,
         pieces: 0,
         arcs: Vec::new(),
@@ -121,6 +122,7 @@ pub(super) fn outlines(
         let Some((net, negligible)) = numerator(bz, n.weights().is_some(), x, y) else {
             continue;
         };
+        search.patch = (bz.lo, bz.hi);
         search.negligible = negligible;
         search.split(net, bz.lo, bz.hi, 0);
     }
@@ -210,6 +212,8 @@ struct Search {
     lo: Vec2,
     hi: Vec2,
     periodic: (bool, bool),
+    /// The patch searched, and the size below which a coefficient over it counts as zero.
+    patch: (Vec2, Vec2),
     negligible: f64,
     pieces: usize,
     arcs: Vec<Vec<Vec2>>,
@@ -228,13 +232,25 @@ impl Search {
             return;
         }
         self.pieces += 1;
-        let clear = |(min, max): (f64, f64)| min > self.negligible || max < -self.negligible;
-        let (min, max) = net.range();
-        if clear((min, max)) || min.abs().max(max.abs()) <= self.negligible {
+        let clear = |(min, max): (f64, f64), margin: f64| min > margin || max < -margin;
+        let within = |(min, max): (f64, f64), margin: f64| min.abs().max(max.abs()) <= margin;
+        // A slope across the piece's own unit square shrinks with the piece, and so does its margin.
+        let (from, to) = self.patch;
+        let margins = [
+            self.negligible * (hi.x - lo.x) / (to.x - from.x),
+            self.negligible * (hi.y - lo.y) / (to.y - from.y),
+        ];
+        let slopes = [net.derivative_range(true), net.derivative_range(false)];
+        let range = net.range();
+        let flat = within(range, self.negligible)
+            && within(slopes[0], margins[0])
+            && within(slopes[1], margins[1]);
+        if clear(range, self.negligible) || flat {
             return;
         }
         for along_u in [true, false] {
-            if clear(net.derivative_range(!along_u)) {
+            let across = usize::from(along_u);
+            if clear(slopes[across], margins[across]) {
                 self.arcs
                     .extend(arcs(&net, lo, hi, along_u, self.negligible));
                 return;
