@@ -102,7 +102,7 @@ pub(super) fn imprint_in(ctx: &Ctx, parts: &[&Brep], glue: Glue) -> Result<Impri
     let out = imprint_parts(ctx, parts, &active, glue)?;
     for (i, b) in out.parts.iter().enumerate() {
         ctx.poll()?;
-        let issues = check::check_in(ctx, b)?;
+        let issues = check::check(b);
         if !issues.is_empty() {
             return Err(Error::InvalidResult(
                 issues

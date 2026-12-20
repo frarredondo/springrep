@@ -2309,11 +2309,12 @@ impl NurbsSurface {
             }
             let mut column = vec![[0.0; 4]; nu];
             for j in 0..nv {
+                ctx.poll()?;
                 for (x, row) in column.iter_mut().zip(net.chunks_exact(nv)) {
                     *x = row[j];
                 }
                 along_u.solve(&mut column);
-                for (x, row) in column.iter_mut().zip(net.chunks_exact_mut(nv)) {
+                for (x, row) in column.iter().zip(net.chunks_exact_mut(nv)) {
                     row[j] = *x;
                 }
             }

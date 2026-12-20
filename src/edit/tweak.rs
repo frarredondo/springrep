@@ -976,7 +976,7 @@ const FOLD_SAMPLES: usize = 256;
 /// against the surface's own, `(1 − d·k)` times it, and the offset loops over itself (Farouki and
 /// Neff 1990). An extrusion is checked along its curve and a revolution along its meridian, the
 /// only directions in which they bend; any other surface along both parameters on a grid.
-fn folds(s: &Surface, d: f64, (u, v): ((f64, f64), (f64, f64))) -> bool {
+fn folds(ctx: &Ctx, s: &Surface, d: f64, (u, v): ((f64, f64), (f64, f64))) -> Result<bool> {
     let mid = Vec2::new(0.5 * (u.0 + u.1), 0.5 * (v.0 + v.1));
     let at = |a: f64, b: f64| s.eval(a, b) + s.normal_from(a, b, mid) * d;
     // Against the surface's own derivative, the offset's by central differences over a step small
@@ -1002,14 +1002,33 @@ fn folds(s: &Surface, d: f64, (u, v): ((f64, f64), (f64, f64))) -> bool {
     let steps =
         |(lo, hi): (f64, f64), n: usize| (0..=n).map(move |k| lo + (hi - lo) * k as f64 / n as f64);
     match s {
-        Surface::Extrusion(_) => steps(u, FOLD_SAMPLES).any(|a| backwards(a, v.0, true)),
+        Surface::Extrusion(_) => {
+            for a in steps(u, FOLD_SAMPLES) {
+                ctx.poll()?;
+                if backwards(a, v.0, true) {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
         Surface::Revolution(r) if in_meridian_plane(r) => {
-            steps(v, FOLD_SAMPLES).any(|b| backwards(u.0, b, false))
+            for b in steps(v, FOLD_SAMPLES) {
+                ctx.poll()?;
+                if backwards(u.0, b, false) {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
         }
         _ => {
             let n = FOLD_SAMPLES / 8;
-            steps(u, n)
-                .any(|a| steps(v, n).any(|b| backwards(a, b, true) || backwards(a, b, false)))
+            for a in steps(u, n) {
+                ctx.poll()?;
+                if steps(v, n).any(|b| backwards(a, b, true) || backwards(a, b, false)) {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
         }
     }
 }
@@ -1049,7 +1068,7 @@ fn offset_fitted_in(
     ctx.poll()?;
     let mid = Vec2::new(0.5 * (u.0 + u.1), 0.5 * (v.0 + v.1));
     let at = |a: f64, b: f64| s.eval(a, b) + s.normal_from(a, b, mid) * d;
-    if folds(s, d, (u, v)) {
+    if folds(ctx, s, d, (u, v))? {
         return unsupported(FOLDED);
     }
     match s {

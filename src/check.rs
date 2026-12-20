@@ -2650,7 +2650,11 @@ fn crossings(
     let hidden = open.is_some();
     let faces: Vec<FaceId> = b.face_ids().collect();
     let solid_of = |f: FaceId| b.face(f).shell.and_then(|s| b.shell(s).solid);
-    let boxes: Vec<Aabb> = faces.iter().map(|&f| cache.face_box(b, f)).collect();
+    let mut boxes = Vec::with_capacity(faces.len());
+    for &f in &faces {
+        ctx.poll()?;
+        boxes.push(cache.face_box(b, f));
+    }
     let mut order: Vec<usize> = (0..faces.len()).collect();
     order.sort_by(|&i, &j| boxes[i].min.x.total_cmp(&boxes[j].min.x));
 
@@ -2688,6 +2692,7 @@ fn crossings(
 
     let mut out = Vec::new();
     for (k, &i) in order.iter().enumerate() {
+        ctx.poll()?;
         for &j in &order[k + 1..] {
             if boxes[j].min.x > boxes[i].max.x {
                 break;

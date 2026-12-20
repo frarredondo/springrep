@@ -222,16 +222,19 @@ fn combined(ctx: &Ctx, a: &Brep, b: &Brep, op: Op, facts: &Known) -> Result<Brep
     let used = snapped.as_ref().unwrap_or(b);
     let first = combined_as(ctx, a, used, op, facts).and_then(|out| not_lost(a, used, op, out));
     // A boolean that was canceled is not retried.
-    if first.is_ok() || first == Err(Error::Canceled) {
+    let Err(err) = first else {
         return first;
+    };
+    if err == Error::Canceled {
+        return Err(err);
     }
     // Shapes a hair off each other that the boolean could not place, retried with them on one
     // surface: the answer then differs from the exact one by at most the gap times their area.
     match snap::snapped(a, b, snap::Reach::Grazing) {
         Some(wide) => combined_as(ctx, a, &wide, op, facts)
             .and_then(|out| not_lost(a, &wide, op, out))
-            .or(first),
-        None => first,
+            .map_err(crate::error::unless_canceled(err)),
+        None => Err(err),
     }
 }
 

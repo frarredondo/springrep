@@ -890,10 +890,11 @@ fn assemble_checked(
     } else {
         let alone: Vec<SolidPlan> = sheets.iter().map(|s| (vec![s.clone()], 1)).collect();
         let trial = build(&faces, &alone, pool, vtol, pieces, false).0;
-        let volumes: Vec<f64> = trial
-            .solid_ids()
-            .map(|s| measure::solid_volume_sign(&trial, s))
-            .collect();
+        let mut volumes = Vec::with_capacity(sheets.len());
+        for s in trial.solid_ids() {
+            ctx.poll()?;
+            volumes.push(measure::solid_volume_sign(&trial, s));
+        }
         // The trial's faces are the result's, laid out alike: what measuring them worked out
         // holds for the result's.
         let built = sheets.iter().flatten().zip(trial.face_ids());
@@ -906,31 +907,32 @@ fn assemble_checked(
         // that narrow, twice a face's area over its perimeter, is as thin, though its volume can
         // read far more: between two traces of one curve a little apart, each face's trims lie
         // within the tolerance of the other's, yet the area they differ by outweighs the volume.
-        let flat: Vec<bool> = trial
-            .solid_ids()
-            .zip(&volumes)
-            .map(|(s, v)| {
-                // No sheet of a model's size this thin holds more; most are ruled out unmeasured.
-                if v.abs() > THIN * tol::MODEL_SIZE * tol::MODEL_SIZE {
-                    return false;
-                }
-                let faces = trial.solid_faces(s);
-                let area = |&f: &FaceId| measure::face_area(&trial, f);
-                let narrow = |f: &FaceId| {
-                    let rim: f64 = trial
-                        .face(*f)
-                        .loops
-                        .iter()
-                        .flat_map(|&lp| &trial.lp(lp).coedges)
-                        .map(|&c| measure::edge_length(&trial, trial.coedge(c).edge))
-                        .sum();
-                    2.0 * area(f).abs() <= THIN * rim
-                };
+        let mut flat = Vec::with_capacity(sheets.len());
+        for (s, v) in trial.solid_ids().zip(&volumes) {
+            ctx.poll()?;
+            // No sheet of a model's size this thin holds more; most are ruled out unmeasured.
+            if v.abs() > THIN * tol::MODEL_SIZE * tol::MODEL_SIZE {
+                flat.push(false);
+                continue;
+            }
+            let faces = trial.solid_faces(s);
+            let area = |&f: &FaceId| measure::face_area(&trial, f);
+            let narrow = |f: &FaceId| {
+                let rim: f64 = trial
+                    .face(*f)
+                    .loops
+                    .iter()
+                    .flat_map(|&lp| &trial.lp(lp).coedges)
+                    .map(|&c| measure::edge_length(&trial, trial.coedge(c).edge))
+                    .sum();
+                2.0 * area(f).abs() <= THIN * rim
+            };
+            flat.push(
                 2.0 * measure::solid_volume(&trial, s).abs()
                     <= THIN * faces.iter().map(area).sum::<f64>()
-                    || faces.iter().all(narrow)
-            })
-            .collect();
+                    || faces.iter().all(narrow),
+            );
+        }
         if flat.iter().any(|&x| x) && !flat.iter().all(|&x| x) {
             let kept = faces
                 .into_iter()
@@ -994,21 +996,26 @@ fn assemble_checked(
             .sum()
     };
     for k in stray {
+        ctx.poll()?;
         let d = dom(sheets[k][0]);
         let probe = d
             .interior_point()
             .map(|uv| d.surface.eval(uv.x, uv.y))
             .ok_or_else(|| Error::Numerical("a void's face has no interior point".into()))?;
-        let host = (0..solids.len())
-            .filter(|&s| {
-                let shell: Vec<(&Domain, Aabb)> = solids[s].0[..solids[s].1]
-                    .iter()
-                    .flatten()
-                    .map(|&f| (dom(f), super::face_bbox(dom(f))))
-                    .collect();
-                classify::contains(&shell, probe) == Some(true)
-            })
-            .min_by(|&a, &b| size(&solids[a]).total_cmp(&size(&solids[b])));
+        let mut host: Option<usize> = None;
+        for s in 0..solids.len() {
+            ctx.poll()?;
+            let shell: Vec<(&Domain, Aabb)> = solids[s].0[..solids[s].1]
+                .iter()
+                .flatten()
+                .map(|&f| (dom(f), super::face_bbox(dom(f))))
+                .collect();
+            if classify::contains(&shell, probe) == Some(true)
+                && host.is_none_or(|best| size(&solids[s]).total_cmp(&size(&solids[best])).is_lt())
+            {
+                host = Some(s);
+            }
+        }
         match host {
             Some(s) => solids[s].0.push(sheets[k].clone()),
             None => {
