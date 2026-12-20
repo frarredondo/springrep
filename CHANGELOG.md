@@ -18,6 +18,18 @@ instant, whether the motion keeps a face in its own surface. It boxed the
 whole body anew for each face at each instant, which on a body of a thousand
 spline faces was most of the time its sweep took to start.
 
+`sweep::solid` finds where a spline face grazes its sweep far sooner where the
+face slides nearly along itself, as a worm thread turned about its axis does.
+The search for the face's grazing curves as a graph runs along both of its
+parameters side by side and takes the first proved, bounds the rate to the
+second order in the motion, and halves a box along the motion where that is
+what loosens the bound. A hob thread that took three minutes to search takes
+under two seconds. The search also reads the motion's twist once for each
+stretch of instants its boxes share and measures each polynomial once a box,
+which more than halves the time of a search that opens millions of boxes. An
+extruded spline face keeps its exact grazing curves wherever they are a graph
+along its rulings, as before, however soon the other graph is proved.
+
 A face turned from a spline whose parameter runs into the thousands, as one
 parametrised by its length in mm does, is boxed whole. Its box held only its
 edges, so a STEP read refused a void inside such a shell as lying outside it,

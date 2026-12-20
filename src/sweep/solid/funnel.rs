@@ -123,20 +123,6 @@ pub(crate) fn solve(
     search(run, surface, uv, motion, span, None)
 }
 
-/// As [`solve`], with every sheet monotone along `along`, 0 for `u` and 1 for `v`: the funnel
-/// is then the graph of that parameter over the other and τ. Where it is not, where the grazing
-/// curve turns back along the other parameter, the search refuses.
-pub(crate) fn solve_along(
-    run: &Run,
-    surface: &Surface,
-    uv: (Vec2, Vec2),
-    motion: &Motion,
-    span: (f64, f64),
-    along: usize,
-) -> Result<Funnel> {
-    search(run, surface, uv, motion, span, Some(along))
-}
-
 /// Whether the motion's velocity over `span` has the bounds a search needs: not where it runs
 /// along a path.
 pub(crate) fn bounded(motion: &Motion, span: (f64, f64)) -> bool {
@@ -195,20 +181,205 @@ fn search(
     span: (f64, f64),
     prefer: Option<usize>,
 ) -> Result<Funnel> {
+    let mut search = Search::open(surface, uv, motion, span, prefer)?;
+    loop {
+        run.poll()?;
+        if search.step()? {
+            return Ok(search.out);
+        }
+    }
+}
+
+/// As [`solve`], with every sheet monotone along one parameter, `v` (1) or `u` (0): the funnel is
+/// then the graph of that parameter over the other and τ. The graph is taken along whichever
+/// parameter the search proves first: the two searches are run side by side, a box of each in
+/// turn, so a face whose curves run nearly along one parameter, where a graph along it takes
+/// boxes without end to prove or to refute, costs no more than twice the other graph. Where the
+/// curves turn back along both, the reason the graph along `v` was lost.
+///
+/// With `v_first` a graph along `v` is taken wherever there is one: a graph along `u` proved
+/// sooner is kept aside until the search along `v` ends, and taken only if that one is lost. A
+/// caller that reads a graph along `v` in closed form asks for this.
+pub(crate) fn solve_either(
+    run: &Run,
+    surface: &Surface,
+    uv: (Vec2, Vec2),
+    motion: &Motion,
+    span: (f64, f64),
+    v_first: bool,
+) -> Result<(usize, Funnel)> {
+    let mut sides = [
+        Some(Search::open(surface, uv, motion, span, Some(1))?),
+        Some(Search::open(surface, uv, motion, span, Some(0))?),
+    ];
+    let mut lost: Option<String> = None;
+    let mut aside: Option<Funnel> = None;
+    loop {
+        run.poll()?;
+        for (side, along) in sides.iter_mut().zip([1, 0]) {
+            let Some(search) = side else {
+                continue;
+            };
+            match search.step() {
+                Ok(true) if along == 0 && v_first => {
+                    aside = Some(std::mem::take(&mut search.out));
+                    *side = None;
+                }
+                Ok(true) => return Ok((along, std::mem::take(&mut search.out))),
+                Ok(false) => {}
+                Err(Error::Unsupported(why)) => {
+                    lost.get_or_insert(why);
+                    *side = None;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        if sides[0].is_none()
+            && let Some(funnel) = aside.take()
+        {
+            return Ok((0, funnel));
+        }
+        if sides.iter().all(Option::is_none) {
+            return Err(Error::Unsupported(lost.unwrap_or_default()));
+        }
+    }
+}
+
+/// A search under way: the boxes still to open and the sheets found so far.
+struct Search<'a> {
+    surface: std::borrow::Cow<'a, Surface>,
+    motion: &'a Motion,
+    uv: (Vec2, Vec2),
+    prefer: Option<usize>,
+    stack: Vec<Cell>,
+    out: Funnel,
+    /// The motion's twists over each stretch of instants a box has had, by the stretch's ends.
+    twists: crate::hash::HashMap<(u64, u64), Twists>,
+}
+
+/// The motion's twist over one stretch of instants, as a box's bounds read it: over the stretch,
+/// and with its derivatives to the second order at the stretch's middle and over it. A box is
+/// halved along the surface's parameters far more often than along the motion's, so many boxes
+/// have one stretch, and the twist of a motion made of several is a large part of a box's cost.
+#[derive(Clone, Copy)]
+struct Twists {
+    over: (D3, D3),
+    mid2: ([D2; 3], [D2; 3]),
+    over2: ([D2; 3], [D2; 3]),
+}
+
+impl Twists {
+    fn of(motion: &Motion, lo: f64, hi: f64) -> Twists {
+        let m = 0.5 * (lo + hi);
+        Twists {
+            over: twist(motion, D::var(lo, hi)).expect("checked in solve"),
+            mid2: twist2(motion, D2::var(m, m)).expect("checked in solve"),
+            over2: twist2(motion, D2::var(lo, hi)).expect("checked in solve"),
+        }
+    }
+}
+
+impl<'a> Search<'a> {
+    fn open(
+        surface: &'a Surface,
+        uv: (Vec2, Vec2),
+        motion: &'a Motion,
+        span: (f64, f64),
+        prefer: Option<usize>,
+    ) -> Result<Search<'a>> {
+        let (surface, stack) = cells(surface, uv, motion, span)?;
+        Ok(Search {
+            surface,
+            motion,
+            uv,
+            prefer,
+            stack,
+            out: Funnel::default(),
+            twists: Default::default(),
+        })
+    }
+
+    /// Opens the next box: `true` once none is left and the funnel is whole.
+    fn step(&mut self) -> Result<bool> {
+        let Some(cell) = self.stack.pop() else {
+            return Ok(true);
+        };
+        let (surface, motion, uv, prefer) = (&*self.surface, self.motion, self.uv, self.prefer);
+        let stretch = (cell.lo[2].to_bits(), cell.hi[2].to_bits());
+        let twists = *self
+            .twists
+            .entry(stretch)
+            .or_insert_with(|| Twists::of(motion, cell.lo[2], cell.hi[2]));
+        let b = cell.bounds(surface, motion, &twists);
+        if !b.g.holds_zero() {
+            return Ok(false);
+        }
+        let width = cell.width();
+        let best = (0..3)
+            .filter(|&k| prefer.is_none_or(|p| p == k) && !b.grad[k].holds_zero())
+            .max_by(|&i, &j| (b.grad[i].mig() * width[i]).total_cmp(&(b.grad[j].mig() * width[j])));
+        if let Some(along) = best {
+            self.out.sheets.push(Sheet {
+                chart: cell.chart,
+                lo: cell.lo,
+                hi: cell.hi,
+                along,
+                rising: b.grad[along].lo > 0.0,
+            });
+            return Ok(false);
+        }
+        // Halve along τ where its span is what keeps the wanted derivative's bound from
+        // settling, for halving the patch does not tighten that part; else the longest way.
+        let wanted = prefer.unwrap_or_else(|| {
+            (0..3)
+                .min_by(|&i, &j| b.span[i].total_cmp(&b.span[j]))
+                .unwrap_or(2)
+        });
+        let k = if b.span[wanted] > 0.5 {
+            2
+        } else {
+            (0..3)
+                .max_by(|&i, &j| b.size[i].total_cmp(&b.size[j]))
+                .unwrap_or(2)
+        };
+        if b.size[k] < tol::LINEAR {
+            let m = cell.mid();
+            let at = cell.chart.uv(m[0], m[1]);
+            return Err(Error::Unsupported(format!(
+                "a funnel that may be singular at ({:.6}, {:.6}) at {:.6} of the motion",
+                at.x, at.y, m[2]
+            )));
+        }
+        for half in cell.halves(k) {
+            let own = half.chart == Chart::Own;
+            if own && k < 2 && (half.hi[k] <= uv_lo(uv, k) || half.lo[k] >= uv_hi(uv, k)) {
+                continue;
+            }
+            self.stack.push(half);
+        }
+        Ok(false)
+    }
+}
+
+/// The surface a search runs on, a spline's extrusion in its spline form, and the boxes it
+/// starts from.
+fn cells<'a>(
+    surface: &'a Surface,
+    uv: (Vec2, Vec2),
+    motion: &Motion,
+    span: (f64, f64),
+) -> Result<(std::borrow::Cow<'a, Surface>, Vec<Cell>)> {
+    use std::borrow::Cow;
     if twist(motion, D::var(span.0, span.1)).is_none() {
         return Err(Error::Unsupported(
             "a funnel of a motion along a path, whose velocity has no bound here".into(),
         ));
     }
-    let spline;
-    let surface = match spline_form(surface, uv) {
-        Some(s) => {
-            spline = Surface::Nurbs(Box::new(s));
-            &spline
-        }
-        None => surface,
+    let surface: Cow<'a, Surface> = match spline_form(surface, uv) {
+        Some(s) => Cow::Owned(Surface::Nurbs(Box::new(s))),
+        None => Cow::Borrowed(surface),
     };
-    let mut stack: Vec<Cell> = match surface {
+    let stack: Vec<Cell> = match &*surface {
         Surface::Plane(_) | Surface::Cylinder(_) | Surface::Cone(_) | Surface::Torus(_) => {
             vec![Cell {
                 chart: Chart::Own,
@@ -254,47 +425,7 @@ fn search(
             )));
         }
     };
-    let mut out = Funnel::default();
-    while let Some(cell) = stack.pop() {
-        run.poll()?;
-        let b = cell.bounds(surface, motion);
-        if !b.g.holds_zero() {
-            continue;
-        }
-        let width = cell.width();
-        let best = (0..3)
-            .filter(|&k| prefer.is_none_or(|p| p == k) && !b.grad[k].holds_zero())
-            .max_by(|&i, &j| (b.grad[i].mig() * width[i]).total_cmp(&(b.grad[j].mig() * width[j])));
-        if let Some(along) = best {
-            out.sheets.push(Sheet {
-                chart: cell.chart,
-                lo: cell.lo,
-                hi: cell.hi,
-                along,
-                rising: b.grad[along].lo > 0.0,
-            });
-            continue;
-        }
-        let k = (0..3)
-            .max_by(|&i, &j| b.size[i].total_cmp(&b.size[j]))
-            .unwrap_or(2);
-        if b.size[k] < tol::LINEAR {
-            let m = cell.mid();
-            let at = cell.chart.uv(m[0], m[1]);
-            return Err(Error::Unsupported(format!(
-                "a funnel that may be singular at ({:.6}, {:.6}) at {:.6} of the motion",
-                at.x, at.y, m[2]
-            )));
-        }
-        for half in cell.halves(k) {
-            let own = half.chart == Chart::Own;
-            if own && k < 2 && (half.hi[k] <= uv_lo(uv, k) || half.lo[k] >= uv_hi(uv, k)) {
-                continue;
-            }
-            stack.push(half);
-        }
-    }
-    Ok(out)
+    Ok((surface, stack))
 }
 
 fn uv_lo(uv: (Vec2, Vec2), k: usize) -> f64 {
@@ -319,6 +450,9 @@ struct Bounds {
     g: Iv,
     grad: [Iv; 3],
     size: [f64; 3],
+    /// How much of each of `grad`'s widths comes of the span of τ alone, as a share of it; zero
+    /// where the bound does not tell the two apart.
+    span: [f64; 3],
 }
 
 impl Cell {
@@ -358,11 +492,11 @@ impl Cell {
         ]
     }
 
-    fn bounds(&self, surface: &Surface, motion: &Motion) -> Bounds {
+    fn bounds(&self, surface: &Surface, motion: &Motion, twists: &Twists) -> Bounds {
         let w = self.width();
-        let tw = twist(motion, D::var(self.lo[2], self.hi[2])).expect("checked in solve");
+        let tw = twists.over;
         match (&self.nets, self.chart, surface) {
-            (Some(nets), _, _) => nets.bounds(surface, motion, self, &tw),
+            (Some(nets), _, _) => nets.bounds(surface, motion, self, twists),
             (None, Chart::Stereo { below }, Surface::Sphere(s)) => stereo(
                 s,
                 below,
@@ -391,6 +525,7 @@ impl Cell {
                     g,
                     grad,
                     size: [whole.pu.mag() * w[0], whole.pv.mag() * w[1], speed * w[2]],
+                    span: [0.0; 3],
                 }
             }
         }
@@ -453,6 +588,7 @@ fn stereo(
         g,
         grad,
         size: [2.0 * s.radius * w[0], 2.0 * s.radius * w[1], speed * w[2]],
+        span: [0.0; 3],
     }
 }
 
@@ -643,13 +779,38 @@ impl Nets {
         })
     }
 
-    /// Bounds over the cell: `Σ aₖ·Vₖ + bₖ·Ωₖ` is the polynomial with the twist's middles for
-    /// `Vₖ` and `Ωₖ`, whose control values bound it, give or take each `aₖ` or `bₖ` times its
-    /// twist's half width.
-    fn bounds(&self, surface: &Surface, motion: &Motion, cell: &Cell, tw: &(D3, D3)) -> Bounds {
+    /// Bounds over the cell. `f = Σ aₖ·Vₖ + bₖ·Ωₖ` is linear in the twist, so by Taylor's
+    /// theorem about the middle instant `τ₀` it is `P₀ + (τ − τ₀)·P₁` give or take
+    /// `½(τ − τ₀)²` times each `aₖ` or `bₖ` times the bound of its twist's second derivative,
+    /// with `P₀` and `P₁` the polynomials with the twist and its rate at `τ₀` for `Vₖ` and `Ωₖ`.
+    /// `P₀ + s·P₁` is linear in `s`, so over the cell its control values at the two ends of the
+    /// span bound it, and their differences its derivatives. A face that slides nearly along
+    /// itself, a thread turned about its axis, has `f` a small difference of large terms: this
+    /// keeps the difference, where bounding each term over the span would lose it.
+    fn bounds(&self, surface: &Surface, motion: &Motion, cell: &Cell, twists: &Twists) -> Bounds {
         let w = cell.width();
-        let (omega, vel) = tw;
-        let vc = vel.add(omega.cross(D3::constant(self.center)));
+        let m = cell.mid();
+        let half = 0.5 * w[2];
+        let c = self.center;
+        // The twist about the center, one of its derivatives picked: `(v + ω × c, ω)`.
+        let about = |(o, v): &([D2; 3], [D2; 3]), pick: &dyn Fn(&D2) -> Iv| -> [Iv; 6] {
+            let o = o.each_ref().map(pick);
+            let v = v.each_ref().map(pick);
+            [
+                v[0].add(o[1].scale(c.z)).sub(o[2].scale(c.y)),
+                v[1].add(o[2].scale(c.x)).sub(o[0].scale(c.z)),
+                v[2].add(o[0].scale(c.y)).sub(o[1].scale(c.x)),
+                o[0],
+                o[1],
+                o[2],
+            ]
+        };
+        let (at_mid, over) = (twists.mid2, twists.over2);
+        let t0 = about(&at_mid, &|d| d.v);
+        let t1 = about(&at_mid, &|d| d.d);
+        let t2 = about(&over, &|d| d.dd);
+        let (omega, vel) = &twists.over;
+        let vc = vel.add(omega.cross(D3::constant(c)));
         let twv: [Iv; 6] = [
             vc.0[0].v,
             vc.0[1].v,
@@ -657,14 +818,6 @@ impl Nets {
             omega.0[0].v,
             omega.0[1].v,
             omega.0[2].v,
-        ];
-        let twd: [Iv; 6] = [
-            vc.0[0].d,
-            vc.0[1].d,
-            vc.0[2].d,
-            omega.0[0].d,
-            omega.0[1].d,
-            omega.0[2].d,
         ];
         let nets: [&Net; 6] = [
             &self.a[0], &self.a[1], &self.a[2], &self.b[0], &self.b[1], &self.b[2],
@@ -679,24 +832,48 @@ impl Nets {
         // What rounding in building the polynomials and in these sums can move a value by: each
         // control value is a sum of products of the patch's, as many as there are control values.
         let terms = nets[0].c.len() as f64;
-        let noise = |k: &[Iv; 6], m: &dyn Fn(&Net) -> f64| -> f64 {
-            (0..6).map(|i| m(nets[i]) * k[i].mag()).sum::<f64>() * 8.0 * terms * f64::EPSILON
+        // Each takes a size of each of the six polynomials, measured once.
+        let noise = |m: &[f64; 6]| -> f64 {
+            (0..6).map(|i| m[i] * twv[i].mag()).sum::<f64>() * 8.0 * terms * f64::EPSILON
         };
-        let spread = |k: &[Iv; 6], m: &dyn Fn(&Net) -> f64| -> f64 {
-            (0..6).map(|i| m(nets[i]) * k[i].rad()).sum::<f64>()
+        // What is left of the twist past the two polynomials: the rounding of the twist at the
+        // middle, and Taylor's remainder.
+        let left = |m: &[f64; 6]| -> f64 {
+            (0..6)
+                .map(|i| {
+                    m[i] * (t0[i].rad() + half * t1[i].rad() + 0.5 * half * half * t2[i].mag())
+                })
+                .sum::<f64>()
         };
         let range = |(lo, hi): (f64, f64), scale: f64| Iv::new(lo * scale, hi * scale);
-        let gm = sum(&twv);
-        let g = range(gm.range(), 1.0).spread(spread(&twv, &mag) + noise(&twv, &mag));
-        let gu = range(gm.derivative_range(true), 1.0 / w[0])
-            .spread((spread(&twv, &|n| mag_d(n, true)) + noise(&twv, &|n| mag_d(n, true))) / w[0]);
-        let gv = range(gm.derivative_range(false), 1.0 / w[1]).spread(
-            (spread(&twv, &|n| mag_d(n, false)) + noise(&twv, &|n| mag_d(n, false))) / w[1],
-        );
-        let gd = sum(&twd);
-        let gt = range(gd.range(), 1.0).spread(spread(&twd, &mag) + noise(&twd, &mag));
+        let both = |a: (f64, f64), b: (f64, f64)| (a.0.min(b.0), a.1.max(b.1));
+        let (p0, p1) = (sum(&t0), sum(&t1));
+        let swing = p1.scaled(half);
+        let (first, last) = (p0.minus(&swing), p0.plus(&swing));
+        let mags = nets.map(mag);
+        let g = range(both(first.range(), last.range()), 1.0).spread(left(&mags) + noise(&mags));
+        let along = |across_u: bool, width: f64| -> (Iv, f64) {
+            let d = nets.map(|n| mag_d(n, across_u));
+            let rest = left(&d);
+            let hull = both(
+                first.derivative_range(across_u),
+                last.derivative_range(across_u),
+            );
+            let bound = range(hull, 1.0 / width).spread((rest + noise(&d)) / width);
+            (bound, (mag_d(&swing, across_u) + rest) / width)
+        };
+        let ((gu, su), (gv, sv)) = (along(true, w[0]), along(false, w[1]));
+        // `f`'s rate is `P₁` give or take `|τ − τ₀|` times the second derivative's bound.
+        let st = (0..6)
+            .map(|i| mags[i] * (t1[i].rad() + half * t2[i].mag()))
+            .sum::<f64>();
+        let gt = range(p1.range(), 1.0).spread(st + noise(&mags));
+        let share = |part: f64, of: Iv| {
+            let width = of.hi - of.lo;
+            if width > 0.0 { 2.0 * part / width } else { 0.0 }
+        };
+        let span = [share(su, gu), share(sv, gv), share(st, gt)];
         // The extents, read at the middle: they steer the search and stop it, not decide.
-        let m = cell.mid();
         let (p, su, sv) = surface.d1(m[0], m[1]);
         let tw_mid = motion.body_twist(m[2]);
         Bounds {
@@ -707,6 +884,7 @@ impl Nets {
                 sv.norm() * w[1],
                 tw_mid.at(p).norm() * w[2],
             ],
+            span,
         }
     }
 }

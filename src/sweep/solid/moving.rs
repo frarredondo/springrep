@@ -491,7 +491,7 @@ fn graph_of(
     span: (f64, f64),
 ) -> Result<Option<Graph>> {
     let bounded = funnel::bounded(motion, span);
-    let first = match surface {
+    match surface {
         Surface::Plane(_)
         | Surface::Cylinder(_)
         | Surface::Cone(_)
@@ -504,30 +504,24 @@ fn graph_of(
         Surface::Extrusion(_) if !bounded || funnel::spline_form(surface, uv).is_none() => {
             return Ok(None);
         }
-        // An extrusion's rate is affine along its rulings, so where the curves are graphs over
-        // its curve's parameter their closed form reads them.
-        Surface::Extrusion(_) => match funnel::solve_along(run, surface, uv, motion, span, 1) {
-            Ok(_) => return Ok(None),
-            Err(Error::Unsupported(why)) => why,
-            Err(e) => return Err(e),
-        },
-        Surface::Nurbs(_) => match funnel::solve_along(run, surface, uv, motion, span, 1) {
-            Ok(funnel) => return Ok(Some(Graph { along: 1, funnel })),
-            Err(Error::Unsupported(why)) => why,
-            Err(e) => return Err(e),
-        },
+        Surface::Extrusion(_) | Surface::Nurbs(_) => {}
         _ => {
             return Err(Error::Unsupported(format!(
                 "a sweep along a motion whose velocity changes on the body, of a {} face",
                 surface.kind()
             )));
         }
-    };
-    match funnel::solve_along(run, surface, uv, motion, span, 0) {
-        Ok(funnel) => Ok(Some(Graph { along: 0, funnel })),
+    }
+    let ruled = matches!(surface, Surface::Extrusion(_));
+    match funnel::solve_either(run, surface, uv, motion, span, ruled) {
+        // An extrusion's rate is affine along its rulings, so where the curves are graphs over
+        // its curve's parameter their closed form reads them: that graph is taken wherever there
+        // is one, however soon the other is proved.
+        Ok((1, _)) if ruled => Ok(None),
+        Ok((along, funnel)) => Ok(Some(Graph { along, funnel })),
         // An extrusion whose curves turn back both ways is left to its closed form.
-        Err(Error::Unsupported(_)) if matches!(surface, Surface::Extrusion(_)) => Ok(None),
-        Err(Error::Unsupported(_)) => Err(Error::Unsupported(format!(
+        Err(Error::Unsupported(_)) if ruled => Ok(None),
+        Err(Error::Unsupported(first)) => Err(Error::Unsupported(format!(
             "a sweep along a motion whose velocity changes on the body, of a {} face whose \
              grazing curves turn back along both its parameters: {first}",
             surface.kind()

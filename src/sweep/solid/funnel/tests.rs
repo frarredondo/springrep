@@ -653,3 +653,66 @@ fn a_zero_s_box_across_an_end_of_its_range_places_it_only_when_narrow() {
     assert_eq!(placed(Iv::new(-0.02, 0.01), range, narrow), None);
     assert_eq!(placed(Iv::new(0.99, 1.0 + 1e-9), range, narrow), None);
 }
+
+// A parabola's extrusion along z as a spline face, turned about the z axis: the rate is the
+// same all along a ruling, so the funnel is the plane `u = 0.3` of the parabola's point nearest
+// the axis, at every `v` and τ. No box of it is a graph along `v`, and none is proved not to
+// be until it is too small to halve; a graph along `u` is proved at once, and taken.
+#[test]
+fn a_graph_is_taken_along_the_parameter_that_proves_it_first() {
+    // `(u − 0.3, 1 + (u − 0.3)², v)` over the unit square.
+    let (xs, ys) = ([-0.3, 0.2, 0.7], [1.09, 0.79, 1.49]);
+    let ctrl: Vec<Point3> = (0..3)
+        .flat_map(|i| [0.0, 1.0].map(|z| Point3::new(xs[i], ys[i], z)))
+        .collect();
+    let knots = (vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0], vec![0.0, 0.0, 1.0, 1.0]);
+    let ns = NurbsSurface::new((2, 1), knots, (3, 2), ctrl, None).unwrap();
+    let s = Surface::Nurbs(Box::new(ns));
+    let p = s.eval(0.5, 0.25);
+    assert!(p.dist(Point3::new(0.2, 1.04, 0.25)) < 1e-14, "{p:?}");
+    let m = turn(Point3::ZERO, Vec3::Z, 0.0, 1.0);
+    let uv = (Vec2::new(0.0, 0.0), Vec2::new(1.0, 1.0));
+    let (along, f) = solve_either(&Run::NONE, &s, uv, &m, (0.0, 1.0), false).unwrap();
+    assert_eq!(along, 0);
+    assert!(f.sheets.iter().all(|sh| sh.along == 0));
+    for (v, tau) in [(0.0, 0.0), (0.37, 0.61), (1.0, 1.0), (0.9, 0.05)] {
+        assert!(rate(&s, &m, 0.3, v, tau).abs() < 1e-14);
+        assert!(holds(&f, 0.3, v, tau), "{v} {tau}");
+    }
+    // Off the plane the rate is not zero, and where it is far enough off no sheet holds it.
+    assert!(!holds(&f, 0.8, 0.5, 0.5));
+}
+
+// The same face turned about the line through the origin along `(0.02, 1, 1)`: the rate is
+// `(0.02 + 2x)·v − x(3 + 2x²)` times a constant, `x = u − 0.3`. Its zeros over the face are the
+// one curve `v = x(3 + 2x²)/(0.02 + 2x)`, `x ≥ 0`, a graph along `v` and along `u` alike. The
+// rate's slope along `u` is below zero all over the face. Its slope along `v` changes sign at
+// `x = −0.01`, where there is no zero but one is near, so the graph along `v` takes many more
+// boxes to prove. Left to itself the search takes the graph along `u`; asked for `v` first it
+// gives the graph along `v`, and both hold the closed-form curve.
+#[test]
+fn a_graph_along_v_is_taken_where_there_is_one_when_asked_for_first() {
+    let (xs, ys) = ([-0.3, 0.2, 0.7], [1.09, 0.79, 1.49]);
+    let ctrl: Vec<Point3> = (0..3)
+        .flat_map(|i| [0.0, 1.0].map(|z| Point3::new(xs[i], ys[i], z)))
+        .collect();
+    let knots = (vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0], vec![0.0, 0.0, 1.0, 1.0]);
+    let ns = NurbsSurface::new((2, 1), knots, (3, 2), ctrl, None).unwrap();
+    let s = Surface::Nurbs(Box::new(ns));
+    let axis = Vec3::new(0.02, 1.0, 1.0).unit().unwrap();
+    let m = turn(Point3::ZERO, axis, 0.0, 1.0);
+    let uv = (Vec2::new(0.0, 0.0), Vec2::new(1.0, 1.0));
+    let (along, f) = solve_either(&Run::NONE, &s, uv, &m, (0.0, 1.0), true).unwrap();
+    assert_eq!(along, 1);
+    assert!(f.sheets.iter().all(|sh| sh.along == 1));
+    let (sooner, g) = solve_either(&Run::NONE, &s, uv, &m, (0.0, 1.0), false).unwrap();
+    assert_eq!(sooner, 0);
+    for (x, tau) in [(0.0, 0.0), (0.005, 0.61), (0.01, 1.0), (0.015, 0.05)] {
+        let (u, v) = (x + 0.3, x * (3.0 + 2.0 * x * x) / (0.02 + 2.0 * x));
+        assert!(rate(&s, &m, u, v, tau).abs() < 1e-14);
+        assert!(holds(&f, u, v, tau), "{x} {tau}");
+        assert!(holds(&g, u, v, tau), "{x} {tau}");
+    }
+    assert!(!holds(&f, 0.05, 0.5, 0.5));
+    assert!(!holds(&g, 0.05, 0.5, 0.5));
+}
