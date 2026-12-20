@@ -67,19 +67,67 @@ pub fn shell(s: &Brep, open: &[FaceId], thickness: f64, wall: Wall, feature: &st
             "a shell's wall must be thicker than the tolerance".into(),
         ));
     }
+    let by = match wall {
+        Wall::Inward => -thickness,
+        Wall::Outward => thickness,
+    };
+    let rounded = rounded_into(s, open, by);
+    let direct = rounded.separates && local::direct_allowed();
+    if direct && let Ok(out) = opened(s, open, thickness, wall, feature) {
+        #[cfg(test)]
+        local::count_direct();
+        return Ok(out);
+    }
     followed(s, open, thickness, wall, feature).or_else(|e| match e {
-        Error::Unsupported(_) if rounded_into(s, open) => {
+        Error::Unsupported(_) if rounded.ok && !direct => {
             opened(s, open, thickness, wall, feature).map_err(|_| e)
         }
         _ => Err(e),
     })
 }
 
-/// Whether [`opened`] builds the shell open at `open`: a wall runs into an opening tangentially,
-/// and every other wall beside one does too or meets it square, where the wall followed to the
-/// opening ends along the opening's normal as well. Two openings may only meet tangentially: cut
-/// straight out, each leaves the corner between them standing.
-fn rounded_into(s: &Brep, open: &[FaceId]) -> bool {
+struct TangentOpening {
+    ok: bool,
+    separates: bool,
+}
+
+/// Signed normal curvature of `f` at `p` along tangent direction `dir`, positive when the surface
+/// curves away from its outward normal (convex).
+fn normal_curvature(s: &Brep, f: FaceId, p: Point3, dir: Vec3) -> Option<f64> {
+    let face = s.face(f);
+    let uv = measure::face_params(s, f, p);
+    let (_, su, sv) = face.surface.d1(uv.x, uv.y);
+    let (e, fg, g) = (su.dot(su), su.dot(sv), sv.dot(sv));
+    let det = e * g - fg * fg;
+    if det <= f64::EPSILON * e * g {
+        return None;
+    }
+    let du = (g * dir.dot(su) - fg * dir.dot(sv)) / det;
+    let dv = (e * dir.dot(sv) - fg * dir.dot(su)) / det;
+    let w2 = (su * du + sv * dv).norm2();
+    if w2 <= f64::EPSILON {
+        return None;
+    }
+    let (suu, suv, svv) = face.surface.d2(uv.x, uv.y);
+    let d2 = suu * (du * du) + suv * (2.0 * du * dv) + svv * (dv * dv);
+    let n = face.surface.normal(uv.x, uv.y);
+    let out = if face.reversed { -n } else { n };
+    Some(-d2.dot(out) / w2)
+}
+
+/// Whether [`opened`] builds the shell open at `open`, and whether a tangent wall pulls away from
+/// its opening when moved by `by`: a wall runs into an opening tangentially, and every other wall
+/// beside one does too or meets it square, where the wall followed to the opening ends along the
+/// opening's normal as well. Two openings may only meet tangentially: cut straight out, each
+/// leaves the corner between them standing.
+fn rounded_into(s: &Brep, open: &[FaceId], by: f64) -> TangentOpening {
+    let none = TangentOpening {
+        ok: false,
+        separates: false,
+    };
+    if open.is_empty() {
+        return none;
+    }
     let outward = |f: FaceId, p: Point3| {
         let sf = &s.face(f).surface;
         let uv = measure::face_params(s, f, p);
@@ -87,6 +135,7 @@ fn rounded_into(s: &Brep, open: &[FaceId]) -> bool {
         if s.face(f).reversed { -n } else { n }
     };
     let mut tangent = false;
+    let mut separates = false;
     for e in s.edge_ids() {
         let Some((f, g)) = edge_faces(s, e) else {
             continue;
@@ -97,20 +146,42 @@ fn rounded_into(s: &Brep, open: &[FaceId]) -> bool {
             continue;
         }
         let walls = open.contains(&f) != open.contains(&g);
-        let normals = [0.25, 0.5, 0.75].map(|k| {
-            let p = c.eval(x.range.0 + (x.range.1 - x.range.0) * k);
-            (outward(f, p), outward(g, p))
+        let samples = [0.25, 0.5, 0.75].map(|k| {
+            let (p, dir) = c.d1(x.range.0 + (x.range.1 - x.range.0) * k);
+            (p, dir, outward(f, p), outward(g, p))
         });
-        if normals
+        if samples
             .iter()
-            .all(|(n, m)| n.dot(*m) > 0.0 && n.cross(*m).norm() <= tol::TANGENT)
+            .all(|&(_, _, n, m)| n.dot(m) > 0.0 && n.cross(m).norm() <= tol::TANGENT)
         {
             tangent |= walls;
-        } else if !walls || normals.iter().any(|(n, m)| n.dot(*m).abs() > tol::TANGENT) {
-            return false;
+            if walls {
+                let (open_face, wall_face) = if open.contains(&f) { (f, g) } else { (g, f) };
+                separates |= samples.iter().all(|&(p, dir, n, _)| {
+                    let Some(across) = n.cross(dir).unit() else {
+                        return false;
+                    };
+                    let (Some(ko), Some(kw)) = (
+                        normal_curvature(s, open_face, p, across),
+                        normal_curvature(s, wall_face, p, across),
+                    ) else {
+                        return false;
+                    };
+                    by * (kw - ko) < -tol::TANGENT
+                });
+            }
+        } else if !walls
+            || samples
+                .iter()
+                .any(|&(_, _, n, m)| n.dot(m).abs() > tol::TANGENT)
+        {
+            return none;
         }
     }
-    tangent
+    TangentOpening {
+        ok: tangent,
+        separates: tangent && separates,
+    }
 }
 
 /// A shell open at faces its walls run into through rounds, which the walls leave as they move:
@@ -335,24 +406,30 @@ fn hollowed(s: &Brep, open: &[FaceId], t: f64, feature: &str) -> Result<Brep> {
                 .into(),
         ))
     };
-    let by: HashMap<FaceId, f64> = s
-        .face_ids()
-        .filter(|f| !open.contains(f))
-        .map(|f| (f, -t))
-        .collect();
-    let closed = tweak::offset_faces_closing(&Ctx::NONE, s, &by)
-        .map(|(_, closed)| closed)
-        .unwrap_or_default();
-    for &e in &concave_edges(s)? {
-        let Some((f, g)) = edge_faces(s, e) else {
-            return refuse();
-        };
-        if open.contains(&f) || open.contains(&g) || !(closed.contains(&f) || closed.contains(&g)) {
-            return refuse();
-        }
-    }
     if rounded::square_openings(s, open).is_err() {
         return refuse();
+    }
+    let concave = concave_edges(s)?;
+    if !concave.is_empty() {
+        let by: HashMap<FaceId, f64> = s
+            .face_ids()
+            .filter(|f| !open.contains(f))
+            .map(|f| (f, -t))
+            .collect();
+        let closed = tweak::offset_faces_closing(&Ctx::NONE, s, &by)
+            .map(|(_, closed)| closed)
+            .unwrap_or_default();
+        for &e in &concave {
+            let Some((f, g)) = edge_faces(s, e) else {
+                return refuse();
+            };
+            if open.contains(&f)
+                || open.contains(&g)
+                || !(closed.contains(&f) || closed.contains(&g))
+            {
+                return refuse();
+            }
+        }
     }
     let mut cavity = rounded::near_inside(&Ctx::NONE, s, open, t, feature)?;
     let inner = FaceName::new(feature, FaceName::INNER);
