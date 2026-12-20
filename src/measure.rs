@@ -3098,16 +3098,14 @@ fn stationary(s: &Surface, polys: &[Vec<Vec2>], e: Vec3, starts: Option<Vec<Vec2
         .collect()
 }
 
-/// Stationary points of `S(u, v)·e` on a surface of revolution when they reduce in closed form to
-/// `Curve::extremes`, or `None` to fall back to the general 2D search.
+/// Closed-form stationary points of `S(u, v)·e` on an off-plane analytic revolution (`Line`,
+/// `Circle` or `Ellipse` in a plane parallel to, and strictly offset from, the axis) when `e` is
+/// exactly along or square to the axis; returns `None` to keep the general 2D search otherwise.
 ///
-/// For `Line`, `Circle`, `Ellipse` and `BSpline`, `Curve::extremes` is exact. Decomposing
-/// `e = e_a·a + perp·e_hat` (`e_hat ⊥ a`), `∂(S·e)/∂u = 0` fixes `u = −φ(v)` or `π − φ(v)` and
-/// `∂(S·e)/∂v = 0` becomes `e_a·h′(v) ± perp·ρ′(v) = 0`:
-/// - `e ∥ a`: `h′(v) = 0` (`extremes(a)`).
-/// - Generator in a meridian plane with radial `m_rad`: `C′(v)·(e_a·a ± perp·m_rad) = 0`.
-/// - Generator in a plane parallel to the axis, staying clear of `(p − O)·m_rad = 0`, with
-///   `e ⊥ a`: `ρ(v)² = x(v)² + offset²`, so `ρ′(v) = 0` iff `x′(v) = 0` (`extremes(m_rad)`).
+/// With `e = e_a·a + perp·e_hat` (`e_hat ⊥ a`), an axial query (`perp == 0`) depends only on
+/// `h(v) = (C(v) − O)·a`, and an axis-square query (`e_a == 0`) with `x(v) = (C(v) − O)·m_rad`
+/// strictly away from zero satisfies `ρ(v)² = x(v)² + offset²`, so `ρ′(v) = 0` iff `x′(v) = 0`,
+/// with `u = −φ(v)` and `π − φ(v)` in closed form.
 fn revolution_stationary(
     r: &crate::geom::Revolution,
     lo: Vec2,
@@ -3118,12 +3116,6 @@ fn revolution_stationary(
         return Some(Vec::new());
     }
     let a = r.axis.unit()?;
-    if !matches!(
-        r.curve,
-        Curve::Line(_) | Curve::Circle(_) | Curve::Ellipse(_) | Curve::BSpline(_)
-    ) {
-        return None;
-    }
     let pad = 0.05 * (hi.y - lo.y);
     let (v0, v1) = if r.curve.period().is_some() {
         (lo.y - pad, hi.y + pad)
@@ -3131,10 +3123,11 @@ fn revolution_stationary(
         let (d0, d1) = r.curve.domain();
         ((lo.y - pad).max(d0), (hi.y + pad).min(d1))
     };
+    let m_rad = off_plane_analytic_radial(r, a, (v0, v1))?;
     let e_a = e.dot(a);
     let e_perp = e - a * e_a;
     let perp = e_perp.norm();
-    if perp <= tol::ANGULAR {
+    if perp == 0.0 {
         let mut out = Vec::new();
         for v in r.curve.extremes(a, v0, v1) {
             for k in 0..4 {
@@ -3144,120 +3137,67 @@ fn revolution_stationary(
         }
         return Some(out);
     }
-    let (m_rad, in_meridian, clear_of_zero) = parallel_plane(r, a, (v0, v1))?;
+    if e_a != 0.0 {
+        return None;
+    }
     let e_hat = e_perp * (1.0 / perp);
     let b_hat = a.cross(e_hat);
     let mut out = Vec::new();
-    let push = |out: &mut Vec<Vec2>, v: f64, sign: f64| {
+    for v in r.curve.extremes(m_rad, v0, v1) {
         let q = r.curve.eval(v) - r.origin;
         let (x, y) = (q.dot(e_hat), q.dot(b_hat));
         if x.hypot(y) <= tol::LINEAR {
-            return;
+            continue;
         }
         let phi = y.atan2(x);
-        if sign >= 0.0 {
-            out.push(Vec2::new(-phi, v));
-        }
-        if sign <= 0.0 {
-            out.push(Vec2::new(std::f64::consts::PI - phi, v));
-        }
-    };
-    if in_meridian {
-        if e_a.abs() <= tol::ANGULAR {
-            for v in r.curve.extremes(m_rad, v0, v1) {
-                push(&mut out, v, 0.0);
-            }
-        } else {
-            for d_sign in [1.0_f64, -1.0] {
-                let dir = a * e_a + m_rad * (d_sign * perp);
-                for v in r.curve.extremes(dir, v0, v1) {
-                    let s = d_sign * (r.curve.eval(v) - r.origin).dot(m_rad).signum();
-                    push(&mut out, v, s);
-                }
-            }
-        }
-        return Some(out);
+        out.push(Vec2::new(-phi, v));
+        out.push(Vec2::new(std::f64::consts::PI - phi, v));
     }
-    if e_a.abs() <= tol::ANGULAR && clear_of_zero {
-        for v in r.curve.extremes(m_rad, v0, v1) {
-            push(&mut out, v, 0.0);
-        }
-        return Some(out);
-    }
-    None
+    Some(out)
 }
 
-/// If `r.curve` lies in a plane parallel to unit axis `a`, returns `(m_rad, in_meridian, clear)`:
-/// `m_rad` is the unit direction in that plane square to `a`, `in_meridian` holds when the plane
-/// contains `r.origin`, and `clear` holds when `(p − r.origin)·m_rad` stays away from zero over
-/// `(v0, v1)`.
-fn parallel_plane(
+/// For a `Line`, `Circle` or `Ellipse` lying in a plane parallel to, and strictly offset from,
+/// unit axis `a`, staying clear of `(p − r.origin)·m_rad = 0` over `(v0, v1)`, returns the unit
+/// direction `m_rad` in that plane square to `a`.
+fn off_plane_analytic_radial(
     r: &crate::geom::Revolution,
     a: Vec3,
     (v0, v1): (f64, f64),
-) -> Option<(Vec3, bool, bool)> {
+) -> Option<Vec3> {
     match &r.curve {
         Curve::Line(l) => {
-            let Some(side) = a.cross(l.dir).unit() else {
-                return Some((a.any_perpendicular(), true, true));
-            };
+            let side = a.cross(l.dir).unit()?;
+            if (l.origin - r.origin).dot(side).abs() <= tol::LINEAR {
+                return None;
+            }
             let m_rad = a.cross(side);
-            let in_meridian = (l.origin - r.origin).dot(side).abs() <= tol::LINEAR;
             let x0 = (l.origin + l.dir * v0 - r.origin).dot(m_rad);
             let x1 = (l.origin + l.dir * v1 - r.origin).dot(m_rad);
-            let clear =
-                (x0 > tol::LINEAR && x1 > tol::LINEAR) || (x0 < -tol::LINEAR && x1 < -tol::LINEAR);
-            Some((m_rad, in_meridian, clear))
+            ((x0 > tol::LINEAR && x1 > tol::LINEAR) || (x0 < -tol::LINEAR && x1 < -tol::LINEAR))
+                .then_some(m_rad)
         }
         Curve::Circle(c) => {
             if c.frame.z.dot(a).abs() > tol::ANGULAR {
                 return None;
             }
             let side = (c.frame.z - a * c.frame.z.dot(a)).unit()?;
+            if (c.frame.origin - r.origin).dot(side).abs() <= tol::LINEAR {
+                return None;
+            }
             let m_rad = a.cross(side);
-            let in_meridian = (c.frame.origin - r.origin).dot(side).abs() <= tol::LINEAR;
-            let clear = (c.frame.origin - r.origin).dot(m_rad).abs() > c.radius + tol::LINEAR;
-            Some((m_rad, in_meridian, clear))
+            ((c.frame.origin - r.origin).dot(m_rad).abs() > c.radius + tol::LINEAR).then_some(m_rad)
         }
         Curve::Ellipse(c) => {
             if c.frame.z.dot(a).abs() > tol::ANGULAR {
                 return None;
             }
             let side = (c.frame.z - a * c.frame.z.dot(a)).unit()?;
-            let m_rad = a.cross(side);
-            let in_meridian = (c.frame.origin - r.origin).dot(side).abs() <= tol::LINEAR;
-            let clear =
-                (c.frame.origin - r.origin).dot(m_rad).abs() > c.major.max(c.minor) + tol::LINEAR;
-            Some((m_rad, in_meridian, clear))
-        }
-        Curve::BSpline(b) => {
-            let pts = b.control_points();
-            let p0 = *pts.first()?;
-            let far = pts
-                .iter()
-                .map(|&p| {
-                    let d = p - p0;
-                    d - a * d.dot(a)
-                })
-                .max_by(|x, y| x.norm().total_cmp(&y.norm()))?;
-            if far.norm() <= tol::LINEAR {
-                return Some((a.any_perpendicular(), true, true));
-            }
-            let m_rad = far.unit()?;
-            let side = m_rad.cross(a);
-            let offset = (p0 - r.origin).dot(side);
-            if !pts
-                .iter()
-                .all(|&p| ((p - r.origin).dot(side) - offset).abs() <= tol::LINEAR)
-            {
+            if (c.frame.origin - r.origin).dot(side).abs() <= tol::LINEAR {
                 return None;
             }
-            let in_meridian = offset.abs() <= tol::LINEAR;
-            let clear = pts.iter().all(|&p| (p - r.origin).dot(m_rad) > tol::LINEAR)
-                || pts
-                    .iter()
-                    .all(|&p| (p - r.origin).dot(m_rad) < -tol::LINEAR);
-            Some((m_rad, in_meridian, clear))
+            let m_rad = a.cross(side);
+            ((c.frame.origin - r.origin).dot(m_rad).abs() > c.major.max(c.minor) + tol::LINEAR)
+                .then_some(m_rad)
         }
         _ => None,
     }
