@@ -2907,20 +2907,12 @@ fn near_ranges_by(
 fn apart_along(c: &Curve, (t0, t1): (f64, f64), bb: &Aabb, n: &NurbsSurface, d: Vec3) -> bool {
     let mut high = f64::NEG_INFINITY;
     let mut near = Vec::new();
-    let scale = bb.min.max_abs().max(bb.max.max_abs());
-    n.patch_tree()
-        .within(bb, tol::LINEAR.max(1e-8 * scale), &mut near);
+    n.bezier_tree().query(bb, &mut near);
     let beziers = n.beziers();
     for k in near {
-        let z = &beziers[k];
-        if boxes_meet(bb, &z.bbox()) {
-            for q in z.points() {
-                high = high.max(d.dot(Vec3::new(q[0] / q[3], q[1] / q[3], q[2] / q[3])));
-            }
+        for q in beziers[k].points() {
+            high = high.max(d.dot(Vec3::new(q[0] / q[3], q[1] / q[3], q[2] / q[3])));
         }
-    }
-    if high == f64::NEG_INFINITY {
-        return true;
     }
     let ends = d.dot(c.eval(t0)).min(d.dot(c.eval(t1)));
     if high + tol::LINEAR >= ends {

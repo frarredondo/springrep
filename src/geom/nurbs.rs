@@ -313,7 +313,7 @@ impl Basis {
                         if shifted >= t1 {
                             break;
                         }
-                        if shifted > t0 && out.last().is_none_or(|&l| shifted > l) {
+                        if out.last().is_none_or(|&l| shifted > l) {
                             out.push(shifted);
                         }
                     }
@@ -1368,6 +1368,8 @@ struct Kept {
     patch_tree: OnceLock<Bvh>,
     /// Each patch as a Bézier patch.
     beziers: OnceLock<Vec<Bezier>>,
+    /// A hierarchy over the Bézier patches' boxes.
+    bezier_tree: OnceLock<Bvh>,
     /// The surface over each pair of spans as a polynomial.
     polys: OnceLock<SpanPolys>,
     /// What projection's bounded search needs of each Bézier patch, by patch.
@@ -2482,6 +2484,13 @@ impl NurbsSurface {
                 })
                 .collect()
         })
+    }
+
+    /// A hierarchy over the boxes of [`NurbsSurface::beziers`], whose indices its queries return.
+    pub(crate) fn bezier_tree(&self) -> &Bvh {
+        self.kept
+            .bezier_tree
+            .get_or_init(|| Bvh::of_boxes(self.beziers().iter().map(Bezier::bbox).collect()))
     }
 
     fn seeds(&self) -> &[(Vec2, Point3)] {
