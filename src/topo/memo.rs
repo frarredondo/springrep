@@ -214,52 +214,30 @@ pub(crate) struct ArenaMemo {
     pub within_turns: OnceLock<Option<WithinTurns>>,
 }
 
-/// The checker's record of the flags it found an arena sound with, a bit for each (see
-/// `check::remembered`): copied on clone and cleared on every change. Never part of equality.
-#[derive(Default)]
-pub(crate) struct Sound(pub AtomicU64);
-
-impl Clone for Sound {
-    fn clone(&self) -> Sound {
-        Sound(AtomicU64::new(self.0.load(Ordering::Acquire)))
-    }
-}
-
-impl PartialEq for Sound {
-    fn eq(&self, _: &Sound) -> bool {
-        true
-    }
-}
-
-impl fmt::Debug for Sound {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "Sound")
-    }
-}
-
 /// The vertices of each face's pole edges, in the order of its loops and coedges, for faces of
-/// many loops whose keys ask for them (see [`crate::topo::Brep::uv_key`]). Never part of equality.
+/// many loops whose keys ask for them (see [`crate::topo::Brep::uv_key`]).
 pub(crate) type PoleMap = Mutex<HashMap<crate::topo::FaceId, Arc<[Point3]>>>;
 
-#[derive(Clone, Default)]
-pub(crate) struct Poles(pub OnceLock<Arc<PoleMap>>);
-
-impl PartialEq for Poles {
-    fn eq(&self, _: &Poles) -> bool {
-        true
-    }
+/// Lightweight metadata kept for an arena independently of [`ArenaMemo`], so checking a solid or
+/// caching multi-loop face poles does not initialise heavy query caches before a query runs.
+#[derive(Default)]
+pub(crate) struct LightMemo {
+    /// The checker's record of the flags it found the arena sound with, a bit for each (see
+    /// `check::remembered`): written and read by the checker alone.
+    pub sound: AtomicU64,
+    /// The vertices of each multi-loop face's pole edges, initialised lazily.
+    pub poles: OnceLock<PoleMap>,
 }
 
-impl fmt::Debug for Poles {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "Poles")
-    }
-}
-
-/// One arena's memo. A copy of the arena shares it, its geometry being the same, until either
-/// changes and starts a fresh one. Never part of equality.
+/// One arena's memos: a lightweight record (`sound`, `poles`) and a separate heavy query memo
+/// ([`ArenaMemo`]). Copies share the lightweight record once a check, multi-loop pole lookup, or
+/// heavy query has run, and share the heavy memo only if it was already initialised before
+/// cloning; any change detaches both. Never part of equality.
 #[derive(Clone, Default)]
-pub(crate) struct Arena(pub OnceLock<Arc<ArenaMemo>>);
+pub(crate) struct Arena {
+    pub light: OnceLock<Arc<LightMemo>>,
+    pub heavy: OnceLock<Arc<ArenaMemo>>,
+}
 
 impl PartialEq for Arena {
     fn eq(&self, _: &Arena) -> bool {
@@ -398,22 +376,33 @@ mod tests {
         assert_ne!(whole.sound().load(super::Ordering::Acquire), 0);
         let _ = whole.poles();
         let kept = mesh::seed_mesh(&whole).unwrap();
+        let kept_light = whole.arena.light.get().unwrap().clone();
         for (name, change) in changes {
             let mut b = whole.clone();
             assert!(Arc::ptr_eq(&mesh::seed_mesh(&b).unwrap(), &kept), "{name}");
+            assert!(
+                Arc::ptr_eq(b.arena.light.get().unwrap(), &kept_light),
+                "{name}"
+            );
             assert_ne!(b.sound().load(super::Ordering::Acquire), 0, "{name}");
-            assert!(b.poles.0.get().is_some(), "{name}");
+            assert!(b.arena.light.get().unwrap().poles.get().is_some(), "{name}");
             change(&mut b);
-            assert!(b.arena.0.get().is_none(), "{name}");
-            assert_eq!(b.sound().load(super::Ordering::Acquire), 0, "{name}");
-            assert!(b.poles.0.get().is_none(), "{name}");
+            assert!(b.arena.heavy.get().is_none(), "{name}");
+            assert!(b.arena.light.get().is_none(), "{name}");
             // The solid it was copied from stays as it was, and so does what is kept about it.
             assert!(
                 Arc::ptr_eq(&mesh::seed_mesh(&whole).unwrap(), &kept),
                 "{name}"
             );
+            assert!(
+                Arc::ptr_eq(whole.arena.light.get().unwrap(), &kept_light),
+                "{name}"
+            );
             assert_ne!(whole.sound().load(super::Ordering::Acquire), 0, "{name}");
-            assert!(whole.poles.0.get().is_some(), "{name}");
+            assert!(
+                whole.arena.light.get().unwrap().poles.get().is_some(),
+                "{name}"
+            );
         }
     }
 
@@ -474,7 +463,7 @@ mod tests {
         let body = crate::boolean::difference(&fb, &hole).unwrap();
         assert!(crate::check::check(&body).is_empty());
         assert!(
-            body.arena.0.get().is_none(),
+            body.arena.heavy.get().is_none(),
             "check must not initialise ArenaMemo before a query runs"
         );
 
@@ -484,11 +473,11 @@ mod tests {
             assert!(crate::check::check(&clone).is_empty());
             let rays = Rays::new(&clone).unwrap();
             let s = rays.side(probe);
-            assert!(clone.arena.0.get().is_some());
+            assert!(clone.arena.heavy.get().is_some());
             (s, clone.content())
         };
         assert!(
-            body.arena.0.get().is_none(),
+            body.arena.heavy.get().is_none(),
             "dropping a queried clone must not leave ArenaMemo populated on an unqueried original"
         );
         assert_eq!(body.content(), clone_content);
@@ -502,8 +491,8 @@ mod tests {
         assert_eq!(rays.side(probe), clone_side);
         let shared = body.clone();
         assert!(Arc::ptr_eq(
-            body.arena.0.get().unwrap(),
-            shared.arena.0.get().unwrap()
+            body.arena.heavy.get().unwrap(),
+            shared.arena.heavy.get().unwrap()
         ));
         assert_eq!(Rays::new(&shared).unwrap().side(probe), clone_side);
     }
@@ -544,7 +533,7 @@ mod tests {
             .unwrap();
         assert!(body.face_poles(multi).is_empty());
         assert!(
-            body.arena.0.get().is_none(),
+            body.arena.heavy.get().is_none(),
             "face_poles on a multi-loop face must not initialise ArenaMemo"
         );
 
@@ -554,11 +543,11 @@ mod tests {
             let clone = body.clone();
             let rays = Rays::new(&clone).unwrap();
             let s = (rays.side(probe_in), rays.side(probe_out));
-            assert!(clone.arena.0.get().is_some());
+            assert!(clone.arena.heavy.get().is_some());
             (s, clone.content())
         };
         assert!(
-            body.arena.0.get().is_none(),
+            body.arena.heavy.get().is_none(),
             "dropping a queried clone of a multi-loop solid must not populate original's ArenaMemo"
         );
         assert_eq!(body.content(), clone_content);
@@ -571,8 +560,8 @@ mod tests {
         assert_eq!((rays.side(probe_in), rays.side(probe_out)), clone_sides);
         let shared = body.clone();
         assert!(Arc::ptr_eq(
-            body.arena.0.get().unwrap(),
-            shared.arena.0.get().unwrap()
+            body.arena.heavy.get().unwrap(),
+            shared.arena.heavy.get().unwrap()
         ));
         let shared_rays = Rays::new(&shared).unwrap();
         assert_eq!(
