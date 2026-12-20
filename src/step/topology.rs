@@ -2916,6 +2916,45 @@ fn shell_points(raw: &Raw, k: usize) -> Vec<Point3> {
     out
 }
 
+/// The faces of every shell of a STEP file, each read as a solid's face is, in one arena that holds
+/// them in the file's order, in no shell: so tests can measure the faces of a surface model, which
+/// no read takes.
+#[cfg(test)]
+pub(super) fn faces_of(text: &[u8]) -> Result<Brep> {
+    let file = super::part21::parse(text)?;
+    let mut geo = Geometry::new(&file);
+    let shells: Vec<u64> = geo
+        .file
+        .ids
+        .iter()
+        .zip(&geo.file.entities)
+        .filter(|(_, e)| matches!(e.kind(), "OPEN_SHELL" | "CLOSED_SHELL"))
+        .map(|(&id, _)| id)
+        .collect();
+    let mut rd = Reader {
+        geo: &mut geo,
+        raw: Raw::default(),
+        vertices: HashMap::default(),
+        edges: HashMap::default(),
+        corners: HashMap::default(),
+        sides: HashMap::default(),
+        splits: HashMap::default(),
+    };
+    for sh in shells {
+        let (_, p) = rd.params(sh, &["OPEN_SHELL", "CLOSED_SHELL"])?;
+        for f in p.get(1).and_then(Param::as_list).unwrap_or(&[]) {
+            rd.face(rd.geo.reference(sh, Some(f))?, false)?;
+        }
+    }
+    let mut raw = own_nappes(without_split(rd.raw, &rd.splits))?;
+    let (ranges, _) = heal::heal(&mut raw)?;
+    let mut bld = Builder::new(&raw, &ranges);
+    for f in &raw.faces {
+        bld.face(f)?;
+    }
+    Ok(bld.b)
+}
+
 #[cfg(test)]
 thread_local! {
     /// Where set, each solid this thread reads is healed loosely ([`heal::heal_loosely`]) as well,
