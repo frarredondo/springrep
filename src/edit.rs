@@ -1941,4 +1941,73 @@ mod tests {
         assert!(matches!(err, Error::InvalidInput(_)), "{err:?}");
         assert_eq!(err.to_string(), slow_err.to_string());
     }
+
+    #[test]
+    fn a_revolved_spline_returning_through_its_tangent_disk_follows_to_the_plane() {
+        // The cubic Bezier (10,13), (10,7), (5,10), (4,10) has z - 10 = 3(1 - u)²(1 - 4u) and
+        // r = 10 - 15u² + 9u³. At u = 1 it meets the disk z = 10 tangentially with convex
+        // transverse curvature, then dips below z = 10 and crosses back through z = 10 at u = 1/4,
+        // where r = 9.203125. Followed inward by 0.2 mm, the cavity's top plane z = 10 cuts the
+        // original wall at that exact circle rather than at r = 4.
+        let bezier = Segment::Bezier {
+            ctrl: vec![
+                Vec2::new(10.0, 13.0),
+                Vec2::new(10.0, 7.0),
+                Vec2::new(5.0, 10.0),
+                Vec2::new(4.0, 10.0),
+            ],
+            weights: vec![1.0; 4],
+        };
+        let half = Profile::outline(vec![
+            NamedSegment::line(Vec2::new(0.0, 0.0), Vec2::new(14.0, 0.0), "base"),
+            NamedSegment::line(Vec2::new(14.0, 0.0), Vec2::new(14.0, 13.0), "outer"),
+            NamedSegment::line(Vec2::new(14.0, 13.0), Vec2::new(10.0, 13.0), "top"),
+            NamedSegment::new(bezier, "wall"),
+            NamedSegment::line(Vec2::new(4.0, 10.0), Vec2::new(0.0, 10.0), "disk"),
+            NamedSegment::line(Vec2::new(0.0, 10.0), Vec2::new(0.0, 0.0), "axis"),
+        ]);
+        let plane = Frame::new(Point3::ZERO, -Vec3::Y, Vec3::X).unwrap();
+        let solid = revolve(&half, &plane, Point3::ZERO, Vec3::Z, TAU, "d").unwrap();
+        assert!(crate::check::check(&solid).is_empty());
+        let disk: Vec<FaceId> = crate::pick::faces_named(&solid, "d.disk")
+            .into_iter()
+            .collect();
+
+        assert!(!inward_rounded_plane_opening(&solid, &disk, 0.2));
+        let fast = shell(&solid, &disk, 0.2, Wall::Inward, "s").unwrap();
+        let slow = local::general(|| shell(&solid, &disk, 0.2, Wall::Inward, "s").unwrap());
+        local::assert_same(&fast, &slow);
+
+        let u = 0.25_f64;
+        let rim_radius = 10.0 - 15.0 * u * u + 9.0 * u * u * u;
+        let has_rim = fast.edge_ids().any(|e| {
+            let Some(Curve::Circle(c)) = &fast.edge(e).curve else {
+                return false;
+            };
+            (c.frame.origin.z - 10.0).abs() <= tol::LINEAR && (c.radius - rim_radius).abs() <= 1e-6
+        });
+        assert!(
+            has_rim,
+            "expected opening rim circle at z=10 with r={rim_radius}"
+        );
+    }
+
+    #[test]
+    fn an_out_of_range_open_face_id_does_not_panic() {
+        let cube =
+            crate::primitive::block(&Frame::WORLD, Vec3::new(10.0, 10.0, 10.0), "b").unwrap();
+        let stale = cube.face_ids().last().unwrap();
+        let cyl = crate::primitive::cylinder(&Frame::WORLD, 10.0, 10.0, "c").unwrap();
+        let top = *crate::pick::faces_named(&cyl, "c.end").first().unwrap();
+        assert!(stale.index() >= cyl.face_count());
+
+        for open in [vec![stale], vec![stale, top], vec![top, stale]] {
+            assert!(!inward_rounded_plane_opening(&cyl, &open, 1.0));
+            let fast = shell(&cyl, &open, 1.0, Wall::Inward, "s").unwrap();
+            let slow = local::general(|| shell(&cyl, &open, 1.0, Wall::Inward, "s").unwrap());
+            local::assert_same(&fast, &slow);
+        }
+        let closed = shell(&cyl, &[stale], 1.0, Wall::Inward, "s").unwrap();
+        assert_eq!(closed.face_count(), 6);
+    }
 }
