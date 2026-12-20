@@ -5392,4 +5392,82 @@ mod tests {
             assert_eq!(chords_length(&curve, (a, z)).to_bits(), before.to_bits());
         }
     }
+
+    #[test]
+    fn apart_along_matches_scanning_every_bezier_patch() {
+        let mut pts = vec![Vec2::new(16.0, -1.0)];
+        pts.extend((0..=6).map(|k| {
+            let a = 0.04 / 3.0 * k as f64;
+            Vec2::new(19.0 + 3.0 * a.sin(), 2.0 - 3.0 * a.cos())
+        }));
+        pts.extend([Vec2::new(19.5, 1.5), Vec2::new(16.0, 1.5)]);
+        let twist = 10.0 * 15f64.to_radians().tan() / 18.0;
+        let screw = crate::sweep::Helix {
+            origin: Vec3::ZERO,
+            axis: Vec3::Z,
+            rise: 10.0 / twist,
+            sign: 1.0,
+        };
+        let p = crate::profile::Profile::polygon(&pts, &["side"]);
+        let b = crate::sweep::helix(&p, &Frame::WORLD, &screw, twist, "tooth").unwrap();
+        let scan_apart = |c: &Curve, (t0, t1): (f64, f64), bb: &Aabb, n: &NurbsSurface, d: Vec3| {
+            let mut high = f64::NEG_INFINITY;
+            for z in n.beziers() {
+                if boxes_meet(bb, &z.bbox()) {
+                    for q in z.points() {
+                        high = high.max(d.dot(Vec3::new(q[0] / q[3], q[1] / q[3], q[2] / q[3])));
+                    }
+                }
+            }
+            let ends = d.dot(c.eval(t0)).min(d.dot(c.eval(t1)));
+            if high + tol::LINEAR >= ends {
+                return false;
+            }
+            let h = (bb.max - bb.min) * 0.5;
+            let boxed = d.dot((bb.min + bb.max) * 0.5)
+                - (d.x.abs() * h.x + d.y.abs() * h.y + d.z.abs() * h.z);
+            boxed - tol::LINEAR > high
+                || c.extremes(d, t0, t1)
+                    .into_iter()
+                    .all(|t| d.dot(c.eval(t)) - tol::LINEAR > high)
+        };
+        let mut cache = PairCache::default();
+        let (mut apart, mut near) = (0usize, 0usize);
+        for e in b.edge_ids() {
+            let edge = b.edge(e);
+            let Some(curve) = edge.curve.as_ref() else {
+                continue;
+            };
+            let whole = cache.edge_box(&b, e).unwrap();
+            let (t0, t1) = edge.range;
+            let m = 0.5 * (t0 + t1);
+            let spans = [(t0, t1), (t0, m), (m, t1)];
+            for y in b.face_ids() {
+                let Surface::Nurbs(n) = &b.face(y).surface else {
+                    continue;
+                };
+                let bound = cache.face_box(&b, y);
+                if !boxes_meet(&whole, &bound) {
+                    continue;
+                }
+                let mid = curve.eval(m);
+                let uv = n.project(mid);
+                let Some(d) = (mid - n.eval(uv.x, uv.y)).unit() else {
+                    continue;
+                };
+                for r in spans {
+                    let bb = padded_box(curve.bbox(r.0, r.1));
+                    let got = apart_along(curve, r, &bb, n, d);
+                    let want = scan_apart(curve, r, &bb, n, d);
+                    assert_eq!(got, want, "{r:?}");
+                    if got {
+                        apart += 1;
+                    } else {
+                        near += 1;
+                    }
+                }
+            }
+        }
+        assert!(apart > 50 && near > 50, "{apart} {near}");
+    }
 }

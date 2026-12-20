@@ -5639,4 +5639,44 @@ pub(crate) mod tests {
         );
         assert!((got.1 - Vec2::new(1.0, 0.3)).norm() <= 1e-9, "{got:?}");
     }
+
+    #[test]
+    fn breakpoints_match_distinct_interior_knots_on_clamped_and_periodic_bases() {
+        let knots = vec![
+            0.0, 0.0, 0.0, 0.0, 1.0, 2.0, 2.0, 3.0, 4.0, 4.0, 4.0, 5.0, 5.0, 5.0, 5.0,
+        ];
+        let b = Basis::new(3, knots, 11).unwrap();
+        let clamped = [
+            ((0.0, 5.0), vec![1.0, 2.0, 3.0, 4.0]),
+            ((-2.0, 8.0), vec![1.0, 2.0, 3.0, 4.0]),
+            ((1.0, 4.0), vec![2.0, 3.0]),
+            ((0.5, 4.5), vec![1.0, 2.0, 3.0, 4.0]),
+            ((2.1, 2.9), vec![]),
+            ((2.0, 2.0), vec![]),
+            ((4.0, 1.0), vec![]),
+            ((f64::NAN, 3.0), vec![]),
+            ((1.0, f64::NAN), vec![]),
+            ((-3.0, -1.0), vec![]),
+            ((5.0, 7.0), vec![]),
+        ];
+        for ((t0, t1), want) in clamped {
+            assert_eq!(b.breakpoints(t0, t1, None), want, "clamped ({t0}, {t1})");
+        }
+        let periodic = [
+            ((-1.5, 6.5), vec![-1.0, 0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0]),
+            ((0.0, 5.0), vec![1.0, 2.0, 3.0, 4.0]),
+            ((-4.5, -0.5), vec![-4.0, -3.0, -2.0, -1.0]),
+            ((6.1, 6.9), vec![]),
+            ((2.0, 2.0), vec![]),
+            ((5.0, 0.0), vec![]),
+            ((f64::NAN, 5.0), vec![]),
+        ];
+        for ((t0, t1), want) in periodic {
+            assert_eq!(
+                b.breakpoints(t0, t1, Some(5.0)),
+                want,
+                "periodic ({t0}, {t1})"
+            );
+        }
+    }
 }
