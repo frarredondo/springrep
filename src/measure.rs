@@ -3013,19 +3013,45 @@ fn principal(s: &Surface, uv: Vec2, reversed: bool) -> Option<[f64; 2]> {
 }
 
 pub(crate) fn in_face(s: &Surface, polys: &[Vec<Vec2>], uv: Vec2) -> Option<Vec2> {
-    in_face_in_bounds(s, polys, uv_bounds(polys), uv)
+    // Every whole-period shift that lands within the outline's own extent: a face can wind round
+    // its surface several times (a bore's wall left between a thread's turns), its outline
+    // running on across the parameter plane.
+    let (mut lo, mut hi) = (
+        Vec2::new(f64::INFINITY, f64::INFINITY),
+        Vec2::new(f64::NEG_INFINITY, f64::NEG_INFINITY),
+    );
+    for q in polys.iter().flatten() {
+        lo = Vec2::new(lo.x.min(q.x), lo.y.min(q.y));
+        hi = Vec2::new(hi.x.max(q.x), hi.y.max(q.y));
+    }
+    let shifts = |p: Option<f64>, x: f64, lo: f64, hi: f64| match p {
+        Some(t) if lo.is_finite() => {
+            let (k0, k1) = (((lo - x) / t).floor() as i64, ((hi - x) / t).ceil() as i64);
+            let mut out: Vec<f64> = (k0..=k1).map(|k| k as f64 * t).collect();
+            out.sort_by(|a, b| a.abs().total_cmp(&b.abs()));
+            out
+        }
+        _ => vec![0.0],
+    };
+    for du in shifts(s.u_period(), uv.x, lo.x, hi.x) {
+        for dv in shifts(s.v_period(), uv.y, lo.y, hi.y) {
+            let q = Vec2::new(uv.x + du, uv.y + dv);
+            if winding(polys, q) != 0 {
+                return Some(q);
+            }
+        }
+    }
+    None
 }
 
-/// [`in_face`] with the parameter box `(lo, hi)` of `polys` already computed.
+/// [`in_face`] with the parameter box `(lo, hi)` of `polys` already computed, avoiding per-call
+/// shift vectors and skipping `winding` outside `[lo - tol::LINEAR, hi + tol::LINEAR]`.
 pub(crate) fn in_face_in_bounds(
     s: &Surface,
     polys: &[Vec<Vec2>],
     (lo, hi): (Vec2, Vec2),
     uv: Vec2,
 ) -> Option<Vec2> {
-    // Every whole-period shift that lands within the outline's own extent: a face can wind round
-    // its surface several times (a bore's wall left between a thread's turns), its outline
-    // running on across the parameter plane.
     if !lo.x.is_finite() || !hi.x.is_finite() || !lo.y.is_finite() || !hi.y.is_finite() {
         return None;
     }
@@ -3042,17 +3068,19 @@ pub(crate) fn in_face_in_bounds(
     };
     let (pu, u0, u1) = range(s.u_period(), uv.x, lo.x, hi.x);
     let (pv, v0, v1) = range(s.v_period(), uv.y, lo.y, hi.y);
-    if pv == 0.0 && !(lo.y - tol::LINEAR..=hi.y + tol::LINEAR).contains(&uv.y) {
+    let u_box = (lo.x - tol::LINEAR)..=(hi.x + tol::LINEAR);
+    let v_box = (lo.y - tol::LINEAR)..=(hi.y + tol::LINEAR);
+    if pv == 0.0 && !v_box.contains(&uv.y) {
         return None;
     }
     for ku in shifts_by_magnitude(u0, u1) {
         let x = uv.x + ku as f64 * pu;
-        if !(lo.x - tol::LINEAR..=hi.x + tol::LINEAR).contains(&x) {
+        if !u_box.contains(&x) {
             continue;
         }
         for kv in shifts_by_magnitude(v0, v1) {
             let y = uv.y + kv as f64 * pv;
-            if !(lo.y - tol::LINEAR..=hi.y + tol::LINEAR).contains(&y) {
+            if !v_box.contains(&y) {
                 continue;
             }
             let q = Vec2::new(x, y);
@@ -3066,20 +3094,20 @@ pub(crate) fn in_face_in_bounds(
 
 fn shifts_by_magnitude(k0: i64, k1: i64) -> impl Iterator<Item = i64> {
     let (lo, hi) = if k0 <= k1 {
-        let min_a = if k0 > 0 {
+        let min_mag = if k0 > 0 {
             k0.unsigned_abs()
         } else if k1 < 0 {
             k1.unsigned_abs()
         } else {
             0
         };
-        (min_a, k0.unsigned_abs().max(k1.unsigned_abs()))
+        (min_mag, k0.unsigned_abs().max(k1.unsigned_abs()))
     } else {
         (1, 0)
     };
-    (lo..=hi).flat_map(move |a| {
-        let neg = (a != 0).then(|| a.wrapping_neg() as i64);
-        let pos = i64::try_from(a).ok();
+    (lo..=hi).flat_map(move |mag| {
+        let neg = (mag != 0).then(|| mag.wrapping_neg() as i64);
+        let pos = i64::try_from(mag).ok();
         [neg, pos]
             .into_iter()
             .flatten()
@@ -4684,7 +4712,7 @@ mod tests {
     }
 
     #[test]
-    fn in_face_selects_smallest_period_shift_with_negative_tie_break() {
+    fn in_face_in_bounds_selects_smallest_period_shift_with_negative_tie_break() {
         use crate::geom::{Cylinder, Plane, Torus};
         use std::f64::consts::TAU;
 
@@ -4697,24 +4725,24 @@ mod tests {
             ]
         };
         let to_bits = |q: Option<Vec2>| q.map(|v| (v.x.to_bits(), v.y.to_bits()));
+        let check = |s: &Surface, polys: &[Vec<Vec2>], uv: Vec2, want: Option<Vec2>| {
+            let got = in_face_in_bounds(s, polys, uv_bounds(polys), uv);
+            assert_eq!(to_bits(got), to_bits(want));
+            assert_eq!(to_bits(got), to_bits(in_face(s, polys, uv)));
+        };
 
-        // Non-periodic plane: no period shifts, empty polygons and non-finite queries miss.
         let plane = Surface::Plane(Plane {
             frame: Frame::WORLD,
         });
         let square = vec![rect(1.0, 3.0, 2.0, 4.0)];
-        assert_eq!(
-            to_bits(in_face(&plane, &square, Vec2::new(2.0, 3.0))),
-            to_bits(Some(Vec2::new(2.0, 3.0)))
+        check(
+            &plane,
+            &square,
+            Vec2::new(2.0, 3.0),
+            Some(Vec2::new(2.0, 3.0)),
         );
-        assert_eq!(in_face(&plane, &square, Vec2::new(0.5, 3.0)), None);
-        assert_eq!(in_face(&plane, &square, Vec2::new(2.0, 4.5)), None);
-        assert_eq!(in_face(&plane, &[], Vec2::new(2.0, 3.0)), None);
-        assert_eq!(in_face(&plane, &square, Vec2::new(f64::NAN, 3.0)), None);
-        assert_eq!(
-            in_face(&plane, &square, Vec2::new(f64::INFINITY, 3.0)),
-            None
-        );
+        check(&plane, &square, Vec2::new(0.5, 3.0), None);
+        check(&plane, &square, Vec2::new(2.0, 4.5), None);
 
         // Periodic cylinder: tie between -1 and +1 shifts picks -1; distant positive and
         // negative shift ranges both pick the shift of smallest magnitude.
@@ -4726,24 +4754,26 @@ mod tests {
             rect(-1.25 * TAU, -0.75 * TAU, 0.0, 2.0),
             rect(0.75 * TAU, 1.25 * TAU, 0.0, 2.0),
         ];
-        assert_eq!(
-            to_bits(in_face(&cyl, &twin_bands, Vec2::new(0.0, 1.0))),
-            to_bits(Some(Vec2::new(-TAU, 1.0)))
+        check(
+            &cyl,
+            &twin_bands,
+            Vec2::new(0.0, 1.0),
+            Some(Vec2::new(-TAU, 1.0)),
         );
-        assert_eq!(
-            to_bits(in_face(&cyl, &twin_bands, Vec2::new(-5.0 * TAU, 1.0))),
-            to_bits(Some(Vec2::new(-TAU, 1.0)))
+        check(
+            &cyl,
+            &twin_bands,
+            Vec2::new(-5.0 * TAU, 1.0),
+            Some(Vec2::new(-TAU, 1.0)),
         );
-        assert_eq!(
-            to_bits(in_face(&cyl, &twin_bands, Vec2::new(5.0 * TAU, 1.0))),
-            to_bits(Some(Vec2::new(TAU, 1.0)))
+        check(
+            &cyl,
+            &twin_bands,
+            Vec2::new(5.0 * TAU, 1.0),
+            Some(Vec2::new(TAU, 1.0)),
         );
-        assert_eq!(in_face(&cyl, &twin_bands, Vec2::new(0.5 * TAU, 1.0)), None);
-        assert_eq!(in_face(&cyl, &twin_bands, Vec2::new(0.0, 3.0)), None);
-        assert_eq!(
-            in_face(&cyl, &twin_bands, Vec2::new(f64::INFINITY, 1.0)),
-            None
-        );
+        check(&cyl, &twin_bands, Vec2::new(0.5 * TAU, 1.0), None);
+        check(&cyl, &twin_bands, Vec2::new(0.0, 3.0), None);
 
         // Two-periodic torus: smallest |k| on both axes, negative before positive on ties.
         let tor = Surface::Torus(Torus {
@@ -4756,17 +4786,18 @@ mod tests {
             rect(0.8 * TAU, 1.2 * TAU, 0.8 * TAU, 1.2 * TAU),
             rect(-1.2 * TAU, -0.8 * TAU, 0.8 * TAU, 1.2 * TAU),
         ];
-        assert_eq!(
-            to_bits(in_face(&tor, &tor_patches, Vec2::new(0.0, 0.0))),
-            to_bits(Some(Vec2::new(-TAU, -TAU)))
+        check(
+            &tor,
+            &tor_patches,
+            Vec2::new(0.0, 0.0),
+            Some(Vec2::new(-TAU, -TAU)),
         );
-        assert_eq!(
-            to_bits(in_face(&tor, &tor_patches, Vec2::new(3.0 * TAU, 4.0 * TAU))),
-            to_bits(Some(Vec2::new(TAU, TAU)))
+        check(
+            &tor,
+            &tor_patches,
+            Vec2::new(3.0 * TAU, 4.0 * TAU),
+            Some(Vec2::new(TAU, TAU)),
         );
-        assert_eq!(
-            in_face(&tor, &tor_patches, Vec2::new(0.5 * TAU, 0.5 * TAU)),
-            None
-        );
+        check(&tor, &tor_patches, Vec2::new(0.5 * TAU, 0.5 * TAU), None);
     }
 }

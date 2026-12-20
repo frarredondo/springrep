@@ -19,7 +19,7 @@ use crate::{
         bernstein::{bernstein_roots, binomial},
     },
     math::{Frame, Point3, Transform, Vec2, Vec3},
-    measure::{bbox, in_face_in_bounds, uv_bounds, uv_polygons},
+    measure::{bbox, in_face, in_face_in_bounds, uv_bounds, uv_polygons},
     numeric::solve_dense,
     rays::Rays,
     tol,
@@ -486,9 +486,13 @@ fn strokes(ctx: &Ctx, b: &Brep, d: Vec3, tolerance: f64, all_smooth: bool) -> Re
         ctx.poll()?;
         let s = &b.face(f).surface;
         let polys = uv_polygons(b, f);
-        let bounds = uv_bounds(&polys);
         let face_edges: Vec<&Stroke> = edges.iter().filter(|e| e.faces.contains(&f)).collect();
-        for (curve, t0, t1) in outlines(b, f, &polys, d) {
+        let curves = outlines(b, f, &polys, d);
+        if curves.is_empty() {
+            continue;
+        }
+        let bounds = uv_bounds(&polys);
+        for (curve, t0, t1) in curves {
             let on = |t: f64| {
                 let (p, along) = curve.d1(t);
                 (matches!(s, Surface::Revolution(_))
@@ -674,8 +678,8 @@ fn parameter_line_on_face(
     fixed_u: bool,
 ) -> Vec<(f64, f64)> {
     let coordinates = |uv: Vec2| if fixed_u { uv } else { Vec2::new(uv.y, uv.x) };
-    let bounds = uv_bounds(polys);
-    let (lo, hi) = (coordinates(bounds.0), coordinates(bounds.1));
+    let (lo, hi) = uv_bounds(polys);
+    let (lo, hi) = (coordinates(lo), coordinates(hi));
     let period = if fixed_u { s.u_period() } else { s.v_period() };
     let positions: Vec<f64> = match period {
         Some(period) => {
@@ -700,7 +704,7 @@ fn parameter_line_on_face(
     let on_face_or_boundary = |t: f64| {
         [fixed, fixed - tol::ANGULAR, fixed + tol::ANGULAR]
             .iter()
-            .any(|&x| in_face_in_bounds(s, polys, bounds, coordinates(Vec2::new(x, t))).is_some())
+            .any(|&x| in_face(s, polys, coordinates(Vec2::new(x, t))).is_some())
     };
     let mut runs: Vec<(f64, f64)> = Vec::new();
     for w in cuts
