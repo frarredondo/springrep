@@ -6,13 +6,24 @@
 use super::super::grazing::FIT;
 use crate::{
     Error, Result,
-    geom::{BSpline, Curve, Extrusion, NurbsSurface, Plane, Surface},
-    math::{Frame, Point3, Vec2},
+    geom::{BSpline, Curve, Extrusion, NurbsCurve, NurbsSurface, Plane, Surface},
+    math::{Frame, Point3, Transform, Vec2},
+    tol,
 };
 
 /// How near a fitted sheet lies to its map. Tighter than a curve's: where a sheet's two parameter
 /// directions run nearly together, a point off it by `d` is read off its parameters by far more.
 const SHEET_FIT: f64 = FIT / 10.0;
+
+/// The spans a sheet's fit starts with along the motion.
+const SPANS: usize = 16;
+
+/// The rounds of refinement a sheet's fit is given before it is refused: a stop for a map no
+/// grid fits, each round at least halving the spans that stray.
+const ROUNDS: usize = 16;
+
+/// The most lines a sheet's fit is let grow to along the motion before it is refused.
+const MOST: usize = 4097;
 
 /// The surface through `map` over the rectangle from `lo` to `hi`, whose points are `size` across,
 /// held to the map where `care` says it matters, and a spline one through it exactly at each of
@@ -68,13 +79,13 @@ pub(super) fn surface(
     // map drops rank, at a cusp of the envelope, is then found at its own parameters, which no
     // projection onto the sheet there can recover.
     let (mut xs, mut ys) = (
-        through(even(lo.x, hi.x, 16), sites.iter().map(|q| q.x)),
+        through(even(lo.x, hi.x, SPANS), sites.iter().map(|q| q.x)),
         even(lo.y, hi.y, if ruled { 1 } else { 4 }),
     );
     if !ruled {
         ys = through(ys, sites.iter().map(|q| q.y));
     }
-    for _ in 0..16 {
+    for _ in 0..ROUNDS {
         let s = grid(map, &xs, &ys)?;
         let err = |u: f64, v: f64| {
             let q = Vec2::new(u, v);
@@ -146,7 +157,177 @@ pub(super) fn surface(
         }
         xs = refine(&xs, &bad_x);
         ys = refine(&ys, &bad_y);
-        if xs.len() > 4097 || ys.len() > 1025 || xs.len() * ys.len() > 1 << 18 {
+        if xs.len() > MOST || ys.len() > 1025 || xs.len() * ys.len() > 1 << 18 {
+            break;
+        }
+    }
+    Err(Error::Numerical(
+        "a swept surface's fit did not reach its tolerance".into(),
+    ))
+}
+
+/// The surface the spline `curve` sweeps over its parameters `lo.y` to `hi.y` as `pose` carries
+/// it over `lo.x` to `hi.x`: `(x, y) ↦ pose(x)·curve(y)`, through the map exactly at each of
+/// `sites`. A spline is a sum of its control points, each weighted by a function of the curve's
+/// parameter alone, and a pose carries that sum to the sum of the carried points. So the surface
+/// keeps the curve's own knots and degree along `y`, where it is the map exactly, and each control
+/// point's path is interpolated along `x`, the lines refined until every path lies within
+/// [`SHEET_FIT`] of its map halfway between them: the weights are positive and sum to one, so the
+/// surface then lies as near. A grid's interpolant along `y` instead strays at each of the curve's
+/// knots, where the curve's higher derivatives jump and the interpolant's do not. `None` for a
+/// periodic spline, or a stretch that is not inside the curve's parameters.
+pub(super) fn carried(
+    curve: &BSpline,
+    pose: &dyn Fn(f64) -> Transform,
+    lo: Vec2,
+    hi: Vec2,
+    sites: &[Vec2],
+    drops: &[Vec2],
+) -> Result<Option<Surface>> {
+    let (a, b) = curve.domain();
+    let speed = |y: f64| curve.eval_ders(y, 1)[1].norm();
+    if curve.is_periodic() || !inside((lo.y, hi.y), (a, b), &speed) {
+        return Ok(None);
+    }
+    let Ok(piece) = curve.segment(lo.y.max(a), hi.y.min(b)) else {
+        return Ok(None);
+    };
+    let net = Net {
+        degree: piece.degree(),
+        knots: piece.knots(),
+        pts: piece.control_points(),
+        weights: None,
+    };
+    carried_net(&net, &|y| curve.eval(y), pose, lo, hi, sites, drops).map(Some)
+}
+
+/// [`carried`] for a rational spline: the same sum with each control point's weight, which a pose
+/// leaves as it is, so the surface carries the curve's weights along `y` and is the map exactly
+/// there too; the weighted shares are still positive and sum to one. The surface runs over the
+/// whole of the curve's parameters. `None` for a curve that closes on itself, a stretch that is
+/// not inside the curve's parameters, or a weight that is not positive.
+pub(super) fn carried_rational(
+    curve: &NurbsCurve,
+    pose: &dyn Fn(f64) -> Transform,
+    lo: Vec2,
+    hi: Vec2,
+    sites: &[Vec2],
+    drops: &[Vec2],
+) -> Result<Option<Surface>> {
+    let (a, b) = curve.domain();
+    let closed = curve.eval(a).dist(curve.eval(b)) <= tol::LINEAR;
+    let positive = curve.weights().is_none_or(|w| w.iter().all(|&x| x > 0.0));
+    if closed || !positive || !inside((lo.y, hi.y), (a, b), &|y| curve.d2(y).1.norm()) {
+        return Ok(None);
+    }
+    let net = Net {
+        degree: curve.degree(),
+        knots: curve.knots(),
+        pts: curve.control_points(),
+        weights: curve.weights(),
+    };
+    let (lo, hi) = (Vec2::new(lo.x, a), Vec2::new(hi.x, b));
+    carried_net(&net, &|y| curve.eval(y), pose, lo, hi, sites, drops).map(Some)
+}
+
+/// Whether the stretch `(lo, hi)` of a curve's parameters lies in its domain `(a, b)`: past an
+/// end by no more than the parameter tolerance there ([`tol::param`]), `speed` the curve's.
+fn inside((lo, hi): (f64, f64), (a, b): (f64, f64), speed: &dyn Fn(f64) -> f64) -> bool {
+    lo >= a - tol::param(speed(a)) && hi <= b + tol::param(speed(b))
+}
+
+/// A spline curve's parts: its degree, knots, control points and, where it is rational, weights.
+struct Net<'a> {
+    degree: usize,
+    knots: &'a [f64],
+    pts: &'a [Point3],
+    weights: Option<&'a [f64]>,
+}
+
+fn carried_net(
+    net: &Net,
+    curve: &dyn Fn(f64) -> Point3,
+    pose: &dyn Fn(f64) -> Transform,
+    lo: Vec2,
+    hi: Vec2,
+    sites: &[Vec2],
+    drops: &[Vec2],
+) -> Result<Surface> {
+    let pts = net.pts;
+    let mut xs = through(
+        (0..=SPANS)
+            .map(|i| lo.x + (hi.x - lo.x) * i as f64 / SPANS as f64)
+            .collect(),
+        sites.iter().map(|q| q.x),
+    );
+    for _ in 0..ROUNDS {
+        let poses: Vec<Transform> = xs.iter().map(|&x| pose(x)).collect();
+        let mut paths: Vec<Spline> = Vec::with_capacity(pts.len());
+        for &q in pts {
+            let carried: Vec<Point3> = poses.iter().map(|t| t.point(q)).collect();
+            paths.push(interpolate(&carried, &xs)?);
+        }
+        let mut bad: Vec<f64> = xs
+            .windows(2)
+            .map(|w| {
+                let x = 0.5 * (w[0] + w[1]);
+                let at = pose(x);
+                let (first, basis) = local_basis(paths[0].degree, &paths[0].knots, x);
+                paths
+                    .iter()
+                    .zip(pts)
+                    .map(|(path, &q)| {
+                        let on = basis
+                            .iter()
+                            .enumerate()
+                            .fold(Point3::ZERO, |sum, (k, w)| sum + path.ctrl[first + k] * *w);
+                        on.dist(at.point(q))
+                    })
+                    .fold(0.0, f64::max)
+            })
+            .collect();
+        if bad.iter().all(|&e| e <= SHEET_FIT) {
+            let cu = paths[0].ctrl.len();
+            let ctrl: Vec<Point3> = (0..cu)
+                .flat_map(|i| paths.iter().map(move |path| path.ctrl[i]))
+                .collect();
+            // Each line of the net along `x` has the weight of its control point of the curve.
+            let weights = net
+                .weights
+                .map(|w| (0..cu).flat_map(|_| w.iter().copied()).collect());
+            let s = NurbsSurface::new(
+                (paths[0].degree, net.degree),
+                (paths[0].knots.clone(), net.knots.to_vec()),
+                (cu, pts.len()),
+                ctrl,
+                weights,
+            )?;
+            // As [`surface`] holds the sheet's own drop in rank to each site where the map
+            // drops: the lines beside the site are halved until it maps within the fit.
+            for q in drops {
+                let Some(w) = super::super::trim::rank_drop(&s, *q) else {
+                    continue;
+                };
+                let i = xs.partition_point(|&l| l < q.x);
+                let (xa, xb) = (xs[i.saturating_sub(1)], xs[(i + 1).min(xs.len() - 1)]);
+                if w.x < xa || w.x > xb || w.y < lo.y || w.y > hi.y {
+                    continue;
+                }
+                let off = s.eval(w.x, w.y).dist(pose(q.x).point(curve(q.y)));
+                if off > SHEET_FIT {
+                    for k in [i.wrapping_sub(1), i] {
+                        if let Some(b) = bad.get_mut(k) {
+                            *b = b.max(off);
+                        }
+                    }
+                }
+            }
+            if bad.iter().all(|&e| e <= SHEET_FIT) {
+                return Ok(Surface::Nurbs(Box::new(s)));
+            }
+        }
+        xs = refine(&xs, &bad);
+        if xs.len() > MOST {
             break;
         }
     }
@@ -379,6 +560,7 @@ pub(super) fn fit_curve(at: &dyn Fn(f64) -> Point3, range: (f64, f64)) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::math::Vec3;
 
     // Two values of one place, found apart and a rounding from each other, are one site: the grid
     // has one line there, not two with a span of no width between.
@@ -397,6 +579,141 @@ mod tests {
         // A site a rounding from a bound adds no line beside it.
         let lines = through(vec![0.0, 0.5, 1.0], [1e-15, 1.0 - 1e-15].into_iter());
         assert_eq!(lines, vec![0.0, 0.5, 1.0]);
+    }
+
+    // A cubic spline through points round a spiral, turned and pushed along an axis: its sheet
+    // keeps the spline's own knots along it, where the spline's third derivative jumps, and lies
+    // within the fit of the carried curve everywhere, at those knots too. The sheet holds a part
+    // of the curve inside its parameters, cut at no knot.
+    #[test]
+    fn a_carried_spline_keeps_its_knots_along_its_sheet() {
+        let pts: Vec<Point3> = (0..=40)
+            .map(|k| {
+                let a = 0.2 * k as f64;
+                Point3::new((6.0 + 0.1 * a) * a.cos(), (6.0 + 0.1 * a) * a.sin(), a)
+            })
+            .collect();
+        let curve = BSpline::interpolate(&pts).unwrap();
+        let (a, b) = curve.domain();
+        let pose = |x: f64| {
+            Transform::rotation(
+                Point3::new(1.0, 0.0, 0.0),
+                Vec3::new(0.0, 1.0, 1.0).unit().unwrap(),
+                2.0 * x,
+            )
+            .then(&Transform::translation(Vec3::new(0.0, 3.0 * x * x, x)))
+        };
+        let map = |q: Vec2| pose(q.x).point(curve.eval(q.y));
+        let (lo, hi) = (
+            Vec2::new(0.0, a + 0.137 * (b - a)),
+            Vec2::new(1.0, a + 0.911 * (b - a)),
+        );
+        let site = Vec2::new(0.4321, a + 0.5 * (b - a));
+        let Some(Surface::Nurbs(s)) = carried(&curve, &pose, lo, hi, &[site], &[]).unwrap() else {
+            panic!("not a spline");
+        };
+        assert!(s.eval(site.x, site.y).dist(map(site)) <= 1e-12);
+        let inner: Vec<f64> = curve
+            .knots()
+            .iter()
+            .copied()
+            .filter(|&k| lo.y < k && k < hi.y)
+            .collect();
+        assert!(inner.len() > 20);
+        let n = 61;
+        for i in 0..=n {
+            let x = i as f64 / n as f64;
+            for y in (0..=n)
+                .map(|j| lo.y + (hi.y - lo.y) * j as f64 / n as f64)
+                .chain(inner.iter().flat_map(|&k| [k - 1e-3, k, k + 1e-3]))
+            {
+                let q = Vec2::new(x, y);
+                let off = s.eval(x, y).dist(map(q));
+                assert!(off <= SHEET_FIT, "{q:?} {off:e}");
+            }
+        }
+        // A periodic spline, or a stretch past the curve's parameters, is left to the grid.
+        assert!(
+            carried(&curve, &pose, lo, Vec2::new(1.0, b + 1.0), &[], &[])
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    // A half circle of radius 5 as a rational spline of two quarter arcs, turned and pushed along
+    // an axis: its sheet carries the curve's weights, so each of its points lies on the carried
+    // circle, 5 from the carried center, and within the fit of the carried curve. A circle that
+    // closes is left to the grid.
+    #[test]
+    fn a_carried_rational_spline_keeps_its_weights_along_its_sheet() {
+        let (r, w) = (5.0, 0.5f64.sqrt());
+        let center = Point3::new(2.0, 0.0, 1.0);
+        let at = |x: f64, y: f64| center + Vec3::new(r * x, r * y, 0.0);
+        let half = NurbsCurve::new(
+            2,
+            vec![0.0, 0.0, 0.0, 1.0, 1.0, 2.0, 2.0, 2.0],
+            vec![
+                at(1.0, 0.0),
+                at(1.0, 1.0),
+                at(0.0, 1.0),
+                at(-1.0, 1.0),
+                at(-1.0, 0.0),
+            ],
+            Some(vec![1.0, w, 1.0, w, 1.0]),
+        )
+        .unwrap();
+        let pose = |x: f64| {
+            Transform::rotation(
+                Point3::new(1.0, 0.0, 0.0),
+                Vec3::new(0.0, 1.0, 1.0).unit().unwrap(),
+                2.0 * x,
+            )
+            .then(&Transform::translation(Vec3::new(0.0, 3.0 * x * x, x)))
+        };
+        let (lo, hi) = (Vec2::new(0.0, 0.3), Vec2::new(1.0, 1.7));
+        let site = Vec2::new(0.4321, 0.9);
+        let Some(Surface::Nurbs(s)) = carried_rational(&half, &pose, lo, hi, &[site], &[]).unwrap()
+        else {
+            panic!("not a spline");
+        };
+        assert!(s.weights().is_some());
+        let on = pose(site.x).point(half.eval(site.y));
+        assert!(s.eval(site.x, site.y).dist(on) <= 1e-12);
+        let n = 61;
+        for i in 0..=n {
+            let x = i as f64 / n as f64;
+            for j in 0..=n {
+                let y = 2.0 * j as f64 / n as f64;
+                let p = s.eval(x, y);
+                let off = p.dist(pose(x).point(half.eval(y)));
+                assert!(off <= SHEET_FIT, "({x}, {y}) {off:e}");
+                let round = (p.dist(pose(x).point(center)) - r).abs();
+                assert!(round <= SHEET_FIT, "({x}, {y}) {round:e}");
+            }
+        }
+        let whole = NurbsCurve::new(
+            2,
+            vec![0.0, 0.0, 0.0, 1.0, 1.0, 2.0, 2.0, 3.0, 3.0, 4.0, 4.0, 4.0],
+            vec![
+                at(1.0, 0.0),
+                at(1.0, 1.0),
+                at(0.0, 1.0),
+                at(-1.0, 1.0),
+                at(-1.0, 0.0),
+                at(-1.0, -1.0),
+                at(0.0, -1.0),
+                at(1.0, -1.0),
+                at(1.0, 0.0),
+            ],
+            Some(vec![1.0, w, 1.0, w, 1.0, w, 1.0, w, 1.0]),
+        )
+        .unwrap();
+        let (lo, hi) = (Vec2::new(0.0, 0.5), Vec2::new(1.0, 3.5));
+        assert!(
+            carried_rational(&whole, &pose, lo, hi, &[], &[])
+                .unwrap()
+                .is_none()
+        );
     }
 
     // A sheet that rises by 1 across a band a hundredth wide, `z = tanh((y − ½) / 0.01)`, needs

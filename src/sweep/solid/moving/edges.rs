@@ -438,7 +438,8 @@ pub(super) fn faces(ctx: &mut Ctx, feature: &str) -> Result<()> {
         let reach = 1e-3 * (g.hi.x - g.lo.x).min(g.hi.y - g.lo.y);
         let regions = plane.regions(reach)?;
         let map = |q: Vec2| ctx.pose(q.x).point(ctx.edges[e].curve.eval(q.y));
-        let sheet = region::sheet(ctx, &plane, &map, &|_| true)?;
+        let sheet =
+            region::sheet_carried(ctx, &plane, &map, &ctx.edges[e].curve, &|tau| ctx.pose(tau))?;
         let mut made = Vec::new();
         for region in &regions {
             let at = plane.inside(region, reach).ok_or_else(|| {

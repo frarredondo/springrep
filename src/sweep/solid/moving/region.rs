@@ -14,8 +14,8 @@ use crate::{
         domain::{Trim, UvMap},
         sew::OutFace,
     },
-    geom::Surface,
-    math::{Point3, Vec2, Vec3},
+    geom::{Curve, Surface},
+    math::{Point3, Transform, Vec2, Vec3},
     topo::{FaceName, pcurve::fit_spline},
 };
 
@@ -137,6 +137,30 @@ pub(super) fn sheet<'a>(
     sheet_over(ctx, plane, &all, map, care)
 }
 
+/// [`sheet`] of an edge's sweep, `map` carrying `curve` by `pose`: where the curve evaluates a
+/// spline, rational or not, the surface that is the map exactly along the curve
+/// ([`fit::carried`], [`fit::carried_rational`]).
+pub(super) fn sheet_carried<'a>(
+    ctx: &Ctx,
+    plane: &Plane,
+    map: &'a dyn Fn(Vec2) -> Point3,
+    curve: &Curve,
+    pose: &dyn Fn(f64) -> Transform,
+) -> Result<Sheet<'a>> {
+    if let Some((lo, hi)) = span(plane, &(0..plane.links.len()).collect::<Vec<_>>()) {
+        let (sites, drops) = (sites(plane), drops(ctx, plane));
+        let surface = match (curve.spline(), curve) {
+            (Some(c), _) => fit::carried(c, pose, lo, hi, &sites, &drops)?,
+            (None, Curve::Nurbs(c)) => fit::carried_rational(c, pose, lo, hi, &sites, &drops)?,
+            _ => None,
+        };
+        if let Some(surface) = surface {
+            return Ok(Sheet { surface, map });
+        }
+    }
+    sheet(ctx, plane, map, &|_| true)
+}
+
 /// The surface through `map` over `region` of `plane` alone, where the map runs off over the
 /// rest of the plane, or where the face is cut where its sweep folds.
 pub(super) fn sheet_of<'a>(
@@ -158,18 +182,22 @@ pub(super) fn sheet_holding<'a>(
     care: &dyn Fn(Vec2) -> bool,
     (lo, hi): (Vec2, Vec2),
 ) -> Result<Sheet<'a>> {
-    let sites = sites(plane);
-    let drops: Vec<Vec2> = plane
+    let (sites, drops) = (sites(plane), drops(ctx, plane));
+    Ok(Sheet {
+        surface: fit::surface(map, lo, hi, ctx.size, care, &sites, &drops)?,
+        map,
+    })
+}
+
+/// The plane's nodes where its map drops rank, at a cusp of the envelope.
+fn drops(ctx: &Ctx, plane: &Plane) -> Vec<Vec2> {
+    plane
         .nodes
         .iter()
         .zip(&plane.ids)
         .filter(|(_, id)| plane.pinched && id.is_some_and(|v| ctx.pinches.contains(&v)))
         .map(|(q, _)| *q)
-        .collect();
-    Ok(Sheet {
-        surface: fit::surface(map, lo, hi, ctx.size, care, &sites, &drops)?,
-        map,
-    })
+        .collect()
 }
 
 /// Where the fitted surface of `face` is too small for its loops, the box of the plane that holds
@@ -234,6 +262,14 @@ fn sheet_over<'a>(
     map: &'a dyn Fn(Vec2) -> Point3,
     care: &dyn Fn(Vec2) -> bool,
 ) -> Result<Sheet<'a>> {
+    let Some(box_) = span(plane, links) else {
+        return Err(Error::Numerical("a face of a sweep spans nothing".into()));
+    };
+    sheet_holding(ctx, plane, map, care, box_)
+}
+
+/// The box of the points `links` of `plane` pass through, `None` where it has no width or height.
+fn span(plane: &Plane, links: &[usize]) -> Option<(Vec2, Vec2)> {
     let mut lo = Vec2::new(f64::INFINITY, f64::INFINITY);
     let mut hi = Vec2::new(f64::NEG_INFINITY, f64::NEG_INFINITY);
     for &k in links {
@@ -242,10 +278,7 @@ fn sheet_over<'a>(
             hi = Vec2::new(hi.x.max(p.x), hi.y.max(p.y));
         }
     }
-    if !(hi.x > lo.x && hi.y > lo.y) {
-        return Err(Error::Numerical("a face of a sweep spans nothing".into()));
-    }
-    sheet_holding(ctx, plane, map, care, (lo, hi))
+    (hi.x > lo.x && hi.y > lo.y).then_some((lo, hi))
 }
 
 /// The face `region` of `plane` makes on `sheet`, its outside the way `outward` points at the

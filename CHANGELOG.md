@@ -35,6 +35,11 @@ parametrised by its length in mm does, is boxed whole. Its box held only its
 edges, so a STEP read refused a void inside such a shell as lying outside it,
 and a difference refused or dropped one (#802).
 
+`sweep::solid` fits the face an edge sweeps exactly along the edge where the
+edge's curve is a spline, rational or not, or the crossing of two surfaces: the
+face keeps the curve's own knots and weights. Such a sweep could fail with a
+swept surface's fit not reaching its tolerance.
+
 `sweep::solid` sweeps a ball along a motion that turns the way its center moves,
 read in the ball itself, by more than its axis can stay clear of: the motion is
 cut into stretches and the ball is swept over each with its axis along the way
