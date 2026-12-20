@@ -7651,10 +7651,10 @@ fn fill_past_short_edge(
         farthest = farthest.max(turn);
         path.push(e);
         if let Some(t) = meets {
-            let again = t + 2.0 * gap.sqrt();
-            if again <= length {
-                let x = a + u * again;
-                back = Some(turn + way * e.cross(x).atan2(e.dot(x)));
+            // The turn on round the nearest circle from where it meets the edge to where it comes
+            // back in across it, past a half turn once the edge reaches past the axis.
+            if t + 2.0 * gap.sqrt() <= length {
+                back = Some(turn + 2.0 * gap.sqrt().atan2(way * a.cross(u)));
             }
             rest = Some((c, b));
             break;
