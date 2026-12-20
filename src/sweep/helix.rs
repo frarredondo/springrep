@@ -257,6 +257,7 @@ fn self_contact(
     let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
     let (mut z_lo, mut z_hi) = (f64::INFINITY, f64::NEG_INFINITY);
     for (c, (t0, t1)) in &curves {
+        ctx.poll()?;
         let mut ts = vec![*t0, *t1];
         ts.extend(c.extremes(side, *t0, *t1));
         ts.extend(c.extremes(screw.axis, *t0, *t1));
@@ -278,15 +279,21 @@ fn self_contact(
     let mut k = 1.0;
     while k <= turns && (k * rise).abs() <= z_hi - z_lo + tol::LINEAR {
         ctx.poll()?;
+        if (k * rise).abs() <= tol::LINEAR {
+            return invalid("a screw sweep's coils meet: its pitch is too short for its profile");
+        }
         let shift = Transform::translation(screw.axis * (k * rise));
-        let meets = curves.iter().any(|(c, r)| {
+        for (c, r) in &curves {
+            ctx.poll()?;
             let moved = c.transformed(&shift);
-            curves
+            if curves
                 .iter()
                 .any(|(d, rd)| !csi::curve_curve(&moved, *r, d, *rd).is_empty())
-        });
-        if meets || (k * rise).abs() <= tol::LINEAR {
-            return invalid("a screw sweep's coils meet: its pitch is too short for its profile");
+            {
+                return invalid(
+                    "a screw sweep's coils meet: its pitch is too short for its profile",
+                );
+            }
         }
         k += 1.0;
     }
@@ -311,10 +318,16 @@ fn placed_curves(profile: &Profile, frame: &Frame) -> Vec<(Curve, (f64, f64))> {
 /// `n·v(p) = sign·(n × axis)·(p − origin) + rise·n·axis`, is affine in `p`, so over the profile
 /// it is least and greatest where the boundary is extreme along `n × axis`. Where it is 0 the motion runs along the plane and the
 /// swept solid folds over itself.
-fn crossing_side(curves: &[(Curve, (f64, f64))], frame: &Frame, screw: &Helix) -> Result<f64> {
+fn crossing_side(
+    ctx: &Ctx,
+    curves: &[(Curve, (f64, f64))],
+    frame: &Frame,
+    screw: &Helix,
+) -> Result<f64> {
     let across = frame.z.cross(screw.axis);
     let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
     for (c, (t0, t1)) in curves {
+        ctx.poll()?;
         let mut ts = vec![*t0, *t1];
         ts.extend(c.extremes(across, *t0, *t1));
         for t in ts {
@@ -355,6 +368,7 @@ fn returns(
     let (n, a, sigma) = (frame.z, screw.axis, screw.sign);
     let (mut z_lo, mut z_hi) = (f64::INFINITY, f64::NEG_INFINITY);
     for (c, (t0, t1)) in curves {
+        ctx.poll()?;
         let mut ts = vec![*t0, *t1];
         ts.extend(c.extremes(a, *t0, *t1));
         for t in ts {
@@ -369,8 +383,8 @@ fn returns(
     };
     let l = screw.rise * n.dot(a);
     for (c, (t0, t1)) in curves {
-        ctx.poll()?;
         for k in 0..=RETURN_SAMPLES {
+            ctx.poll()?;
             let b = c.eval(t0 + (t1 - t0) * k as f64 / RETURN_SAMPLES as f64);
             let q = b - screw.origin;
             let x = q - a * q.dot(a);
@@ -472,11 +486,12 @@ pub(crate) fn helix_in(
         self_contact(ctx, &profile, frame, &screw, angle)?;
     } else if !square {
         let curves = placed_curves(&profile, frame);
-        let side = crossing_side(&curves, frame, &screw)?;
+        let side = crossing_side(ctx, &curves, frame, &screw)?;
         returns(ctx, &curves, frame, &screw, angle, side)?;
     }
     let (mut radius, mut far) = (0.0f64, frame.origin);
     for lp in &profile.loops {
+        ctx.poll()?;
         for p in lp.polygon() {
             let q = frame.at(p.x, p.y) - screw.origin;
             let r = (q - axis * q.dot(axis)).norm();
@@ -507,6 +522,7 @@ pub(crate) fn helix_in(
             lp.segments
                 .iter()
                 .map(|s| {
+                    ctx.poll()?;
                     let placed = s.segment.place(&sketch);
                     let (t0, t1) = if placed.forward {
                         placed.range
