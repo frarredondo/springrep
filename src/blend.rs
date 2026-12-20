@@ -2259,8 +2259,8 @@ fn blend_settled(
         vec![[Ok(run::Beyond::default()), Ok(run::Beyond::default())]; picked.len()];
     let mut cornered = false;
     let mut flats: Vec<flat_corner::Flat> = Vec::new();
-    // The ends of rings that meet the end of another across a flat or a cut, with the plane of
-    // the flat that still trims each.
+    // The ends of rings that meet the end of another across a flat or a cut, with the planes and
+    // the ways [`facing`] must find no more of there, none where nothing past a cut trims them.
     let mut across = Vec::new();
     let mut vertices: Vec<&VertexId> = by_vertex.keys().collect();
     vertices.sort();
@@ -2305,37 +2305,41 @@ fn blend_settled(
                 let (s, o) = (&sections[*i], &outlines[*i]);
                 let spline = matches!(s.path, Path::Prism { .. });
                 ends[*i][end] = wall_end(body, &picked[*i], o, v, spline)?;
-                if let End::Trim(flat @ Clip::Plane { origin, keep }) = ends[*i][end]
-                    && let Some((clip, j, far)) = meets_across_flat(
-                        body,
-                        &picked,
-                        (&sections, &outlines),
-                        *i,
-                        v,
-                        (origin, keep),
-                    )
+                if let End::Exact | End::Trim(Clip::Plane { .. }) = ends[*i][end]
+                    && let Some((clip, j, far)) =
+                        closes_under_cut(body, &picked, (&sections, &outlines), *i, v)
                 {
-                    // The flat still trims the ring, which runs on past it only into air.
+                    // Nothing past the cut's walls trims the ring, which closes below its floor,
+                    // also where its section reaches just to a wall, past which a trim there as
+                    // across a flat would leave a step.
+                    ends[*i][end] = End::Trim(clip);
+                    across.push((
+                        (*i, end),
+                        (j, end_index(body, picked[j].edge, far)),
+                        Vec::new(),
+                    ));
+                    continue;
+                }
+                if let End::Trim(flat @ Clip::Plane { origin, keep }) = ends[*i][end]
+                    && let Some((clip, j, far, up)) =
+                        meets_across_flat(body, &picked, (&sections, &outlines), *i, v, keep)
+                {
+                    // The flat still trims the ring, which runs on past it only into air, or a
+                    // fill into the body.
                     ends[*i][end] = End::Trim(clip);
                     beyonds[*i][end] = Ok(run::Beyond {
                         extra: vec![flat],
                         run: body.vertex(v).point.dist(body.vertex(far).point),
                         ..Default::default()
                     });
-                    across.push((
-                        (*i, end),
-                        (j, end_index(body, picked[j].edge, far)),
-                        Some((origin, keep)),
-                    ));
-                    continue;
-                }
-                if let End::Exact | End::Trim(Clip::Plane { .. }) = ends[*i][end]
-                    && let Some((clip, j, far)) =
-                        closes_under_cut(body, &picked, (&sections, &outlines), *i, v)
-                {
-                    // Nothing past the cut's walls trims the ring, which closes below its floor.
-                    ends[*i][end] = End::Trim(clip);
-                    across.push(((*i, end), (j, end_index(body, picked[j].edge, far)), None));
+                    // A fill's ring must leave its end bare at no gap in the flat, nor its foot over
+                    // a gap in the face it rolls on, there past the flat.
+                    let walls = if sections[*i].convex {
+                        vec![(origin, keep)]
+                    } else {
+                        vec![(origin, -keep), (body.vertex(v).point, -up)]
+                    };
+                    across.push(((*i, end), (j, end_index(body, picked[j].edge, far)), walls));
                     continue;
                 }
                 beyonds[*i][end] = run::beyond(body, &picked, &picked[*i], s, o, v);
@@ -2494,13 +2498,13 @@ fn blend_settled(
                             else {
                                 return None;
                             };
-                            let (clip, met, far) = meets_across_flat(
+                            let (clip, met, far, _) = meets_across_flat(
                                 body,
                                 &picked,
                                 (&sections, &outlines),
                                 a,
                                 v,
-                                (origin, keep),
+                                keep,
                             )?;
                             Some((a, ea, clip, met, far, (origin, keep)))
                         })
@@ -2519,7 +2523,7 @@ fn blend_settled(
                     across.push((
                         (a, ea),
                         (met, end_index(body, picked[met].edge, far)),
-                        Some((origin, keep)),
+                        vec![(origin, keep)],
                     ));
                     ends[b][eb] = tb;
                     continue;
@@ -2802,7 +2806,7 @@ fn blend_settled(
     // too.
     if across
         .iter()
-        .any(|&(a, b, _)| !across.iter().any(|&(c, d, _)| (c, d) == (b, a)))
+        .any(|(a, b, _)| !across.iter().any(|(c, d, _)| (c, d) == (b, a)))
     {
         return Err(Error::InvalidInput(UNDER_END.into()));
     }
@@ -3219,8 +3223,8 @@ fn blend_settled(
             tooled(tools)
         }
     }?;
-    if across.iter().filter_map(|&(_, _, flat)| flat).any(|flat| {
-        let ((n, a), (m, b)) = (facing(&out, flat), facing(body, flat));
+    if across.iter().flat_map(|(_, _, walls)| walls).any(|&wall| {
+        let ((n, a), (m, b)) = (facing(&out, wall), facing(body, wall));
         n > m || a > b + tol::LINEAR * (1.0 + b)
     }) {
         return Err(Error::InvalidInput(UNDER_END.into()));
@@ -6324,33 +6328,31 @@ fn bends_away(body: &Brep, f: FaceId, at: Point3, n: Vec3, along: Vec3, o: &Outl
     }
 }
 
-/// The end at `v` of ring `i` on a flat parallel to its axis, its plane through `origin` keeping
-/// the side `keep`, that part of its section lies nearer the axis than, with air past the flat,
-/// where the flat's straight edge across the ring's plane face runs to the vertex `far` of picked
-/// arc `j` of the same circle with the same section, as across a flat of a double-D shaft, or to
-/// the far end of the ring's own arc, as across a D shaft's one flat (`j` is then `i`). The pieces
-/// make one ring, and each end lies on the plane through the axis square to the flat, where they
-/// meet. None at any other end.
+/// The end at `v` of ring `i` on a flat parallel to its axis, its plane keeping the side `keep`,
+/// that its section reaches or passes nearer the axis than, with air past the flat for a cut and
+/// the body past it for a fill, where the flat's straight edge across the ring's plane face runs to
+/// the vertex `far` of picked arc `j` of the same circle with the same section, as across a flat of
+/// a double-D shaft, or to the far end of the ring's own arc, as across the one flat of a D shaft
+/// or a D pocket (`j` is then `i`). The pieces make one ring, and each end lies on the plane
+/// through the axis square to the flat, where they meet. With the outward normal of the ring's
+/// plane face. None at any other end.
 fn meets_across_flat(
     body: &Brep,
     picked: &[Picked],
     (sections, outlines): (&[Section], &[Outline]),
     i: usize,
     v: VertexId,
-    (origin, keep): (Point3, Vec3),
-) -> Option<(Clip, usize, VertexId)> {
+    keep: Vec3,
+) -> Option<(Clip, usize, VertexId, Vec3)> {
     let (s, o) = (&sections[i], &outlines[i]);
     let Path::Ring { circle, .. } = s.path else {
         return None;
     };
-    if !s.convex
-        || keep.dot(circle.z).abs() > tol::ANGULAR
-        || nearest_axis(&o.profile.loops[0].segments)
-            >= (circle.origin - origin).dot(keep) - tol::LINEAR
-    {
+    let near = body.vertex(v).point;
+    let short = nearest_axis(&o.profile.loops[0].segments) - (circle.origin - near).dot(keep);
+    if keep.dot(circle.z).abs() > tol::ANGULAR || !tol::within(short, 0.0, near) {
         return None;
     }
-    let near = body.vertex(v).point;
     let pk = &picked[i];
     for &face in &pk.faces {
         if !matches!(body.face(face).surface, Surface::Plane(_)) {
@@ -6369,7 +6371,7 @@ fn meets_across_flat(
                     continue;
                 }
                 let flat = body.coedge_face(body.partner(c)?);
-                if outward(body, flat, near).dot(keep) >= 0.0 {
+                if (outward(body, flat, near).dot(keep) < 0.0) != s.convex {
                     return None;
                 }
                 let j = picked.iter().enumerate().position(|(j, other)| {
@@ -6382,14 +6384,14 @@ fn meets_across_flat(
                     origin: circle.origin,
                     keep: (near - body.vertex(far).point).unit()?,
                 };
-                return Some((clip, j, far));
+                return Some((clip, j, far, outward(body, face, near)));
             }
         }
     }
     None
 }
 
-/// Whether ring `j` is convex and lies on ring `i`'s circle with the same section.
+/// Whether ring `j` is as convex as ring `i` and lies on its circle with the same section.
 fn same_ring((sections, outlines): (&[Section], &[Outline]), i: usize, j: usize) -> bool {
     let (Path::Ring { circle, .. }, Path::Ring { circle: c, .. }) =
         (sections[i].path, sections[j].path)
@@ -6405,7 +6407,7 @@ fn same_ring((sections, outlines): (&[Section], &[Outline]), i: usize, j: usize)
         a.iter()
             .all(|&p| b.iter().any(|&q| p.dist(q) <= tol::LINEAR))
     };
-    sections[j].convex
+    sections[j].convex == sections[i].convex
         && c.origin.dist(circle.origin) <= tol::LINEAR
         && parallel(c.z, circle.z)
         && within(&mine, &theirs)
@@ -6636,10 +6638,13 @@ fn span_along(body: &Brep, f: FaceId, origin: Point3, d: Vec3) -> (f64, f64) {
 }
 
 /// How many faces of `b` lie on the plane through `origin` square to `keep` and face along `keep`,
-/// and their area. A ring trimmed by a flat it runs on past ([`meets_across_flat`]) takes nothing
-/// past the flat and adds nothing short of it, so these faces only grow: where the flat stops short
-/// of the section, as over a shoulder, the trim leaves a step that is a new such face or widens one
-/// it joins, and material past the flat stays.
+/// and their area. A ring trimmed by a flat it runs on past ([`meets_across_flat`]) changes nothing
+/// past the flat, so the faces a cut leaves facing the ring, or a fill facing away from it, only
+/// grow: where the flat stops short of the section, as over a shoulder, a cut's trim leaves a step
+/// that is a new such face or widens one it joins, and material past the flat stays; where it has
+/// a gap, a fill's trim leaves its end bare there. A fill adds nothing behind the face it rolls on
+/// either, so the faces facing away from the fill on that face's plane only grow where the ring
+/// runs over a gap in it.
 fn facing(b: &Brep, (origin, keep): (Point3, Vec3)) -> (usize, f64) {
     b.face_ids()
         .filter(|&f| {
