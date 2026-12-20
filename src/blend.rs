@@ -7767,6 +7767,7 @@ fn fill_past_short_edge(
     let (mut turn, mut farthest) = (0.0, 0.0_f64);
     let mut walked = Vec::new();
     let mut rest = None;
+    let mut back = None;
     for step in 1..n {
         let c = lp.coedges[if forward {
             (at + step) % n
@@ -7804,21 +7805,32 @@ fn fill_past_short_edge(
         }
         farthest = farthest.max(turn);
         path.push(e);
-        if meets.is_some() {
+        if let Some(t) = meets {
+            // The turn on round the nearest circle from where it meets the edge to where it comes
+            // back in across it, past a half turn once the edge reaches past the axis.
+            if t + 2.0 * gap.sqrt() <= length {
+                back = Some(turn + 2.0 * gap.sqrt().atan2(way * a.cross(u)));
+            }
             rest = Some((c, b));
             break;
         }
     }
     let (last, b) = rest?;
     let m = path[path.len() - 1];
-    let stop = farthest + 1e-2;
-    if stop >= PI {
+    // The nearest circle may come back in across the same edge, where a fill past the far end
+    // meets that edge, and the ring stops well short of there.
+    let stop = farthest + back.map_or(1e-2, |t| (0.25 * (t - farthest)).min(1e-2));
+    if stop - farthest <= tol::ANGULAR || stop >= PI {
         return None;
     }
     let turned = |t: f64, r: f64| {
         let (sin, cos) = (way * t).sin_cos();
         Vec2::new(start.x * cos - start.y * sin, start.x * sin + start.y * cos) * (r / start.norm())
     };
+    // Too short a turn past the edge leaves no room for the prism's side across it.
+    if (m * 0.5).dist(turned(stop, 0.5 * inner)) <= tol::LINEAR {
+        return None;
+    }
     let close = turned(stop, 1.0);
     // Whether the floor's edge from `p` to `q` reaches outside the nearest circle within the turn.
     let within = |mut p: Vec2, mut q: Vec2| {

@@ -203,6 +203,79 @@ fn a_pocket_floor_fill_runs_past_both_bevels_to_the_flat() {
 }
 
 #[test]
+fn a_pocket_floor_fill_stays_apart_across_a_narrow_gap_on_the_flat() {
+    // Fills 0.5999 wide reach to 7.4001 from the axis, so past the bevels both ends meet the flat
+    // x = 7.4 and stay 2√(7.4001² − 7.4²) = 0.07694 apart there.
+    let a = 0.4_f64;
+    let end = (8.0 * a.cos(), 8.0 * a.sin());
+    let foot = 7.4_f64.hypot(2.9);
+    let length = |q: f64| {
+        let wall = if q > foot {
+            crossing(q, (7.4, 2.9), end)
+        } else {
+            (7.4 / q).acos()
+        };
+        q * (TAU - 2.0 * wall)
+    };
+    let want = [false, true].map(|round| gain(8.0, 0.5999, round, length, &[foot]));
+    assert!((want[0] - 7.929599).abs() < 1e-6 && (want[1] - 3.397997).abs() < 1e-6);
+    fills(
+        pocket(8.0, a, &[(7.4, -2.9), (7.4, 2.9)]),
+        8.0,
+        0.5999,
+        want,
+    );
+}
+
+#[test]
+fn a_pocket_floor_fill_a_hair_short_of_meeting_itself_is_refused_as_a_blend() {
+    // Fills a hair under 0.6 wide leave their ends under 1e-6 apart on the flat, too close for each
+    // to turn on past where it meets it.
+    let body = pocket(8.0, 0.4, &[(7.4, -2.9), (7.4, 2.9)]);
+    for (b, arc) in placed(body, 8.0) {
+        for d in [0.6 - 1e-14, 0.6 - 5e-15] {
+            for out in [
+                chamfer_edges(&b, &[arc], d, "fill"),
+                fillet_edges(&b, &[arc], d, "fill"),
+            ] {
+                let err = out.expect_err("ends too close to turn on past the flat");
+                assert!(
+                    err.to_string().contains("a blend on a circle"),
+                    "{d}: {err}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_pocket_floor_fill_meets_a_flat_through_or_past_the_axis() {
+    // The bevels' feet lie 7.75 from the axis, and each fill 0.6 wide meets the flat x = `flat` on
+    // the arc's side of the axis, or through it, as on a pocket under half round.
+    for flat in [0.0, -0.5] {
+        let foot = 7.75_f64;
+        let half = (foot * foot - flat * flat).sqrt();
+        let a = half.atan2(flat) + 0.12;
+        let end = (8.0 * a.cos(), 8.0 * a.sin());
+        let length = |q: f64| {
+            let wall = if q > foot {
+                crossing(q, (flat, half), end)
+            } else {
+                (flat / q).acos()
+            };
+            q * (TAU - 2.0 * wall)
+        };
+        let want = [false, true].map(|round| gain(8.0, 0.6, round, length, &[foot]));
+        fills(
+            pocket(8.0, a, &[(flat, -half), (flat, half)]),
+            8.0,
+            0.6,
+            want,
+        );
+    }
+}
+
+#[test]
 fn a_pocket_floor_fill_meets_the_flat_short_of_a_keyway() {
     // A keyway 5.6 wide runs out from the flat x = 5.6 to x = 10. The fill's contact, 6.8 from the
     // axis, meets the flat at y = √(6.8² − 5.6²), above the keyway.
