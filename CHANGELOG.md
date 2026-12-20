@@ -11,6 +11,11 @@ sheets the same way, its colour styling the surface model. Any sheet was refused
 before. An arena of solids and sheets is still refused, and `step::read` reads
 solids alone, as before (#775).
 
+`Brep::set_face_names` is public. It replaces the names of one face, given by
+its id, so faces that carry the same names, or none, can be named apart.
+`Brep::rename_faces` can't do that, since its closure sees a name and not the
+face (#770).
+
 `step::Body` has `material`, a `step::Material` with an `id` and a `name`: the
 material of the product whose shape holds the solid. It is read from a
 representation named `material name` of a property of the product's definition

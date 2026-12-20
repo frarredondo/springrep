@@ -485,8 +485,8 @@ impl Brep {
         }
     }
 
-    /// Renames a face, keeping what has been worked out about its geometry.
-    pub(crate) fn set_face_names(&mut self, id: FaceId, names: BTreeSet<FaceName>) {
+    /// Replaces face `id`'s names by `names`. Nothing else about the arena changes.
+    pub fn set_face_names(&mut self, id: FaceId, names: BTreeSet<FaceName>) {
         self.faces[id.index()].names = names;
     }
 
