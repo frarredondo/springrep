@@ -83,45 +83,85 @@ pub fn shell(s: &Brep, open: &[FaceId], thickness: f64, wall: Wall, feature: &st
     })
 }
 
-/// Signed normal curvature of `surface` at `uv` with unit outward normal `out` along tangent
-/// direction `dir`, positive when the surface curves away from `out` (convex).
-fn normal_curvature_at(surface: &Surface, uv: Vec2, out: Vec3, dir: Vec3) -> Option<f64> {
-    let (_, su, sv) = surface.d1(uv.x, uv.y);
-    let (e, fg, g) = (su.dot(su), su.dot(sv), sv.dot(sv));
-    let det = e * g - fg * fg;
-    if det <= f64::EPSILON * e * g {
-        return None;
-    }
-    let du = (g * dir.dot(su) - fg * dir.dot(sv)) / det;
-    let dv = (e * dir.dot(sv) - fg * dir.dot(su)) / det;
-    let w2 = (su * du + sv * dv).norm2();
-    if w2 <= f64::EPSILON {
-        return None;
-    }
-    let (suu, suv, svv) = surface.d2(uv.x, uv.y);
-    let d2 = suu * (du * du) + suv * (2.0 * du * dv) + svv * (dv * dv);
-    Some(-d2.dot(out) / w2)
-}
-
-/// Whether every face of `open` is planar and every boundary edge meets a convex wall tangentially
-/// (with any edge between two open faces also tangent). Moving those walls inward by `thickness`
-/// pulls every wall away from the stationary opening, and leaves no perpendicular wall-opening edge
-/// that [`followed`] could treat differently, so [`opened`] can run before [`followed`].
-fn inward_rounded_plane_opening(s: &Brep, open: &[FaceId], thickness: f64) -> bool {
-    if open.is_empty() {
+/// Whether the opening plane `(o, nf)` is a supporting plane of convex analytic wall `g`
+/// (cylinder, sphere or torus), so moving `g` inward by `thickness` keeps its entire offset
+/// surface strictly on the solid's side of the plane and cannot intersect the opening anywhere.
+fn wall_pulls_below_plane(
+    s: &Brep,
+    g: FaceId,
+    o: Point3,
+    nf: Vec3,
+    at: Point3,
+    thickness: f64,
+    reach: &mut Option<f64>,
+) -> bool {
+    let wall = s.face(g);
+    if wall.reversed {
         return false;
     }
-    let plane_normal = |f: FaceId| match &s.face(f).surface {
-        Surface::Plane(p) => Some(if s.face(f).reversed {
-            -p.frame.z
-        } else {
-            p.frame.z
-        }),
+    match &wall.surface {
+        Surface::Cylinder(c) => {
+            if c.radius <= thickness + tol::LINEAR {
+                return false;
+            }
+            let tilt = c.frame.z.dot(nf).abs();
+            if tilt > tol::ANGULAR {
+                return false;
+            }
+            let axis_pt = c.frame.origin + c.frame.z * (at - c.frame.origin).dot(c.frame.z);
+            let max_h = (axis_pt - o).dot(nf) + c.radius;
+            let span = if tilt == 0.0 {
+                0.0
+            } else {
+                *reach.get_or_insert_with(|| {
+                    let bx = measure::bbox(s);
+                    2.0 * bx.min.dist(bx.max) + 1.0
+                })
+            };
+            max_h <= tol::LINEAR && max_h + tilt * span < thickness - tol::LINEAR
+        }
+        Surface::Sphere(sph) => {
+            let max_h = (sph.frame.origin - o).dot(nf) + sph.radius;
+            sph.radius > thickness + tol::LINEAR
+                && max_h <= tol::LINEAR
+                && max_h < thickness - tol::LINEAR
+        }
+        Surface::Torus(tor) => {
+            let max_h = (tor.frame.origin - o).dot(nf)
+                + tor.major * tor.frame.z.cross(nf).norm()
+                + tor.minor;
+            tor.minor > thickness + tol::LINEAR
+                && max_h <= tol::LINEAR
+                && max_h < thickness - tol::LINEAR
+        }
+        _ => false,
+    }
+}
+
+/// Whether every face of `open` is planar and every boundary edge meets a convex analytic wall
+/// (cylinder, sphere or torus) tangentially with the opening plane as a supporting plane (and any
+/// edge between two open faces is also tangent). Moving those walls inward by `thickness` pulls
+/// every wall globally below its opening plane and leaves no perpendicular wall-opening edge that
+/// [`followed`] could treat differently, so [`opened`] can run before [`followed`].
+fn inward_rounded_plane_opening(s: &Brep, open: &[FaceId], thickness: f64) -> bool {
+    if open.is_empty() || open.iter().any(|f| f.index() >= s.face_count()) {
+        return false;
+    }
+    let plane_of_face = |f: FaceId| match &s.face(f).surface {
+        Surface::Plane(p) => Some((
+            p.frame.origin,
+            if s.face(f).reversed {
+                -p.frame.z
+            } else {
+                p.frame.z
+            },
+        )),
         _ => None,
     };
     let mut has_wall = false;
+    let mut reach = None;
     for &f in open {
-        let Some(nf) = plane_normal(f) else {
+        let Some((of, nf)) = plane_of_face(f) else {
             return false;
         };
         for &lp in &s.face(f).loops {
@@ -136,7 +176,7 @@ fn inward_rounded_plane_opening(s: &Brep, open: &[FaceId], thickness: f64) -> bo
                     continue;
                 }
                 if open.contains(&g) {
-                    let Some(ng) = plane_normal(g) else {
+                    let Some((_, ng)) = plane_of_face(g) else {
                         return false;
                     };
                     if !(nf.dot(ng) > 0.0 && nf.cross(ng).norm() <= tol::TANGENT) {
@@ -149,24 +189,19 @@ fn inward_rounded_plane_opening(s: &Brep, open: &[FaceId], thickness: f64) -> bo
                     return false;
                 };
                 has_wall = true;
+                let p_mid = c.eval(0.5 * (x.range.0 + x.range.1));
+                if !wall_pulls_below_plane(s, g, of, nf, p_mid, thickness, &mut reach) {
+                    return false;
+                }
                 let wall = s.face(g);
-                let tangent_convex = [0.25, 0.5, 0.75].iter().all(|&k| {
-                    let (p, dir) = c.d1(x.range.0 + (x.range.1 - x.range.0) * k);
+                let tangent = [0.25, 0.5, 0.75].iter().all(|&k| {
+                    let p = c.eval(x.range.0 + (x.range.1 - x.range.0) * k);
                     let uv = measure::face_params(s, g, p);
                     let n = wall.surface.normal(uv.x, uv.y);
                     let ng = if wall.reversed { -n } else { n };
-                    if !(nf.dot(ng) > 0.0 && nf.cross(ng).norm() <= tol::TANGENT) {
-                        return false;
-                    }
-                    let Some(across) = nf.cross(dir).unit() else {
-                        return false;
-                    };
-                    let Some(kw) = normal_curvature_at(&wall.surface, uv, ng, across) else {
-                        return false;
-                    };
-                    thickness * kw > tol::TANGENT
+                    nf.dot(ng) > 0.0 && nf.cross(ng).norm() <= tol::TANGENT
                 });
-                if !tangent_convex {
+                if !tangent {
                     return false;
                 }
             }
