@@ -830,19 +830,31 @@ fn columns_of(pieces: &[Vec<Piece>]) -> Result<Vec<Vec<Rail>>> {
         .collect()
 }
 
+/// The control points a band's side edges pass through on row `r`: each column's first, and the
+/// last column's last where the row is an open run.
+fn corners(columns: &[Vec<Rail>], r: usize, closed: bool) -> Vec<Hom> {
+    let mut out: Vec<Hom> = columns.iter().map(|col| col[r].pw[0]).collect();
+    if !closed && let Some(&end) = columns.last().and_then(|col| col[r].pw.last()) {
+        out.push(end);
+    }
+    out
+}
+
 /// The ruled bands between consecutive rows: a side that joins straight pieces (or a point and a
 /// straight piece) in one plane is that plane.
-fn ruled_bands(pieces: &[Vec<Piece>], columns: &[Vec<Rail>]) -> Result<Vec<Band>> {
+fn ruled_bands(pieces: &[Vec<Piece>], columns: &[Vec<Rail>], closed: bool) -> Result<Vec<Band>> {
     let lin = rail::bezier_fit(&[0.0, 1.0], 1)?;
     let k = columns.len();
     (0..pieces.len() - 1)
         .map(|lo| {
             let hi = lo + 1;
-            let sides = (0..k)
-                .map(|j| Rail {
+            let sides = corners(columns, lo, closed)
+                .into_iter()
+                .zip(corners(columns, hi, closed))
+                .map(|(a, z)| Rail {
                     degree: 1,
                     knots: vec![0.0, 0.0, 1.0, 1.0],
-                    pw: vec![columns[j][lo].pw[0], columns[j][hi].pw[0]],
+                    pw: vec![a, z],
                 })
                 .collect();
             let surfaces = (0..k)
@@ -870,13 +882,41 @@ fn ruled_bands(pieces: &[Vec<Piece>], columns: &[Vec<Rail>]) -> Result<Vec<Band>
         .collect()
 }
 
+/// The bands of a loft without guides or end conditions: ruled between consecutive rows, or with
+/// two rows; otherwise one smooth band through them all at `spacing`, or by chord length.
+fn plain_bands(
+    pieces: &[Vec<Piece>],
+    columns: &[Vec<Rail>],
+    closed: bool,
+    ruled: bool,
+    spacing: Option<&[f64]>,
+) -> Result<Vec<Band>> {
+    let rows = pieces.len();
+    if ruled || rows == 2 {
+        return ruled_bands(pieces, columns, closed);
+    }
+    let defaults;
+    let params = match spacing {
+        Some(ts) => ts,
+        None => {
+            defaults = chord_params(columns, rows).0;
+            &defaults
+        }
+    };
+    let fit = across(columns, params)?;
+    Ok(vec![smooth_band(columns, rows, &fit, closed)?])
+}
+
 /// One smooth band through every row using the given fit across the sections.
-fn smooth_band(columns: &[Vec<Rail>], rows: usize, acr: &Across) -> Result<Band> {
+fn smooth_band(columns: &[Vec<Rail>], rows: usize, acr: &Across, closed: bool) -> Result<Band> {
     let picked: Vec<usize> = (0..rows).collect();
-    let sides = columns
+    let on_rows: Vec<Vec<Hom>> = picked
         .iter()
-        .map(|col| {
-            let data: Vec<Hom> = col.iter().map(|r| r.pw[0]).collect();
+        .map(|&r| corners(columns, r, closed))
+        .collect();
+    let sides = (0..on_rows[0].len())
+        .map(|m| {
+            let data: Vec<Hom> = on_rows.iter().map(|row| row[m]).collect();
             Rail {
                 degree: acr.degree,
                 knots: acr.knots.clone(),
@@ -1045,19 +1085,10 @@ fn lofted(
                 &columns,
                 rows,
                 &rail::clamped(spacing.as_deref().unwrap_or(&params), given)?,
+                true,
             )?]
-        } else if ruled || rows == 2 {
-            ruled_bands(&pieces, &columns)?
         } else {
-            let defaults;
-            let params = match &spacing {
-                Some(ts) => ts,
-                None => {
-                    defaults = chord_params(&columns, rows).0;
-                    &defaults
-                }
-            };
-            vec![smooth_band(&columns, rows, &across(&columns, params)?)?]
+            plain_bands(&pieces, &columns, true, ruled, spacing.as_deref())?
         };
         let names: Vec<Names> = pieces[0].iter().map(|p| p.names.clone()).collect();
         if !connections.is_empty() {
@@ -1073,7 +1104,7 @@ fn lofted(
                 }
             }
         }
-        let s = skin::add_sides(&mut b, &pieces, &columns, &bands, &names, feature)?;
+        let s = skin::add_sides(&mut b, &pieces, &columns, &bands, &names, true, feature)?;
         faces.extend(s.faces);
         first.push(s.first);
         last.push(s.last);
