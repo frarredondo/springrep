@@ -941,7 +941,8 @@ fn assemble_checked(
                             rim += measure::edge_length_in(ctx, &trial, trial.coedge(c).edge)?;
                         }
                     }
-                    if 2.0 * measure::face_area_in(ctx, &trial, f)?.abs() > THIN * rim {
+                    let narrow = 2.0 * measure::face_area_in(ctx, &trial, f)?.abs() <= THIN * rim;
+                    if !narrow {
                         all_narrow = false;
                         break;
                     }
