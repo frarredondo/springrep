@@ -404,6 +404,61 @@ fn a_tangent_end_on_a_cone_leaves_along_its_generators() {
     }
 }
 
+/// The surface of the face of `b` named `name`.
+fn named_surface(b: &Brep, name: &FaceName) -> Surface {
+    let face = b.face_ids().find(|&f| b.face(f).names.contains(name));
+    b.face(face.unwrap()).surface.clone()
+}
+
+#[test]
+fn a_tangent_end_beside_a_round_to_square_duct_leaves_in_its_faces() {
+    // The duct's sides turn from the square's edges to the circle's quarters between its corners,
+    // so the plane beside each edge turns along it, and the sides must leave in it all along the
+    // edge, not only where they are set.
+    let quarters = (0..4)
+        .map(|i| crate::profile::NamedSegment {
+            segment: crate::profile::Segment::Arc {
+                center: Vec2::ZERO,
+                radius: 8.0,
+                start: (2 * i - 3) as f64 * PI / 4.0,
+                sweep: PI / 2.0,
+            },
+            names: Names::new(),
+        })
+        .collect();
+    let round = Profile {
+        loops: vec![ProfileLoop { segments: quarters }],
+    };
+    let round = sec(round, at_z(-10.0));
+    let duct = loft(&[square(10.0, 0.0), round], true, "duct").unwrap();
+    let edges = [
+        ("v_min", -Vec3::Y),
+        ("u_max", Vec3::X),
+        ("v_max", Vec3::Y),
+        ("u_min", -Vec3::X),
+    ];
+    let beside: Vec<Surface> = edges
+        .iter()
+        .map(|&(name, _)| named_surface(&duct, &FaceName::new("duct", name)))
+        .collect();
+    let sections = [square(10.0, 0.0), square(20.0, 10.0)];
+    let options = LoftOptions::default().start(tangent(beside.clone()));
+    let b = loft_with(&sections, None, false, &options, "lf").unwrap();
+    for ((name, out), duct_side) in edges.into_iter().zip(&beside) {
+        let side = named_surface(&b, &FaceName::new("lf", name));
+        let along = Vec3::Z.cross(out);
+        for i in 1..50 {
+            let p = out * 5.0 + along * (i as f64 / 5.0 - 5.0);
+            let normal = |s: &Surface| {
+                let uv = s.project(p);
+                s.normal(uv.x, uv.y).unit().unwrap()
+            };
+            let crease = normal(&side).cross(normal(duct_side)).norm();
+            assert!(crease < tol::ANGULAR, "{name} at {i}: {crease:e}");
+        }
+    }
+}
+
 #[test]
 fn a_tangent_end_takes_the_outline_s_surfaces_then_each_hole_s() {
     // Upright sides beside the outline and the hole at both ends leave as normal ends do.
