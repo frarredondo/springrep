@@ -203,6 +203,31 @@ fn a_pocket_floor_fill_runs_past_both_bevels_to_the_flat() {
 }
 
 #[test]
+fn a_pocket_floor_fill_stays_apart_across_a_narrow_gap_on_the_flat() {
+    // Fills 0.5999 wide reach to 7.4001 from the axis, so past the bevels both ends meet the flat
+    // x = 7.4 and stay 2√(7.4001² − 7.4²) = 0.07694 apart there.
+    let a = 0.4_f64;
+    let end = (8.0 * a.cos(), 8.0 * a.sin());
+    let foot = 7.4_f64.hypot(2.9);
+    let length = |q: f64| {
+        let wall = if q > foot {
+            crossing(q, (7.4, 2.9), end)
+        } else {
+            (7.4 / q).acos()
+        };
+        q * (TAU - 2.0 * wall)
+    };
+    let want = [false, true].map(|round| gain(8.0, 0.5999, round, length, &[foot]));
+    assert!((want[0] - 7.929599).abs() < 1e-6 && (want[1] - 3.397997).abs() < 1e-6);
+    fills(
+        pocket(8.0, a, &[(7.4, -2.9), (7.4, 2.9)]),
+        8.0,
+        0.5999,
+        want,
+    );
+}
+
+#[test]
 fn a_pocket_floor_fill_meets_the_flat_short_of_a_keyway() {
     // A keyway 5.6 wide runs out from the flat x = 5.6 to x = 10. The fill's contact, 6.8 from the
     // axis, meets the flat at y = √(6.8² − 5.6²), above the keyway.
