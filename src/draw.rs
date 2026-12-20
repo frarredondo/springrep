@@ -1135,6 +1135,14 @@ fn oblique_revolution_outlines(
             let switches = roots(&mut |v| faster(v), span[0], span[1], 16);
             ends.extend(switches.into_iter().filter(|&v| v > a && v < b));
         }
+        // Between two turns on one side the cosine turns back, where the outline takes `v`.
+        if turn_a.is_some() && turn_a == turn_b {
+            let mut bend = |v: f64| {
+                let (_, tangent, bend) = r.curve.d2(v);
+                bend.dot(radial) * tangent.dot(axis) - tangent.dot(radial) * bend.dot(axis)
+            };
+            ends.push(bisect(&mut bend, a, b));
+        }
         ends.push(b);
         ends.sort_by(f64::total_cmp);
         ends.dedup();
@@ -1150,11 +1158,11 @@ fn oblique_revolution_outlines(
             let angle = outline(RevolutionParameter::Angle { from, to });
             let turns = (turn_a.filter(|_| from == a), turn_b.filter(|_| to == b));
             let (start, other) = match turns {
-                (Some(_), Some(_)) => {
+                (Some(start), Some(end)) if start != end => {
                     out.push((angle, phase, phase + TAU));
                     continue;
                 }
-                (Some(turn), None) => (turn, to),
+                (Some(turn), _) => (turn, to),
                 (None, Some(turn)) => (turn, from),
                 (None, None) => {
                     for sign in [-1.0, 1.0] {
