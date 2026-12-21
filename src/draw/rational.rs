@@ -167,14 +167,32 @@ fn spline_pieces(c: &Curve, t0: f64, t1: f64) -> Option<Vec<Piece>> {
 
 /// The two ends of a ruled surface from `u0` to `u1` over each of `stretches`, as pairs of pieces
 /// in one `s`, with `u` at each `s`: where both are lines or splines, cut at `stretches`, the
-/// surface's breakpoints, or both circles or ellipses turning at one rate, or one of them a point.
+/// surface's breakpoints, or both circles or ellipses turning at one rate, or one of them a point,
+/// as any curve over one parameter is.
 /// `None` for others, which are polynomial or rational in no one parameter.
 pub(super) fn ruled_pieces(r: &Ruled, stretches: &[f64]) -> Option<Vec<(Piece, Piece, Turn)>> {
     let at = |range: (f64, f64), u: f64| range.0 + (range.1 - range.0) * u;
-    let arc = |c: &Curve| matches!(c, Curve::Circle(_) | Curve::Ellipse(_));
+    let fixed = |c: &Curve, range: (f64, f64)| {
+        (range.0 == range.1).then(|| {
+            let p = c.eval(range.0);
+            [p.x, p.y, p.z, 1.0]
+        })
+    };
+    let held = |point| Piece {
+        points: vec![point],
+        t0: 0.0,
+        t1: 0.0,
+        arc: false,
+    };
+    let arc = |c: &Curve, range| {
+        matches!(c, Curve::Circle(_) | Curve::Ellipse(_)) && fixed(c, range).is_none()
+    };
     let (u0, u1) = (stretches[0], stretches[stretches.len() - 1]);
     let turning = |c: &Curve, range: (f64, f64), n| pieces(c, at(range, u0), at(range, u1), n);
     let point = |c: &Curve, range| {
+        if let Some(point) = fixed(c, range) {
+            return Some(point);
+        }
         let pieces = turning(c, range, 1)?;
         let first = pieces[0].points[0];
         let held = |h: &[f64; 4]| (0..3).all(|k| h[k] / h[3] == first[k] / first[3]);
@@ -185,12 +203,16 @@ pub(super) fn ruled_pieces(r: &Ruled, stretches: &[f64]) -> Option<Vec<(Piece, P
     };
     let rate = |range: (f64, f64)| range.1 - range.0;
     let mut out = Vec::new();
-    match (arc(&r.a), arc(&r.b)) {
+    let (a_arc, b_arc) = (arc(&r.a, r.a_range), arc(&r.b, r.b_range));
+    match (a_arc, b_arc) {
         (false, false) => {
             for w in stretches.windows(2) {
-                let one = |c: &Curve, range| match pieces(c, at(range, w[0]), at(range, w[1]), 1) {
-                    Some(mut p) if p.len() == 1 => p.pop(),
-                    _ => None,
+                let one = |c: &Curve, range| match fixed(c, range) {
+                    Some(point) => Some(held(point)),
+                    None => match pieces(c, at(range, w[0]), at(range, w[1]), 1) {
+                        Some(mut p) if p.len() == 1 => p.pop(),
+                        _ => None,
+                    },
                 };
                 let (a, b) = (one(&r.a, r.a_range)?, one(&r.b, r.b_range)?);
                 let (from, to) = (w[0], w[1]);
@@ -209,21 +231,16 @@ pub(super) fn ruled_pieces(r: &Ruled, stretches: &[f64]) -> Option<Vec<(Piece, P
             }
         }
         (true, false) | (false, true) => {
-            let (round, range, held) = if arc(&r.a) {
+            let (round, range, point) = if a_arc {
                 (&r.a, r.a_range, point(&r.b, r.b_range)?)
             } else {
                 (&r.b, r.b_range, point(&r.a, r.a_range)?)
             };
             let n = quarters(rate(range) * (u1 - u0));
             for piece in turning(round, range, n)? {
-                let held = Piece {
-                    points: vec![held],
-                    t0: 0.0,
-                    t1: 0.0,
-                    arc: false,
-                };
+                let held = held(point);
                 let turn = Turn::Arc(piece.clone(), range);
-                out.push(if arc(&r.a) {
+                out.push(if a_arc {
                     (piece, held, turn)
                 } else {
                     (held, piece, turn)

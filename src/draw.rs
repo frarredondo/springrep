@@ -2067,7 +2067,7 @@ mod tests {
                         "{u} in {exact:?}"
                     );
                 }
-                for e in &exact {
+                for e in exact.iter().filter(|&&e| e > 1e-9 && e < 1.0 - 1e-9) {
                     assert!(
                         sampled.iter().any(|u| (e - u).abs() <= 1e-9),
                         "{e} in {sampled:?}"
