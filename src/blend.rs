@@ -9056,12 +9056,34 @@ fn clipped_past(
             slope,
             inside,
         } => {
+            let h = (at - origin).dot(axis);
+            // The cone runs past the box's ends, by less where its apex lies just past them.
+            let span = |k: f64, half: f64| {
+                let (h0, h1) = (h - k * half, h + k * half);
+                let (ra, rb) = (r0 + slope * h0, r0 + slope * h1);
+                (ra > tol::LINEAR && rb > tol::LINEAR).then_some((h0, h1, ra, rb))
+            };
+            let clear = |half: f64| span(2.0, half).or_else(|| span(1.25, half));
+            // Where the apex lies within that span, a box reaching along the axis just past the
+            // tool takes the same material.
+            let tight = || {
+                let c = at.dot(axis);
+                let (lo, hi) = crate::measure::extent(tool, axis);
+                let half = 1.25 * (c - lo).max(hi - c);
+                clear(half).map(|s| (half, s))
+            };
+            let Some((half, (h0, h1, ra, rb))) = clear(reach).map(|s| (reach, s)).or_else(tight)
+            else {
+                return Err(Error::Unsupported(
+                    "a blend ending on a cone near its apex".into(),
+                ));
+            };
             let across = onward.map_or(reach, |(_, _, w)| w);
             let square = Profile::rect(Vec2::ZERO, 2.0 * across, 2.0 * across);
             let mut near = sweep::extrude(
                 &square,
-                &Frame::from_axis(at - axis * reach, axis)?,
-                2.0 * reach,
+                &Frame::from_axis(at - axis * half, axis)?,
+                2.0 * half,
                 feature,
             )?;
             if let Some((d, b, _)) = onward {
@@ -9074,21 +9096,6 @@ fn clipped_past(
                     feature,
                 )?;
                 near = boolean::difference(&near, &behind)?;
-            }
-            let h = (at - origin).dot(axis);
-            // The cone runs past the box's ends, by less where its apex lies just past them.
-            let span = |k: f64| {
-                let (h0, h1) = (h - k * reach, h + k * reach);
-                (h0, h1, r0 + slope * h0, r0 + slope * h1)
-            };
-            let (mut h0, mut h1, mut ra, mut rb) = span(2.0);
-            if ra <= tol::LINEAR || rb <= tol::LINEAR {
-                (h0, h1, ra, rb) = span(1.25);
-            }
-            if ra <= tol::LINEAR || rb <= tol::LINEAR {
-                return Err(Error::Unsupported(
-                    "a blend ending on a cone near its apex".into(),
-                ));
             }
             let x = axis.any_perpendicular();
             let frame = Frame::new(origin, x.cross(axis), x)?;
