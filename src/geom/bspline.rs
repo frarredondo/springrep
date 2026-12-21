@@ -52,13 +52,29 @@ impl PartialEq for SpanCache {
 }
 
 /// Each nonempty span's curve as polynomials in the span's local parameter, about its start and
-/// about its end, by span number: evaluating one is a Horner pass with no basis recurrence. Built
-/// on first use; it depends only on the spline, so it never takes part in equality.
-#[derive(Clone, Debug, Default)]
-struct PolyCache(OnceLock<Arc<Vec<Option<SpanSeries>>>>);
+/// about its end, by span number: evaluating one is a Horner pass with no basis recurrence.
+/// Building them works out two series a span, so they wait until the spline has been evaluated
+/// about that many times, or a sweep is about to; until then an evaluation works out its own
+/// span's series alone, by the same arithmetic. They depend only on the spline, so they never
+/// take part in equality, and a clone shares them once built; until then it counts its own
+/// evaluations from none.
+#[derive(Debug, Default)]
+struct PolyCache {
+    spans: OnceLock<Arc<Vec<Option<SpanSeries>>>>,
+    evals: AtomicUsize,
+}
 
 /// One span's coefficients about its start and about its end, the powers past the degree zero.
 type SpanSeries = [[Vec3; W]; 2];
+
+impl Clone for PolyCache {
+    fn clone(&self) -> PolyCache {
+        PolyCache {
+            spans: self.spans.clone(),
+            evals: AtomicUsize::new(0),
+        }
+    }
+}
 
 impl PartialEq for PolyCache {
     fn eq(&self, _: &PolyCache) -> bool {
@@ -239,9 +255,14 @@ impl BSpline {
         let h = t1 - t0;
         let x = (t - t0) / h;
         let (s, end) = if x > 0.5 { (x - 1.0, 1) } else { (x, 0) };
-        let c = &self.polys()[i]
-            .as_ref()
-            .expect("a span holds its parameter")[end];
+        let uncached;
+        let c = match self.polys() {
+            Some(polys) => &polys[i].as_ref().expect("a span holds its parameter")[end],
+            None => {
+                uncached = self.span_series(i, end == 1);
+                &uncached
+            }
+        };
         let p = self.degree;
         let (mut p0, mut p1, mut p2) = (c[p], Vec3::ZERO, Vec3::ZERO);
         for k in (0..p).rev() {
@@ -256,26 +277,56 @@ impl BSpline {
         [p0, p1 / h, p2 * (2.0 / (h * h))]
     }
 
-    fn polys(&self) -> &[Option<SpanSeries>] {
-        self.polys.0.get_or_init(|| {
-            let p = self.degree;
+    /// Every span's polynomials, or none while the spline has been evaluated fewer times than
+    /// [`BSpline::evals_worth_polys`].
+    fn polys(&self) -> Option<&[Option<SpanSeries>]> {
+        if let Some(polys) = self.polys.spans.get() {
+            return Some(polys);
+        }
+        if self.polys.evals.fetch_add(1, Ordering::Relaxed) < self.evals_worth_polys() {
+            return None;
+        }
+        Some(self.build_polys())
+    }
+
+    /// Builds every span's polynomials now if `n` more evaluations, at least one, would reach
+    /// [`BSpline::evals_worth_polys`], as a sweep across most of the spline does.
+    fn expect_evals(&self, n: usize) {
+        if n > 0 && self.polys.evals.load(Ordering::Relaxed) + n >= self.evals_worth_polys() {
+            self.build_polys();
+        }
+    }
+
+    fn build_polys(&self) -> &[Option<SpanSeries>] {
+        self.polys.spans.get_or_init(|| {
             let mut out = vec![None; self.ctrl.len()];
-            for (i, o) in out.iter_mut().enumerate().skip(p) {
+            for (i, o) in out.iter_mut().enumerate().skip(self.degree) {
                 if self.knots[i + 1] <= self.knots[i] {
                     continue;
                 }
-                *o = Some([false, true].map(|end| {
-                    let basis = super::nurbs::span_series::<W>(p, &self.knots, i, end);
-                    let mut c = [Vec3::ZERO; W];
-                    for (k, ck) in c.iter_mut().enumerate().take(p + 1) {
-                        *ck =
-                            (0..=p).fold(Vec3::ZERO, |a, j| a + self.ctrl[i - p + j] * basis[j][k]);
-                    }
-                    c
-                }));
+                *o = Some([false, true].map(|end| self.span_series(i, end)));
             }
             Arc::new(out)
         })
+    }
+
+    /// About as many evaluations as building every span's polynomials costs in series, two a span.
+    /// It counts the empty intervals of repeated interior knots as spans too, so it is high on a
+    /// spline that has them.
+    fn evals_worth_polys(&self) -> usize {
+        2 * (self.ctrl.len() - self.degree)
+    }
+
+    /// Nonempty span `i`'s curve as a polynomial in its local parameter, about its start or its
+    /// end.
+    fn span_series(&self, i: usize, end: bool) -> [Vec3; W] {
+        let p = self.degree;
+        let basis = super::nurbs::span_series::<W>(p, &self.knots, i, end);
+        let mut c = [Vec3::ZERO; W];
+        for (k, ck) in c.iter_mut().enumerate().take(p + 1) {
+            *ck = (0..=p).fold(Vec3::ZERO, |a, j| a + self.ctrl[i - p + j] * basis[j][k]);
+        }
+        c
     }
 
     /// [`BSpline::eval_ders`] by the basis recurrence, for checking the polynomials.
@@ -405,11 +456,19 @@ impl BSpline {
     ) -> Vec<Vec<f64>> {
         let mut outs = vec![Vec::new(); dirs.len()];
         let der = |t: f64| self.eval_ders(t, 1)[1];
+        let pieces = self.pieces(t0, t1);
+        let skip =
+            |&(lo, hi, span): &(f64, f64, Option<&Span>)| hi <= lo || span.is_some_and(&inside);
+        if self.polys.spans.get().is_none() {
+            // Each piece is evaluated at its middle and its end.
+            self.expect_evals(2 * pieces.iter().filter(|p| !skip(p)).count());
+        }
         let mut last: Option<(f64, Vec3)> = None;
-        for (lo, hi, span) in self.pieces(t0, t1) {
-            if hi <= lo || span.is_some_and(&inside) {
+        for piece in pieces {
+            if skip(&piece) {
                 continue;
             }
+            let (lo, hi, _) = piece;
             let d_lo = match last {
                 Some((t, d)) if t == lo => d,
                 _ => der(lo),
@@ -1518,5 +1577,18 @@ mod tests {
         let ctrl = [0.0, -2.0, 6.0, 7.0, 8.0].map(|x| Vec3::X * x).to_vec();
         let s = BSpline::new(2, vec![0.0, 0.0, 0.0, 1.0, 1.0, 1e10, 1e10, 1e10], ctrl).unwrap();
         assert_eq!(s.segment(0.4, 0.8).unwrap().domain(), (0.4, 0.8));
+    }
+
+    #[test]
+    fn a_sweep_that_evaluates_nothing_leaves_the_polynomials_unbuilt() {
+        let s = wobbly_ring();
+        let (a, b) = s.domain();
+        for k in 0..s.evals_worth_polys() {
+            s.eval(a + (b - a) * k as f64 / 100.0);
+        }
+        assert!(s.extremes(Vec3::X, a, a).is_empty());
+        assert!(s.polys.spans.get().is_none());
+        s.eval(a);
+        assert!(s.polys.spans.get().is_some());
     }
 }
