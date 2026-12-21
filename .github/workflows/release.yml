@@ -70,7 +70,7 @@ jobs:
           permission-pull-requests: write
           permission-checks: read
           permission-statuses: read
-      - name: Open or reuse the bump PR, wait for approval and CI, then squash
+      - name: Open or reuse the release PR, wait for approval and CI, then squash
         id: pr
         env:
           GH_TOKEN: ${{ steps.app.outputs.token }}

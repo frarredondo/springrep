@@ -59,6 +59,106 @@ class Release(unittest.TestCase):
         self.tags["2.5.0"] = self.rows["2.5.0"] = self.bump
         self.releases["2.5.0"] = self.releases["2.4.0"]
 
+    def declare(self, version):
+        for path in ("Cargo.toml", "Cargo.lock"):
+            text = Path(path).read_text().replace(r.manifest("HEAD"), version)
+            Path(path).write_text(text)
+        Path("api.rs").write_text(f"// New API for {version}\n")
+        self.commit()
+
+    def prepare(self, version):
+        state, _, published = r.plan(version)
+        self.assertEqual((state, published), ("propose", "2.5.0"))
+        changes = r.bumped("HEAD", published, version)
+        for path, text in changes.items():
+            Path(path).write_text(text)
+        return self.commit(), set(changes)
+
+    def test_declared_version_needs_only_notes_and_includes_later_fixes(self):
+        self.complete()
+        self.declare("2.6.0")
+        Path("fix.rs").write_text("// Later fix\n")
+        fix = self.commit()
+        for target in ("2.5.0", "2.5.1", "2.7.0"):
+            with self.subTest(target=target), self.assertRaises(SystemExit):
+                r.plan(target)
+        release, paths = self.prepare("2.6.0")
+        self.assertEqual(paths, {"CHANGELOG.md"})
+        self.assertEqual(r.git("rev-parse", release + "^"), fix)
+        Path("fix.rs").write_text("// Not in this release\n")
+        self.commit()
+        self.assertEqual(r.plan("2.6.0"), ("finish", release, "2.5.0"))
+        with self.assertRaises(SystemExit):
+            r.plan("3.0.0")
+        self.tags["2.6.0"] = self.rows["2.6.0"] = release
+        self.releases["2.6.0"] = self.releases["2.5.0"]
+        self.assertEqual(r.plan("2.6.0"), ("done", release, "2.5.0"))
+        self.assertEqual(r.plan("2.7.0")[0], "propose")
+
+    def test_skip_unpublished_minor_in_release_pr(self):
+        self.complete()
+        self.declare("2.6.0")
+        release, paths = self.prepare("3.0.0")
+        self.assertEqual(paths, {"Cargo.toml", "Cargo.lock", "CHANGELOG.md"})
+        self.assertEqual(r.manifest(release), "3.0.0")
+        self.assertNotIn("## 2.6.0", r.read(release, "CHANGELOG.md"))
+        self.assertEqual(r.plan("3.0.0"), ("finish", release, "2.5.0"))
+
+    def test_skip_unpublished_minor_in_source_pr(self):
+        self.complete()
+        self.declare("2.6.0")
+        self.declare("3.0.0")
+        for target in ("2.6.0", "3.0.1", "4.0.0"):
+            with self.subTest(target=target), self.assertRaises(SystemExit):
+                r.plan(target)
+        release, paths = self.prepare("3.0.0")
+        self.assertEqual(paths, {"CHANGELOG.md"})
+        self.assertEqual(r.plan("3.0.0"), ("finish", release, "2.5.0"))
+
+    def test_declaration_does_not_authorize_a_jump_or_a_tag(self):
+        self.complete()
+        self.declare("2.7.0")
+        with self.assertRaises(SystemExit):
+            r.plan("2.7.0")
+        self.tags["2.7.0"] = r.git("rev-parse", "HEAD")
+        with self.assertRaises(SystemExit):
+            r.plan("3.0.0")
+
+    def test_interrupted_release_precedes_new_declaration(self):
+        self.complete()
+        self.declare("2.6.0")
+        release, _ = self.prepare("2.6.0")
+        self.declare("3.0.0")
+        with self.assertRaisesRegex(SystemExit, "Finish 2.6.0 first"):
+            r.plan("3.0.0")
+        self.assertEqual(r.plan("2.6.0"), ("finish", release, "2.5.0"))
+
+    def test_changelog_only_pr_is_reviewed_and_reusable(self):
+        self.complete()
+        self.declare("2.6.0")
+        r.plan("2.6.0")
+        base = r.git("rev-parse", "HEAD")
+        prs = []
+
+        def pulls(path, *fields):
+            if path == "pulls":
+                self.assertFalse(prs)
+                head = r.git("rev-parse", "HEAD")
+                self.assertEqual(r.git("diff", "--name-only", base, head), "CHANGELOG.md")
+                prs.append({"number": 8, "state": "open", "html_url": "local",
+                            "head": {"repo": {"full_name": r.REPO}, "sha": head}})
+                return prs[0]
+            return prs
+
+        self.api.side_effect = pulls
+        first = r.proposal("2.6.0", "2.5.0")
+        self.assertEqual(first, (8, r.git("rev-parse", "HEAD"), base))
+        self.assertEqual(r.proposal("2.6.0", "2.5.0"), first)
+        Path("api.rs").write_text("// Changed after preparation\n")
+        r.git("commit", "-qam", "extra change")
+        with self.assertRaises(SystemExit):
+            r.verify_bump(base, "HEAD", "2.6.0")
+
     def test_versions(self):
         for target in ("2.5.1", "2.6.0", "3.0.0"):
             r.check_step("2.5.0", target)

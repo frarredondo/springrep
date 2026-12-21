@@ -17,7 +17,6 @@ from pathlib import Path
 REPO = "springcraft-ai/springrep"
 MAIN = "refs/remotes/origin/main"
 VERSION = re.compile(r"(?:0|[1-9][0-9]{0,19})(?:\.(?:0|[1-9][0-9]{0,19})){2}")
-FILES = {"Cargo.toml", "Cargo.lock", "CHANGELOG.md"}
 
 
 def require(ok, message):
@@ -73,13 +72,26 @@ def manifest(ref):
 
 
 def version_files(base, old, new):
+    declared = manifest(base)
+    require(number(old) <= number(declared) <= number(new),
+            f"Cannot release {new} from declared version {declared} after {old}")
+    if declared == new:
+        return {}
     result = {}
     for path in ("Cargo.toml", "Cargo.lock"):
         text = read(base, path)
-        line = f'version = "{old}"'
+        line = f'version = "{declared}"'
         require(text.count(line) == 1, f"Unexpected version lines in {path}")
         result[path] = text.replace(line, f'version = "{new}"')
     return result
+
+
+def latest_heading(ref):
+    # A source PR can change Cargo's version. Only a release PR rolls Unreleased.
+    headings = re.findall(r"^## (.+)$", read(ref, "CHANGELOG.md"), re.MULTILINE)
+    require(len(headings) >= 2 and headings[0] == "Unreleased", "Missing changelog headings")
+    number(headings[1])
+    return headings[1]
 
 
 def bumped(base, old, new):
@@ -100,22 +112,22 @@ def bumped(base, old, new):
 
 
 def verify_bump(base, commit, new):
-    old = manifest(base)
+    old = latest_heading(base)
     check_step(old, new)
     require(manifest(commit) == new, "Wrong release version")
-    require(set(git("diff", "--name-only", base, commit).splitlines()) == FILES,
-            "Release must change only the two Cargo files and CHANGELOG.md")
-    require(not git("diff", "--summary", base, commit), "Unexpected file mode or rename")
     expected = version_files(base, old, new)
-    for path in ("Cargo.toml", "Cargo.lock"):
-        require(read(commit, path) == expected[path], f"Unexpected change to {path}")
+    require(set(git("diff", "--name-only", base, commit).splitlines()) == {*expected, "CHANGELOG.md"},
+            "Release must change only the changelog and any necessary version lines")
+    require(not git("diff", "--summary", base, commit), "Unexpected file mode or rename")
+    for path, text in expected.items():
+        require(read(commit, path) == text, f"Unexpected change to {path}")
     # A reviewer may expand the release notes before approving the PR.
     log = read(commit, "CHANGELOG.md")
     prefix = f"# Changelog\n\n## Unreleased\n\n## {new}\n\n"
     history = f"## {old}\n"
-    require(log.startswith(prefix) and log.count(f"## {new}\n") == 1
-            and log.count(history) == 1 and log[len(prefix):].split(history)[0].strip()
-            and log.split(history)[1] == read(base, "CHANGELOG.md").split(history)[1],
+    notes, _, prior = log[len(prefix):].partition(history)
+    require(log.startswith(prefix) and notes.strip() and not re.search(r"^## ", notes, re.MULTILINE)
+            and log.count(history) == 1 and prior == read(base, "CHANGELOG.md").partition(history)[2],
             "Missing release notes, duplicate heading or changed release history")
     return old
 
@@ -195,16 +207,18 @@ def pending(target):
 def plan(target):
     number(target)
     git("fetch", "--no-tags", "origin", f"refs/heads/main:{MAIN}")
-    current = manifest(MAIN)
-    if current != target:
-        check_step(current, target)
-    # A retry may be weeks after the bump. Never tag today's main instead.
-    bump = git("log", "--first-parent", "-1", "--format=%H", "-G", "^version = ",
-               MAIN, "--", "Cargo.toml")
-    require(bump and manifest(bump) == current, "Cannot identify the version change on main")
+    declared = manifest(MAIN)
+    current = latest_heading(MAIN)
+    require(number(declared) >= number(current), "Manifest is behind the changelog")
+    # Pin retries to the commit that introduced the release heading, not an earlier
+    # API change that set Cargo's version or a later fix on main.
+    bump = git("log", "--first-parent", "-1", "--format=%H", "-G", f"^## {re.escape(current)}$",
+               MAIN, "--", "CHANGELOG.md")
+    require(bump, "Cannot identify the release commit on main")
     previous = verify_bump(bump + "^", bump, current)
     tags, releases = github_state()
     rows = registry()
+    published = max(rows, key=number)
     require(max(map(number, tags.keys() | releases.keys() | rows.keys())) <= number(current),
             "A newer tag, release or crate already exists; reconcile it with main")
     tag = tags.get(current)
@@ -216,33 +230,43 @@ def plan(target):
         require(published_commit(current, rows[current]) == bump,
                 "Published crate came from a different commit")
     else:
-        require(previous in rows and tags.get(previous) and previous in releases
+        require(previous == published and tags.get(previous) and previous in releases
                 and not releases[previous]["draft"] and not releases[previous]["prerelease"],
                 "Previous release incomplete; resolve it first")
         require(published_commit(previous, rows[previous]) == tags[previous],
                 "Previous crate and tag disagree")
     missing = [name for name, present in (("tag", tag), ("GitHub release", release),
                                         ("crate", current in rows)) if not present]
+    # Only an interrupted release can finish behind a later declaration.
+    if target == current and missing:
+        print(f"Resume {current} at {bump}: missing {', '.join(missing)}")
+        return "finish", bump, previous
+    require(number(target) >= number(declared),
+            f"Requested {target} is below declared version {declared}")
     if current != target:
         require(not missing, f"Finish {current} first: missing {', '.join(missing)}")
-        bumped(MAIN, current, target)
+        check_step(published, target)
+        changes = bumped(MAIN, published, target)
         pending(target)
-        print(f"Propose {current} -> {target} from {git('rev-parse', MAIN)}")
-        return "propose", "", current
-    print(f"{current} at {bump}: " + (f"missing {', '.join(missing)}" if missing else "complete"))
-    return ("finish" if missing else "done"), bump, previous
+        print(f"Propose {published} -> {target} from {git('rev-parse', MAIN)} "
+              f"(declared {declared}; update {', '.join(changes)})")
+        return "propose", "", published
+    print(f"{current} at {bump}: complete")
+    return "done", bump, previous
 
 
 def proposal(target, old):
     branch = f"release/v{target}"
-    title = f"[release] Bump springrep to v{target}"
     base = git("rev-parse", MAIN)
+    title = (f"[release] Prepare springrep v{target}" if manifest(base) == target
+             else f"[release] Bump springrep to v{target}")
     head, pr = pending(target)
     if not head:
         git("switch", "--detach", base)
-        for path, content in bumped(base, old, target).items():
+        changes = bumped(base, old, target)
+        for path, content in changes.items():
             Path(path).write_text(content)
-        git("add", "--", *sorted(FILES))
+        git("add", "--", *sorted(changes))
         git("diff", "--cached", "--check")
         git("-c", "user.name=github-actions[bot]", "-c",
             "user.email=41898282+github-actions[bot]@users.noreply.github.com",
@@ -253,7 +277,7 @@ def proposal(target, old):
             f"{head}:refs/heads/{branch}")
     if not pr:
         provenance = read(base, ".github/pull_request_template.md").split("## Provenance")[1]
-        body = (f"## Summary\n\nRaise springrep from {old} to {target} and roll Unreleased "
+        body = (f"## Summary\n\nPrepare springrep {target} following {old} and roll Unreleased "
                 "into the changelog. Review the version and release notes before approving.\n\n"
                 "## Test plan\n\n- [x] Verified manifest, lockfile and release diff.\n"
                 "- CI runs the platform tests before merge.\n\n## Provenance"
