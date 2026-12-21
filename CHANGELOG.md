@@ -103,10 +103,13 @@ instead of 21 s, and in 46 CPU seconds instead of 274 (#810).
 faces from any view, and of a face turned about an axis seen off that axis and
 off square to it. They drew none before. A ruling along which the line of sight
 grazes a ruled face is drawn as a line, and its piece gives that line as its
-`curve`. The other new outlines give none, as a ring torus's seen obliquely does.
-`ctx::draw::scene` can cancel the search for a spline face's outline, which
-fails with `Error::Numerical` where its finest pieces leave a point of it
-unresolved (#773).
+`curve`. The other new outlines give none, as a ring torus's seen obliquely
+does. They fail with `Error::Numerical` on a ruled face whose ends share no one
+parameter, as a line ruled to a circle, and on a turned face seen so whose
+meridian can't be cut at its knots, as past a spline's end. Both were drawn
+before, without an outline. `ctx::draw::scene` can cancel the search for a
+spline face's outline, which fails with `Error::Numerical` where its finest
+pieces leave a point of it unresolved (#773).
 
 ## 2.5.0
 
