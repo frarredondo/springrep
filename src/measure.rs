@@ -3044,6 +3044,77 @@ pub(crate) fn in_face(s: &Surface, polys: &[Vec<Vec2>], uv: Vec2) -> Option<Vec2
     None
 }
 
+/// [`in_face`] with the parameter box `(lo, hi)` of `polys` already computed, avoiding per-call
+/// shift vectors and skipping `winding` outside `[lo - tol::LINEAR, hi + tol::LINEAR]`.
+pub(crate) fn in_face_in_bounds(
+    s: &Surface,
+    polys: &[Vec<Vec2>],
+    (lo, hi): (Vec2, Vec2),
+    uv: Vec2,
+) -> Option<Vec2> {
+    if !lo.x.is_finite() || !hi.x.is_finite() || !lo.y.is_finite() || !hi.y.is_finite() {
+        return None;
+    }
+    if !uv.x.is_finite() || !uv.y.is_finite() {
+        return None;
+    }
+    let range = |period: Option<f64>, x: f64, lo: f64, hi: f64| match period {
+        Some(t) if t.is_finite() && t > 0.0 => (
+            t,
+            ((lo - x) / t).floor() as i64,
+            ((hi - x) / t).ceil() as i64,
+        ),
+        _ => (0.0, 0, 0),
+    };
+    let (pu, u0, u1) = range(s.u_period(), uv.x, lo.x, hi.x);
+    let (pv, v0, v1) = range(s.v_period(), uv.y, lo.y, hi.y);
+    let u_box = (lo.x - tol::LINEAR)..=(hi.x + tol::LINEAR);
+    let v_box = (lo.y - tol::LINEAR)..=(hi.y + tol::LINEAR);
+    if pv == 0.0 && !v_box.contains(&uv.y) {
+        return None;
+    }
+    for ku in shifts_by_magnitude(u0, u1) {
+        let x = uv.x + ku as f64 * pu;
+        if !u_box.contains(&x) {
+            continue;
+        }
+        for kv in shifts_by_magnitude(v0, v1) {
+            let y = uv.y + kv as f64 * pv;
+            if !v_box.contains(&y) {
+                continue;
+            }
+            let q = Vec2::new(x, y);
+            if winding(polys, q) != 0 {
+                return Some(q);
+            }
+        }
+    }
+    None
+}
+
+fn shifts_by_magnitude(k0: i64, k1: i64) -> impl Iterator<Item = i64> {
+    let (lo, hi) = if k0 <= k1 {
+        let min_mag = if k0 > 0 {
+            k0.unsigned_abs()
+        } else if k1 < 0 {
+            k1.unsigned_abs()
+        } else {
+            0
+        };
+        (min_mag, k0.unsigned_abs().max(k1.unsigned_abs()))
+    } else {
+        (1, 0)
+    };
+    (lo..=hi).flat_map(move |mag| {
+        let neg = (mag != 0).then(|| mag.wrapping_neg() as i64);
+        let pos = i64::try_from(mag).ok();
+        [neg, pos]
+            .into_iter()
+            .flatten()
+            .filter(move |&k| k >= k0 && k <= k1)
+    })
+}
+
 /// Points of the face where its coordinate along `e` is stationary and that a boundary need not
 /// reach: the critical sets of planes, cylinders, cones and extrusions are lines that always meet
 /// the boundary or a seam, so only the remaining surfaces have candidates.
@@ -4638,5 +4709,95 @@ mod tests {
             let want = naive(p).map(|(f, d)| (f, d.to_bits()));
             assert_eq!(got, want, "case {k}: {p:?}");
         }
+    }
+
+    #[test]
+    fn in_face_in_bounds_selects_smallest_period_shift_with_negative_tie_break() {
+        use crate::geom::{Cylinder, Plane, Torus};
+        use std::f64::consts::TAU;
+
+        let rect = |u0: f64, u1: f64, v0: f64, v1: f64| {
+            vec![
+                Vec2::new(u0, v0),
+                Vec2::new(u1, v0),
+                Vec2::new(u1, v1),
+                Vec2::new(u0, v1),
+            ]
+        };
+        let to_bits = |q: Option<Vec2>| q.map(|v| (v.x.to_bits(), v.y.to_bits()));
+        let check = |s: &Surface, polys: &[Vec<Vec2>], uv: Vec2, want: Option<Vec2>| {
+            let got = in_face_in_bounds(s, polys, uv_bounds(polys), uv);
+            assert_eq!(to_bits(got), to_bits(want));
+            assert_eq!(to_bits(got), to_bits(in_face(s, polys, uv)));
+        };
+
+        let plane = Surface::Plane(Plane {
+            frame: Frame::WORLD,
+        });
+        let square = vec![rect(1.0, 3.0, 2.0, 4.0)];
+        check(
+            &plane,
+            &square,
+            Vec2::new(2.0, 3.0),
+            Some(Vec2::new(2.0, 3.0)),
+        );
+        check(&plane, &square, Vec2::new(0.5, 3.0), None);
+        check(&plane, &square, Vec2::new(2.0, 4.5), None);
+
+        // Periodic cylinder: tie between -1 and +1 shifts picks -1; distant positive and
+        // negative shift ranges both pick the shift of smallest magnitude.
+        let cyl = Surface::Cylinder(Cylinder {
+            frame: Frame::WORLD,
+            radius: 5.0,
+        });
+        let twin_bands = vec![
+            rect(-1.25 * TAU, -0.75 * TAU, 0.0, 2.0),
+            rect(0.75 * TAU, 1.25 * TAU, 0.0, 2.0),
+        ];
+        check(
+            &cyl,
+            &twin_bands,
+            Vec2::new(0.0, 1.0),
+            Some(Vec2::new(-TAU, 1.0)),
+        );
+        check(
+            &cyl,
+            &twin_bands,
+            Vec2::new(-5.0 * TAU, 1.0),
+            Some(Vec2::new(-TAU, 1.0)),
+        );
+        check(
+            &cyl,
+            &twin_bands,
+            Vec2::new(5.0 * TAU, 1.0),
+            Some(Vec2::new(TAU, 1.0)),
+        );
+        check(&cyl, &twin_bands, Vec2::new(0.5 * TAU, 1.0), None);
+        check(&cyl, &twin_bands, Vec2::new(0.0, 3.0), None);
+
+        // Two-periodic torus: smallest |k| on both axes, negative before positive on ties.
+        let tor = Surface::Torus(Torus {
+            frame: Frame::WORLD,
+            major: 10.0,
+            minor: 3.0,
+        });
+        let tor_patches = vec![
+            rect(-1.2 * TAU, -0.8 * TAU, -1.2 * TAU, -0.8 * TAU),
+            rect(0.8 * TAU, 1.2 * TAU, 0.8 * TAU, 1.2 * TAU),
+            rect(-1.2 * TAU, -0.8 * TAU, 0.8 * TAU, 1.2 * TAU),
+        ];
+        check(
+            &tor,
+            &tor_patches,
+            Vec2::new(0.0, 0.0),
+            Some(Vec2::new(-TAU, -TAU)),
+        );
+        check(
+            &tor,
+            &tor_patches,
+            Vec2::new(3.0 * TAU, 4.0 * TAU),
+            Some(Vec2::new(TAU, TAU)),
+        );
+        check(&tor, &tor_patches, Vec2::new(0.5 * TAU, 0.5 * TAU), None);
     }
 }

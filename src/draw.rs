@@ -19,7 +19,7 @@ use crate::{
         bernstein::{bernstein_roots, binomial},
     },
     math::{Frame, Point3, Transform, Vec2, Vec3},
-    measure::{bbox, in_face, uv_bounds, uv_polygons},
+    measure::{bbox, in_face, in_face_in_bounds, uv_bounds, uv_polygons},
     numeric::solve_dense,
     rays::Rays,
     tol,
@@ -487,10 +487,16 @@ fn strokes(ctx: &Ctx, b: &Brep, d: Vec3, tolerance: f64, all_smooth: bool) -> Re
         let s = &b.face(f).surface;
         let polys = uv_polygons(b, f);
         let face_edges: Vec<&Stroke> = edges.iter().filter(|e| e.faces.contains(&f)).collect();
-        for (curve, t0, t1) in outlines(b, f, &polys, d) {
+        let curves = outlines(b, f, &polys, d);
+        if curves.is_empty() {
+            continue;
+        }
+        let bounds = uv_bounds(&polys);
+        for (curve, t0, t1) in curves {
             let on = |t: f64| {
                 let (p, along) = curve.d1(t);
-                (matches!(s, Surface::Revolution(_)) || in_face(s, &polys, s.project(p)).is_some())
+                (matches!(s, Surface::Revolution(_))
+                    || in_face_in_bounds(s, &polys, bounds, s.project(p)).is_some())
                     && !runs_along(p, along, &face_edges)
             };
             let mut ts = Vec::new();
