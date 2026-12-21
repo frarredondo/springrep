@@ -130,13 +130,13 @@ impl Import {
     ///
     /// Panics if `body`, its solid id, or a copied face's source index is out of range.
     pub fn body(&self, body: usize) -> (Brep, Vec<u64>) {
-        let copy = self.body_copy(body);
-        let sources = copy
-            .faces
-            .iter()
-            .map(|f| self.face_sources[f.index()])
-            .collect();
-        (copy.brep, sources)
+        let (part, _, faces, _) =
+            crate::boolean::copy_solids(&self.brep, &[self.bodies[body].solid]);
+        let mut sources = vec![0; part.face_count()];
+        for (from, to) in faces {
+            sources[to.index()] = self.face_sources[from.index()];
+        }
+        (part, sources)
     }
 
     /// Copies the placed solid at `body` in [`Self::bodies`] into its own arena, with the id in
