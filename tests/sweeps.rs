@@ -1326,6 +1326,75 @@ fn a_disc_off_a_spline_path_that_fits_within_the_tolerance_at_the_limit_is_swept
     );
 }
 
+#[test]
+fn a_disc_along_a_gentle_spline_whose_wall_fits_only_past_512_intervals_is_swept() {
+    use springrep::geom::BSpline;
+
+    // A planar cubic path of four spans, about 313 mm long, that bends no tighter than 17.2 mm.
+    // At 512 intervals the 3.5 mm disc's wall misses its track by 1.8e-6 mm and the 0.5 mm one's
+    // by 2.5e-7 mm, both past the tolerance.
+    let ctrl = [
+        (0.0, 0.0),
+        (-2.0, 15.0),
+        (-9.0, 77.0),
+        (110.0, 26.0),
+        (204.0, 17.0),
+        (205.0, -37.0),
+        (205.0, -60.0),
+    ]
+    .map(|(x, z)| Vec3::new(x, 0.0, z))
+    .to_vec();
+    let breaks = [0.0, 40.0, 160.0, 240.0, 300.0];
+    let knots = vec![
+        0.0, 0.0, 0.0, 0.0, 40.0, 160.0, 240.0, 300.0, 300.0, 300.0, 300.0,
+    ];
+    let path = Curve::BSpline(BSpline::new(3, knots, ctrl).unwrap());
+    let sketch = Frame::from_axis(Vec3::ZERO, path.d2(0.0).1).unwrap();
+
+    // The path's length by five-point Gauss-Legendre quadrature, 64 panels to each span.
+    let (x, w) = (
+        [0.0, 0.5384693101056831, 0.906179845938664],
+        [0.5688888888888889, 0.47862867049936647, 0.23692688505618908],
+    );
+    let panels = 64;
+    let mut length = 0.0;
+    for span in breaks.windows(2) {
+        let h = (span[1] - span[0]) / panels as f64;
+        for k in 0..panels {
+            let (mid, half) = (span[0] + (k as f64 + 0.5) * h, h / 2.0);
+            for (&xi, &wi) in x.iter().zip(&w) {
+                let ts = if xi == 0.0 {
+                    vec![mid]
+                } else {
+                    vec![mid - half * xi, mid + half * xi]
+                };
+                for t in ts {
+                    length += half * wi * path.d2(t).1.norm();
+                }
+            }
+        }
+    }
+
+    // The disc stays square to the path with its centre on it, clear of the centre of curvature,
+    // so it sweeps its area times the path's length, and its rim the rim's length times the
+    // path's length (Pappus), with the two end discs.
+    for r in [0.5, 3.5] {
+        let disc = Profile::circle(Vec2::ZERO, 2.0 * r);
+        let tube = along_curve(&disc, &sketch, &path, (0.0, 300.0), 0.0, "tube").unwrap();
+        let issues = check::check(&tube);
+        assert!(issues.is_empty(), "{r}: {issues:?}");
+        let volume = PI * r * r * length;
+        let v = measure::volume(&tube);
+        assert!(
+            (v - volume).abs() <= 1e-9 * volume,
+            "{r}: volume {v} vs {volume}"
+        );
+        let area = TAU * r * length + TAU * r * r;
+        let a = measure::area(&tube);
+        assert!((a - area).abs() <= 1e-9 * area, "{r}: area {a} vs {area}");
+    }
+}
+
 /// Asserts `r` is refused as invalid input saying `words` at a point within 1e-6 of `at`, for one
 /// of `meetings`.
 fn refused_where_segments_meet(r: springrep::Result<Brep>, meetings: &[(&str, Vec2)]) {
