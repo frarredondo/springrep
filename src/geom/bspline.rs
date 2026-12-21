@@ -54,9 +54,10 @@ impl PartialEq for SpanCache {
 /// Each nonempty span's curve as polynomials in the span's local parameter, about its start and
 /// about its end, by span number: evaluating one is a Horner pass with no basis recurrence.
 /// Building them works out two series a span, so they wait until the spline has been evaluated
-/// about that many times; until then an evaluation works out its own span's series alone, by the
-/// same arithmetic. They depend only on the spline, so they never take part in equality, and a
-/// clone shares them once built; until then it counts its own evaluations from none.
+/// about that many times, or a sweep is about to; until then an evaluation works out its own
+/// span's series alone, by the same arithmetic. They depend only on the spline, so they never
+/// take part in equality, and a clone shares them once built; until then it counts its own
+/// evaluations from none.
 #[derive(Debug, Default)]
 struct PolyCache {
     spans: OnceLock<Arc<Vec<Option<SpanSeries>>>>,
@@ -285,7 +286,19 @@ impl BSpline {
         if self.polys.evals.fetch_add(1, Ordering::Relaxed) < self.evals_worth_polys() {
             return None;
         }
-        Some(self.polys.spans.get_or_init(|| {
+        Some(self.build_polys())
+    }
+
+    /// Builds every span's polynomials now if `n` more evaluations would reach
+    /// [`BSpline::evals_worth_polys`], as a sweep across most of the spline does.
+    fn expect_evals(&self, n: usize) {
+        if self.polys.evals.load(Ordering::Relaxed) + n >= self.evals_worth_polys() {
+            self.build_polys();
+        }
+    }
+
+    fn build_polys(&self) -> &[Option<SpanSeries>] {
+        self.polys.spans.get_or_init(|| {
             let mut out = vec![None; self.ctrl.len()];
             for (i, o) in out.iter_mut().enumerate().skip(self.degree) {
                 if self.knots[i + 1] <= self.knots[i] {
@@ -294,7 +307,7 @@ impl BSpline {
                 *o = Some([false, true].map(|end| self.span_series(i, end)));
             }
             Arc::new(out)
-        }))
+        })
     }
 
     /// About as many evaluations as building every span's polynomials costs in series, two a span.
@@ -443,11 +456,17 @@ impl BSpline {
     ) -> Vec<Vec<f64>> {
         let mut outs = vec![Vec::new(); dirs.len()];
         let der = |t: f64| self.eval_ders(t, 1)[1];
+        let pieces = self.pieces(t0, t1);
+        let skip =
+            |&(lo, hi, span): &(f64, f64, Option<&Span>)| hi <= lo || span.is_some_and(&inside);
+        // Each piece is evaluated at its middle and its end.
+        self.expect_evals(2 * pieces.iter().filter(|p| !skip(p)).count());
         let mut last: Option<(f64, Vec3)> = None;
-        for (lo, hi, span) in self.pieces(t0, t1) {
-            if hi <= lo || span.is_some_and(&inside) {
+        for piece in pieces {
+            if skip(&piece) {
                 continue;
             }
+            let (lo, hi, _) = piece;
             let d_lo = match last {
                 Some((t, d)) if t == lo => d,
                 _ => der(lo),
