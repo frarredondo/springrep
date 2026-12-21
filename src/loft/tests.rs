@@ -431,7 +431,9 @@ fn named_surface(b: &Brep, name: &FaceName) -> Surface {
 fn a_tangent_end_beside_a_tilted_cylinder_leaves_in_it_all_round() {
     // A cylinder of radius 5 tilted 45° about the y axis meets z = 0 in an ellipse of semi-axes
     // 5√2 and 5. The plane beside it turns along it, so the sides must leave in it everywhere, not
-    // only where they are set and checked.
+    // only where they are set and checked. Given as a cylinder, its tangent planes are bounded over
+    // each span; given as the extrusion of that ellipse along the axis, they are checked at sample
+    // points, which hold here at 20,000 points round it too.
     let tilt = PI / 4.0;
     let axis = Vec3::new(tilt.sin(), 0.0, tilt.cos());
     let cylinder = Surface::Cylinder(crate::geom::Cylinder {
@@ -457,59 +459,84 @@ fn a_tangent_end_beside_a_tilted_cylinder_leaves_in_it_all_round() {
         };
         sec(profile, at_z(z))
     };
-    let options = LoftOptions::default().start(tangent(vec![vec![cylinder.clone()]]));
-    let b = loft_with(
-        &[ellipse(1.0, 0.0), ellipse(2.0, 10.0)],
-        None,
-        false,
-        &options,
-        "lf",
-    )
-    .unwrap();
-    let face = b
-        .face_ids()
-        .find(|&f| !matches!(b.face(f).surface, Surface::Plane(_)))
+    let extrusion = Surface::Extrusion(Box::new(crate::geom::Extrusion {
+        curve: Curve::Ellipse(crate::geom::Ellipse {
+            frame: Frame::WORLD,
+            major: 5.0 / tilt.cos(),
+            minor: 5.0,
+        }),
+        dir: axis,
+    }));
+    for surface in [cylinder, extrusion] {
+        let options = LoftOptions::default().start(tangent(vec![vec![surface.clone()]]));
+        let b = loft_with(
+            &[ellipse(1.0, 0.0), ellipse(2.0, 10.0)],
+            None,
+            false,
+            &options,
+            "lf",
+        )
         .unwrap();
-    let side = &b.face(face).surface;
-    for i in 0..20000 {
-        let (p, _, across) = side.d1(i as f64 / 20000.0, 0.0);
-        let uv = cylinder.project(p);
-        let normal = cylinder.normal(uv.x, uv.y).unit().unwrap();
-        let out = across.unit().unwrap().dot(normal).abs();
-        assert!(out <= tol::ANGULAR, "at {i}: {out:e}");
+        let face = b
+            .face_ids()
+            .find(|&f| !matches!(b.face(f).surface, Surface::Plane(_)))
+            .unwrap();
+        let side = &b.face(face).surface;
+        for i in 0..20000 {
+            let (p, _, across) = side.d1(i as f64 / 20000.0, 0.0);
+            let uv = surface.project(p);
+            let normal = surface.normal(uv.x, uv.y).unit().unwrap();
+            let out = across.unit().unwrap().dot(normal).abs();
+            assert!(out <= tol::ANGULAR, "{} at {i}: {out:e}", surface.kind());
+        }
     }
 }
 
 #[test]
-fn a_tangent_end_refuses_surfaces_whose_tangent_planes_it_cannot_bound() {
-    // A duct's sides from a square to a circle are splines, along which the loft cannot bound how
-    // far its sides leave them.
-    let quarters = (0..4)
-        .map(|i| crate::profile::NamedSegment {
-            segment: crate::profile::Segment::Arc {
-                center: Vec2::ZERO,
-                radius: 8.0,
-                start: (2 * i - 3) as f64 * PI / 4.0 + 0.2,
-                sweep: PI / 2.0,
-            },
-            names: Names::new(),
-        })
-        .collect();
-    let round = Profile {
-        loops: vec![ProfileLoop { segments: quarters }],
-    };
-    let round = sec(round, at_z(-10.0));
-    let duct = loft(&[square(10.0, 0.0), round], true, "duct").unwrap();
-    let beside: Vec<Surface> = ["v_min", "u_max", "v_max", "u_min"]
-        .into_iter()
-        .map(|name| named_surface(&duct, &FaceName::new("duct", name)))
-        .collect();
-    let sections = [square(10.0, 0.0), square(20.0, 10.0)];
-    let options = LoftOptions::default().start(tangent(vec![beside]));
-    assert!(matches!(
-        loft_with(&sections, None, false, &options, "lf"),
-        Err(Error::Unsupported(_))
-    ));
+fn a_tangent_end_beside_a_round_to_square_duct_leaves_in_its_faces_all_along() {
+    // The duct's sides turn from the square's edges to the circle's quarters, started at the
+    // corners or 0.2 rad round from them, so the plane beside each edge turns along it. The sides
+    // are splines, checked at sample points, which hold here at 20,000 points along each edge.
+    let starts = std::iter::once((8.0, 0.0)).chain((7..=15).map(|r| (r as f64, 0.2)));
+    for (radius, start) in starts {
+        let quarters = (0..4)
+            .map(|i| crate::profile::NamedSegment {
+                segment: crate::profile::Segment::Arc {
+                    center: Vec2::ZERO,
+                    radius,
+                    start: (2 * i - 3) as f64 * PI / 4.0 + start,
+                    sweep: PI / 2.0,
+                },
+                names: Names::new(),
+            })
+            .collect();
+        let round = Profile {
+            loops: vec![ProfileLoop { segments: quarters }],
+        };
+        let round = sec(round, at_z(-10.0));
+        let duct = loft(&[square(10.0, 0.0), round], true, "duct").unwrap();
+        let names = ["v_min", "u_max", "v_max", "u_min"];
+        let beside: Vec<Surface> = names
+            .into_iter()
+            .map(|name| named_surface(&duct, &FaceName::new("duct", name)))
+            .collect();
+        let sections = [square(10.0, 0.0), square(20.0, 10.0)];
+        let options = LoftOptions::default().start(tangent(vec![beside.clone()]));
+        let b = loft_with(&sections, None, false, &options, "lf").unwrap();
+        for (name, duct_side) in names.into_iter().zip(&beside) {
+            let side = named_surface(&b, &FaceName::new("lf", name));
+            for i in 0..20000 {
+                let (p, _, across) = side.d1(i as f64 / 20000.0, 0.0);
+                let uv = duct_side.project(p);
+                let normal = duct_side.normal(uv.x, uv.y).unit().unwrap();
+                let out = across.unit().unwrap().dot(normal).abs();
+                assert!(
+                    out <= tol::ANGULAR,
+                    "{radius} {start} {name} at {i}: {out:e}"
+                );
+            }
+        }
+    }
 }
 
 #[test]
