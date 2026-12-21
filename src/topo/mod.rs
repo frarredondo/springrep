@@ -1136,7 +1136,7 @@ impl Brep {
                     // and the step's image moved by the whole periods it lost.
                     let uv = match (&edge.curve, i.checked_sub(1)) {
                         (Some(curve), Some(k)) => {
-                            pcurve::lift_onto(surface, curve, (ts[k], out[k]), t, uv).unwrap_or(uv)
+                            pcurve::lift_onto_or_keep(surface, curve, (ts[k], out[k]), t, uv)
                         }
                         _ => uv,
                     };
@@ -1905,5 +1905,171 @@ mod tests {
             }
         }
         assert!(flat > 20 && asked > 100, "{flat} coedges, {asked} asks");
+    }
+
+    #[test]
+    fn short_projected_steps_skip_azimuth_lift_while_long_steps_run_it() {
+        use crate::geom::{Circle, Cylinder};
+        use std::f64::consts::TAU;
+
+        let mut b = Brep::new();
+        let cyl = Surface::Cylinder(Cylinder {
+            frame: Frame::WORLD,
+            radius: 5.0,
+        });
+        let circ = Curve::Circle(Circle {
+            frame: Frame::new(Point3::new(0.0, 0.0, 1.0), Vec3::Z, Vec3::X).unwrap(),
+            radius: 5.0,
+        });
+        let start = Point3::new(5.0, 0.0, 1.0);
+        let v = b.add_vertex(start);
+        let e = b.add_edge(circ, (0.0, TAU), v, v);
+        let f = b.add_face(cyl, false, []);
+        let lp = b.add_loop(
+            f,
+            vec![CoedgeSpec {
+                edge: e,
+                reversed: false,
+                pcurve: PCurve::Projected {
+                    seed: Vec2::new(0.0, 1.0),
+                },
+            }],
+        );
+        let c = b.lp(lp).coedges[0];
+
+        let short_ts: Vec<f64> = (0..=32).map(|k| TAU * k as f64 / 32.0).collect();
+        let before = pcurve::azimuth_lifts();
+        let short_uvs = b.coedge_uvs_at(c, &short_ts);
+        assert_eq!(pcurve::azimuth_lifts() - before, 0);
+        for (&t, &uv) in short_ts.iter().zip(&short_uvs) {
+            assert!((uv - Vec2::new(t, 1.0)).norm() <= 1e-12, "t={t}: {uv:?}");
+        }
+
+        // Step length is 5.0 >= 0.9 * 5.0, so each step must still enter `azimuth_lift`.
+        let long_ts = [0.0, 1.0, 2.0];
+        let before = pcurve::azimuth_lifts();
+        let long_uvs = b.coedge_uvs_at(c, &long_ts);
+        assert_eq!(pcurve::azimuth_lifts() - before, 2);
+        for (&t, &uv) in long_ts.iter().zip(&long_uvs) {
+            assert!((uv - Vec2::new(t, 1.0)).norm() <= 1e-12, "t={t}: {uv:?}");
+        }
+    }
+
+    #[test]
+    fn periodic_coedge_uv_workloads_match_closed_form_volumes_and_topology() {
+        use crate::{
+            blend::fillet_edges,
+            boolean::{difference, unify, union_all},
+            check,
+            edit::{Wall, shell},
+            measure,
+            profile::{NamedSegment as S, Profile},
+            step,
+            sweep::extrude,
+        };
+        use std::f64::consts::{FRAC_PI_2, PI};
+
+        let boxed = primitive::block(&Frame::WORLD, Vec3::new(40.0, 20.0, 15.0), "box").unwrap();
+        let edges: Vec<_> = boxed.edge_ids().collect();
+        let fb = fillet_edges(&boxed, &edges, 3.0, "f").unwrap();
+        let top = fb
+            .face_ids()
+            .find(|&f| {
+                let face = fb.face(f);
+                matches!(
+                    &face.surface,
+                    Surface::Plane(p)
+                        if (if face.reversed { -p.frame.z } else { p.frame.z }).z > 0.99
+                            && p.frame.origin.z > 14.0
+                )
+            })
+            .unwrap();
+        let shelled = shell(&fb, &[top], 1.5, Wall::Inward, "sh").unwrap();
+        assert!(check::check(&shelled).is_empty());
+        assert_eq!(
+            (
+                shelled.face_count(),
+                shelled.edge_ids().count(),
+                shelled.vertex_ids().count(),
+            ),
+            (54, 100, 48)
+        );
+        // Outer rounded box (9732 + 549π) less inner rounded cavity (7008 + 132.75π) and the
+        // 34 × 14 × 1.5 top opening (714).
+        let want_shell = 2010.0 + 416.25 * PI;
+        assert!(
+            (measure::volume(&shelled) - want_shell).abs() <= 1e-6 * want_shell,
+            "shell volume {} vs {want_shell}",
+            measure::volume(&shelled)
+        );
+
+        let (w, h, r) = (40.0, 30.0, 5.0);
+        let (a, b) = (w - r, h - r);
+        let p = Profile::outline(vec![
+            S::line(Vec2::new(r, 0.0), Vec2::new(a, 0.0), "l0"),
+            S::arc(Vec2::new(a, r), r, -FRAC_PI_2, FRAC_PI_2, "a0"),
+            S::line(Vec2::new(w, r), Vec2::new(w, b), "l1"),
+            S::arc(Vec2::new(a, b), r, 0.0, FRAC_PI_2, "a1"),
+            S::line(Vec2::new(a, h), Vec2::new(r, h), "l2"),
+            S::arc(Vec2::new(r, b), r, FRAC_PI_2, FRAC_PI_2, "a2"),
+            S::line(Vec2::new(0.0, b), Vec2::new(0.0, r), "l3"),
+            S::arc(Vec2::new(r, r), r, PI, FRAC_PI_2, "a3"),
+        ]);
+        let base = extrude(&p, &Frame::WORLD, 15.0, "b1").unwrap();
+        let boss = extrude(
+            &p,
+            &Frame::new(Point3::new(0.0, 0.0, 15.0), Vec3::Z, Vec3::X).unwrap(),
+            10.0,
+            "b2",
+        )
+        .unwrap();
+        let unified = unify(&union_all(&[&base, &boss]).unwrap()).unwrap();
+        assert!(check::check(&unified).is_empty());
+        assert_eq!(
+            (
+                unified.face_count(),
+                unified.edge_ids().count(),
+                unified.vertex_ids().count(),
+            ),
+            (10, 24, 16)
+        );
+        let want_unified = 27500.0 + 625.0 * PI;
+        assert!(
+            (measure::volume(&unified) - want_unified).abs() <= 1e-6 * want_unified,
+            "unified volume {} vs {want_unified}",
+            measure::volume(&unified)
+        );
+
+        let hole = primitive::cylinder(
+            &Frame::new(Point3::new(20.0, 10.0, -2.0), Vec3::Z, Vec3::X).unwrap(),
+            4.0,
+            20.0,
+            "h",
+        )
+        .unwrap();
+        let holed = difference(&fb, &hole).unwrap();
+        let stp = step::write(&holed, "part").unwrap();
+        let imported = step::read(stp.as_bytes(), "imp").unwrap();
+        assert!(check::check(&imported.brep).is_empty());
+        assert_eq!(imported.bodies.len(), 1);
+        assert_eq!(imported.brep.face_count(), 27);
+        assert_eq!(
+            (
+                imported.brep.face_count(),
+                imported.brep.edge_ids().count(),
+                imported.brep.vertex_ids().count(),
+            ),
+            (
+                holed.face_count(),
+                holed.edge_ids().count(),
+                holed.vertex_ids().count(),
+            )
+        );
+        let want_holed = 9732.0 + 309.0 * PI;
+        assert!(
+            (measure::volume(&imported.brep) - want_holed).abs() <= 1e-6 * want_holed,
+            "step_read volume {} vs {want_holed}",
+            measure::volume(&imported.brep)
+        );
     }
 }

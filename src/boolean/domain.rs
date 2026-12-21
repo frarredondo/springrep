@@ -16,7 +16,7 @@ use crate::{
     tol,
     topo::{
         PCurve,
-        pcurve::{lift_onto, map_spline, spline_rate, spline_uv},
+        pcurve::{lift_onto, lift_onto_or_keep, map_spline, spline_rate, spline_uv},
         project_on,
     },
 };
@@ -204,7 +204,7 @@ impl Trim {
                 let t = self.param(j as f64 / steps as f64);
                 let near = self.uv(s, t, hint);
                 let uv = match self.curve.as_deref() {
-                    Some(c) if lifts => lift_onto(s, c, (at, hint), t, near).unwrap_or(near),
+                    Some(c) if lifts => lift_onto_or_keep(s, c, (at, hint), t, near),
                     _ => near,
                 };
                 (at, hint) = (t, uv);

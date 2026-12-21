@@ -410,6 +410,98 @@ pub(crate) fn lift_onto(
     ((u - want).abs() <= 1e-6 * TAU).then_some(Vec2::new(u, uv.y))
 }
 
+/// `uv` moved by whole periods of `u` onto the exact lift from `(tm, mid)` as [`lift_onto`] does,
+/// or `uv` unchanged where the lift does not apply or cannot move it by a whole turn.
+///
+/// For an analytic curve whose arc-length upper bound `l` stays below `0.9·r` from a unit axis
+/// (with `r` well clear of the axis and of coordinate rounding), the curve stays in the half-plane
+/// of `c(tm)` (so `turns = 0`) and its azimuth changes by strictly less than
+/// `arcsin(0.9) < 0.18·TAU`. Together with `|uv.x − mid.x| < 0.25·TAU`, `|want − uv.x| < 0.5·TAU`,
+/// so rounding to a whole turn moves `uv.x` by zero whether [`lift_onto`] returns `Some` or `None`.
+pub(crate) fn lift_onto_or_keep(
+    s: &Surface,
+    c: &Curve,
+    (tm, mid): (f64, Vec2),
+    to: f64,
+    uv: Vec2,
+) -> Vec2 {
+    let Some((o, z)) = angle_axis(s) else {
+        return uv;
+    };
+    if short_step_stays((o, z), c, (tm, mid), to, uv) {
+        return uv;
+    }
+    lift_onto(s, c, (tm, mid), to, uv).unwrap_or(uv)
+}
+
+/// Whether a step along `c` from `(tm, mid)` to `(to, uv)` about axis `(o, z)` cannot change
+/// `uv`'s bits under [`lift_onto`].
+fn short_step_stays(
+    (o, z): (Point3, Vec3),
+    c: &Curve,
+    (tm, mid): (f64, Vec2),
+    to: f64,
+    uv: Vec2,
+) -> bool {
+    // `-0.0 + (+0.0)` turns `-0.0` into `+0.0` when `lift_onto` returns `Some`, while `None`
+    // keeps `-0.0`: fall back to preserve exact zero sign.
+    if uv.x.to_bits() != (-0.0_f64).to_bits()
+        && (uv.x - mid.x).abs() < 0.25 * TAU
+        && (z.norm2() - 1.0).abs() <= 1e-9
+        && let Some(speed) = analytic_speed_bound(c)
+    {
+        let d = c.eval(tm) - o;
+        let r = (d - z * d.dot(z)).norm();
+        let scale = d.x.abs() + d.y.abs() + d.z.abs() + o.x.abs() + o.y.abs() + o.z.abs();
+        let l = speed * (to - tm).abs();
+        r.is_finite() && r > 10.0 * tol::LINEAR + 1e-10 * scale && l < 0.9 * r
+    } else {
+        false
+    }
+}
+
+/// `axis * scale` when finite and clear of underflow/overflow in [`Vec3::norm2`].
+fn scaled_axis(axis: Vec3, scale: f64) -> Option<Vec3> {
+    if !(scale.is_finite() && axis.x.is_finite() && axis.y.is_finite() && axis.z.is_finite()) {
+        return None;
+    }
+    if scale == 0.0 || axis == Vec3::ZERO {
+        return Some(Vec3::ZERO);
+    }
+    if scale.abs() < 1e-250 || scale.abs() > 1e250 {
+        return None;
+    }
+    let v = axis * scale;
+    let v2 = v.norm2();
+    (v2.is_finite() && v2 >= 1e-100).then_some(v)
+}
+
+/// Upper bound on `‖u cos t + v sin t‖`: `‖u cos t + v sin t‖² ≤ max(‖u‖², ‖v‖²) + |u·v|`,
+/// which equals `max(‖u‖, ‖v‖)²` for orthogonal axes and remains an upper bound for arbitrary
+/// frames.
+fn conic_speed_bound(u: Vec3, v: Vec3) -> Option<f64> {
+    let m = u.norm2().max(v.norm2()) + u.dot(v).abs();
+    m.is_finite().then(|| m.sqrt())
+}
+
+/// Upper bound on `‖c′(t)‖` for an analytic curve (`Line`, `Circle`, `Ellipse`).
+fn analytic_speed_bound(c: &Curve) -> Option<f64> {
+    match c {
+        Curve::Line(l) => scaled_axis(l.dir, 1.0).map(Vec3::norm),
+        Curve::Circle(c) => {
+            let u = scaled_axis(c.frame.x, c.radius)?;
+            let v = scaled_axis(c.frame.y, c.radius)?;
+            conic_speed_bound(u, v)
+        }
+        Curve::Ellipse(e) => {
+            let u = scaled_axis(e.frame.x, e.major)?;
+            let v = scaled_axis(e.frame.y, e.minor)?;
+            conic_speed_bound(u, v)
+        }
+        _ => None,
+    }
+}
+
 /// The axis that `u` of `s` is the angle about, as a point on it and a unit direction: a
 /// cylinder's, a cone's, a sphere's, a torus's and a surface of revolution's.
 fn angle_axis(s: &Surface) -> Option<(Point3, Vec3)> {
@@ -421,6 +513,18 @@ fn angle_axis(s: &Surface) -> Option<(Point3, Vec3)> {
         Surface::Revolution(r) => Some((r.origin, r.axis.unit()?)),
         _ => None,
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many times this thread entered [`azimuth_lift`].
+    static AZIMUTH_LIFTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// How many times this thread has entered [`azimuth_lift`].
+#[cfg(test)]
+pub(crate) fn azimuth_lifts() -> usize {
+    AZIMUTH_LIFTS.with(std::cell::Cell::get)
 }
 
 /// The `u` of the image of curve `c` at `end`, where its image at `tm` is `mid` and `u` is the
@@ -441,6 +545,8 @@ fn angle_axis(s: &Surface) -> Option<(Point3, Vec3)> {
 /// one way or the other as the surface's `∂S/∂u` turns about the axis. A curve that ends on the
 /// opposite half-plane ends at φ = ±π on the side it arrives from.
 pub(crate) fn azimuth_lift(s: &Surface, c: &Curve, tm: f64, mid: Vec2, end: f64) -> Option<f64> {
+    #[cfg(test)]
+    AZIMUTH_LIFTS.with(|n| n.set(n.get() + 1));
     let (o, z) = angle_axis(s)?;
     let radial = |t: f64| {
         let d = c.eval(t) - o;
@@ -891,6 +997,229 @@ mod tests {
             }
         }
         assert!(some > 4000 && none > 20, "{some} lifted, {none} not");
+    }
+
+    #[test]
+    fn short_analytic_steps_match_lift_onto_to_the_bit() {
+        use crate::geom::{
+            Circle, Cone, Cylinder, Ellipse, Line, Plane, Revolution, Sphere, Torus,
+        };
+        // A fixed-seed linear congruential generator (Knuth's MMIX constants).
+        let seed = std::cell::Cell::new(0x5b0a_7f43_u64);
+        let next = || {
+            seed.set(
+                seed.get()
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407),
+            );
+            (seed.get() >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let vec = |scale: f64| {
+            Vec3::new(
+                scale * (2.0 * next() - 1.0),
+                scale * (2.0 * next() - 1.0),
+                scale * (2.0 * next() - 1.0),
+            )
+        };
+        let (mut skipped, mut lifted) = (0, 0);
+        let check_one = |s: &Surface,
+                         c: &Curve,
+                         tm: f64,
+                         mid: Vec2,
+                         to: f64,
+                         uv: Vec2,
+                         skipped: &mut usize,
+                         lifted: &mut usize| {
+            let before = azimuth_lifts();
+            let got = lift_onto_or_keep(s, c, (tm, mid), to, uv);
+            let entered = azimuth_lifts() - before;
+            if angle_axis(s).is_some() {
+                if entered == 0 {
+                    *skipped += 1;
+                } else {
+                    *lifted += 1;
+                }
+            }
+            let want = lift_onto(s, c, (tm, mid), to, uv).unwrap_or(uv);
+            assert_eq!(
+                (got.x.to_bits(), got.y.to_bits()),
+                (want.x.to_bits(), want.y.to_bits()),
+                "s={s:?} c={c:?} tm={tm} to={to} mid={mid:?} uv={uv:?}"
+            );
+        };
+
+        for case in 0..300 {
+            let base = Frame::new(vec(50.0), vec(1.0), vec(1.0)).unwrap();
+            let frame = if case % 15 == 14 {
+                Frame {
+                    z: base.z * 2.0,
+                    ..base
+                }
+            } else {
+                base
+            };
+            let r = [5e-7, 1.2e-6, 0.5, 4.0, 25.0][case % 5];
+            let s = match case % 6 {
+                0 => Surface::Cylinder(Cylinder { frame, radius: r }),
+                1 => Surface::Cone(Cone {
+                    frame,
+                    radius: r,
+                    half_angle: 0.15 + 0.6 * next(),
+                }),
+                2 => Surface::Sphere(Sphere { frame, radius: r }),
+                3 => Surface::Torus(Torus {
+                    frame,
+                    major: r + 1.0,
+                    minor: 0.2 + 0.6 * r,
+                }),
+                4 => Surface::Revolution(Box::new(Revolution {
+                    curve: Curve::Line(Line {
+                        origin: frame.origin + frame.x * (r + 0.5),
+                        dir: (frame.z + frame.x * 0.2).unit().unwrap(),
+                    }),
+                    origin: frame.origin,
+                    axis: frame.z,
+                })),
+                _ => Surface::Plane(Plane { frame }),
+            };
+            let on = |u: f64, v: f64| s.eval(u, v);
+            let pts: Vec<Vec3> = (0..6)
+                .map(|k| on(0.7 * k as f64, 0.2 * k as f64) + vec(0.1 * r.max(1e-3)))
+                .collect();
+            let mut cframe = Frame::new(frame.origin + vec(0.5 * r), vec(1.0), vec(1.0)).unwrap();
+            if case % 7 == 6 {
+                cframe = Frame {
+                    x: cframe.x * 3.0,
+                    y: (cframe.y + cframe.x * 0.5) * 2.0,
+                    ..cframe
+                };
+            }
+            let curves = [
+                Curve::Line(Line {
+                    origin: on(0.4, 0.2),
+                    dir: frame.z * 2.0 + vec(0.5),
+                }),
+                Curve::Circle(Circle {
+                    frame: Frame::new(frame.origin + frame.z * next(), frame.z, frame.x).unwrap(),
+                    radius: r * (0.8 + 0.4 * next()),
+                }),
+                Curve::Circle(Circle {
+                    frame: cframe,
+                    radius: if case % 11 == 10 { -r } else { r },
+                }),
+                Curve::Ellipse(Ellipse {
+                    frame: cframe,
+                    major: 1.5 * r,
+                    minor: 0.6 * r,
+                }),
+                Curve::BSpline(BSpline::interpolate(&pts).unwrap()),
+            ];
+            for c in &curves {
+                for span in [0.0, 0.05, 0.4, 1.5, 8.0] {
+                    let tm = 4.0 * next() - 2.0;
+                    let to = tm + if next() < 0.5 { span } else { -span };
+                    let hint = Vec2::new(TAU * (3.0 * next() - 1.5), 2.0 * next() - 1.0);
+                    let mid = s.project_near(c.eval(tm), hint);
+                    let near = s.project_near(c.eval(to), mid);
+                    check_one(&s, c, tm, mid, to, near, &mut skipped, &mut lifted);
+                    let shifted =
+                        Vec2::new(near.x + if next() < 0.5 { 0.1 * TAU } else { TAU }, near.y);
+                    check_one(&s, c, tm, mid, to, shifted, &mut skipped, &mut lifted);
+                }
+            }
+        }
+
+        // An ellipse with extreme complementary axis/scale magnitudes evaluates to
+        // `(cos t, 10 sin t, 0)`: its speed bound must reflect peak speed 10 and not drop a turn.
+        let cyl10 = Surface::Cylinder(Cylinder {
+            frame: Frame::WORLD,
+            radius: 10.0,
+        });
+        let scaled_ellipse = Curve::Ellipse(Ellipse {
+            frame: Frame {
+                origin: Point3::ZERO,
+                x: Vec3::X * 1e-49,
+                y: Vec3::Y * 1e122,
+                z: Vec3::Z,
+            },
+            major: 1e49,
+            minor: 1e-121,
+        });
+        let tm = std::f64::consts::FRAC_PI_2;
+        let to = tm + TAU;
+        let mid = cyl10.project_near(scaled_ellipse.eval(tm), Vec2::new(tm, 0.0));
+        let uv = cyl10.project_near(scaled_ellipse.eval(to), mid);
+        let before = azimuth_lifts();
+        let got = lift_onto_or_keep(&cyl10, &scaled_ellipse, (tm, mid), to, uv);
+        assert_eq!(azimuth_lifts() - before, 1);
+        let want = lift_onto(&cyl10, &scaled_ellipse, (tm, mid), to, uv).unwrap_or(uv);
+        assert_eq!(
+            (got.x.to_bits(), got.y.to_bits()),
+            (want.x.to_bits(), want.y.to_bits())
+        );
+        assert!((got.x - (tm + TAU)).abs() <= 1e-9);
+
+        // A projected step landing on `-0.0` must preserve the exact zero sign of
+        // `lift_onto(...).unwrap_or(uv)`: `+0.0` when the lift adds `+0.0`, `-0.0` when it keeps.
+        let cyl5 = Surface::Cylinder(Cylinder {
+            frame: Frame::new(Vec3::ZERO, Vec3::Z, -Vec3::X).unwrap(),
+            radius: 5.0,
+        });
+        let circ5 = Curve::Circle(Circle {
+            frame: Frame::new(-Vec3::Z, Vec3::Z, -Vec3::X).unwrap(),
+            radius: 5.0,
+        });
+        for tm in [-0.5, -0.025] {
+            let mid = Vec2::new(tm, -1.0);
+            let uv = follow(&cyl5, &circ5, (tm, 0.0), mid, &|_| 0.0);
+            assert_eq!(uv.x.to_bits(), (-0.0_f64).to_bits(), "tm={tm}");
+            check_one(&cyl5, &circ5, tm, mid, 0.0, uv, &mut skipped, &mut lifted);
+        }
+
+        // Extreme coordinate cancellation far along the axis near `r = 1e-5` must fall back safely.
+        let far_o = Point3::new(0.0, 0.0, 1e12);
+        let far_cyl = Surface::Cylinder(Cylinder {
+            frame: Frame::new(far_o, Vec3::Z, Vec3::X).unwrap(),
+            radius: 1e-5,
+        });
+        let far_line = Curve::Line(Line {
+            origin: Point3::new(1e-5, 0.0, 0.0),
+            dir: Vec3::Y,
+        });
+        let before = azimuth_lifts();
+        check_one(
+            &far_cyl,
+            &far_line,
+            0.0,
+            Vec2::new(0.0, -1e12),
+            1e-7,
+            Vec2::new(0.01, -1e12),
+            &mut skipped,
+            &mut lifted,
+        );
+        assert!(azimuth_lifts() - before >= 2);
+
+        // `lift_onto` itself still returns `None` when `uv` lies on another sheet, while
+        // `lift_onto_or_keep` returns `uv` unchanged.
+        let cyl = Surface::Cylinder(Cylinder {
+            frame: Frame::WORLD,
+            radius: 5.0,
+        });
+        let circ = Curve::Circle(Circle {
+            frame: Frame::WORLD,
+            radius: 5.0,
+        });
+        let mid = Vec2::new(0.5, 0.0);
+        let off_sheet = Vec2::new(0.5 + 0.1 * TAU, 0.0);
+        assert_eq!(lift_onto(&cyl, &circ, (0.5, mid), 0.55, off_sheet), None);
+        assert_eq!(
+            lift_onto_or_keep(&cyl, &circ, (0.5, mid), 0.55, off_sheet),
+            off_sheet
+        );
+        assert!(
+            skipped > 1000 && lifted > 500,
+            "{skipped} skipped, {lifted} lifted"
+        );
     }
 
     // On a plane `project_on` skips the pole tests, which cannot apply there: it must give the
