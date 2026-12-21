@@ -1197,6 +1197,85 @@ fn a_ruled_face_draws_its_outline_where_it_leaves_its_rulings() {
 }
 
 #[test]
+fn a_ruled_face_draws_a_branch_between_two_close_roots_of_an_end() {
+    // (1 − v)(10u, 0, 0) + v·10(u, 1, q(u)), q(u) = (u − 0.47)(u − 0.49): along (0.3, 1, 0)
+    // (S_u × S_v)·d = −100(0.3·v·q′(u) + q(u)), zero at v = −q / (0.3·q′). On the end v = 0 it
+    // vanishes at u = 0.47 and 0.49, and on v = 1 at u = (36 + √3604) / 200, so the outline runs
+    // from u = 0 to 0.47 and from there to 0.49.
+    let q = |u: f64| (u - 0.47) * (u - 0.49);
+    let slope = |u: f64| 2.0 * u - 0.96;
+    let on = |u: f64| {
+        let v = -q(u) / (0.3 * slope(u));
+        Point3::new(10.0 * u, 10.0 * v, 10.0 * v * q(u))
+    };
+    let (a0, a1) = (Point3::ZERO, Point3::new(10.0, 0.0, 0.0));
+    let (b0, b1) = (
+        Point3::new(0.0, 10.0, 10.0 * q(0.0)),
+        Point3::new(10.0, 10.0, 10.0 * q(1.0)),
+    );
+    let middle = Point3::new(5.0, 10.0, 10.0 * (q(0.0) + slope(0.0) / 2.0));
+    let b = Curve::BSpline(
+        BSpline::new(2, vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0], vec![b0, middle, b1]).unwrap(),
+    );
+    let (a, a_len) = Line::through(a0, a1).unwrap();
+    let ruled = Surface::Ruled(Box::new(Ruled {
+        a: Curve::Line(a),
+        a_range: (0.0, a_len),
+        b: b.clone(),
+        b_range: (0.0, 1.0),
+    }));
+    let foot = |p: Point3| Point3::new(p.x, p.y, -1.0);
+    let line = |a, b| Span::line(a, b).unwrap();
+    let flat = |corners: [Point3; 4], name: &str| {
+        let spans = (0..4)
+            .map(|k| line(corners[k], corners[(k + 1) % 4]))
+            .collect();
+        SewPiece::planar(vec![spans], name).unwrap()
+    };
+    let pieces = [
+        SewPiece::bounded(
+            ruled,
+            vec![vec![
+                line(a0, a1),
+                line(a1, b1),
+                Span::new(b.clone(), 1.0, 0.0),
+                line(b0, a0),
+            ]],
+            "ruled",
+        ),
+        SewPiece::planar(
+            vec![vec![
+                Span::new(b, 0.0, 1.0),
+                line(b1, foot(b1)),
+                line(foot(b1), foot(b0)),
+                line(foot(b0), b0),
+            ]],
+            "back",
+        )
+        .unwrap(),
+        flat([a0, a1, foot(a1), foot(a0)], "front"),
+        flat([a0, b0, foot(b0), foot(a0)], "left"),
+        flat([a1, b1, foot(b1), foot(a1)], "right"),
+        flat([a0, a1, b1, b0].map(foot), "bottom"),
+    ];
+    let body = sew(&pieces, tol::LINEAR, "wedge").unwrap();
+    assert!(check(&body).is_empty());
+    let lines = outline_lines(&body, Vec3::new(0.3, 1.0, 0.0));
+    for p in lines.iter().flatten() {
+        let (u, v) = (p.x / 10.0, p.y / 10.0);
+        assert!((p.z - 10.0 * v * q(u)).abs() <= 1e-9, "{p:?}");
+        assert!((0.3 * v * slope(u) + q(u)).abs() <= 1e-9, "{p:?}");
+    }
+    let start = (36.0 + 3604.0_f64.sqrt()) / 200.0;
+    for k in 0..=20 {
+        let k = f64::from(k) / 20.0;
+        for u in [0.47 * k, start + (0.49 - start) * k] {
+            assert!(distance(&lines, on(u)) <= CHORD, "{:?} is not drawn", on(u));
+        }
+    }
+}
+
+#[test]
 fn a_ruled_half_cylinder_draws_its_grazing_ruling_as_a_line() {
     let (start, end) = (-FRAC_PI_2, FRAC_PI_2);
     let rim = |z: f64| {
