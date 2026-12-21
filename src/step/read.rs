@@ -88,17 +88,25 @@ pub struct Import {
     /// The STEP instance each face was read from (`ADVANCED_FACE` or `FACE_SURFACE`), by face
     /// id in `brep`. Zero for a face the read made, as in a tessellated solid.
     pub face_sources: Vec<u64>,
-    /// The `EDGE_CURVE`s each edge was read from, by edge id in `brep`, each with whether the edge
-    /// runs the way that `EDGE_CURVE` does: from its `edge_start` to its `edge_end`, its curve's way
-    /// where `same_sense` is true and against it otherwise. Where the read joined coincident edges,
-    /// as along a line where a solid touches itself, the kept one comes first; each piece of an edge
-    /// the read split lists it. Empty for an edge the read made: a seam, a degenerate edge, a
-    /// polygon's side or a tessellated solid's.
-    pub edge_sources: Vec<Vec<(u64, bool)>>,
+    /// The `EDGE_CURVE`s each edge was read from, by edge id in `brep`. Where the read joined
+    /// coincident edges, as along a line where a solid touches itself, the kept one comes first;
+    /// each piece of an edge the read split lists it. Empty for an edge the read made: a seam, a
+    /// degenerate edge, a polygon's side or a tessellated solid's.
+    pub edge_sources: Vec<Vec<EdgeSource>>,
     /// The `VERTEX_POINT` each vertex was read from, by vertex id in `brep`: the kept one where the
     /// read joined coincident vertices. Zero for a vertex the read made: a pole, the point where it
     /// split an edge, a polygon's corner or a tessellated solid's.
     pub vertex_sources: Vec<u64>,
+}
+
+/// An `EDGE_CURVE` an edge was read from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct EdgeSource {
+    pub step_id: u64,
+    /// The edge runs against the `EDGE_CURVE`, from its `edge_end` to its `edge_start`: its curve's
+    /// way where `same_sense` is false.
+    pub reversed: bool,
 }
 
 /// The STEP instances one body's faces, edges and vertices were read from, by id in its own arena,
@@ -107,7 +115,7 @@ pub struct Import {
 #[non_exhaustive]
 pub struct Sources {
     pub faces: Vec<u64>,
-    pub edges: Vec<Vec<(u64, bool)>>,
+    pub edges: Vec<Vec<EdgeSource>>,
     pub vertices: Vec<u64>,
 }
 

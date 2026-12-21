@@ -1,6 +1,8 @@
 use std::f64::consts::{PI, TAU};
 
-use super::{ReadOptions, WriteOptions, read, read_part_with, read_with, write, write_with};
+use super::{
+    EdgeSource, ReadOptions, WriteOptions, read, read_part_with, read_with, write, write_with,
+};
 use crate::{
     boolean, check,
     edit::Affine,
@@ -759,10 +761,10 @@ fn vertex_point_at(file: &super::part21::File, id: u64) -> Point3 {
         .unwrap()
 }
 
-/// The `VERTEX_POINT` an edge read from `EDGE_CURVE` `id` starts at, where it runs `along` it.
-fn first_vertex(file: &super::part21::File, (id, along): (u64, bool)) -> u64 {
-    let (start, end) = edge_curve_ends(file, id);
-    if along { start } else { end }
+/// The `VERTEX_POINT` an edge read from `source` starts at.
+fn first_vertex(file: &super::part21::File, source: EdgeSource) -> u64 {
+    let (start, end) = edge_curve_ends(file, source.step_id);
+    if source.reversed { end } else { start }
 }
 
 /// A block written and read back: each of its 12 edges is one of the file's 12 `EDGE_CURVE`s and
@@ -781,7 +783,7 @@ fn a_block_read_back_names_the_step_edge_and_vertex_of_each_edge_and_vertex() {
         let &[source] = &sources[..] else {
             panic!("edge {e:?} from {sources:?}");
         };
-        ids.push(source.0);
+        ids.push(source.step_id);
         let start = c.edge(e).start;
         let first = first_vertex(&file, source);
         assert_eq!(imp.vertex_sources[start.index()], first);
@@ -857,8 +859,12 @@ fn an_edge_curve_written_from_its_other_end_differs_only_in_its_sense() {
     assert!((vb - vc).abs() <= 1e-12 * vb, "volume {vc} vs {vb}");
     let mut changed = 0;
     for (x, y) in imp.edge_sources.iter().zip(&turned.edge_sources) {
-        if x[0].0 == turned_id {
-            assert_eq!(y, &[(turned_id, !x[0].1)]);
+        if x[0].step_id == turned_id {
+            let turned = EdgeSource {
+                reversed: !x[0].reversed,
+                ..x[0]
+            };
+            assert_eq!(y, &[turned]);
             changed += 1;
         } else {
             assert_eq!(x, y);
@@ -885,7 +891,7 @@ fn a_contact_edge_lists_both_step_edges_it_was_joined_from() {
     let mut listed = Vec::new();
     for e in c.edge_ids().filter(|&e| !c.edge(e).is_degenerate()) {
         let sources = &imp.edge_sources[e.index()];
-        listed.extend(sources.iter().map(|s| s.0));
+        listed.extend(sources.iter().map(|s| s.step_id));
         if e != contact[0] {
             assert_eq!(sources.len(), 1, "edge {e:?} from {sources:?}");
             continue;
@@ -893,12 +899,12 @@ fn a_contact_edge_lists_both_step_edges_it_was_joined_from() {
         assert_eq!(sources.len(), 2, "{sources:?}");
         let edge = c.edge(e);
         let (p, q) = (c.vertex(edge.start).point, c.vertex(edge.end).point);
-        for &(id, along) in sources {
-            let (start, end) = edge_curve_ends(&file, id);
+        for source in sources {
+            let (start, end) = edge_curve_ends(&file, source.step_id);
             let (s, t) = (vertex_point_at(&file, start), vertex_point_at(&file, end));
             let at = |a: Point3, b: Point3| a.dist(b) < 1e-9;
             assert!(at(s, p) && at(t, q) || at(s, q) && at(t, p));
-            assert_eq!(along, at(s, p), "#{id}");
+            assert_eq!(source.reversed, at(s, q), "{source:?}");
         }
     }
     listed.sort_unstable();
@@ -935,7 +941,10 @@ fn the_vertices_and_seams_a_read_makes_name_no_step_instance() {
                 );
                 seams += 1;
             }
-            &[(id, along)] => pieces.entry(id).or_default().push(along),
+            &[source] => pieces
+                .entry(source.step_id)
+                .or_default()
+                .push(source.reversed),
             _ => panic!("edge {e:?} from {sources:?}"),
         }
     }
@@ -945,7 +954,7 @@ fn the_vertices_and_seams_a_read_makes_name_no_step_instance() {
         pieces.values().filter(|halves| halves.len() == 2).count(),
         2
     );
-    assert!(pieces.values().flatten().all(|&along| along));
+    assert!(pieces.values().flatten().all(|&reversed| !reversed));
 }
 
 /// Each instance of a two-instance assembly copied on its own: its faces, edges and vertices carry

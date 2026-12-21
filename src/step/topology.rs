@@ -11,6 +11,7 @@ use super::WRITER;
 use super::geometry::Geometry;
 use super::heal;
 use super::part21::Param;
+use super::read::EdgeSource;
 use crate::ctx::Ctx;
 use crate::{
     Error, Result,
@@ -47,9 +48,9 @@ pub(super) struct RawEdge {
     pub end: usize,
     /// The faces that use it, once per use.
     pub faces: Vec<usize>,
-    /// The `EDGE_CURVE`s it was read from, each with whether it runs the way that one does: one,
-    /// more where the read joined coincident edges, none for an edge the read made.
-    pub sources: Vec<(u64, bool)>,
+    /// The `EDGE_CURVE`s it was read from: one, more where the read joined coincident edges, none
+    /// for an edge the read made.
+    pub sources: Vec<EdgeSource>,
 }
 
 #[derive(Clone, Debug)]
@@ -369,10 +370,10 @@ fn join_contacts(mut raw: Raw) -> Raw {
         if to != i {
             let faces = raw.edges[i].faces.clone();
             edges[kept[to]].faces.extend(faces);
-            let sources = raw.edges[i]
-                .sources
-                .iter()
-                .map(|&(id, along)| (id, along != flip));
+            let sources = raw.edges[i].sources.iter().map(|&s| EdgeSource {
+                reversed: s.reversed != flip,
+                ..s
+            });
             edges[kept[to]].sources.extend(sources);
         }
     }
@@ -535,7 +536,10 @@ impl<'g, 'a> Reader<'g, 'a> {
             start,
             end,
             faces: Vec::new(),
-            sources: vec![(id, !flip)],
+            sources: vec![EdgeSource {
+                step_id: id,
+                reversed: flip,
+            }],
         });
         let e = (self.raw.edges.len() - 1, flip);
         self.edges.insert(id, e);
@@ -2235,10 +2239,10 @@ fn file_track(
     })
 }
 
-/// The `EDGE_CURVE`s each edge of a solid read comes from, each with whether the edge runs its
-/// way, and the `VERTEX_POINT` each vertex comes from, by id, as [`super::Sources`] gives them. An
-/// edge or vertex past the end of either, as the degenerate edges the arena adds itself, has none.
-pub(super) type EdgeVertexSources = (Vec<Vec<(u64, bool)>>, Vec<u64>);
+/// The `EDGE_CURVE`s each edge of a solid read comes from and the `VERTEX_POINT` each vertex comes
+/// from, by id, as [`super::Sources`] gives them. An edge or vertex past the end of either, as the
+/// degenerate edges the arena adds itself, has none.
+pub(super) type EdgeVertexSources = (Vec<Vec<EdgeSource>>, Vec<u64>);
 
 /// A solid read, its faces' STEP ids and names in order, its edges' and vertices' sources, how far
 /// healing moved the geometry of each of its solids it moved, by the solid's position, and the

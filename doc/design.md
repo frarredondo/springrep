@@ -2842,11 +2842,11 @@ solid never pinches.
   solids read without a product placement. `face_sources` gives each face's STEP id by arena face
   id, or zero for a face made by the reader. `Import::body` copies one placed solid and gives the
   source ids by the copy's face ids. `edge_sources` gives each edge the `EDGE_CURVE`s it was read
-  from, each with whether the edge runs from that one's `edge_start` to its `edge_end`, and
-  `vertex_sources` each vertex its `VERTEX_POINT`. An edge joined from the two sides of a contact
-  lists both, the kept one first, and the halves of a split edge both list it; a seam, a pole, a
-  split point, a degenerate edge, and a polygon's or a tessellated solid's sides and corners have
-  none. `Import::body_sources` copies one placed solid with all three by the copy's ids.
+  from, each an `EdgeSource` with whether the edge runs against it, from its `edge_end` to its
+  `edge_start`, and `vertex_sources` each vertex its `VERTEX_POINT`. An edge joined from the two
+  sides of a contact lists both, the kept one first, and the halves of a split edge both list it; a
+  seam, a pole, a split point, a degenerate edge, and a polygon's or a tessellated solid's sides and
+  corners have none. `Import::body_sources` copies one placed solid with all three by the copy's ids.
 - **Reading** walks the product structure (`NEXT_ASSEMBLY_USAGE_OCCURRENCE` with its placing
   transformation, shape representations joined by plain relationships, mapped items) to every
   solid's placements, converts units, builds each distinct solid once (in parallel, those with the
