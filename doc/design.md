@@ -248,15 +248,13 @@ length are polynomials in homogeneous form, and their Bernstein coefficients bou
 angle by which it leaves the plane. The cone's gap is taken at the span's middle and what is left
 bounded too. Over a span that may reach past the apex the point's foot may lie on either nappe, and
 the normal's part along the axis is bounded by `|ρ| sin a` whichever way it points.
-Other surfaces' normals are not polynomial in the point, so beside them the derivative
-is checked only at `SAMPLES` = 16 points evenly spaced inside each knot span, and a span failing at
-any of them is refined as one whose bound fails. On the round-to-square duct, eight points per span
-let the sides leave its spline faces by up to 1.01e-10 between them, measured at 20,000 points per
-edge; sixteen held them within `ANGULAR`. Where a span's bound passes `ANGULAR`, the column's rails
-are first raised to cubics, as below that the collocation holds the direction only to second order,
-and then each such span is halved on every rail of the column, for at most sixteen rounds and 4,096
-spans: a column that cannot settle, as across a cone's apex where the tangent plane turns, would
-otherwise halve its way to millions of spans.
+Other surfaces' normals are not polynomial in the point, so nothing bounds the derivative beside
+them between the points where it is set, and a tangent end beside one is unsupported. Where a
+span's bound passes `ANGULAR`, the column's rails are first raised to cubics, as below that the
+collocation holds the direction only to second order, and then each such span is halved on every
+rail of the column, for at most sixteen rounds and 4,096 spans: a column that cannot settle, as
+across a cone's apex where the tangent plane turns, would otherwise halve its way to millions of
+spans.
 Halving the spans never doubles a knot and keeps them even, so the direction settles at fourth
 order, and the coefficients follow it within a factor that rests on the degree alone. A straight
 segment on a plane and a circle on a cone or cylinder about its axis need no refining, as the

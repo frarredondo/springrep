@@ -2,10 +2,9 @@
 //! derivative across the sections at its control points on the end row is set by collocation at
 //! the Greville points of its rail there (C. de Boor, "A Practical Guide to Splines", Springer,
 //! 1978). On each knot span the Bernstein coefficients of the derivative's products with the
-//! normal of a plane, cylinder, cone or sphere bound how far it leaves the tangent plane; beside
-//! any other surface it is checked at [`SAMPLES`] points inside each span. Where the bound or a
-//! sample passes the angular tolerance, the column is raised to a cubic and those spans halved by
-//! knot insertion until every span is within it.
+//! normal of a plane, cylinder, cone or sphere bound how far it leaves the tangent plane. Where the
+//! bound passes the angular tolerance, the column is raised to a cubic and those spans halved by
+//! knot insertion until every span's bound is within it.
 
 use super::{
     ColumnEnds,
@@ -15,7 +14,7 @@ use super::{
 use crate::{
     Error, Result,
     error::invalid,
-    geom::{NurbsCurve, Surface},
+    geom::Surface,
     math::{Frame, Point3, Vec3},
     numeric::{BandLu, SparseRow},
     tol,
@@ -30,10 +29,6 @@ const MAX_SPANS: usize = 4096;
 
 /// The degree a column is raised to before its spans are halved.
 const CUBIC: usize = 3;
-
-/// How many points of each knot span, evenly spaced inside it, are checked beside a surface whose
-/// tangent planes the derivative is not bounded into.
-const SAMPLES: usize = 16;
 
 /// A loop's tangent end on one row: the surface beside each column's piece there, the section
 /// plane's normal along the loft, and the derivative's length at each Greville point.
@@ -137,7 +132,7 @@ fn corners(columns: &[Vec<Rail>], end: &End) -> Result<Vec<Vec3>> {
 
 /// The homogeneous derivative at each control point of `rail` that is `end.length` long at every
 /// Greville point, along `corners` at the rail's two ends and square to the rail in the tangent
-/// plane of `surface` between them; and a point of each knot span over which it may leave the
+/// plane of `surface` between them; and the middle of each knot span over which it may leave the
 /// tangent plane by more than the angular tolerance.
 fn fit(
     rail: &Rail,
@@ -193,10 +188,7 @@ fn fit(
         knots: rail.knots.clone(),
         pw: x.clone(),
     };
-    let Some(normal) = Normal::of(surface) else {
-        let wanting = sampled(&curve, &derivative, surface)?;
-        return Ok((x, wanting));
-    };
+    let normal = Normal::of(surface)?;
     let wanting = bezier_pieces(rail.clone())
         .into_iter()
         .zip(bezier_pieces(derivative))
@@ -207,31 +199,6 @@ fn fit(
         .map(|((span, _), _)| 0.5 * (span.0 + span.1))
         .collect();
     Ok((x, wanting))
-}
-
-/// The points, of [`SAMPLES`] evenly spaced inside each knot span of `derivative`, at which it
-/// leaves the tangent plane of `surface` beside `curve` by more than the angular tolerance.
-fn sampled(curve: &NurbsCurve, derivative: &Rail, surface: &Surface) -> Result<Vec<f64>> {
-    let mut breaks = derivative.knots.clone();
-    breaks.dedup();
-    let mut wanting = Vec::new();
-    for w in breaks.windows(2) {
-        for i in 0..SAMPLES {
-            let u = w[0] + (w[1] - w[0]) * (i as f64 + 0.5) / SAMPLES as f64;
-            let b = basis(derivative.degree, &derivative.knots, u);
-            let mut d = Vec3::ZERO;
-            for (b, h) in b.iter().zip(&derivative.pw) {
-                d += Vec3::new(h[0], h[1], h[2]) * *b;
-            }
-            let normal = normal_at(surface, curve.eval(u))?;
-            if d.unit()
-                .is_none_or(|dir| dir.dot(normal).abs() > tol::ANGULAR)
-            {
-                wanting.push(u);
-            }
-        }
-    }
-    Ok(wanting)
 }
 
 /// How the normal of a surface beside a tangent end runs with the point: in a form whose products
@@ -255,7 +222,7 @@ enum Normal {
 }
 
 impl Normal {
-    fn of(surface: &Surface) -> Option<Normal> {
+    fn of(surface: &Surface) -> Result<Normal> {
         let axis = |frame: &Frame, radius, half_angle| Normal::Axis {
             origin: frame.origin,
             axis: frame.z,
@@ -263,13 +230,24 @@ impl Normal {
             half_angle,
         };
         match surface {
-            Surface::Plane(p) => Some(Normal::Fixed(p.frame.z)),
-            Surface::Sphere(s) => Some(Normal::Center(s.frame.origin)),
-            Surface::Cylinder(c) => Some(axis(&c.frame, c.radius, 0.0)),
-            Surface::Cone(c) => Some(axis(&c.frame, c.radius, c.half_angle)),
-            _ => None,
+            Surface::Plane(p) => Ok(Normal::Fixed(p.frame.z)),
+            Surface::Sphere(s) => Ok(Normal::Center(s.frame.origin)),
+            Surface::Cylinder(c) => Ok(axis(&c.frame, c.radius, 0.0)),
+            Surface::Cone(c) => Ok(axis(&c.frame, c.radius, c.half_angle)),
+            _ => Err(Error::Unsupported(
+                "a tangent loft end beside a surface other than a plane, cylinder, cone or sphere"
+                    .into(),
+            )),
         }
     }
+}
+
+/// Refuses a tangent end beside a surface whose tangent planes its derivative is not bounded into.
+pub(super) fn bounded(beside: &[Vec<Surface>]) -> Result<()> {
+    beside
+        .iter()
+        .flatten()
+        .try_for_each(|s| Normal::of(s).map(drop))
 }
 
 /// The Bézier control points of `rail` on each of its knot spans, with the span, by inserting every
