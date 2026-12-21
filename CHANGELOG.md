@@ -126,6 +126,17 @@ named `side`. Each span is followed as given, nothing is turned, and each face
 fronts along its run's direction crossed with the direction across the runs.
 Runs of different counts are refused as unsupported (#771).
 
+`loft::loft_with` takes `EndCondition::Tangent`, an end whose sides leave the
+section along the faces beside it. Its `TangentEnd` holds one list of surfaces
+for each loop of the section's profile, in the profile's order, with one surface
+for each segment of the loop: a plane, cylinder, cone or sphere. Along a
+segment the sides leave square to it in its surface's tangent plane, and at a
+vertex along the line where the two surfaces meet, so a loft from a face of a
+solid, given the surfaces of the faces across that face's edges, continues them
+with no crease. That the sides leave within the angular tolerance of each
+surface's tangent plane is proved over every knot span, not only checked at
+points. A tangent end beside any other surface is refused as unsupported (#774).
+
 ## 2.5.0
 
 `boolean::imprint` takes `Glue::Partial` and `Glue::Full`, the caller's promise

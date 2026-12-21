@@ -17,6 +17,7 @@ mod guide;
 mod path;
 pub(crate) mod rail;
 mod skin;
+mod tangent;
 #[cfg(test)]
 mod tests;
 
@@ -77,6 +78,34 @@ pub enum EndCondition {
         /// polylines across the sections, over all loops, per unit of normalized parameter.
         magnitude: f64,
     },
+    /// Along the faces beside the section: along each segment of its loops, within the angular
+    /// tolerance of the tangent plane of the segment's surface in the [`TangentEnd`], and at a
+    /// vertex along the line where the surfaces on either side meet, pointing along the loft toward
+    /// increasing parameter at either end, as `Normal` does. [`loft_with`] says how far the sides
+    /// turn from square to a segment.
+    Tangent(TangentEnd),
+}
+
+/// The surfaces beside a [`Tangent`](EndCondition::Tangent) end's section, and how fast the sides
+/// leave it.
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+pub struct TangentEnd {
+    /// One list for each of the section's [`loops`](Profile::loops), in their order, with one
+    /// surface for each segment of its loop: a plane, cylinder, cone or sphere, facing either way.
+    /// At a vertex the sides leave along the line where the surfaces on either side meet.
+    pub beside: Vec<Vec<Surface>>,
+    /// As for [`Normal`](EndCondition::Normal), the derivative's length at each of the section's
+    /// Greville points.
+    pub magnitude: f64,
+}
+
+impl TangentEnd {
+    /// A tangent end beside `beside`, one list of surfaces for each loop of the section, whose
+    /// sides leave at `magnitude` as a [`Normal`](EndCondition::Normal) end's do.
+    pub const fn new(beside: Vec<Vec<Surface>>, magnitude: f64) -> TangentEnd {
+        TangentEnd { beside, magnitude }
+    }
 }
 
 /// End conditions, connections, guides and a path for [`loft_with`].
@@ -150,6 +179,8 @@ struct Piece {
     point: bool,
     /// The names of the profile edge this is, or is a part of.
     names: Names,
+    /// The place in its normalized loop of the profile edge this is, or is a part of.
+    segment: Option<usize>,
 }
 
 impl Piece {
@@ -164,6 +195,7 @@ impl Piece {
             straight: false,
             point: true,
             names: Names::new(),
+            segment: None,
         }
     }
 
@@ -222,14 +254,17 @@ fn ring(s: &Section, lp: &ProfileLoop, along: Vec3) -> Result<Ring> {
     let mut lp = lp.clone();
     let c = centroid(&lp);
     let mut frame = s.frame;
-    if frame.z.dot(along) < 0.0 {
+    let reversed = frame.z.dot(along) < 0.0;
+    if reversed {
         lp.reverse();
         frame = Frame::new(frame.origin, -frame.z, frame.x)?;
     }
+    let count = lp.segments.len();
     let pieces = lp
         .segments
         .iter()
-        .map(|seg| {
+        .enumerate()
+        .map(|(i, seg)| {
             let placed = seg.segment.place(&s.frame);
             let (t0, t1) = if placed.forward {
                 placed.range
@@ -240,6 +275,7 @@ fn ring(s: &Section, lp: &ProfileLoop, along: Vec3) -> Result<Ring> {
                 straight: matches!(placed.curve, Curve::Line(_)),
                 point: false,
                 names: seg.names.clone(),
+                segment: Some(if reversed { count - 1 - i } else { i }),
                 curve: placed.curve,
                 t0,
                 t1,
@@ -574,6 +610,7 @@ pub(crate) fn run_sides(
                     straight: matches!(s.curve, Curve::Line(_)),
                     point: false,
                     names: Names::new(),
+                    segment: None,
                 })
                 .collect()
         })
@@ -622,8 +659,8 @@ pub fn loft_to_point(
 /// [`loft`], or [`loft_to_point`] with an `apex`, with optional end conditions, connections,
 /// guides and a path.
 ///
-/// With a [`Normal`](EndCondition::Normal) or [`Natural`](EndCondition::Natural) end,
-/// the loft is smooth even through two sections.
+/// With a [`Normal`](EndCondition::Normal), [`Tangent`](EndCondition::Tangent) or
+/// [`Natural`](EndCondition::Natural) end, the loft is smooth even through two sections.
 /// Each unguided control column is fitted in homogeneous coordinates by a cubic spline through all
 /// sections, with a knot at each section and a natural end at any free end. The derivative scale
 /// is measured before the fit or further refinement of the matched columns.
@@ -641,13 +678,26 @@ pub fn loft_to_point(
 /// is read in the frame at its place, so one off the path keeps its offset. The readings run
 /// across the sections by arc length along the path, and the frame carries them back out.
 ///
+/// A [`Tangent`](EndCondition::Tangent) end sets each control point's derivative so that the
+/// sides leave as the condition says at the section's Greville points, then refines the section
+/// by knot insertion until a bound over every knot span holds the derivative within the angular
+/// tolerance of the tangent plane beside it, everywhere along the section. It returns
+/// [`Error::Numerical`] if that takes more than sixteen rounds or cuts any piece of the section
+/// into more than 4,096 knot spans. Where a vertex's direction leans along a segment, the
+/// derivative inside the segment turns from square to it by an angle running between the two
+/// vertices' turns, so it has no jump to follow.
+///
 /// Returns [`Error::InvalidInput`] for a condition on a ruled loft or at the apex, if the
-/// magnitude is not finite and positive, for a connection that does not take one point on each
-/// section's outline or that crosses another between sections, or for a path whose range does not
-/// increase, does not cross a section's plane after the section before, or runs in a section's
-/// plane at its place. Returns [`Error::Unsupported`] for connections between sections with holes
-/// or stretches with unequal edge counts, or for a path with an apex, an end condition,
-/// connections or guides.
+/// magnitude is not finite and positive, for a tangent end without one list of surfaces for each
+/// of its section's loops and one surface in it for each segment of the loop, with a segment off
+/// its surface by more than the linear tolerance, or with
+/// a surface whose direction square to the segment lies in the section's plane, for a connection
+/// that does not take one point on each section's outline or that crosses another between
+/// sections, or for a path whose range does not increase, does not cross a section's plane after
+/// the section before, or runs in a section's plane at its place. Returns [`Error::Unsupported`]
+/// for connections between sections with holes or stretches with unequal edge counts, for guides
+/// with a tangent end, for a tangent end beside a surface other than a plane, cylinder, cone or
+/// sphere, or for a path with an apex, an end condition, connections or guides.
 pub fn loft_with(
     sections: &[Section],
     apex: Option<Point3>,
@@ -681,10 +731,21 @@ pub fn loft_with(
         return invalid("a loft to a point takes no end condition at the point");
     }
     for end in ends {
-        if let EndCondition::Normal { magnitude } = *end
+        if let EndCondition::Normal { magnitude }
+        | EndCondition::Tangent(TangentEnd { magnitude, .. }) = *end
             && !(magnitude.is_finite() && magnitude > 0.0)
         {
             return invalid("an end condition's magnitude must be finite and positive");
+        }
+    }
+    if !options.guides.is_empty() && ends.iter().any(|e| matches!(e, EndCondition::Tangent(_))) {
+        return Err(Error::Unsupported(
+            "a guided loft with a tangent end".into(),
+        ));
+    }
+    for end in ends {
+        if let EndCondition::Tangent(TangentEnd { beside, .. }) = end {
+            tangent::bounded(beside)?;
         }
     }
     if options
@@ -859,6 +920,55 @@ fn prepare(sections: &[Section], apex: Option<Point3>) -> Result<(Vec<Profile>, 
     Ok((profiles, along))
 }
 
+/// Where each segment of each loop of `normalized`, the normalized `given`, stands in `beside`:
+/// the loop of `given` it comes from and its place in that loop.
+fn segment_order(
+    given: &Profile,
+    normalized: &Profile,
+    beside: &[Vec<Surface>],
+) -> Result<Vec<Vec<(usize, usize)>>> {
+    if beside.len() != given.loops.len() {
+        return invalid(
+            "a tangent loft end takes one list of surfaces for each loop of its section",
+        );
+    }
+    for (k, (lp, surfaces)) in given.loops.iter().zip(beside).enumerate() {
+        if surfaces.len() != lp.segments.len() {
+            return Err(Error::InvalidInput(format!(
+                "a tangent loft end takes one surface for each segment of loop {k} of its section"
+            )));
+        }
+    }
+    let turned = |lp: &ProfileLoop| {
+        let mut lp = lp.clone();
+        lp.reverse();
+        lp
+    };
+    let places: Vec<(usize, bool)> = normalized
+        .loops
+        .iter()
+        .map(|lp| {
+            given.loops.iter().enumerate().find_map(|(k, g)| {
+                (g == lp)
+                    .then_some((k, false))
+                    .or_else(|| (turned(g) == *lp).then_some((k, true)))
+            })
+        })
+        .collect::<Option<_>>()
+        .ok_or_else(|| Error::Numerical("a normalized profile lost a loop".into()))?;
+    Ok(normalized
+        .loops
+        .iter()
+        .zip(places)
+        .map(|(lp, (k, turned))| {
+            let n = lp.segments.len();
+            (0..n)
+                .map(|i| (k, if turned { n - 1 - i } else { i }))
+                .collect()
+        })
+        .collect())
+}
+
 /// Each column's rails down its rows, at one degree on one knot vector.
 fn columns_of(pieces: &[Vec<Piece>]) -> Result<Vec<Vec<Rail>>> {
     let k = pieces[0].len();
@@ -915,7 +1025,7 @@ fn ruled_bands(pieces: &[Vec<Piece>], columns: &[Vec<Rail>], closed: bool) -> Re
                     if flat {
                         Ok(None)
                     } else {
-                        skin(&columns[j], &[lo, hi], &lin).map(Some)
+                        skin(&columns[j], &[lo, hi], &lin, None).map(Some)
                     }
                 })
                 .collect::<Result<_>>()?;
@@ -927,6 +1037,18 @@ fn ruled_bands(pieces: &[Vec<Piece>], columns: &[Vec<Rail>], closed: bool) -> Re
             })
         })
         .collect()
+}
+
+/// A column's derivative across the sections at each control point of its first and last rails,
+/// in homogeneous coordinates, where an end gives each control point its own.
+type ColumnEnds = [Option<Vec<Hom>>; 2];
+
+/// The derivatives of `ends` at control point `m`.
+fn ends_at(ends: &ColumnEnds, m: usize) -> [Option<Hom>; 2] {
+    [
+        ends[0].as_ref().map(|d| d[m]),
+        ends[1].as_ref().map(|d| d[m]),
+    ]
 }
 
 /// The bands of a loft without guides or end conditions: ruled between consecutive rows, or with
@@ -951,11 +1073,18 @@ fn plain_bands(
         }
     };
     let fit = across(columns, params)?;
-    Ok(vec![smooth_band(columns, rows, &fit, closed)?])
+    Ok(vec![smooth_band(columns, rows, &fit, closed, None)?])
 }
 
-/// One smooth band through every row using the given fit across the sections.
-fn smooth_band(columns: &[Vec<Rail>], rows: usize, acr: &Across, closed: bool) -> Result<Band> {
+/// One smooth band through every row using the given fit across the sections, with each column's
+/// own end derivatives where `ends` gives them (only for closed rows).
+fn smooth_band(
+    columns: &[Vec<Rail>],
+    rows: usize,
+    acr: &Across,
+    closed: bool,
+    ends: Option<&[ColumnEnds]>,
+) -> Result<Band> {
     let picked: Vec<usize> = (0..rows).collect();
     let on_rows: Vec<Vec<Hom>> = picked
         .iter()
@@ -967,13 +1096,17 @@ fn smooth_band(columns: &[Vec<Rail>], rows: usize, acr: &Across, closed: bool) -
             Rail {
                 degree: acr.degree,
                 knots: acr.knots.clone(),
-                pw: acr.apply(&data),
+                pw: match ends {
+                    Some(ends) => acr.apply_ends(&data, ends_at(&ends[m], 0)),
+                    None => acr.apply(&data),
+                },
             }
         })
         .collect();
     let surfaces = columns
         .iter()
-        .map(|col| skin(col, &picked, acr).map(Some))
+        .enumerate()
+        .map(|(j, col)| skin(col, &picked, acr, ends.map(|e| &e[j])).map(Some))
         .collect::<Result<_>>()?;
     Ok(Band {
         lo: 0,
@@ -1110,15 +1243,28 @@ fn lofted(
     let frames =
         frames.ok_or_else(|| Error::InvalidInput("a loft section has no outline".into()))?;
     let given = std::array::from_fn(|i| match *ends[i] {
-        EndCondition::Free | EndCondition::Natural => None,
+        EndCondition::Free | EndCondition::Natural | EndCondition::Tangent(_) => None,
         EndCondition::Normal { magnitude } => {
             Some(frames[i].z * (magnitude * (length / points as f64)))
         }
     });
+    let mut tangents = [None, None];
+    for (i, s) in [0, sections.len() - 1].into_iter().enumerate() {
+        if let EndCondition::Tangent(TangentEnd { beside, magnitude }) = ends[i] {
+            let order = segment_order(&sections[s].profile, &profiles[s], beside)?;
+            let length = magnitude * (length / points as f64);
+            tangents[i] = Some(Beside {
+                surfaces: beside,
+                order,
+                length,
+            });
+        }
+    }
     let mut b = Brep::new();
     let mut faces = Vec::new();
     let (mut first, mut last) = (Vec::new(), Vec::new());
-    for (pieces, columns, params, connections, guides) in matched {
+    for (li, (pieces, mut columns, params, connections, guides)) in matched.into_iter().enumerate()
+    {
         let rows = pieces.len();
         let bands = if !guides.is_empty() {
             vec![guide::band(
@@ -1128,12 +1274,21 @@ fn lofted(
                 spacing.as_deref(),
             )?]
         } else if let Some(params) = params {
-            vec![smooth_band(
-                &columns,
-                rows,
-                &rail::clamped(spacing.as_deref().unwrap_or(&params), given)?,
-                true,
-            )?]
+            let spacing = spacing.as_deref().unwrap_or(&params);
+            if tangents.iter().all(Option::is_none) {
+                vec![smooth_band(
+                    &columns,
+                    rows,
+                    &rail::clamped(spacing, given)?,
+                    true,
+                    None,
+                )?]
+            } else {
+                let ends = column_ends(&mut columns, &pieces, li, &tangents, given, frames)?;
+                let derived = std::array::from_fn(|i| given[i].is_some() || tangents[i].is_some());
+                let acr = rail::clamped_open(spacing, derived)?;
+                vec![smooth_band(&columns, rows, &acr, true, Some(&ends))?]
+            }
         } else {
             plain_bands(&pieces, &columns, true, ruled, spacing.as_deref())?
         };
@@ -1157,6 +1312,67 @@ fn lofted(
         last.push(s.last);
     }
     close(b, faces, frames, &first, &last, feature)
+}
+
+/// A tangent end's surfaces, where each segment of each normalized loop of its section stands
+/// among them, and the derivative's length.
+struct Beside<'a> {
+    surfaces: &'a [Vec<Surface>],
+    order: Vec<Vec<(usize, usize)>>,
+    length: f64,
+}
+
+/// Each column of loop `li` with its derivative across the sections at the control points of its
+/// first and last rails where that end is tangent or normal, the column refined for a tangent end.
+fn column_ends(
+    columns: &mut [Vec<Rail>],
+    pieces: &[Vec<Piece>],
+    li: usize,
+    tangents: &[Option<Beside>; 2],
+    given: [Option<Vec3>; 2],
+    frames: [Frame; 2],
+) -> Result<Vec<ColumnEnds>> {
+    let rows = [0, pieces.len() - 1];
+    let mut ends = [None, None];
+    for (i, beside) in tangents.iter().enumerate() {
+        if let Some(Beside {
+            surfaces,
+            order,
+            length,
+        }) = beside
+        {
+            let beside = pieces[rows[i]]
+                .iter()
+                .map(|p| {
+                    p.segment
+                        .map(|s| {
+                            let (k, i) = order[li][s];
+                            &surfaces[k][i]
+                        })
+                        .ok_or_else(|| Error::Numerical("a tangent loft end on a point".into()))
+                })
+                .collect::<Result<_>>()?;
+            ends[i] = Some(tangent::End {
+                row: rows[i],
+                beside,
+                along: frames[i].z,
+                length: *length,
+            });
+        }
+    }
+    let mut out = tangent::derivatives(columns, &ends)?;
+    for (col, column_ends) in columns.iter().zip(&mut out) {
+        for (i, d) in given.iter().enumerate() {
+            if let Some(d) = d {
+                let pw = col[rows[i]].pw.iter();
+                column_ends[i] = Some(
+                    pw.map(|h| [d.x * h[3], d.y * h[3], d.z * h[3], 0.0])
+                        .collect(),
+                );
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// Check the actual side curves, since equal connection indices can still make them cross.
@@ -1259,27 +1475,39 @@ fn split_hom(pw: &[Hom]) -> (Vec<Point3>, Option<Vec<f64>>) {
 const RUN_ON: f64 = 0.1;
 
 /// The surface through one column's rails at the `picked` sections, `u` along the rails and `v`
-/// across the sections, carried on past every edge that is not a seam.
-fn skin(col: &[Rail], picked: &[usize], acr: &Across) -> Result<Surface> {
+/// across the sections, carried on past every edge that is not a seam; with the column's own end
+/// derivatives where `ends` gives them.
+fn skin(
+    col: &[Rail],
+    picked: &[usize],
+    acr: &Across,
+    ends: Option<&ColumnEnds>,
+) -> Result<Surface> {
     let closed = col[0].start().dist(col[0].end()) <= tol::LINEAR;
+    let carried = |r: &Rail, pw: &[Hom]| {
+        if closed {
+            (r.knots.clone(), pw.to_vec())
+        } else {
+            rail::extended(r.degree, &r.knots, pw, RUN_ON)
+        }
+    };
     let rails: Vec<(Vec<f64>, Vec<Hom>)> = picked
         .iter()
-        .map(|&s| {
-            let r = &col[s];
-            if closed {
-                (r.knots.clone(), r.pw.clone())
-            } else {
-                rail::extended(r.degree, &r.knots, &r.pw, RUN_ON)
-            }
-        })
+        .map(|&s| carried(&col[s], &col[s].pw))
         .collect();
+    let ends: Option<ColumnEnds> =
+        ends.map(|e| e.clone().map(|d| d.map(|d| carried(&col[0], &d).1)));
     let ku = rails[0].0.clone();
     let nu = rails[0].1.len();
     let mut kv = Vec::new();
     let mut net: Vec<Hom> = Vec::new();
     for m in 0..nu {
         let data: Vec<Hom> = rails.iter().map(|r| r.1[m]).collect();
-        let (k, ctrl) = rail::extended(acr.degree, &acr.knots, &acr.apply(&data), RUN_ON);
+        let fitted = match &ends {
+            Some(ends) => acr.apply_ends(&data, ends_at(ends, m)),
+            None => acr.apply(&data),
+        };
+        let (k, ctrl) = rail::extended(acr.degree, &acr.knots, &fitted, RUN_ON);
         kv = k;
         net.extend(ctrl);
     }

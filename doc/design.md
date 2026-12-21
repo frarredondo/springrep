@@ -230,6 +230,36 @@ apex, measured on the matched columns before further refinement. With either end
 across the sections is a cubic spline in homogeneous coordinates, knotted at every section even
 for two rows. A free end then takes the natural condition of zero second derivative in the fit.
 
+A tangent end takes one list of surfaces for each loop of the section's profile as it lists them,
+one surface for each segment, found on the normalized loops by their segments. Each
+column's derivative at its control points on that row is set by collocation at the Greville points
+of its rail there. At a vertex it runs along the line where the surfaces on either side meet, or
+square to the section in their tangent plane where they agree within `ANGULAR`. At an inner point it
+lies in the tangent plane beside it, turned from square to the section by an angle running linearly
+in the rail's parameter from the vertex direction's turn at one end to the other's: square all along
+where the vertices are, and with no jump at a vertex whose meeting line leans along the segment,
+which no spline could follow to `ANGULAR`. Each is the magnitude times the same mean length long, in
+homogeneous form with the weight's derivative zero, so a control point off the curve takes its
+derivative from the curve's points. Then over each knot span the derivative must be proved to lie in
+the tangent plane within `ANGULAR`. The normal of a plane, sphere, cylinder or cone is affine in the
+point, up to its length and, off a cone, a gap between its signed radius and the distance from its
+axis. So on a span, the derivative's products with the normal, with itself and with the normal's
+length are polynomials in homogeneous form, and their Bernstein coefficients bound the sine of the
+angle by which it leaves the plane. The cone's gap is taken at the span's middle and what is left
+bounded too. Over a span that may reach past the apex the point's foot may lie on either nappe, and
+the normal's part along the axis is bounded by `|ρ| sin a` whichever way it points.
+Other surfaces' normals are not polynomial in the point, so nothing bounds the derivative beside
+them between the points where it is set, and a tangent end beside one is unsupported. Where a
+span's bound passes `ANGULAR`, the column's rails are first raised to cubics, as below that the
+collocation holds the direction only to second order, and then each such span is halved on every
+rail of the column, for at most sixteen rounds and 4,096 spans: a column that cannot settle, as
+across a cone's apex where the tangent plane turns, would otherwise halve its way to millions of
+spans.
+Halving the spans never doubles a knot and keeps them even, so the direction settles at fourth
+order, and the coefficients follow it within a factor that rests on the degree alone. A straight
+segment on a plane and a circle on a cone or cylinder about its axis need no refining, as the
+derivative wanted there is affine in the point. Guides with a tangent end are unsupported.
+
 Connections replace the default matching. They split outlines at given points, reusing the first
 point as the seam of a whole circle or ellipse. They then match edges in order from the first
 connection. Holes and unequal edge counts after splitting are unsupported.
