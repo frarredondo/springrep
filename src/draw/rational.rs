@@ -310,7 +310,8 @@ pub(super) fn revolution_faster(
 }
 
 /// Where each of consecutive pieces' polynomials, given by their Bernstein coefficients, changes
-/// sign: inside a piece, as `(piece, s)`, or where one meets the next, as `(piece, 1)`.
+/// sign: inside a piece, as `(piece, s)`, or where one meets the next, as `(piece, 1)`, as where
+/// one that is zero throughout meets one that is not.
 pub(super) fn sign_changes(nets: &[Net]) -> Vec<(usize, f64)> {
     let mut out = Vec::new();
     for (i, net) in nets.iter().enumerate() {
@@ -320,10 +321,7 @@ pub(super) fn sign_changes(nets: &[Net]) -> Vec<(usize, f64)> {
         if let Some(next) = nets.get(i + 1) {
             let before = net.c.iter().rev().find(|c| **c != 0.0);
             let after = next.c.iter().find(|c| **c != 0.0);
-            if before
-                .zip(after)
-                .is_some_and(|(a, b)| (*a > 0.0) != (*b > 0.0))
-            {
+            if before.map(|a| *a > 0.0) != after.map(|b| *b > 0.0) {
                 out.push((i, 1.0));
             }
         }
