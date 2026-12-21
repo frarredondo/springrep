@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 2.6.0
+
 `step::write`, `step::write_with` and `step::write_faces` write an arena of
 sheets, whose shells are in no solid, as one part's surface model: a
 `SHELL_BASED_SURFACE_MODEL` under a `MANIFOLD_SURFACE_SHAPE_REPRESENTATION`, an
