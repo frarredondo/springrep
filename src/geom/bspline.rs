@@ -459,8 +459,10 @@ impl BSpline {
         let pieces = self.pieces(t0, t1);
         let skip =
             |&(lo, hi, span): &(f64, f64, Option<&Span>)| hi <= lo || span.is_some_and(&inside);
-        // Each piece is evaluated at its middle and its end.
-        self.expect_evals(2 * pieces.iter().filter(|p| !skip(p)).count());
+        if self.polys.spans.get().is_none() {
+            // Each piece is evaluated at its middle and its end.
+            self.expect_evals(2 * pieces.iter().filter(|p| !skip(p)).count());
+        }
         let mut last: Option<(f64, Vec3)> = None;
         for piece in pieces {
             if skip(&piece) {
