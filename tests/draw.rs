@@ -1365,6 +1365,51 @@ fn a_ruled_face_draws_its_branch_past_a_span_seen_edge_on() {
 }
 
 #[test]
+fn a_ruled_face_whose_ends_share_no_one_parameter_is_refused() {
+    // The line (10u, 0, 0) ruled to the arc (5 − 5 cos πu, 5 sin πu, 4): no one parameter makes
+    // both ends polynomial or rational. Seen along d, (S_u × S_v)·d changes sign on the arc at
+    // u ≈ 0.4229 and 0.4371, closer together than a sample's step finds.
+    let (bottom, len) = Line::through(Point3::ZERO, Point3::new(10.0, 0.0, 0.0)).unwrap();
+    let bottom = Curve::Line(bottom);
+    let arc = Curve::Circle(Circle {
+        frame: Frame::WORLD.translated(Vec3::new(5.0, 0.0, 4.0)),
+        radius: 5.0,
+    });
+    let side = Surface::Ruled(Box::new(Ruled {
+        a: bottom.clone(),
+        a_range: (0.0, len),
+        b: arc.clone(),
+        b_range: (PI, 0.0),
+    }));
+    let [a0, a1, b0, b1] =
+        [(0.0, 0.0), (10.0, 0.0), (0.0, 4.0), (10.0, 4.0)].map(|(x, z)| Point3::new(x, 0.0, z));
+    let line = |a, b| Span::line(a, b).unwrap();
+    let pieces = [
+        SewPiece::bounded(
+            side,
+            vec![vec![
+                Span::new(bottom, 0.0, len),
+                line(a1, b1),
+                Span::new(arc.clone(), 0.0, PI),
+                line(b0, a0),
+            ]],
+            "side",
+        ),
+        SewPiece::planar(
+            vec![vec![line(a0, a1), line(a1, b1), line(b1, b0), line(b0, a0)]],
+            "flat",
+        )
+        .unwrap(),
+        SewPiece::planar(vec![vec![Span::new(arc, 0.0, PI), line(b0, b1)]], "top").unwrap(),
+    ];
+    let body = sew(&pieces, tol::LINEAR, "wedge").unwrap();
+    assert!(check(&body).is_empty());
+    let d = Vec3::new(-0.044602, -0.781953, -0.621739);
+    let result = scene(&[&body], d, CHORD, false);
+    assert!(matches!(result, Err(Error::Numerical(_))), "{result:?}");
+}
+
+#[test]
 fn a_ruled_half_cylinder_draws_its_grazing_ruling_as_a_line() {
     let (start, end) = (-FRAC_PI_2, FRAC_PI_2);
     let rim = |z: f64| {
