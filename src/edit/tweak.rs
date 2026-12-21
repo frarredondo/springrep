@@ -1646,6 +1646,96 @@ fn moved_meridian(
     None
 }
 
+/// The seam `old` over `range` of a spline face on `from`, moved to the spline `to`, which keeps
+/// its parameters (a fitted offset): the same line of one parameter of `to`, run between the
+/// moved ends `a` and `z`, which the faces beside it may have carried along it. Returned with its
+/// run, which is increasing, and whether it goes from `a` to `z`. `None` where either surface is
+/// no spline, the seam is no line of one parameter, that line of `to` closes on itself (a run
+/// between two of its points could go either way round), a moved end is off it, or the run misses
+/// the old seam's middle as moved.
+fn moved_spline_seam(
+    from: &Surface,
+    to: &Surface,
+    old: &Curve,
+    (t0, t1): (f64, f64),
+    a: Point3,
+    z: Point3,
+) -> Option<(Curve, (f64, f64), bool)> {
+    let (Surface::Nurbs(was), Surface::Nurbs(is)) = (from, to) else {
+        return None;
+    };
+    let uvs: [Vec2; 9] =
+        std::array::from_fn(|k| from.project(old.eval(t0 + (t1 - t0) * k as f64 / 8.0)));
+    let ((u0, u1), (v0, v1)) = was.domain();
+    // A parameter the seam's points agree on, whole periods apart at most.
+    let held = |at: fn(Vec2) -> f64, (lo, hi): (f64, f64), period: Option<f64>| {
+        let m = at(uvs[4]);
+        uvs.iter()
+            .all(|&uv| {
+                let d = at(uv) - m;
+                let d = period.map_or(d, |p| d - (d / p).round() * p);
+                d.abs() <= 1e-9 * (hi - lo)
+            })
+            .then_some(m)
+    };
+    let (along_v, at) = match (
+        held(|uv| uv.x, (u0, u1), was.u_period()),
+        held(|uv| uv.y, (v0, v1), was.v_period()),
+    ) {
+        (Some(u), None) => (true, u),
+        (None, Some(v)) => (false, v),
+        _ => return None,
+    };
+    let line = Curve::Nurbs(Box::new(is.iso_curve(along_v, at)));
+    if line.period().is_some() {
+        return None;
+    }
+    let on = |p: Point3, (lo, hi): (f64, f64)| {
+        let w = line.project(p, lo, hi);
+        (line.eval(w).dist(p) <= tol::LINEAR).then_some(w)
+    };
+    let (wa, wz) = (on(a, line.domain())?, on(z, line.domain())?);
+    let run = (wa.min(wz), wa.max(wz));
+    on(to.eval(uvs[4].x, uvs[4].y), run)?;
+    (wa != wz).then_some((line, run, wa < wz))
+}
+
+/// The normal of `from` at `p`, a point of it, and how far along that normal `to`, the surface
+/// `from` moved to, lies from `p`.
+fn moved_along_normal(from: &Surface, to: &Surface, p: Point3) -> (Vec3, f64) {
+    let uv = from.project(p);
+    let n = from.normal(uv.x, uv.y);
+    let foot = to.project(p);
+    (n, (to.eval(foot.x, foot.y) - p).dot(n))
+}
+
+/// The point `p` where `faces` of `b` were all tangent (a round and the wall it runs into),
+/// carried along their shared normal by the distance they moved, where that lies on every one of
+/// their new surfaces `on`. Moved surfaces that are fitted offsets meet one another only to their
+/// fits, which [`settle`] does not take for a meeting.
+fn carried_where_tangent(
+    b: &Brep,
+    faces: impl IntoIterator<Item = FaceId>,
+    on: &[&Surface],
+    p: Point3,
+) -> Option<Point3> {
+    let normal = |f: FaceId| {
+        let s = &b.face(f).surface;
+        let uv = s.project(p);
+        s.normal(uv.x, uv.y)
+    };
+    let mut faces = faces.into_iter();
+    let first = faces.next()?;
+    let (n, by) = moved_along_normal(&b.face(first).surface, on[0], p);
+    if faces.any(|f| normal(f).cross(n).norm() > tol::TANGENT) {
+        return None;
+    }
+    let q = p + n * by;
+    on.iter()
+        .all(|s| crate::boolean::csi::signed_distance(s, q).abs() <= tol::LINEAR)
+        .then_some(q)
+}
+
 /// The point nearest `p` on every surface of `on`, by Gauss–Newton steps along their normals:
 /// the least move that puts it on all of them where they leave it free (a seam's end on two),
 /// their one meeting where three or more pin it.
@@ -2031,7 +2121,7 @@ fn move_faces_carried(
             Some(q) => Some(q),
             None => meet_near(ctx, b, p, &on, &fixed)?,
         };
-        let Some(q) = q else {
+        let Some(q) = q.or_else(|| carried_where_tangent(b, faces.iter().copied(), &on, p)) else {
             return unsupported("moving a corner whose faces' new surfaces do not meet near it");
         };
         shifted[v.index()] = q.dist(p) > 0.0;
@@ -2119,16 +2209,23 @@ fn move_faces_carried(
             } else {
                 [a, moved_at(0.5), z]
             };
-            let Some(circle) = circle_through(pts[0], pts[1], pts[2]) else {
+            let circle = circle_through(pts[0], pts[1], pts[2]).filter(|circle| {
+                let c = Curve::Circle(circle.clone());
+                [1., 3., 5., 7.].into_iter().all(|k| {
+                    let p = moved_at(k / 8.0);
+                    c.eval(c.project(p, 0.0, TAU)).dist(p) <= tol::LINEAR
+                })
+            });
+            let Some(circle) = circle else {
+                if let Some((c, range, along)) = moved_spline_seam(from, to, old, x.range, a, z) {
+                    let (start, end) = if along { (s, t) } else { (t, s) };
+                    flipped[e.index()] = !along;
+                    edges.push(out.add_edge(c, range, start, end));
+                    continue;
+                }
                 return unsupported("moving a seam that is not a circle");
             };
             let c = Curve::Circle(circle);
-            for k in [1., 3., 5., 7.] {
-                let p = moved_at(k / 8.0);
-                if c.eval(c.project(p, 0.0, TAU)).dist(p) > tol::LINEAR {
-                    return unsupported("moving a seam that is not a circle");
-                }
-            }
             let lo = c.project(pts[0], 0.0, TAU);
             let hi = if x.start == x.end {
                 lo + TAU
@@ -2164,7 +2261,9 @@ fn move_faces_carried(
             Some(mid) => Some(mid),
             None => meet_near(ctx, b, from, &on, &fixed)?,
         };
-        let Some(mid) = mid else {
+        let Some(mid) =
+            mid.or_else(|| carried_where_tangent(b, faces.iter().copied(), &on, old_mid))
+        else {
             return unsupported("moving an edge whose faces' new surfaces do not meet near it");
         };
         // Whether the faces were tangent along the old edge, at its ends and middle.
@@ -2280,6 +2379,34 @@ fn move_faces_carried(
                 .min_by(|p, q| p.0.total_cmp(&q.0))
                 .map(|(_, sc)| sc)
             else {
+                // Moved surfaces that are fitted offsets of faces tangent along the edge touch
+                // there only to their fits: each point of the edge is carried along its face's
+                // normal by the distance the faces moved, and the curve through them fitted.
+                if tangent() {
+                    let f = faces[0];
+                    let (was, is) = (&b.face(f).surface, surface_of(f));
+                    let (_, by) = moved_along_normal(was, is, old_mid);
+                    let at = |t: f64| {
+                        let p = old.eval(t);
+                        let uv = was.project(p);
+                        p + was.normal(uv.x, uv.y) * by
+                    };
+                    let breaks = old.breakpoints(x.range.0, x.range.1);
+                    match fit_offset_curve_in(ctx, &at, x.range, old.period(), &breaks) {
+                        Ok(fit) => {
+                            let c = Curve::BSpline(fit);
+                            if c.eval(x.range.0).dist(a) <= tol::LINEAR
+                                && c.eval(x.range.1).dist(z) <= tol::LINEAR
+                                && lies_on(&c, x.range)
+                            {
+                                edges.push(out.add_edge(c, x.range, s, t));
+                                continue;
+                            }
+                        }
+                        Err(Error::Canceled) => return Err(Error::Canceled),
+                        Err(_) => {}
+                    }
+                }
                 return unsupported("moving an edge whose new faces meet nowhere near it");
             };
             (&best.curve, best.range)

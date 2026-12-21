@@ -9,9 +9,11 @@ pub use crate::sheet::twins::*;
 use crate::{
     Result,
     ctx::Ctx,
+    geom::Curve,
     math::{Frame, Point3, Vec3},
     profile::NamedSegment,
     sew::Span,
+    sweep::SweepOptions,
     topo::{Brep, FaceId},
 };
 
@@ -65,4 +67,26 @@ pub fn revolve(
     ctx.finish(crate::sheet::revolve(
         run, frame, origin, dir, angle, feature,
     ))
+}
+
+/// [`crate::sheet::along_curve`], under `ctx`.
+pub fn along_curve(
+    ctx: &Ctx,
+    run: &[NamedSegment],
+    sketch: &Frame,
+    path: &Curve,
+    range: (f64, f64),
+    options: &SweepOptions,
+    feature: &str,
+) -> Result<Brep> {
+    ctx.poll()?;
+    ctx.finish(crate::sheet::along_curve(
+        run, sketch, path, range, options, feature,
+    ))
+}
+
+/// [`crate::sheet::loft`], under `ctx`.
+pub fn loft(ctx: &Ctx, runs: &[&[Span]], ruled: bool, feature: &str) -> Result<Brep> {
+    ctx.poll()?;
+    ctx.finish(crate::sheet::loft(runs, ruled, feature))
 }

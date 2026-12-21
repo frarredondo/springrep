@@ -16,6 +16,19 @@ its id, so faces that carry the same names, or none, can be named apart.
 `Brep::rename_faces` can't do that, since its closure sees a name and not the
 face (#770).
 
+`step::Import` has `edge_sources` and `vertex_sources` beside `face_sources`:
+the `EDGE_CURVE`s each edge was read from, each a `step::EdgeSource` with its
+id and whether the edge runs against it, from its `edge_end` to its
+`edge_start`, and the `VERTEX_POINT`s each vertex was read from. An edge or
+vertex the read joins from the two sides of a contact lists both, the kept one
+first, and both halves of an edge it splits list it. An edge or vertex the read
+makes, such as a seam or a pole, has none. Like `face_sources`, the ids name
+instances in the file read only: the same solid written again may number them
+otherwise.
+`Import::body_copy` copies one body into a `step::BodyCopy` that gives, by the
+copy's ids, the import's id of each face, edge and vertex it copies, so each of
+the import's tables by id reads through it (#772).
+
 `step::Body` has `material`, a `step::Material` with an `id` and a `name`: the
 material of the product whose shape holds the solid. It is read from a
 representation named `material name` of a property of the product's definition
@@ -98,6 +111,20 @@ samples are now read once for all the points a healed edge projects onto its two
 faces, and only those that may be the nearest are placed on the surface. A
 21-solid assembly of sectors cut from revolved spline profiles reads in 4.6 s
 instead of 21 s, and in 46 CPU seconds instead of 274 (#810).
+
+`sheet::along_curve` sweeps an open or closed run of named segments along a
+curve, as `sweep::along_curve_with` sweeps a profile and under its rules for the
+sketch, frame, twist and scale, and returns the walls as a sheet without caps.
+The run is checked and named as in `sheet::extrude`, and each face fronts along
+its segment's tangent crossed with the sketch normal, carried along the path. On
+a straight untwisted path square to the sketch it is `sheet::extrude` (#771).
+
+`sheet::loft` lofts a sheet between runs of 3D spans, as `sheet::fill` takes
+them, ruled or smooth as `loft::loft` builds its sides. The runs are all open or
+all closed, pair span to span from their first span, and span `i` gives face `i`,
+named `side`. Each span is followed as given, nothing is turned, and each face
+fronts along its run's direction crossed with the direction across the runs.
+Runs of different counts are refused as unsupported (#771).
 
 `loft::loft_with` takes `EndCondition::Tangent`, an end whose sides leave the
 section along the faces beside it. Its `TangentEnd` holds one list of surfaces
