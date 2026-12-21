@@ -240,14 +240,19 @@ in the rail's parameter from the vertex direction's turn at one end to the other
 where the vertices are, and with no jump at a vertex whose meeting line leans along the segment,
 which no spline could follow to `ANGULAR`. Each is the magnitude times the same mean length long, in
 homogeneous form with the weight's derivative zero, so a control point off the curve takes its
-derivative from the curve's points. Midway between Greville points the derivative must lie in the
-tangent plane within `ANGULAR`. Where it does not, the column's rails are first raised to cubics, as
-below that the collocation holds the direction only to second order, and then each knot span
-holding such a point is halved on every rail of the column, for at most sixteen rounds. Halving the
-spans rather than inserting at the failing points never doubles a knot and keeps the spans even, so
-the direction settles at fourth order. A straight segment on a plane and a circle on a cone or
-cylinder about its axis need no refining, as the derivative wanted there is affine in the point.
-Guides with a tangent end are unsupported.
+derivative from the curve's points. Then over each knot span the derivative must be proved to lie in
+the tangent plane within `ANGULAR`. The normal of a plane, sphere, cylinder or cone is affine in the
+point, up to its length and, off a cone, a gap between its signed radius and the distance from its
+axis. So on a span, the derivative's products with the normal, with itself and with the normal's
+length are polynomials in homogeneous form, and their Bernstein coefficients bound the sine of the
+angle by which it leaves the plane. The cone's gap is taken at the span's middle and what is left
+bounded too. Other surfaces are unsupported. Where a span's bound passes `ANGULAR`, the column's
+rails are first raised to cubics, as below that the collocation holds the direction only to second
+order, and then each such span is halved on every rail of the column, for at most sixteen rounds.
+Halving the spans never doubles a knot and keeps them even, so the direction settles at fourth
+order, and the coefficients follow it within a factor that rests on the degree alone. A straight
+segment on a plane and a circle on a cone or cylinder about its axis need no refining, as the
+derivative wanted there is affine in the point. Guides with a tangent end are unsupported.
 
 Connections replace the default matching. They split outlines at given points, reusing the first
 point as the seam of a whole circle or ellipse. They then match edges in order from the first

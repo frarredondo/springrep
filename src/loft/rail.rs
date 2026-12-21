@@ -562,7 +562,7 @@ pub(crate) fn basis(degree: usize, knots: &[f64], t: f64) -> Vec<f64> {
     nb
 }
 
-fn binomial(n: usize, k: usize) -> f64 {
+pub(super) fn binomial(n: usize, k: usize) -> f64 {
     (0..k).fold(1.0, |acc, i| acc * (n - i) as f64 / (i + 1) as f64)
 }
 

@@ -1,19 +1,21 @@
 //! Tangent loft ends: the sides leave an end section along the faces beside it. Each column's
 //! derivative across the sections at its control points on the end row is set by collocation at
 //! the Greville points of its rail there (C. de Boor, "A Practical Guide to Splines", Springer,
-//! 1978). Where the derivative leaves the tangent planes between those points, the column is
-//! raised to a cubic and its spans there halved by knot insertion until it lies in them.
+//! 1978). On each knot span the Bernstein coefficients of the derivative's products with the
+//! normal of a plane, cylinder, cone or sphere bound how far it leaves the tangent plane. Where the
+//! bound passes the angular tolerance, the column is raised to a cubic and those spans halved by
+//! knot insertion until every span's bound is within it.
 
 use super::{
     ColumnEnds,
-    rail::{Hom, Rail, basis},
+    rail::{Hom, Rail, basis, binomial},
     skin::nurbs_curve,
 };
 use crate::{
     Error, Result,
     error::invalid,
     geom::Surface,
-    math::{Point3, Vec3},
+    math::{Frame, Point3, Vec3},
     numeric::{BandLu, SparseRow},
     tol,
 };
@@ -125,7 +127,7 @@ fn corners(columns: &[Vec<Rail>], end: &End) -> Result<Vec<Vec3>> {
 
 /// The homogeneous derivative at each control point of `rail` that is `end.length` long at every
 /// Greville point, along `corners` at the rail's two ends and square to the rail in the tangent
-/// plane of `surface` between them; and the parameters between Greville points where it leaves the
+/// plane of `surface` between them; and the middle of each knot span over which it may leave the
 /// tangent plane by more than the angular tolerance.
 fn fit(
     rail: &Rail,
@@ -176,26 +178,183 @@ fn fit(
         rows.push((first, b[first..=last].to_vec()));
     }
     BandLu::factor(&rows)?.solve(&mut x);
-    let mut wanting = Vec::new();
-    for w in greville.windows(2) {
-        let u = 0.5 * (w[0] + w[1]);
-        let b = basis(p, &rail.knots, u);
-        let mut d = Vec3::ZERO;
-        for (b, h) in b.iter().zip(&x) {
-            d += Vec3::new(h[0], h[1], h[2]) * *b;
-        }
-        if leaves_plane(d, normal_at(surface, curve.eval(u))?) {
-            wanting.push(u);
-        }
-    }
+    let normal = Normal::of(surface).ok_or_else(|| {
+        Error::Unsupported(
+            "a tangent loft end beside a surface other than a plane, cylinder, cone or sphere"
+                .into(),
+        )
+    })?;
+    let derivative = Rail {
+        degree: p,
+        knots: rail.knots.clone(),
+        pw: x.clone(),
+    };
+    let wanting = bezier_pieces(rail.clone())
+        .into_iter()
+        .zip(bezier_pieces(derivative))
+        .filter(|((_, r), (_, d))| {
+            let bound = out_of_plane(&normal, r, d);
+            bound.is_nan() || bound > tol::ANGULAR
+        })
+        .map(|((span, _), _)| 0.5 * (span.0 + span.1))
+        .collect();
     Ok((x, wanting))
 }
 
-/// Whether the derivative `d` fails to lie in the tangent plane of unit `normal` within the angular
-/// tolerance.
-fn leaves_plane(d: Vec3, normal: Vec3) -> bool {
-    d.unit()
-        .is_none_or(|dir| dir.dot(normal).abs() > tol::ANGULAR)
+/// How the normal of a surface beside a tangent end runs with the point: in a form whose products
+/// with a rail's Bézier pieces are polynomials, which their Bernstein coefficients bound (G. Farin,
+/// "Curves and Surfaces for CAGD", 5th ed., Morgan Kaufmann, 2002, the convex hull property and
+/// the product of Bernstein polynomials).
+enum Normal {
+    /// A plane's, the same everywhere.
+    Fixed(Vec3),
+    /// A sphere's, along the point less the centre.
+    Center(Point3),
+    /// A cylinder's or a cone's about the unit `axis` through `origin`: at a point whose part
+    /// square to the axis is `ρ`, along `ρ cos a − axis·r sin a`, `r` the signed radius
+    /// `radius + h tan a` at the point's height `h`, which on the surface is `±|ρ|`.
+    Axis {
+        origin: Point3,
+        axis: Vec3,
+        radius: f64,
+        half_angle: f64,
+    },
+}
+
+impl Normal {
+    fn of(surface: &Surface) -> Option<Normal> {
+        let axis = |frame: &Frame, radius, half_angle| Normal::Axis {
+            origin: frame.origin,
+            axis: frame.z,
+            radius,
+            half_angle,
+        };
+        match surface {
+            Surface::Plane(p) => Some(Normal::Fixed(p.frame.z)),
+            Surface::Sphere(s) => Some(Normal::Center(s.frame.origin)),
+            Surface::Cylinder(c) => Some(axis(&c.frame, c.radius, 0.0)),
+            Surface::Cone(c) => Some(axis(&c.frame, c.radius, c.half_angle)),
+            _ => None,
+        }
+    }
+}
+
+/// The Bézier control points of `rail` on each of its knot spans, with the span, by inserting every
+/// inner knot up to the degree.
+fn bezier_pieces(mut rail: Rail) -> Vec<((f64, f64), Vec<Hom>)> {
+    let p = rail.degree;
+    let mut breaks = rail.knots.clone();
+    breaks.dedup();
+    for &t in &breaks[1..breaks.len() - 1] {
+        while rail.knots.iter().filter(|&&k| k == t).count() < p {
+            rail.insert(t);
+        }
+    }
+    breaks
+        .windows(2)
+        .enumerate()
+        .map(|(k, w)| ((w[0], w[1]), rail.pw[k * p..=k * p + p].to_vec()))
+        .collect()
+}
+
+/// A bound on the sine of the angle by which the derivative leaves the tangent plane of the
+/// surface beside the rail over one span, from the Bézier pieces of the rail and of the derivative
+/// there; infinite where the derivative or the normal may vanish.
+fn out_of_plane(normal: &Normal, rail: &[Hom], d: &[Hom]) -> f64 {
+    let xyz = |h: &Hom| Vec3::new(h[0], h[1], h[2]);
+    let d: Vec<Vec3> = d.iter().map(xyz).collect();
+    let most = |c: Vec<f64>| c.into_iter().fold(0.0, |m: f64, c| m.max(c.abs()));
+    let lowest = |c: Vec<f64>| c.into_iter().fold(f64::INFINITY, f64::min);
+    let least = |c: Vec<f64>| lowest(c).max(0.0).sqrt();
+    let dot = |a: &[Vec3], b: &[Vec3]| product(a, b, |a, b| a.dot(b));
+    let (across, size) = match *normal {
+        Normal::Fixed(n) => (most(d.iter().map(|d| d.dot(n)).collect()), 1.0),
+        Normal::Center(c) => {
+            let n: Vec<Vec3> = rail.iter().map(|h| xyz(h) - c * h[3]).collect();
+            (most(dot(&n, &d)), least(dot(&n, &n)))
+        }
+        Normal::Axis {
+            origin,
+            axis,
+            radius,
+            half_angle,
+        } => {
+            let (sin, cos) = half_angle.sin_cos();
+            let parts = |h: &Hom| {
+                let q = xyz(h) - origin * h[3];
+                let up = q.dot(axis);
+                (q - axis * up, radius * h[3] + up * half_angle.tan())
+            };
+            let (radial, signed): (Vec<Vec3>, Vec<f64>) = rail.iter().map(parts).unzip();
+            // Off the cone its normal is still along `ρ cos a − axis·(±|ρ|) sin a`, but `±|ρ|`
+            // is no longer the signed radius. It is taken as the radius moved by their gap at
+            // the span's middle, which leaves at most | |ρ|² − m² | / |ρ|, `m` the moved radius.
+            let middle = middle(rail);
+            let (rho, r) = parts(&middle);
+            let side = r.signum();
+            let gap = (side * rho.norm() - r) / middle[3];
+            let moved: Vec<f64> = signed
+                .iter()
+                .zip(rail)
+                .map(|(r, h)| r + gap * h[3])
+                .collect();
+            let n: Vec<Vec3> = radial
+                .iter()
+                .zip(&moved)
+                .map(|(&q, m)| q * cos - axis * (m * sin))
+                .collect();
+            let squared = dot(&radial, &radial);
+            let size = least(squared.clone());
+            let off = if sin == 0.0 {
+                0.0
+            } else if lowest(moved.iter().map(|m| m * side).collect()) <= 0.0 {
+                f64::INFINITY
+            } else {
+                let rest = squared
+                    .iter()
+                    .zip(product(&moved, &moved, |a, b| a * b))
+                    .map(|(a, b)| a - b)
+                    .collect();
+                let rise = most(d.iter().map(|d| d.dot(axis)).collect());
+                sin.abs() * most(rest) / size * rise
+            };
+            (most(dot(&n, &d)) + off, size)
+        }
+    };
+    let below = size * least(dot(&d, &d));
+    if below > 0.0 {
+        across / below
+    } else {
+        f64::INFINITY
+    }
+}
+
+/// The point at the middle of the span of the Bézier piece `pw` (de Casteljau's algorithm).
+fn middle(pw: &[Hom]) -> Hom {
+    let mut pw = pw.to_vec();
+    while pw.len() > 1 {
+        pw = pw
+            .windows(2)
+            .map(|w| std::array::from_fn(|k| 0.5 * (w[0][k] + w[1][k])))
+            .collect();
+    }
+    pw[0]
+}
+
+/// The Bernstein coefficients of the product of two polynomials given by theirs on one span,
+/// multiplied term by term with `times`.
+fn product<T: Copy>(a: &[T], b: &[T], times: impl Fn(T, T) -> f64) -> Vec<f64> {
+    let (m, n) = (a.len() - 1, b.len() - 1);
+    let mut c = vec![0.0; m + n + 1];
+    for (i, &a) in a.iter().enumerate() {
+        for (j, &b) in b.iter().enumerate() {
+            c[i + j] += binomial(m, i) * binomial(n, j) * times(a, b);
+        }
+    }
+    for (k, c) in c.iter_mut().enumerate() {
+        *c /= binomial(m + n, k);
+    }
+    c
 }
 
 /// The unit normal of `surface` at `p`, which must lie on it.
@@ -229,9 +388,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_vanishing_derivative_does_not_lie_in_the_tangent_plane() {
-        assert!(leaves_plane(Vec3::ZERO, Vec3::Z));
-        assert!(!leaves_plane(Vec3::X, Vec3::Z));
-        assert!(leaves_plane(Vec3::new(1.0, 0.0, 1e-9), Vec3::Z));
+    fn a_derivative_that_may_vanish_is_not_bounded_into_the_tangent_plane() {
+        let rail = [[0.0, 0.0, 0.0, 1.0], [1.0, 0.0, 0.0, 1.0]];
+        let plane = Normal::Fixed(Vec3::Z);
+        let bound = |a: [f64; 3], b: [f64; 3]| {
+            out_of_plane(
+                &plane,
+                &rail,
+                &[[a[0], a[1], a[2], 0.0], [b[0], b[1], b[2], 0.0]],
+            )
+        };
+        assert_eq!(bound([0.0, 1.0, 0.0], [0.0, 1.0, 0.0]), 0.0);
+        assert!(bound([0.0, 1.0, 1e-9], [0.0, 1.0, 1e-9]) > tol::ANGULAR);
+        assert!(bound([0.0; 3], [0.0; 3]).is_infinite());
+        assert!(bound([0.0, 1.0, 0.0], [0.0, -1.0, 0.0]).is_infinite());
     }
 }
