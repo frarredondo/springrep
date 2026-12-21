@@ -198,9 +198,6 @@ pub(crate) type WithinTurns = Arc<(crate::topo::Brep, Vec<crate::topo::FaceId>)>
 /// What queries derive from a whole arena, kept for as long as the arena stays as it is.
 #[derive(Default)]
 pub(crate) struct ArenaMemo {
-    /// The vertices of each face's pole edges, in the order of its loops and coedges, for faces
-    /// of many loops whose keys ask for them (see [`crate::topo::Brep::uv_key`]).
-    pub poles: Mutex<HashMap<crate::topo::FaceId, Arc<[Point3]>>>,
     /// The mesh that seeds exact searches (see [`crate::mesh::seed_mesh`]).
     pub seed: OnceLock<Result<Arc<SeedMesh>>>,
     /// That mesh's triangles and the tree over them, for rays.
@@ -212,18 +209,39 @@ pub(crate) struct ArenaMemo {
     pub faces: OnceLock<Result<Arc<crate::distance::Meshed>>>,
     /// The solid the arena is an affine image of, where [`crate::edit::affine`] built it so.
     pub preimage: OnceLock<crate::rays::Preimage>,
-    /// The checker's record of the flags it found the arena sound with, a bit for each (see
-    /// `check::remembered`): written and read by the checker alone.
-    pub sound: AtomicU64,
     /// `step::turns::within_turns` cut geometry and piece-to-source map, kept so repeated writes
     /// cut and check once while taking current face names from the solid being written.
     pub within_turns: OnceLock<Option<WithinTurns>>,
 }
 
-/// One arena's memo. A copy of the arena shares it, its geometry being the same, until either
-/// changes and starts a fresh one. Never part of equality.
+/// The vertices of each face's pole edges, in the order of its loops and coedges, for faces of
+/// many loops whose keys ask for them (see [`crate::topo::Brep::uv_key`]).
+pub(crate) type PoleMap = Mutex<HashMap<crate::topo::FaceId, Arc<[Point3]>>>;
+
+/// Lightweight metadata kept for an arena independently of [`ArenaMemo`], so checking a solid or
+/// caching multi-loop face poles does not initialise heavy query caches before a query runs.
+#[derive(Default)]
+pub(crate) struct LightMemo {
+    /// The checker's record of the flags it found the arena sound with, a bit for each (see
+    /// `check::remembered`): written and read by the checker alone.
+    pub sound: AtomicU64,
+    /// The vertices of each multi-loop face's pole edges, initialised lazily.
+    pub poles: OnceLock<PoleMap>,
+}
+
+/// One arena's memos: a separate heavy query memo ([`ArenaMemo`]) and a lightweight record
+/// (`sound`, `poles`). Copies share the lightweight record once a check, multi-loop pole lookup, or
+/// heavy query has run, and share the heavy memo only if it was already initialised before
+/// cloning; any change detaches both. Never part of equality.
+///
+/// Field order matters: `Brep::arena` publishes `light` before `heavy`, and `#[derive(Clone)]`
+/// reads fields in declaration order. Reading `heavy` first ensures any clone that observes a
+/// populated `heavy` also observes the `light` already published ahead of it.
 #[derive(Clone, Default)]
-pub(crate) struct Arena(pub OnceLock<Arc<ArenaMemo>>);
+pub(crate) struct Arena {
+    pub heavy: OnceLock<Arc<ArenaMemo>>,
+    pub light: OnceLock<Arc<LightMemo>>,
+}
 
 impl PartialEq for Arena {
     fn eq(&self, _: &Arena) -> bool {
@@ -358,15 +376,35 @@ mod tests {
             }),
         ];
         let whole = block();
+        assert!(crate::check::check(&whole).is_empty());
+        assert_ne!(whole.sound().load(super::Ordering::Acquire), 0);
+        let _ = whole.poles();
         let kept = mesh::seed_mesh(&whole).unwrap();
+        let kept_light = whole.arena.light.get().unwrap().clone();
         for (name, change) in changes {
             let mut b = whole.clone();
             assert!(Arc::ptr_eq(&mesh::seed_mesh(&b).unwrap(), &kept), "{name}");
+            assert!(
+                Arc::ptr_eq(b.arena.light.get().unwrap(), &kept_light),
+                "{name}"
+            );
+            assert_ne!(b.sound().load(super::Ordering::Acquire), 0, "{name}");
+            assert!(b.arena.light.get().unwrap().poles.get().is_some(), "{name}");
             change(&mut b);
-            assert!(b.arena.0.get().is_none(), "{name}");
+            assert!(b.arena.heavy.get().is_none(), "{name}");
+            assert!(b.arena.light.get().is_none(), "{name}");
             // The solid it was copied from stays as it was, and so does what is kept about it.
             assert!(
                 Arc::ptr_eq(&mesh::seed_mesh(&whole).unwrap(), &kept),
+                "{name}"
+            );
+            assert!(
+                Arc::ptr_eq(whole.arena.light.get().unwrap(), &kept_light),
+                "{name}"
+            );
+            assert_ne!(whole.sound().load(super::Ordering::Acquire), 0, "{name}");
+            assert!(
+                whole.arena.light.get().unwrap().poles.get().is_some(),
                 "{name}"
             );
         }
@@ -410,5 +448,139 @@ mod tests {
             &crate::distance::Selection::body(&b),
         );
         assert!((d.unwrap().distance - 20.0).abs() <= 1e-9);
+    }
+
+    fn assert_post_query_clone_shares_arena(body: &Brep, probes: &[(Point3, Side)]) {
+        let rays = Rays::new(body).unwrap();
+        for &(p, want) in probes {
+            assert_eq!(rays.side(p), want);
+        }
+        let shared = body.clone();
+        assert!(Arc::ptr_eq(
+            body.arena.heavy.get().unwrap(),
+            shared.arena.heavy.get().unwrap()
+        ));
+        assert!(Arc::ptr_eq(
+            body.arena.light.get().unwrap(),
+            shared.arena.light.get().unwrap()
+        ));
+        let shared_rays = Rays::new(&shared).unwrap();
+        for &(p, want) in probes {
+            assert_eq!(shared_rays.side(p), want);
+        }
+    }
+
+    #[test]
+    fn checked_solid_clone_does_not_pin_rays_cache_on_original() {
+        use std::f64::consts::PI;
+
+        let b = primitive::block(&Frame::WORLD, Vec3::new(40.0, 20.0, 15.0), "box").unwrap();
+        let edges: Vec<_> = b.edge_ids().collect();
+        let fb = crate::blend::fillet_edges(&b, &edges, 3.0, "f").unwrap();
+        let hole = primitive::cylinder(
+            &Frame::new(Point3::new(20.0, 10.0, -2.0), Vec3::Z, Vec3::X).unwrap(),
+            4.0,
+            20.0,
+            "h",
+        )
+        .unwrap();
+        let body = crate::boolean::difference(&fb, &hole).unwrap();
+        assert!(crate::check::check(&body).is_empty());
+        assert!(
+            body.arena.heavy.get().is_none(),
+            "check must not initialise ArenaMemo before a query runs"
+        );
+
+        let probe = Point3::new(20.0, 10.0, 7.5);
+        let (clone_side, clone_content) = {
+            let clone = body.clone();
+            assert!(crate::check::check(&clone).is_empty());
+            let rays = Rays::new(&clone).unwrap();
+            let s = rays.side(probe);
+            assert!(clone.arena.heavy.get().is_some());
+            (s, clone.content())
+        };
+        assert!(
+            body.arena.heavy.get().is_none(),
+            "dropping a queried clone must not leave ArenaMemo populated on an unqueried original"
+        );
+        assert_eq!(body.content(), clone_content);
+        assert_eq!(body.face_count(), 27);
+        assert_eq!(clone_side, Side::Outside);
+        // Steiner volume of (34 x 14 x 9) + ball(r=3), less the through cylinder(r=4, h=15).
+        let expected_vol = 9732.0 + 309.0 * PI;
+        assert!((crate::measure::volume(&body) - expected_vol).abs() <= 1e-5);
+
+        assert_post_query_clone_shares_arena(&body, &[(probe, clone_side)]);
+    }
+
+    #[test]
+    fn multi_loop_face_poles_do_not_pin_rays_cache_on_original() {
+        use crate::math::Vec2;
+        use crate::profile::{NamedSegment as S, Profile, ProfileLoop};
+        use std::f64::consts::PI;
+
+        let mut loops = Vec::with_capacity(101);
+        let corners = [
+            Vec2::new(0.0, 0.0),
+            Vec2::new(100.0, 0.0),
+            Vec2::new(100.0, 100.0),
+            Vec2::new(0.0, 100.0),
+        ];
+        loops.push(ProfileLoop {
+            segments: (0..4)
+                .map(|i| S::line(corners[i], corners[(i + 1) % 4], &format!("e{i}")))
+                .collect(),
+        });
+        for iy in 0..10 {
+            for ix in 0..10 {
+                let c = Vec2::new(5.0 + ix as f64 * 10.0, 5.0 + iy as f64 * 10.0);
+                loops.push(ProfileLoop {
+                    segments: vec![
+                        S::arc(c, 2.0, 0.0, -PI, &format!("h_{ix}_{iy}_a")),
+                        S::arc(c, 2.0, -PI, -PI, &format!("h_{ix}_{iy}_b")),
+                    ],
+                });
+            }
+        }
+        let mut body =
+            crate::sweep::extrude(&Profile { loops }, &Frame::WORLD, 4.0, "plate").unwrap();
+        assert!(body.arena.heavy.get().is_none());
+        let multi = body
+            .face_ids()
+            .find(|&f| body.face(f).loops.len() > 8)
+            .unwrap();
+        // Reset caches so this check isolates `face_poles` from `extrude`'s internal `check`.
+        body.changed();
+        assert!(body.face_poles(multi).is_empty());
+        assert!(body.arena.light.get().is_some());
+        assert!(
+            body.arena.heavy.get().is_none(),
+            "face_poles on a multi-loop face must not initialise ArenaMemo"
+        );
+
+        let probe_in = Point3::new(50.0, 50.0, 2.0);
+        let probe_out = Point3::new(5.0, 5.0, 2.0);
+        let (clone_sides, clone_content) = {
+            let clone = body.clone();
+            let rays = Rays::new(&clone).unwrap();
+            let s = (rays.side(probe_in), rays.side(probe_out));
+            assert!(clone.arena.heavy.get().is_some());
+            (s, clone.content())
+        };
+        assert!(
+            body.arena.heavy.get().is_none(),
+            "dropping a queried clone of a multi-loop solid must not populate original's ArenaMemo"
+        );
+        assert_eq!(body.content(), clone_content);
+        assert_eq!(body.face_count(), 206);
+        assert_eq!(clone_sides, (Side::Inside, Side::Outside));
+        let expected_vol = 4.0 * (10000.0 - 400.0 * PI);
+        assert!((crate::measure::volume(&body) - expected_vol).abs() <= 1e-5);
+
+        assert_post_query_clone_shares_arena(
+            &body,
+            &[(probe_in, Side::Inside), (probe_out, Side::Outside)],
+        );
     }
 }

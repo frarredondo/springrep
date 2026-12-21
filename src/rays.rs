@@ -360,9 +360,8 @@ impl<'a> Rays<'a> {
     /// it either.
     pub fn new(b: &'a Brep) -> Result<Rays<'a>> {
         let mapped = b
-            .arena()
-            .preimage
-            .get()
+            .arena_if_init()
+            .and_then(|a| a.preimage.get())
             .and_then(|pre| mapped::Mapped::new(pre, widest(b)))
             .map(Box::new);
         let rays = Rays {
