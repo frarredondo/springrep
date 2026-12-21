@@ -25,7 +25,7 @@ use crate::{
     },
     math::{Frame, Point3, Transform, Vec2, Vec3},
     measure::{bbox, in_face, in_face_in_bounds, uv_bounds, uv_polygons},
-    numeric::{bisect, roots, solve_dense},
+    numeric::{bisect, solve_dense},
     rays::Rays,
     tol,
     topo::{Brep, EdgeId, FaceId},
@@ -806,7 +806,7 @@ fn outlines(
             return Ok(vec![(StrokeCurve::Kernel(Curve::Circle(circle)), 0.0, TAU)]);
         }
         Surface::Torus(t) if t.major > t.minor => return Ok(torus_outlines(t, d)),
-        Surface::Revolution(r) => return Ok(revolution_outlines(s, r, polys, d)),
+        Surface::Revolution(r) => return revolution_outlines(s, r, polys, d),
         Surface::Ruled(r) => return ruled_outlines(s, r, polys, d),
         Surface::Nurbs(n) => return spline::outlines(ctx, s, n, polys, d),
         _ => return Ok(Vec::new()),
@@ -994,16 +994,16 @@ fn revolution_outlines(
     r: &Revolution,
     polys: &[Vec<Vec2>],
     d: Vec3,
-) -> Vec<(StrokeCurve, f64, f64)> {
+) -> Result<Vec<(StrokeCurve, f64, f64)>> {
     let a = r.axis;
     let axial = a.cross(d).norm() <= tol::ANGULAR;
     let square = a.dot(d).abs() <= tol::ANGULAR;
     let (lo, hi) = uv_bounds(polys);
     if lo.y >= hi.y {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     let Some(mut radial) = r.meridian_radial() else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
     let off_axis = |p: Point3| {
         let q = p - r.origin;
@@ -1016,14 +1016,14 @@ fn revolution_outlines(
                 .iter()
                 .any(|&p| signed_radius(p) < -tol::LINEAR) =>
         {
-            return Vec::new();
+            return Ok(Vec::new());
         }
         Curve::Nurbs(n)
             if n.control_points()
                 .iter()
                 .any(|&p| signed_radius(p) < -tol::LINEAR) =>
         {
-            return Vec::new();
+            return Ok(Vec::new());
         }
         Curve::BSpline(_) | Curve::Nurbs(_) => (),
         _ => {
@@ -1034,7 +1034,7 @@ fn revolution_outlines(
                 .fold((0.0_f64, 0.0_f64), |(min, max), x| (min.min(x), max.max(x)));
             if min < -tol::LINEAR {
                 if max > tol::LINEAR {
-                    return Vec::new();
+                    return Ok(Vec::new());
                 }
                 radial = -radial;
             }
@@ -1080,7 +1080,7 @@ fn revolution_outlines(
             }
         }
     }
-    out
+    Ok(out)
 }
 
 /// The outline of a revolution over its meridian from `v0` to `v1`, seen along `d` off its axis
@@ -1088,7 +1088,9 @@ fn revolution_outlines(
 /// meridian between the turns, where the outline meets `u = phase` or `phase + π`, has a branch
 /// on either side of `phase`. A stroke takes `v` where the outline turns round the axis no faster
 /// than it runs along the meridian, in lengths, and `u` elsewhere, cut where it switches. A stroke
-/// by `u` runs through a turn from one branch to the other.
+/// by `u` runs through a turn from one branch to the other. Where it switches is found exactly,
+/// so a meridian that cannot be cut into rational Bézier pieces, as past a spline's end, is
+/// refused.
 fn oblique_revolution_outlines(
     s: &Surface,
     r: &Revolution,
@@ -1096,7 +1098,7 @@ fn oblique_revolution_outlines(
     v0: f64,
     v1: f64,
     d: Vec3,
-) -> Vec<(StrokeCurve, f64, f64)> {
+) -> Result<Vec<(StrokeCurve, f64, f64)>> {
     let axis = r.axis;
     let azimuth = axis.cross(radial);
     let outline = |parameter| RevolutionOutline {
@@ -1136,15 +1138,11 @@ fn oblique_revolution_outlines(
             continue;
         }
         let mut ends = vec![a];
-        let switches = revolution_switches(r, &probe, a, b).unwrap_or_else(|| {
-            let mut spans = vec![a];
-            spans.extend(r.curve.breakpoints(a, b));
-            spans.push(b);
-            let sampled = spans.windows(2);
-            sampled
-                .flat_map(|span| roots(&mut |v| faster(v), span[0], span[1], 16))
-                .collect()
-        });
+        let Some(switches) = revolution_switches(r, &probe, a, b) else {
+            return Err(Error::Numerical(
+                "a revolution's meridian is not cut into pieces to find its outline over".into(),
+            ));
+        };
         ends.extend(switches.into_iter().filter(|&v| v > a && v < b));
         // Between two turns on one side the cosine turns back, where the outline takes `v`.
         if turn_a.is_some() && turn_a == turn_b {
@@ -1191,9 +1189,10 @@ fn oblique_revolution_outlines(
             out.push((angle, phase + t0, phase + t1));
         }
     }
-    out.into_iter()
+    Ok(out
+        .into_iter()
         .map(|(o, t0, t1)| (StrokeCurve::RevolutionOutline(o), t0, t1))
-        .collect()
+        .collect())
 }
 
 /// Where, from `v0` to `v1`, the outline `o` of the revolution `r` switches between turning round
@@ -1730,7 +1729,7 @@ fn sample(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{geom::NurbsSurface, primitive};
+    use crate::{geom::NurbsSurface, numeric::roots, primitive};
 
     #[test]
     fn each_closed_extrusion_outline_is_drawn_once_from_the_face_start() {
