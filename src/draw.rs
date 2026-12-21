@@ -2006,6 +2006,78 @@ mod tests {
     }
 
     #[test]
+    fn a_ruled_face_to_a_point_given_by_a_curves_one_parameter_finds_its_roots_exactly() {
+        // A quadratic ruled to the point at angle 0.3 of a circle, and a quarter circle ruled to
+        // the point at 0.4 of that quadratic: each end over one parameter is a point.
+        let bend = crate::geom::BSpline::new(
+            2,
+            vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            vec![
+                Point3::new(0.0, 0.0, 0.0),
+                Point3::new(5.0, 0.0, 6.0),
+                Point3::new(10.0, 0.0, 0.0),
+            ],
+        )
+        .unwrap();
+        let circle = Curve::Circle(Circle {
+            frame: Frame::WORLD.translated(Vec3::new(5.0, 8.0, 3.0)),
+            radius: 4.0,
+        });
+        let faces = [
+            Ruled {
+                a: Curve::BSpline(bend.clone()),
+                a_range: (0.0, 1.0),
+                b: circle.clone(),
+                b_range: (0.3, 0.3),
+            },
+            Ruled {
+                a: circle,
+                a_range: (0.0, FRAC_PI_2),
+                b: Curve::BSpline(bend),
+                b_range: (0.4, 0.4),
+            },
+        ];
+        for r in faces {
+            let s = Surface::Ruled(Box::new(r.clone()));
+            for d in [
+                Vec3::X,
+                Vec3::new(1.0, 2.0, -0.5),
+                Vec3::new(-0.3, 1.0, 0.7),
+            ] {
+                let d = d.unit().unwrap();
+                let exact = ruled_end_roots(&r, d, &[0.0, 1.0]);
+                let Some(exact) = exact else {
+                    panic!("{r:?} has no exact roots");
+                };
+                let mut sampled = Vec::new();
+                for v in [0.0, 1.0] {
+                    let mut g = |u: f64| {
+                        let (_, su, sv) = s.d1(u, v);
+                        su.cross(sv).dot(d)
+                    };
+                    // Along the end that is a point, g is zero throughout.
+                    let found = roots(&mut g, 0.0, 1.0, 20_000);
+                    if found.len() < 100 {
+                        sampled.extend(found.into_iter().filter(|&u| u > 1e-9 && u < 1.0 - 1e-9));
+                    }
+                }
+                for u in &sampled {
+                    assert!(
+                        exact.iter().any(|e| (e - u).abs() <= 1e-9),
+                        "{u} in {exact:?}"
+                    );
+                }
+                for e in &exact {
+                    assert!(
+                        sampled.iter().any(|u| (e - u).abs() <= 1e-9),
+                        "{e} in {sampled:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn distant_blocks_do_not_add_cross_body_chord_work() {
         let size = Vec3::new(20.0, 20.0, 20.0);
         let a = primitive::block(&Frame::WORLD, size, "a").unwrap();
