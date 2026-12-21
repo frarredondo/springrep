@@ -54,9 +54,9 @@ impl PartialEq for SpanCache {
 /// Each nonempty span's curve as polynomials in the span's local parameter, about its start and
 /// about its end, by span number: evaluating one is a Horner pass with no basis recurrence.
 /// Building them works out two series a span, so they wait until the spline has been evaluated
-/// that many times; until then an evaluation works out its own span's series alone, by the same
-/// arithmetic. They depend only on the spline, so they never take part in equality, and a clone
-/// shares them once built; until then it counts its own evaluations from none.
+/// about that many times; until then an evaluation works out its own span's series alone, by the
+/// same arithmetic. They depend only on the spline, so they never take part in equality, and a
+/// clone shares them once built; until then it counts its own evaluations from none.
 #[derive(Debug, Default)]
 struct PolyCache {
     spans: OnceLock<Arc<Vec<Option<SpanSeries>>>>,
@@ -276,14 +276,13 @@ impl BSpline {
         [p0, p1 / h, p2 * (2.0 / (h * h))]
     }
 
-    /// Every span's polynomials, or none while evaluation has yet to work out one at a time as
-    /// many series as building them takes.
+    /// Every span's polynomials, or none while the spline has been evaluated fewer times than
+    /// [`BSpline::evals_worth_polys`].
     fn polys(&self) -> Option<&[Option<SpanSeries>]> {
         if let Some(polys) = self.polys.spans.get() {
             return Some(polys);
         }
-        let spans = self.ctrl.len() - self.degree;
-        if self.polys.evals.fetch_add(1, Ordering::Relaxed) < 2 * spans {
+        if self.polys.evals.fetch_add(1, Ordering::Relaxed) < self.evals_worth_polys() {
             return None;
         }
         Some(self.polys.spans.get_or_init(|| {
@@ -296,6 +295,13 @@ impl BSpline {
             }
             Arc::new(out)
         }))
+    }
+
+    /// About as many evaluations as building every span's polynomials costs in series, two a span.
+    /// It counts the empty intervals of repeated knots as spans too, so it is high on a spline that
+    /// has them.
+    fn evals_worth_polys(&self) -> usize {
+        2 * (self.ctrl.len() - self.degree)
     }
 
     /// Nonempty span `i`'s curve as a polynomial in its local parameter, about its start or its
