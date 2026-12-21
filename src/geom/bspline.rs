@@ -311,8 +311,8 @@ impl BSpline {
     }
 
     /// About as many evaluations as building every span's polynomials costs in series, two a span.
-    /// It counts the empty intervals of repeated knots as spans too, so it is high on a spline that
-    /// has them.
+    /// It counts the empty intervals of repeated interior knots as spans too, so it is high on a
+    /// spline that has them.
     fn evals_worth_polys(&self) -> usize {
         2 * (self.ctrl.len() - self.degree)
     }
