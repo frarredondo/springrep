@@ -89,8 +89,8 @@ pub enum EndCondition {
 #[non_exhaustive]
 pub struct TangentEnd {
     /// One list for each of the section's [`loops`](Profile::loops), in their order, with one
-    /// surface for each segment of its loop. At a vertex the sides leave along the line where the
-    /// surfaces on either side meet.
+    /// surface for each segment of its loop. A surface may face either way. At a vertex the sides
+    /// leave along the line where the surfaces on either side meet.
     pub beside: Vec<Vec<Surface>>,
     /// As for [`Normal`](EndCondition::Normal), the derivative's length at each of the section's
     /// Greville points.

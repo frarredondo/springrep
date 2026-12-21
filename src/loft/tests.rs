@@ -344,10 +344,30 @@ fn a_tangent_end_continues_a_frustum_s_sides_with_no_crease() {
 }
 
 #[test]
+fn a_tangent_end_takes_its_surfaces_facing_either_way() {
+    // The frustum's sides with their normals turned in give the same loft as turned out.
+    let sections = [square(10.0, 0.0), square(20.0, 10.0)];
+    let inward: Vec<Surface> = square_sides(5.0, 0.0, 0.5)
+        .into_iter()
+        .map(|side| match side {
+            Surface::Plane(p) => Surface::Plane(Plane {
+                frame: Frame::new(p.frame.origin, -p.frame.z, p.frame.x).unwrap(),
+            }),
+            other => other,
+        })
+        .collect();
+    let outward = LoftOptions::default().start(tangent(vec![square_sides(5.0, 0.0, 0.5)]));
+    let inward = LoftOptions::default().start(tangent(vec![inward]));
+    let a = loft_with(&sections, None, false, &outward, "lf").unwrap();
+    let b = loft_with(&sections, None, false, &inward, "lf").unwrap();
+    assert_eq!(format!("{a:?}"), format!("{b:?}"));
+}
+
+#[test]
 fn a_tangent_end_on_a_cone_leaves_along_its_generators() {
     // A circle of radius 5 on z = 0 atop a cone from radius 10 on z = −10, lofted to radius 10 on
-    // z = 10. Every control point leaves along the cone's generator through it, as far up as
-    // `L` and as far in as `L / 2` for each 5 of its distance from the axis, `L` the mean of the
+    // z = 10. Every control point leaves along the cone's generator through it, as far in as
+    // `L/√5` and as far up as `2L/√5` for each 5 of its distance from the axis, `L` the mean of the
     // control points' paths: five on the circle, √125 long, and four at the corners of its
     // quarters, √150 long. So every slice is a circle about the z axis, of radius r and at
     // height z, cubics with r(0) = 5, r'(0) = −L/√5 and z(0) = 0, z'(0) = 2L/√5, through 10 and 10
