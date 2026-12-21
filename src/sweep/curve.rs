@@ -22,8 +22,8 @@ use crate::{
     tol,
 };
 
-/// How far a column may stray from its track, a tenth of the linear tolerance, while the
-/// stations can still double; at their limit, the linear tolerance itself.
+/// How far a column may stray from its track, a tenth of the linear tolerance, below 512
+/// intervals; from there, the linear tolerance itself.
 const FIT: f64 = tol::LINEAR / 10.0;
 
 /// Reflection steps between neighbouring stations.
@@ -567,12 +567,13 @@ impl<'a> Track<'a> {
             if worst <= FIT {
                 break (frames, across);
             }
-            if n >= 512 {
-                // At the limit, a wall short of the tenth but within the tolerance is still the
-                // sweep to the kernel's accuracy; only one that misses by more is refused.
-                if worst <= tol::LINEAR {
-                    break (frames, across);
-                }
+            // From 512 intervals, a wall short of the tenth but within the tolerance is still
+            // the sweep to the kernel's accuracy. One that misses by more doubles on to the
+            // limit, since the miss falls about sixteen times with each doubling.
+            if n >= 512 && worst <= tol::LINEAR {
+                break (frames, across);
+            }
+            if n >= 2048 {
                 return Err(Error::Numerical(format!(
                     "path sweep misses its profile by {worst:e} mm at the fit limit"
                 )));
