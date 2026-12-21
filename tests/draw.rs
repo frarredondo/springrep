@@ -1306,6 +1306,32 @@ fn a_spline_hypar_draws_its_outline_through_the_corners_of_its_pieces() {
 }
 
 #[test]
+fn a_spline_hypar_of_many_spans_draws_its_whole_outline() {
+    // The bilinear hypar above cut into 140 by 140 spans, each one piece of its search or more.
+    let hypar = |u: f64, v: f64| Point3::new(10.0 * u, 10.0 * v, 10.0 * u * v);
+    let spans = 140;
+    let at = |i: usize| i as f64 / spans as f64;
+    let ctrl = (0..=spans)
+        .flat_map(|i| (0..=spans).map(move |j| hypar(at(i), at(j))))
+        .collect();
+    let knots = [vec![0.0], (0..=spans).map(at).collect(), vec![1.0]].concat();
+    let counts = (spans + 1, spans + 1);
+    let patch = NurbsSurface::new((1, 1), (knots.clone(), knots), counts, ctrl, None).unwrap();
+    let corners = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)].map(|(u, v)| hypar(u, v));
+    let body = under(SewPiece::whole(patch, "top").unwrap(), corners, "hypar");
+    let lines = outline_lines(&body, Vec3::new(1.0, -1.0, 0.0));
+    for p in lines.iter().flatten() {
+        assert!((p.x - p.y).abs() <= 1e-9, "{p:?}");
+        assert!((p.z - p.x * p.x / 10.0).abs() <= 1e-9, "{p:?}");
+    }
+    for k in 0..=40 {
+        let x = 0.25 * f64::from(k);
+        let p = Point3::new(x, x, x * x / 10.0);
+        assert!(distance(&lines, p) <= CHORD, "{p:?} is not drawn");
+    }
+}
+
+#[test]
 fn a_ruled_cone_draws_its_grazing_ruling_up_to_its_apex() {
     // A quarter circle of radius 5 ruled to the apex (0, 0, 10): along (1, −1, 0) the view
     // grazes the ruling at 45°, from (5/√2, 5/√2, 0) to the apex.
