@@ -625,7 +625,7 @@ fn strokes(ctx: &Ctx, b: &Brep, d: Vec3, tolerance: f64, all_smooth: bool) -> Re
         let s = &b.face(f).surface;
         let polys = uv_polygons(b, f);
         let face_edges: Vec<&Stroke> = edges.iter().filter(|e| e.faces.contains(&f)).collect();
-        let curves = outlines(b, f, &polys, d);
+        let curves = outlines(ctx, b, f, &polys, d)?;
         if curves.is_empty() {
             continue;
         }
@@ -779,7 +779,13 @@ fn grazing_angles(view: Vec3, half_angle: f64) -> Option<[f64; 2]> {
 /// and meridians of a revolution seen along or square to its axis within `tol::ANGULAR` and its
 /// branches from any other view, the rulings and branches of a ruled face, and the branches and
 /// loops of a spline face. Spindle and horn tori and planes have none drawn.
-fn outlines(b: &Brep, f: FaceId, polys: &[Vec<Vec2>], d: Vec3) -> Vec<(StrokeCurve, f64, f64)> {
+fn outlines(
+    ctx: &Ctx,
+    b: &Brep,
+    f: FaceId,
+    polys: &[Vec<Vec2>],
+    d: Vec3,
+) -> Result<Vec<(StrokeCurve, f64, f64)>> {
     let s = &b.face(f).surface;
     let us = match s {
         Surface::Cylinder(c) => grazing_angles(c.frame.dir_to_local(d), 0.0).map(Vec::from),
@@ -790,24 +796,25 @@ fn outlines(b: &Brep, f: FaceId, polys: &[Vec<Vec2>], d: Vec3) -> Vec<(StrokeCur
         }
         Surface::Sphere(sp) => {
             let Ok(frame) = Frame::new(sp.frame.origin, d, d.any_perpendicular()) else {
-                return Vec::new();
+                return Ok(Vec::new());
             };
             let circle = Circle {
                 frame,
                 radius: sp.radius,
             };
-            return vec![(StrokeCurve::Kernel(Curve::Circle(circle)), 0.0, TAU)];
+            return Ok(vec![(StrokeCurve::Kernel(Curve::Circle(circle)), 0.0, TAU)]);
         }
-        Surface::Torus(t) if t.major > t.minor => return torus_outlines(t, d),
-        Surface::Revolution(r) => return revolution_outlines(s, r, polys, d),
-        Surface::Ruled(_) => return ruled_outlines(s, polys, d),
-        Surface::Nurbs(n) => return spline::outlines(s, n, polys, d),
-        _ => return Vec::new(),
+        Surface::Torus(t) if t.major > t.minor => return Ok(torus_outlines(t, d)),
+        Surface::Revolution(r) => return Ok(revolution_outlines(s, r, polys, d)),
+        Surface::Ruled(_) => return Ok(ruled_outlines(s, polys, d)),
+        Surface::Nurbs(n) => return spline::outlines(ctx, s, n, polys, d),
+        _ => return Ok(Vec::new()),
     };
-    us.into_iter()
+    Ok(us
+        .into_iter()
         .flatten()
         .flat_map(|u| generator_on_face(s, polys, u))
-        .collect()
+        .collect())
 }
 
 /// The stretches of the generator at `u` that lie on the face bounded by `polys`, cut where the
@@ -1699,7 +1706,7 @@ mod tests {
                 Vec2::new(end, 2.0),
                 Vec2::new(1.0, 2.0),
             ]];
-            let strokes = outlines(&body, face, &polys, Vec3::X);
+            let strokes = outlines(&Ctx::NONE, &body, face, &polys, Vec3::X).unwrap();
             assert_generators(&strokes, [FRAC_PI_2, -FRAC_PI_2], 1.0, 1.0);
         }
     }
@@ -1739,7 +1746,11 @@ mod tests {
                 Vec2::new(TAU, top),
                 Vec2::new(0.0, top),
             ]];
-            assert!(outlines(&body, face, &polys, d).is_empty());
+            assert!(
+                outlines(&Ctx::NONE, &body, face, &polys, d)
+                    .unwrap()
+                    .is_empty()
+            );
         }
     }
 
@@ -1756,7 +1767,7 @@ mod tests {
 
     fn lateral_outlines(body: &Brep, direction: Vec3) -> Vec<(StrokeCurve, f64, f64)> {
         let face = lateral_face(body);
-        outlines(body, face, &uv_polygons(body, face), direction)
+        outlines(&Ctx::NONE, body, face, &uv_polygons(body, face), direction).unwrap()
     }
 
     fn assert_generators(
@@ -1859,7 +1870,7 @@ mod tests {
             Vec3::new(1.0, 2.0, -0.5),
         ] {
             let d = direction.unit().unwrap();
-            let ctx = Ctx::canceling_at(40_000);
+            let ctx = Ctx::canceling_at(100_000);
             let pieces = scene_in(&ctx, &[&round], d, 0.01, false).unwrap();
             for piece in pieces {
                 let Source::Outline(f) = piece.source else {

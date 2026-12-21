@@ -10,6 +10,8 @@ use std::rc::Rc;
 
 use super::{StrokeCurve, grazing};
 use crate::{
+    ctx::Ctx,
+    error::{Error, Result},
     geom::{
         Bezier, NurbsSurface, Surface,
         bernstein::{Net, bernstein_roots},
@@ -20,11 +22,10 @@ use crate::{
     tol,
 };
 
-/// The most pieces one face's search looks at before it leaves the rest out.
-const BUDGET: usize = 1 << 14;
-
 /// Halvings of a patch before a piece whose polynomial changes sign and is monotone across
-/// neither parameter is taken as a point where its gradient vanishes, and left out.
+/// neither parameter is taken as a point where its gradient vanishes too. Where the polynomial
+/// lies within the margin for zero over the piece, the view grazes it throughout, as beside a
+/// round's tangent edge, and nothing is drawn; elsewhere the search fails.
 const DEPTH: u32 = 32;
 
 /// Steps of each arc traced across a piece.
@@ -93,16 +94,17 @@ impl SplineOutline {
 }
 
 /// The branches and loops of the outline of `n` seen along `d`, over the parameter box of
-/// `polys`, joined across the pieces of the search.
+/// `polys`, joined across the pieces of the search, which polls `ctx` at each piece.
 pub(super) fn outlines(
+    ctx: &Ctx,
     s: &Surface,
     n: &NurbsSurface,
     polys: &[Vec<Vec2>],
     d: Vec3,
-) -> Vec<(StrokeCurve, f64, f64)> {
+) -> Result<Vec<(StrokeCurve, f64, f64)>> {
     let (lo, hi) = uv_bounds(polys);
     if !(lo.x < hi.x && lo.y < hi.y) {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     let mut search = Search {
         lo,
@@ -110,7 +112,6 @@ pub(super) fn outlines(
         periodic: (n.u_period().is_some(), n.v_period().is_some()),
         patch: (lo, hi),
         negligible: 0.0,
-        pieces: 0,
         arcs: Vec::new(),
     };
     let x = d.any_perpendicular();
@@ -124,11 +125,11 @@ pub(super) fn outlines(
         };
         search.patch = (bz.lo, bz.hi);
         search.negligible = negligible;
-        search.split(net, bz.lo, bz.hi, 0);
+        search.split(ctx, net, bz.lo, bz.hi, 0)?;
     }
     let near = 1e-8 * (hi - lo).norm();
     let surface = Rc::new(s.clone());
-    chains(search.arcs, near)
+    Ok(chains(search.arcs, near)
         .into_iter()
         .filter_map(|path| {
             let mut lengths = vec![0.0];
@@ -144,7 +145,7 @@ pub(super) fn outlines(
             };
             (length > 0.0).then(|| (StrokeCurve::SplineOutline(outline), 0.0, length))
         })
-        .collect()
+        .collect())
 }
 
 /// The numerator of `g` over the patch `bz`, with `x` and `y` square to the view: `g` depends
@@ -215,7 +216,6 @@ struct Search {
     /// The patch searched, and the size below which a coefficient over it counts as zero.
     patch: (Vec2, Vec2),
     negligible: f64,
-    pieces: usize,
     arcs: Vec<Vec<Vec2>>,
 }
 
@@ -227,11 +227,11 @@ impl Search {
             && (self.periodic.1 || (lo.y <= self.hi.y && hi.y >= self.lo.y))
     }
 
-    fn split(&mut self, net: Net, lo: Vec2, hi: Vec2, depth: u32) {
-        if self.pieces >= BUDGET || !self.reaches(lo, hi) {
-            return;
+    fn split(&mut self, ctx: &Ctx, net: Net, lo: Vec2, hi: Vec2, depth: u32) -> Result<()> {
+        ctx.poll()?;
+        if !self.reaches(lo, hi) {
+            return Ok(());
         }
-        self.pieces += 1;
         let clear = |(min, max): (f64, f64), margin: f64| min > margin || max < -margin;
         let within = |(min, max): (f64, f64), margin: f64| min.abs().max(max.abs()) <= margin;
         // A slope across the piece's own unit square shrinks with the piece, and so does its margin.
@@ -246,18 +246,24 @@ impl Search {
             && within(slopes[0], margins[0])
             && within(slopes[1], margins[1]);
         if clear(range, self.negligible) || flat {
-            return;
+            return Ok(());
         }
         for along_u in [true, false] {
             let across = usize::from(along_u);
             if clear(slopes[across], margins[across]) {
                 self.arcs
                     .extend(arcs(&net, lo, hi, along_u, self.negligible));
-                return;
+                return Ok(());
             }
         }
         if depth >= DEPTH {
-            return;
+            return if within(range, self.negligible) {
+                Ok(())
+            } else {
+                Err(Error::Numerical(
+                    "a spline face's outline is not resolved by halving".into(),
+                ))
+            };
         }
         let across_u = depth.is_multiple_of(2);
         let [first, second] = net.halves(across_u);
@@ -267,8 +273,8 @@ impl Search {
         } else {
             (Vec2::new(hi.x, mid.y), Vec2::new(lo.x, mid.y))
         };
-        self.split(first, lo, first_hi, depth + 1);
-        self.split(second, second_lo, hi, depth + 1);
+        self.split(ctx, first, lo, first_hi, depth + 1)?;
+        self.split(ctx, second, second_lo, hi, depth + 1)
     }
 }
 
