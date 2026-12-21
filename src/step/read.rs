@@ -18,7 +18,7 @@ use crate::{
     edit::Affine,
     math::Point3,
     threads, tol,
-    topo::{Brep, FaceId, FaceName, SolidId},
+    topo::{Brep, EdgeId, FaceId, FaceName, SolidId, VertexId},
 };
 
 /// How a STEP file is read. The default makes each solid agree with itself and keeps what it can,
@@ -86,8 +86,42 @@ pub struct Import {
     /// The faces the file gives a colour of their own, apart from their body's.
     pub face_colours: Vec<(FaceId, [f64; 3])>,
     /// The STEP instance each face was read from (`ADVANCED_FACE` or `FACE_SURFACE`), by face
-    /// id in `brep`. Zero for a face the read made, as in a tessellated solid.
+    /// id in `brep`. Zero for a face the read made, as in a tessellated solid. The ids name
+    /// instances in this file only: the same solid written again may number them otherwise.
     pub face_sources: Vec<u64>,
+    /// The `EDGE_CURVE`s each edge was read from, by edge id in `brep`. Where the read joined
+    /// coincident edges, as along a line where a solid touches itself, the kept one comes first;
+    /// each piece of an edge the read split lists it. Empty for an edge the read made: a seam, a
+    /// degenerate edge, a polygon's side or a tessellated solid's. The ids name instances in this
+    /// file only, as in `face_sources`.
+    pub edge_sources: Vec<Vec<EdgeSource>>,
+    /// The `VERTEX_POINT`s each vertex was read from, by vertex id in `brep`. Where the read joined
+    /// coincident vertices, as where a solid touches itself, the kept one comes first. Empty for a
+    /// vertex the read made: a pole, the point where it split an edge, a polygon's corner or a
+    /// tessellated solid's. The ids name instances in this file only, as in `face_sources`.
+    pub vertex_sources: Vec<Vec<u64>>,
+}
+
+/// An `EDGE_CURVE` an edge was read from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct EdgeSource {
+    pub step_id: u64,
+    /// The edge runs against the `EDGE_CURVE`, from its `edge_end` to its `edge_start`: its curve's
+    /// way where `same_sense` is false.
+    pub reversed: bool,
+}
+
+/// One placed solid of an [`Import`] copied into its own arena, with the id in [`Import::brep`] of
+/// each face, edge and vertex it copies, by the copy's id. Each table the import gives by id reads
+/// through them: the source of the copy's face `f` is `face_sources[faces[f.index()].index()]`.
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub struct BodyCopy {
+    pub brep: Brep,
+    pub faces: Vec<FaceId>,
+    pub edges: Vec<EdgeId>,
+    pub vertices: Vec<VertexId>,
 }
 
 impl Import {
@@ -96,12 +130,33 @@ impl Import {
     ///
     /// Panics if `body`, its solid id, or a copied face's source index is out of range.
     pub fn body(&self, body: usize) -> (Brep, Vec<u64>) {
-        let (part, _, faces) = crate::boolean::copy_solids(&self.brep, &[self.bodies[body].solid]);
+        let (part, _, faces, _) =
+            crate::boolean::copy_solids(&self.brep, &[self.bodies[body].solid]);
         let mut sources = vec![0; part.face_count()];
         for (from, to) in faces {
             sources[to.index()] = self.face_sources[from.index()];
         }
         (part, sources)
+    }
+
+    /// Copies the placed solid at `body` in [`Self::bodies`] into its own arena, with the id in
+    /// [`Self::brep`] of each face, edge and vertex it copies.
+    ///
+    /// Panics if `body` or its solid id is out of range.
+    pub fn body_copy(&self, body: usize) -> BodyCopy {
+        let (brep, edges, faces, vertices) =
+            crate::boolean::copy_solids(&self.brep, &[self.bodies[body].solid]);
+        fn by_copy<I: Copy + Ord>(copied: HashMap<I, I>) -> Vec<I> {
+            let mut pairs: Vec<_> = copied.into_iter().collect();
+            pairs.sort_unstable_by_key(|&(_, to)| to);
+            pairs.into_iter().map(|(from, _)| from).collect()
+        }
+        BodyCopy {
+            brep,
+            faces: by_copy(faces),
+            edges: by_copy(edges),
+            vertices: by_copy(vertices),
+        }
     }
 }
 
@@ -1016,11 +1071,13 @@ pub(super) fn read_in(
     let mut bodies = Vec::new();
     let mut face_colours = Vec::new();
     let mut face_sources = Vec::new();
+    let mut edge_sources = Vec::new();
+    let mut vertex_sources = Vec::new();
     for pl in ctx.counting(Stage::Checking, placements.into_iter()) {
         ctx.poll()?;
         match &built[&pl.key()] {
             Err(e) => rejected.push(format!("#{}: {e}", pl.solid)),
-            Ok((b, names, heal, stated, turned)) => {
+            Ok((b, names, (edges, vertices), heal, stated, turned)) => {
                 let found = crossings
                     .entry(pl.key())
                     .or_insert_with(|| check::self_crossings(b))
@@ -1109,6 +1166,11 @@ pub(super) fn read_in(
                     };
                     counter += 1;
                 }
+                let (n, m) = (edge_sources.len(), vertex_sources.len());
+                edge_sources.extend(edges.iter().cloned());
+                edge_sources.resize(n + copy.edge_ids().count(), Vec::new());
+                vertex_sources.extend(vertices.iter().cloned());
+                vertex_sources.resize(m + copy.vertex_ids().count(), Vec::new());
                 let solids = out.append(&copy);
                 let ids: Vec<FaceId> = out.face_ids().skip(first).collect();
                 face_colours.extend(own_colours.into_iter().map(|(k, c)| (ids[k], c)));
@@ -1163,6 +1225,8 @@ pub(super) fn read_in(
         bodies,
         face_colours,
         face_sources,
+        edge_sources,
+        vertex_sources,
     })
 }
 
@@ -1318,14 +1382,15 @@ fn colours(file: &File) -> HashMap<u64, [f64; 3]> {
     out
 }
 
-/// A solid, its faces' ids and names, how far healing moved each of its solids it moved, by the
-/// solid's position, the uncertainty its file states, and the faces whose bounds the read turned,
-/// as
+/// A solid, its faces' ids and names, its edges' and vertices' sources, how far healing moved each
+/// of its solids it moved, by the solid's position, the uncertainty its file states, and the faces
+/// whose bounds the read turned, as
 /// [`topology::ReadSolid`].
 type Built = std::result::Result<
     (
         Brep,
         Vec<(u64, String)>,
+        topology::EdgeVertexSources,
         Vec<(usize, Healed)>,
         Option<f64>,
         Vec<(usize, usize)>,
@@ -1453,8 +1518,8 @@ fn build_all(ctx: &Ctx, file: &File, keys: &[Key], strict: bool) -> Result<HashM
                 |geo| {
                     geo.use_scaled(context, f64::from_bits(scale))
                         .and_then(|_| topology::solid(&inner, geo, solid, strict))
-                        .map(|(b, names, healed, turned)| {
-                            (b, names, healed, geo.uncertainty(), turned)
+                        .map(|(b, names, sources, healed, turned)| {
+                            (b, names, sources, healed, geo.uncertainty(), turned)
                         })
                         .map_err(|e| e.to_string())
                 },

@@ -20,7 +20,8 @@ use crate::{
 pub(super) struct Band {
     pub lo: usize,
     pub hi: usize,
-    /// The edge at each column's first vertex, from row `lo` to row `hi`, on `[0, 1]`.
+    /// The edge at each column's first vertex, and at the last column's end on an open run, from
+    /// row `lo` to row `hi`, on `[0, 1]`.
     pub sides: Vec<Rail>,
     /// Each column's surface, `u` along its pieces and `v` from `lo` to `hi`; `None` where the
     /// face is flat and its plane is found from its corners.
@@ -123,10 +124,15 @@ fn side_names(feature: &str, edge: &Names) -> Vec<FaceName> {
     names
 }
 
-/// Each column's first vertex on a row: a piece that is a point shares its one vertex with the
-/// pieces either side of it.
-fn row_vertices(b: &mut Brep, pieces: &[Piece]) -> Vec<VertexId> {
+/// Each column's first vertex on a row, and the last piece's end on an open row: a piece that is a
+/// point shares its one vertex with the pieces either side of it.
+fn row_vertices(b: &mut Brep, pieces: &[Piece], closed: bool) -> Vec<VertexId> {
     let k = pieces.len();
+    if !closed {
+        let ends = pieces.iter().map(|p| p.at(0.0));
+        let last = pieces.last().map(|p| p.at(1.0));
+        return ends.chain(last).map(|p| b.add_vertex(p)).collect();
+    }
     let Some(j0) = (0..k).find(|&j| !pieces[(j + k - 1) % k].point) else {
         let v = b.add_vertex(pieces[0].at(0.0));
         return vec![v; k];
@@ -147,14 +153,16 @@ fn row_vertices(b: &mut Brep, pieces: &[Piece]) -> Vec<VertexId> {
         .collect()
 }
 
-/// Adds the side faces of one loop: `pieces[r][j]` is column `j`'s piece on row `r`, and
-/// `columns[j][r]` its rail, compatible down the column.
+/// Adds the side faces of one loop, or of one open run of pieces, none of them a point, where not
+/// `closed`: `pieces[r][j]` is column `j`'s piece on row `r`, and `columns[j][r]` its rail,
+/// compatible down the column.
 pub(super) fn add_sides(
     b: &mut Brep,
     pieces: &[Vec<Piece>],
     columns: &[Vec<Rail>],
     bands: &[Band],
     first_names: &[Names],
+    closed: bool,
     feature: &str,
 ) -> Result<Sides> {
     let k = columns.len();
@@ -164,7 +172,7 @@ pub(super) fn add_sides(
     let mut verts: HashMap<usize, Vec<VertexId>> = HashMap::default();
     let mut sec_edges: HashMap<usize, Vec<Option<EdgeParam>>> = HashMap::default();
     for &r in &rows {
-        let v = row_vertices(b, &pieces[r]);
+        let v = row_vertices(b, &pieces[r], closed);
         let mut edges = Vec::with_capacity(k);
         for j in 0..k {
             let p = &pieces[r][j];
@@ -176,7 +184,7 @@ pub(super) fn add_sides(
                     &columns[j][r],
                     p.straight,
                     v[j],
-                    v[(j + 1) % k],
+                    v[(j + 1) % v.len()],
                 )?)
             });
         }
@@ -189,8 +197,8 @@ pub(super) fn add_sides(
         let (lo, hi) = (band.lo, band.hi);
         let (vl, vh) = (&verts[&lo], &verts[&hi]);
         let mut by_ends: HashMap<(VertexId, VertexId), EdgeParam> = HashMap::default();
-        let mut sides: Vec<EdgeParam> = Vec::with_capacity(k);
-        for j in 0..k {
+        let mut sides: Vec<EdgeParam> = Vec::with_capacity(vl.len());
+        for j in 0..vl.len() {
             let key = (vl[j], vh[j]);
             if vl[j] == vh[j] {
                 return Err(Error::Unsupported(
@@ -213,7 +221,7 @@ pub(super) fn add_sides(
                 continue;
             }
             let (bottom, top) = (sec_edges[&lo][j], sec_edges[&hi][j]);
-            let (left, right) = (sides[j], sides[(j + 1) % k]);
+            let (left, right) = (sides[j], sides[(j + 1) % sides.len()]);
             let (rl, rh) = (&columns[j][lo], &columns[j][hi]);
             let names = side_names(feature, &first_names[j]);
             let face = match &band.surfaces[j] {

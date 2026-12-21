@@ -6,7 +6,7 @@ use super::ssi::SsiCurve;
 use crate::{
     Error, Result,
     ctx::Ctx,
-    geom::{Curve, IntersectionCurve, Surface, UvPair, distance_to, refine_across},
+    geom::{Curve, IntersectionCurve, Surface, UvPair, creases, distance_to, refine_across},
     geom::{refine_on_contour, refine_onto_both_near},
     math::{Aabb, Point3, Vec2, Vec3},
     numeric::solve2,
@@ -56,33 +56,9 @@ fn onto_domain_edge(
             if (cur - bound).abs() * speed > reach {
                 continue;
             }
-            let iso = |t: f64| {
-                if along_u {
-                    s.eval(bound, t)
-                } else {
-                    s.eval(t, bound)
-                }
-            };
-            let (lo, hi) = if along_u { (v0, v1) } else { (u0, u1) };
-            let gap = |t: f64| {
-                let q = iso(t);
-                let uo = other.project_near(q, other_at);
-                (q - other.eval(uo.x, uo.y)).dot(other.normal(uo.x, uo.y))
-            };
-            let mut t = if along_u { at.y } else { at.x };
-            let h = 1e-7 * (hi - lo);
-            for _ in 0..50 {
-                let f = gap(t);
-                if f.abs() <= 1e-3 * tol::LINEAR {
-                    break;
-                }
-                let df = (gap((t + h).min(hi)) - gap((t - h).max(lo))) / (2.0 * h);
-                if df == 0.0 || !df.is_finite() {
-                    break;
-                }
-                t = (t - f / df).clamp(lo, hi);
-            }
-            let q = iso(t);
+            let range = if along_u { (v0, v1) } else { (u0, u1) };
+            let from = if along_u { at.y } else { at.x };
+            let q = onto_line(s, other, other_at, (along_u, bound), from, range);
             let (ua, ub) = (a.project_near(q, uv.0), b.project_near(q, uv.1));
             if min_sep > 0.0 && uv_sep(a, ua, ub) <= min_sep {
                 continue;
@@ -96,6 +72,85 @@ fn onto_domain_edge(
                 && (q.dist(p) <= 10.0 * tol::LINEAR || joined(a, b, p, q, Some(uv)))
             {
                 return Some((q, (ua, ub)));
+            }
+        }
+    }
+    None
+}
+
+/// The point of `s`'s line where `u` (or `v`, where `along_u` is false) is `bound` that `other`
+/// passes through: found by Newton's method along the line from its parameter `from`, within
+/// `(lo, hi)`, with `other_at` the parameters on `other` to project from.
+fn onto_line(
+    s: &Surface,
+    other: &Surface,
+    other_at: Vec2,
+    (along_u, bound): (bool, f64),
+    from: f64,
+    (lo, hi): (f64, f64),
+) -> Point3 {
+    let iso = |t: f64| {
+        if along_u {
+            s.eval(bound, t)
+        } else {
+            s.eval(t, bound)
+        }
+    };
+    let gap = |t: f64| {
+        let q = iso(t);
+        let uo = other.project_near(q, other_at);
+        (q - other.eval(uo.x, uo.y)).dot(other.normal(uo.x, uo.y))
+    };
+    let mut t = from;
+    let h = 1e-7 * (hi - lo);
+    for _ in 0..50 {
+        let f = gap(t);
+        if f.abs() <= 1e-3 * tol::LINEAR {
+            break;
+        }
+        let df = (gap((t + h).min(hi)) - gap((t - h).max(lo))) / (2.0 * h);
+        if df == 0.0 || !df.is_finite() {
+            break;
+        }
+        t = (t - f / df).clamp(lo, hi);
+    }
+    iso(t)
+}
+
+/// Where the intersection through `p`, at parameters `uv` and heading along `t`, meets a line
+/// along which a spline surface is only C⁰, ahead of `p` and within `reach` of it: the point on
+/// that line the other surface passes through.
+fn onto_crease(
+    a: &Surface,
+    b: &Surface,
+    (p, uv): (Point3, UvPair),
+    t: Vec3,
+    reach: f64,
+) -> Option<Point3> {
+    for (s, other, at, other_at) in [(a, b, uv.0, uv.1), (b, a, uv.1, uv.0)] {
+        let Surface::Nurbs(n) = s else { continue };
+        let ((u0, u1), (v0, v1)) = n.domain();
+        let (_, su, sv) = s.d1(at.x, at.y);
+        let [u_lines, v_lines] = creases(s);
+        let lines =
+            (u_lines.into_iter().map(|l| (true, l))).chain(v_lines.into_iter().map(|l| (false, l)));
+        for (along_u, (bound, c0)) in lines {
+            let (cur, speed, range, from) = if along_u {
+                (at.x, su.norm(), (v0, v1), at.y)
+            } else {
+                (at.y, sv.norm(), (u0, u1), at.x)
+            };
+            if !c0 || (cur - bound).abs() * speed > reach {
+                continue;
+            }
+            let q = onto_line(s, other, other_at, (along_u, bound), from, range);
+            let w = other.project_near(q, other_at);
+            if other.eval(w.x, w.y).dist(q) <= 1e-2 * tol::LINEAR
+                && q.dist(p) <= reach
+                && (q - p).dot(t) >= -tol::LINEAR
+                && (q.dist(p) <= 10.0 * tol::LINEAR || joined(a, b, p, q, Some(uv)))
+            {
+                return Some(q);
             }
         }
     }
@@ -637,6 +692,19 @@ fn walk(
     // vertex.
     let at_fold = super::arrange::folded(a, uv.0) || super::arrange::folded(b, uv.1);
     let end = end.or((stalled && at_fold && onto.is_none() && pts.len() > 1).then_some(p));
+    // A trace that stalls at a line along which a spline surface creases, where the surface's
+    // normal turns, and the curve's tangent with it, by more than a step may, ends on the line
+    // where the other surface meets it. The branch on the line's far side stalls there too, and the
+    // point ends both as a crossing does: their vertex, up to which each is fitted smooth. The
+    // steps that shrank toward the line say no more of the curve than those toward an edge.
+    let crease = heading
+        .filter(|_| kind == Walk::Traced && stalled && end.is_none() && onto.is_none())
+        .and_then(|t| onto_crease(a, b, (p, uv), t, edge_reach));
+    if let Some(q) = crease {
+        without_approach(&mut pts, q);
+        pts.push((q, (a.project_near(q, uv.0), b.project_near(q, uv.1))));
+        return (pts, false, Some(q));
+    }
     // The branch ends on the crossing itself, which becomes a vertex: a last point a hair from it
     // could miss the vertex by more than the tolerance once fitted.
     if let Some(q) = end {

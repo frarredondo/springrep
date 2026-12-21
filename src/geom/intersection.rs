@@ -318,7 +318,7 @@ struct Node {
 /// on the surface turns its curvature across such a line, and across a C⁰ one, where the surface
 /// may crease, its tangent too; a cubic C² through its points can follow either only by ringing
 /// about it. None for any other surface.
-fn creases(s: &Surface) -> [Vec<(f64, bool)>; 2] {
+pub(crate) fn creases(s: &Surface) -> [Vec<(f64, bool)>; 2] {
     // An extrusion's lines along `v` stand at its curve's knots along `u`; a surface of
     // revolution's circles at its meridian's knots along `v`; a ruled surface's lines at either
     // of its curves' knots: a transom's inside swept from a cubic whose spans meet C¹ has its

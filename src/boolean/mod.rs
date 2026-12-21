@@ -526,7 +526,7 @@ pub fn outer_parts(x: &Brep, s: SolidId) -> Result<Vec<(Brep, Vec<FaceId>)>> {
                 .zip(&hosts)
                 .filter_map(|(&v, &h)| (h == i).then_some(v));
             let shells: Vec<_> = std::iter::once(sh).chain(inside).collect();
-            let (part, _, copies) = copy_shells(x, [(&shells[..], 1)]);
+            let (part, _, copies, _) = copy_shells(x, [(&shells[..], 1)]);
             let mut faces: Vec<_> = copies.into_iter().collect();
             faces.sort_unstable_by_key(|&(_, to)| to);
             (part, faces.into_iter().map(|(from, _)| from).collect())
@@ -534,9 +534,14 @@ pub fn outer_parts(x: &Brep, s: SolidId) -> Result<Vec<(Brep, Vec<FaceId>)>> {
         .collect())
 }
 
-type Copied = (Brep, HashMap<EdgeId, EdgeId>, HashMap<FaceId, FaceId>);
+type Copied = (
+    Brep,
+    HashMap<EdgeId, EdgeId>,
+    HashMap<FaceId, FaceId>,
+    HashMap<VertexId, VertexId>,
+);
 
-/// [`solids_of`], with the copy's id of each edge and face copied.
+/// [`solids_of`], with the copy's id of each edge, face and vertex copied.
 pub(crate) fn copy_solids(x: &Brep, solids: &[SolidId]) -> Copied {
     copy_shells(
         x,
@@ -601,7 +606,7 @@ fn copy_shells<'a>(x: &Brep, groups: impl IntoIterator<Item = (&'a [ShellId], us
         out.add_solid_of(shells, outer);
     }
     out.pair_radial();
-    (out, edges, face_ids)
+    (out, edges, face_ids, verts)
 }
 
 fn combine(ctx: &Ctx, a: &Brep, b: &Brep, op: Op, facts: &Known) -> Result<Brep> {

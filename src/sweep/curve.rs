@@ -9,15 +9,16 @@
 //! stations double until every column stays within a tenth of the tolerance of its track between them.
 
 use super::frenet;
-use super::helix::{Helix, Motion, Seg, assemble, helix};
+use super::helix::{Helix, Motion, Seg, assemble, helix, nodes, reach, screwed, segs, walls};
 use crate::{
     Error, Result,
+    ctx::Ctx,
     error::invalid,
-    geom::Curve,
-    loft::rail::{Across, Hom, Rail, hom, interpolation_pieces, point},
+    geom::{Circle, Curve},
+    loft::rail::{Across, Hom, hom, interpolation_pieces, point},
     math::{Frame, Point3, Vec2, Vec3},
-    profile::Profile,
-    sweep::{extrude, revolve},
+    profile::{NamedSegment, Profile},
+    sweep::{extrude, extrude_run, revolve, revolve_run},
     tol,
 };
 
@@ -259,57 +260,32 @@ pub fn along_curve_with(
     options: &SweepOptions,
     feature: &str,
 ) -> Result<Brep> {
-    let SweepOptions {
-        frame: mode,
-        twist,
-        scale,
-    } = *options;
-    if !twist.is_finite() || !scale.is_finite() || scale <= 0.0 {
-        return invalid("a path sweep needs a finite twist and a finite positive scale");
-    }
-    if mode == FrameMode::Fixed && twist != 0.0 {
-        return invalid("a path sweep with fixed axes cannot twist");
-    }
-    let (u0, u1) = range;
-    let (start, t0) = path_start(path, range)?;
-    if sketch.z.dot(t0).abs() <= tol::ANGULAR {
-        return invalid("a path sweep's sketch plane contains the path's starting direction");
-    }
-    let square = sketch.z.cross(t0).norm() <= tol::ANGULAR;
-    // A sketch at the start, square to the path, is placed on the path's own frame.
-    let on_start = mode == FrameMode::Minimal && square && start.dist(sketch.origin) <= tol::LINEAR;
-    if mode != FrameMode::Frenet
-        && scale == 1.0
-        && sketch.z.dot(t0) > 0.0
-        && square
-        && let Some(length) = straight(path, u0, u1)
+    let track = Track::new(sketch, path, range, options)?;
+    let Track {
+        start,
+        t0,
+        on_start,
+        ..
+    } = track;
+    let twist = options.twist;
+    if sketch.z.dot(t0) > 0.0
+        && let Some(length) = track.straight()
     {
         let origin = if on_start { start } else { sketch.origin };
         let placed = Frame::new(origin, t0, sketch.x)?;
         if twist.abs() <= tol::ANGULAR {
             return extrude(profile, &placed, length, feature);
         }
-        let motion = Helix {
-            origin: start,
-            axis: t0,
-            rise: length / twist.abs(),
-            sign: twist.signum(),
-        };
-        return helix(profile, &placed, &motion, twist.abs(), feature);
+        return helix(profile, &placed, &track.screw(length), twist.abs(), feature);
     }
-    if mode != FrameMode::Fixed
-        && scale == 1.0
-        && twist.abs() <= tol::ANGULAR
-        && let Curve::Circle(circle) = path
-        && circle.frame.z.dot(sketch.z).abs() <= tol::ANGULAR
-    {
+    if let Some(circle) = track.turning() {
         if (circle.frame.origin - sketch.origin).dot(sketch.z).abs() <= tol::LINEAR {
             return revolve(
                 profile,
                 sketch,
                 circle.frame.origin,
                 circle.frame.z,
-                u1 - u0,
+                range.1 - range.0,
                 feature,
             );
         }
@@ -317,13 +293,7 @@ pub fn along_curve_with(
             return res;
         }
     }
-    let length = arc_length(path, u0, u1);
-    let mut breaks = vec![u0];
-    breaks.extend(path.breakpoints(u0, u1));
-    breaks.push(u1);
-    if mode == FrameMode::Frenet {
-        frenet::check(path, &breaks, length)?;
-    }
+    let (length, breaks) = track.spans()?;
     let mut profile = profile.normalized_apart()?;
     // Loops run counter-clockwise about the motion, and the start cap's frame faces along it.
     let frame = if sketch.z.dot(t0) < 0.0 {
@@ -337,119 +307,282 @@ pub fn along_curve_with(
     let loops: Vec<Vec<Seg>> = profile
         .loops
         .iter()
-        .map(|lp| {
-            lp.segments
-                .iter()
-                .map(|s| {
-                    let placed = s.segment.place(sketch);
-                    let (a, b) = if placed.forward {
-                        placed.range
-                    } else {
-                        (placed.range.1, placed.range.0)
-                    };
-                    Ok(Seg {
-                        rail: Rail::of_curve(&placed.curve, a, b)?,
-                        name: s.names.clone(),
-                    })
-                })
-                .collect::<Result<Vec<_>>>()
-        })
+        .map(|lp| segs(&Ctx::NONE, lp, sketch))
         .collect::<Result<_>>()?;
-    let axes = |s: &Station| match mode {
-        FrameMode::Minimal | FrameMode::Frenet => s.frame(),
-        FrameMode::Fixed => Frame {
-            origin: s.at,
-            ..Frame::WORLD
-        },
-    };
-    let first = axes(&stations(path, &[u0], sketch.x, options, length)?[0]);
-    let local = |p| {
-        let l = first.to_local(p);
-        if on_start { Vec3 { z: 0.0, ..l } } else { l }
-    };
-    let controls: Vec<_> = loops
-        .iter()
-        .flatten()
-        .flat_map(|s| s.rail.pw.iter().map(|&h| local(point(h))))
-        .collect();
-    // Stations double until every control point's column follows its track between them. Each
-    // path span has its own run of them: the frame's second derivative jumps where the path's
-    // third does, which one cubic across a breakpoint follows only at second order.
-    let spans = breaks.len() - 1;
-    let scale_at = |s: &Station| 1.0 + (scale - 1.0) * (s.along / length);
-    let place = |s: &Station, p: Vec3| axes(s).to_world(p * scale_at(s));
-    let mut per = 8;
-    let (frames, across) = loop {
-        let n = per * spans;
-        let mut fine: Vec<f64> = breaks
-            .windows(2)
-            .flat_map(|b| {
-                (0..2 * per).map(move |k| b[0] + (b[1] - b[0]) * k as f64 / (2 * per) as f64)
-            })
-            .collect();
-        fine.push(u1);
-        let all = stations(path, &fine, sketch.x, options, length)?;
-        // Fixed axes never turn the section, so it cannot fold about the centre of curvature.
-        for (&u, s) in fine.iter().zip(&all).filter(|_| mode != FrameMode::Fixed) {
-            let Some((_, _, normal, radius)) = frenet::bend(path, u, length) else {
-                continue;
-            };
-            // Read the inward normal back in the sketch, including the section's scale.
-            let d = first.dir_to_world(axes(s).dir_to_local(normal)) * scale_at(s);
-            let n = Vec2::new(d.dot(sketch.x), d.dot(sketch.y));
-            let c = d.dot(sketch.origin - first.origin) - radius;
-            // sides counts a point one tolerance past the line. Refuse one tolerance short.
-            if super::across::sides(&profile, n, c + 2.0 * tol::LINEAR)?.0 {
-                return invalid("sweep section crosses the centre of curvature");
+    let motion = track.fitted(&profile, &loops, &frame, length, &breaks)?;
+    assemble(&Ctx::NONE, &loops, frame, &motion, feature)
+}
+
+/// The walls `run`, drawn on `sketch`, sweeps along `path` over `range` as [`along_curve_with`]
+/// sweeps a profile, added to `b`. Each face fronts along its segment's tangent crossed with the
+/// sketch normal, carried along the path; a straight untwisted path square to the sketch extrudes
+/// the run either way.
+pub(crate) fn along_curve_run(
+    b: &mut Brep,
+    run: &[NamedSegment],
+    sketch: &Frame,
+    path: &Curve,
+    range: (f64, f64),
+    options: &SweepOptions,
+    feature: &str,
+) -> Result<Vec<FaceId>> {
+    let ctx = &Ctx::NONE;
+    let (profile, closed) = Profile::run(run)?;
+    let track = Track::new(sketch, path, range, options)?;
+    let Track {
+        start,
+        t0,
+        on_start,
+        ..
+    } = track;
+    let twist = options.twist;
+    let ahead = sketch.z.dot(t0) > 0.0;
+    let normal = sketch.z;
+    let mut faces = Vec::new();
+    if let Some(length) = track.straight() {
+        let origin = if on_start { start } else { sketch.origin };
+        if twist.abs() <= tol::ANGULAR {
+            let (z, distance) = if ahead { (t0, length) } else { (-t0, -length) };
+            let placed = Frame::new(origin, z, sketch.x)?;
+            return extrude_run(b, run, &placed, distance, feature);
+        }
+        if ahead {
+            let screw = track.screw(length);
+            if screw.rise <= tol::LINEAR {
+                return invalid("a twisted extrusion must rise");
             }
+            let placed = Frame::new(origin, t0, sketch.x)?;
+            let loops = [segs(ctx, &profile.loops[0], &placed)?];
+            let nodes = nodes(twist.abs(), reach(&loops, &screw, 0.0));
+            let motion = Motion {
+                velocity: Box::new(move |_| normal),
+                ..screwed(&screw, twist.abs(), &nodes, &placed)
+            };
+            walls(ctx, b, &loops[0], closed, &motion, feature, &mut faces)?;
+            return Ok(faces);
         }
-        let us: Vec<f64> = fine.iter().step_by(2).copied().collect();
-        let frames: Vec<Station> = all.iter().step_by(2).copied().collect();
-        let across = interpolation_pieces(&us, per)?;
-        let worst = controls
+    }
+    if let Some(circle) = track.turning()
+        && (circle.frame.origin - sketch.origin).dot(sketch.z).abs() <= tol::LINEAR
+    {
+        let (origin, axis) = (circle.frame.origin, circle.frame.z);
+        return revolve_run(b, run, sketch, origin, axis, range.1 - range.0, feature);
+    }
+    let (length, breaks) = track.spans()?;
+    let loops = [segs(ctx, &profile.loops[0], sketch)?];
+    let motion = Motion {
+        velocity: Box::new(move |_| normal),
+        ..track.fitted(&profile, &loops, sketch, length, &breaks)?
+    };
+    walls(ctx, b, &loops[0], closed, &motion, feature, &mut faces)?;
+    Ok(faces)
+}
+
+/// A path sweep's sketch, path, range and options, checked, and the path's start.
+#[derive(Clone, Copy)]
+struct Track<'a> {
+    sketch: &'a Frame,
+    path: &'a Curve,
+    range: (f64, f64),
+    options: SweepOptions,
+    start: Point3,
+    t0: Vec3,
+    square: bool,
+    /// The sketch lies at the start, square to the path, and is placed on the path's own frame.
+    on_start: bool,
+}
+
+impl<'a> Track<'a> {
+    fn new(
+        sketch: &'a Frame,
+        path: &'a Curve,
+        range: (f64, f64),
+        options: &SweepOptions,
+    ) -> Result<Self> {
+        let SweepOptions {
+            frame: mode,
+            twist,
+            scale,
+        } = *options;
+        if !twist.is_finite() || !scale.is_finite() || scale <= 0.0 {
+            return invalid("a path sweep needs a finite twist and a finite positive scale");
+        }
+        if mode == FrameMode::Fixed && twist != 0.0 {
+            return invalid("a path sweep with fixed axes cannot twist");
+        }
+        let (start, t0) = path_start(path, range)?;
+        if sketch.z.dot(t0).abs() <= tol::ANGULAR {
+            return invalid("a path sweep's sketch plane contains the path's starting direction");
+        }
+        let square = sketch.z.cross(t0).norm() <= tol::ANGULAR;
+        let on_start =
+            mode == FrameMode::Minimal && square && start.dist(sketch.origin) <= tol::LINEAR;
+        Ok(Track {
+            sketch,
+            path,
+            range,
+            options: *options,
+            start,
+            t0,
+            square,
+            on_start,
+        })
+    }
+
+    /// The path's length where it runs straight and square to the sketch, at unit scale and not
+    /// in [`FrameMode::Frenet`]: an extrusion, or a twisted one.
+    fn straight(&self) -> Option<f64> {
+        let o = self.options;
+        if o.frame == FrameMode::Frenet || o.scale != 1.0 || !self.square {
+            return None;
+        }
+        straight(self.path, self.range.0, self.range.1)
+    }
+
+    /// The screw a twisted sweep along a straight path of `length` follows.
+    fn screw(&self, length: f64) -> Helix {
+        let twist = self.options.twist;
+        Helix {
+            origin: self.start,
+            axis: self.t0,
+            rise: length / twist.abs(),
+            sign: twist.signum(),
+        }
+    }
+
+    /// The path, where it is a circle about an axis parallel to the sketch's plane and the sweep
+    /// is untwisted, at unit scale and not in [`FrameMode::Fixed`].
+    fn turning(&self) -> Option<&'a Circle> {
+        let o = self.options;
+        if o.frame == FrameMode::Fixed || o.scale != 1.0 || o.twist.abs() > tol::ANGULAR {
+            return None;
+        }
+        match self.path {
+            Curve::Circle(circle) if circle.frame.z.dot(self.sketch.z).abs() <= tol::ANGULAR => {
+                Some(circle)
+            }
+            _ => None,
+        }
+    }
+
+    /// The path's length over the range, and its ends and breakpoints between them.
+    fn spans(&self) -> Result<(f64, Vec<f64>)> {
+        let (u0, u1) = self.range;
+        let length = arc_length(self.path, u0, u1);
+        let mut breaks = vec![u0];
+        breaks.extend(self.path.breakpoints(u0, u1));
+        breaks.push(u1);
+        if self.options.frame == FrameMode::Frenet {
+            frenet::check(self.path, &breaks, length)?;
+        }
+        Ok((length, breaks))
+    }
+
+    /// The fitted motion of `loops`, drawn on the sketch as `profile`, along the path of `length`
+    /// over `breaks`, with the end cap in `frame` carried to the end.
+    fn fitted(
+        &self,
+        profile: &Profile,
+        loops: &[Vec<Seg>],
+        frame: &Frame,
+        length: f64,
+        breaks: &[f64],
+    ) -> Result<Motion<'static>> {
+        let Track {
+            sketch,
+            path,
+            range: (u0, u1),
+            options,
+            t0,
+            on_start,
+            ..
+        } = *self;
+        let SweepOptions {
+            frame: mode, scale, ..
+        } = options;
+        let axes = move |s: &Station| match mode {
+            FrameMode::Minimal | FrameMode::Frenet => s.frame(),
+            FrameMode::Fixed => Frame {
+                origin: s.at,
+                ..Frame::WORLD
+            },
+        };
+        let first = axes(&stations(path, &[u0], sketch.x, &options, length)?[0]);
+        let local = move |p| {
+            let l = first.to_local(p);
+            if on_start { Vec3 { z: 0.0, ..l } } else { l }
+        };
+        let controls: Vec<_> = loops
             .iter()
-            .map(|&p| {
-                let data: Vec<_> = frames.iter().map(|f| hom(place(f, p), 1.0)).collect();
-                let ctrl = across.apply(&data);
-                (0..n)
-                    .map(|k| {
-                        let got = point(column_at(&across, &ctrl, fine[2 * k + 1]));
-                        got.dist(place(&all[2 * k + 1], p))
-                    })
-                    .fold(0.0, f64::max)
-            })
-            .fold(0.0, f64::max);
-        if worst <= FIT {
-            break (frames, across);
-        }
-        if n >= 512 {
-            // At the limit, a wall short of the tenth but within the tolerance is still the
-            // sweep to the kernel's accuracy; only one that misses by more is refused.
-            if worst <= tol::LINEAR {
+            .flatten()
+            .flat_map(|s| s.rail.pw.iter().map(|&h| local(point(h))))
+            .collect();
+        // Stations double until every control point's column follows its track between them. Each
+        // path span has its own run of them: the frame's second derivative jumps where the path's
+        // third does, which one cubic across a breakpoint follows only at second order.
+        let spans = breaks.len() - 1;
+        let scale_at = move |s: &Station| 1.0 + (scale - 1.0) * (s.along / length);
+        let place = move |s: &Station, p: Vec3| axes(s).to_world(p * scale_at(s));
+        let mut per = 8;
+        let (frames, across) = loop {
+            let n = per * spans;
+            let mut fine: Vec<f64> = breaks
+                .windows(2)
+                .flat_map(|b| {
+                    (0..2 * per).map(move |k| b[0] + (b[1] - b[0]) * k as f64 / (2 * per) as f64)
+                })
+                .collect();
+            fine.push(u1);
+            let all = stations(path, &fine, sketch.x, &options, length)?;
+            // Fixed axes never turn the section, so it cannot fold about the centre of curvature.
+            for (&u, s) in fine.iter().zip(&all).filter(|_| mode != FrameMode::Fixed) {
+                let Some((_, _, normal, radius)) = frenet::bend(path, u, length) else {
+                    continue;
+                };
+                // Read the inward normal back in the sketch, including the section's scale.
+                let d = first.dir_to_world(axes(s).dir_to_local(normal)) * scale_at(s);
+                let n = Vec2::new(d.dot(sketch.x), d.dot(sketch.y));
+                let c = d.dot(sketch.origin - first.origin) - radius;
+                // sides counts a point one tolerance past the line. Refuse one tolerance short.
+                if super::across::sides(profile, n, c + 2.0 * tol::LINEAR)?.0 {
+                    return invalid("sweep section crosses the centre of curvature");
+                }
+            }
+            let us: Vec<f64> = fine.iter().step_by(2).copied().collect();
+            let frames: Vec<Station> = all.iter().step_by(2).copied().collect();
+            let across = interpolation_pieces(&us, per)?;
+            let worst = controls
+                .iter()
+                .map(|&p| {
+                    let data: Vec<_> = frames.iter().map(|f| hom(place(f, p), 1.0)).collect();
+                    let ctrl = across.apply(&data);
+                    (0..n)
+                        .map(|k| {
+                            let got = point(column_at(&across, &ctrl, fine[2 * k + 1]));
+                            got.dist(place(&all[2 * k + 1], p))
+                        })
+                        .fold(0.0, f64::max)
+                })
+                .fold(0.0, f64::max);
+            if worst <= FIT {
                 break (frames, across);
             }
-            return Err(Error::Numerical(format!(
-                "path sweep misses its profile by {worst:e} mm at the fit limit"
-            )));
-        }
-        per *= 2;
-    };
-    let last = &frames[frames.len() - 1];
-    let end_direction = |d| axes(last).dir_to_world(first.dir_to_local(d));
-    let at_end = |p| place(last, local(p));
-    let column = |p: Point3| -> Vec<Point3> {
-        let p = local(p);
-        let data: Vec<_> = frames.iter().map(|f| hom(place(f, p), 1.0)).collect();
-        across.apply(&data).into_iter().map(point).collect()
-    };
-    let motion = Motion {
-        degree: across.degree,
-        knots: across.knots.clone(),
-        range,
-        column: Box::new(column),
-        at_end: Box::new(at_end),
-        velocity: Box::new(move |_| t0),
-        end_frame: if on_start {
+            if n >= 512 {
+                // At the limit, a wall short of the tenth but within the tolerance is still the
+                // sweep to the kernel's accuracy; only one that misses by more is refused.
+                if worst <= tol::LINEAR {
+                    break (frames, across);
+                }
+                return Err(Error::Numerical(format!(
+                    "path sweep misses its profile by {worst:e} mm at the fit limit"
+                )));
+            }
+            per *= 2;
+        };
+        let last = frames[frames.len() - 1];
+        let end_direction = |d| axes(&last).dir_to_world(first.dir_to_local(d));
+        let at_end = move |p| place(&last, local(p));
+        let end_frame = if on_start {
             Frame::new(last.at, last.t, last.e1)?
         } else {
             Frame::new(
@@ -457,10 +590,24 @@ pub fn along_curve_with(
                 end_direction(frame.z),
                 end_direction(frame.x),
             )?
-        },
-        screw: None,
-    };
-    assemble(&crate::ctx::Ctx::NONE, &loops, frame, &motion, feature)
+        };
+        let (degree, knots) = (across.degree, across.knots.clone());
+        let column = move |p: Point3| -> Vec<Point3> {
+            let p = local(p);
+            let data: Vec<_> = frames.iter().map(|f| hom(place(f, p), 1.0)).collect();
+            across.apply(&data).into_iter().map(point).collect()
+        };
+        Ok(Motion {
+            degree,
+            knots,
+            range: self.range,
+            column: Box::new(column),
+            at_end: Box::new(at_end),
+            velocity: Box::new(move |_| t0),
+            end_frame,
+            screw: None,
+        })
+    }
 }
 
 /// `across.eval(ctrl, t)`, the column through `ctrl` at `t`, from the basis functions of `t`'s
@@ -540,7 +687,7 @@ fn arc_length(path: &Curve, a: f64, b: f64) -> f64 {
         .sum()
 }
 
-use crate::topo::Brep;
+use crate::topo::{Brep, FaceId};
 
 #[cfg(test)]
 mod tests {

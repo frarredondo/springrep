@@ -331,9 +331,9 @@ pub fn loft_developable(sections: &[Section], feature: &str) -> Result<Brep> {
         }
     }
     let columns = columns_of(&pieces)?;
-    let bands = ruled_bands(&pieces, &columns)?;
+    let bands = ruled_bands(&pieces, &columns, true)?;
     let mut b = Brep::new();
-    let s = skin::add_sides(&mut b, &pieces, &columns, &bands, &names, feature)?;
+    let s = skin::add_sides(&mut b, &pieces, &columns, &bands, &names, true, feature)?;
     let frames = [rings[0].frame, rings[1].frame];
     close(b, s.faces, frames, &[s.first], &[s.last], feature)
 }
