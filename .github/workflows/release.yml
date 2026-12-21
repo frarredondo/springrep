@@ -1,0 +1,133 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+name: Release
+run-name: Release springrep ${{ inputs.version }}${{ inputs.dry_run && ' (preview)' || '' }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Stable version, e.g. 2.6.0. Repeat the same version to resume.
+        required: true
+        type: string
+      dry_run:
+        description: Show the plan without changing anything
+        type: boolean
+        default: true
+
+permissions: {}
+concurrency:
+  group: springrep-release
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      state: ${{ steps.plan.outputs.state }}
+      bump: ${{ steps.plan.outputs.bump }}
+    steps:
+      - name: Require the canonical repository and main
+        run: |
+          test "$GITHUB_REPOSITORY" = springcraft-ai/springrep
+          test "$GITHUB_REF" = refs/heads/main
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+        run: python3 -I .github/release.py plan "$VERSION" | tee -a "$GITHUB_STEP_SUMMARY"
+        shell: bash
+
+  propose:
+    needs: plan
+    if: ${{ !inputs.dry_run && needs.plan.outputs.state == 'propose' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
+    environment: release
+    permissions:
+      contents: read
+      id-token: write
+    outputs:
+      merged: ${{ steps.pr.outputs.merged }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      # A PR opened by the built-in token may not start the required CI.
+      - uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        id: app
+        with:
+          client-id: ${{ vars.RELEASE_APP_CLIENT_ID }}
+          permission-contents: write
+          permission-pull-requests: write
+          permission-checks: read
+          permission-statuses: read
+      - name: Open or reuse the bump PR, wait for approval and CI, then squash
+        id: pr
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          gh auth setup-git
+          python3 -I .github/release.py propose "$VERSION"
+
+  release:
+    needs: [plan, propose]
+    if: >-
+      !cancelled() && !inputs.dry_run && needs.plan.result == 'success' &&
+      (needs.plan.outputs.state == 'finish' || needs.propose.result == 'success')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    outputs:
+      publish: ${{ steps.release.outputs.publish }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+          EXPECTED_BUMP: ${{ needs.propose.outputs.merged || needs.plan.outputs.bump }}
+        run: python3 -I .github/release.py release "$VERSION"
+
+  publish:
+    needs: release
+    if: ${{ !cancelled() && needs.release.result == 'success' && needs.release.outputs.publish != '' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    environment: crates-io
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Build the exact release commit
+        id: build
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+          EXPECTED_BUMP: ${{ needs.release.outputs.publish }}
+        run: python3 -I .github/release.py build "$VERSION"
+      - uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+        if: steps.build.outputs.publish != ''
+        id: auth
+      - name: Publish with a short-lived crates.io token
+        if: steps.build.outputs.publish != ''
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+        run: cargo publish --locked

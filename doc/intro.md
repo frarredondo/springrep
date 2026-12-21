@@ -6,3 +6,4 @@ each piece lives.
 | Page                   | What it covers                                                        |
 | ---------------------- | --------------------------------------------------------------------- |
 | [design.md](design.md) | Representation, tolerance policy, validity, history rules, module map |
+| [Releasing](releasing.md) | Preview, approve, publish and resume a release |
