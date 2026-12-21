@@ -1243,6 +1243,57 @@ fn a_ruled_face_draws_its_outline_where_it_leaves_its_rulings() {
     }
 }
 
+/// The solid under the face ruled from `a` to `b`, each a curve in a vertical plane over the
+/// range of its parameter given, its four corners on the planes x = 0 and x = 10 and its foot
+/// on z = −1.
+fn ruled_wedge(a: Curve, a_range: (f64, f64), b: Curve, b_range: (f64, f64)) -> Brep {
+    let [a0, a1] = [a_range.0, a_range.1].map(|t| a.eval(t));
+    let [b0, b1] = [b_range.0, b_range.1].map(|t| b.eval(t));
+    let ruled = Surface::Ruled(Box::new(Ruled {
+        a: a.clone(),
+        a_range,
+        b: b.clone(),
+        b_range,
+    }));
+    let foot = |p: Point3| Point3::new(p.x, p.y, -1.0);
+    let line = |a, b| Span::line(a, b).unwrap();
+    let flat = |corners: [Point3; 4], name: &str| {
+        let spans = (0..4)
+            .map(|k| line(corners[k], corners[(k + 1) % 4]))
+            .collect();
+        SewPiece::planar(vec![spans], name).unwrap()
+    };
+    let wall = |c: &Curve, (t0, t1): (f64, f64), p0, p1, name: &str| {
+        let spans = vec![
+            Span::new(c.clone(), t0, t1),
+            line(p1, foot(p1)),
+            line(foot(p1), foot(p0)),
+            line(foot(p0), p0),
+        ];
+        SewPiece::planar(vec![spans], name).unwrap()
+    };
+    let pieces = [
+        SewPiece::bounded(
+            ruled,
+            vec![vec![
+                Span::new(a.clone(), a_range.0, a_range.1),
+                line(a1, b1),
+                Span::new(b.clone(), b_range.1, b_range.0),
+                line(b0, a0),
+            ]],
+            "ruled",
+        ),
+        wall(&a, a_range, a0, a1, "front"),
+        wall(&b, b_range, b0, b1, "back"),
+        flat([a0, b0, foot(b0), foot(a0)], "left"),
+        flat([a1, b1, foot(b1), foot(a1)], "right"),
+        flat([a0, a1, b1, b0].map(foot), "bottom"),
+    ];
+    let body = sew(&pieces, tol::LINEAR, "wedge").unwrap();
+    assert!(check(&body).is_empty());
+    body
+}
+
 #[test]
 fn a_ruled_face_draws_a_branch_between_two_close_roots_of_an_end() {
     // (1 − v)(10u, 0, 0) + v·10(u, 1, q(u)), q(u) = (u − 0.47)(u − 0.49): along (0.3, 1, 0)
@@ -1255,7 +1306,6 @@ fn a_ruled_face_draws_a_branch_between_two_close_roots_of_an_end() {
         let v = -q(u) / (0.3 * slope(u));
         Point3::new(10.0 * u, 10.0 * v, 10.0 * v * q(u))
     };
-    let (a0, a1) = (Point3::ZERO, Point3::new(10.0, 0.0, 0.0));
     let (b0, b1) = (
         Point3::new(0.0, 10.0, 10.0 * q(0.0)),
         Point3::new(10.0, 10.0, 10.0 * q(1.0)),
@@ -1264,49 +1314,8 @@ fn a_ruled_face_draws_a_branch_between_two_close_roots_of_an_end() {
     let b = Curve::BSpline(
         BSpline::new(2, vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0], vec![b0, middle, b1]).unwrap(),
     );
-    let (a, a_len) = Line::through(a0, a1).unwrap();
-    let ruled = Surface::Ruled(Box::new(Ruled {
-        a: Curve::Line(a),
-        a_range: (0.0, a_len),
-        b: b.clone(),
-        b_range: (0.0, 1.0),
-    }));
-    let foot = |p: Point3| Point3::new(p.x, p.y, -1.0);
-    let line = |a, b| Span::line(a, b).unwrap();
-    let flat = |corners: [Point3; 4], name: &str| {
-        let spans = (0..4)
-            .map(|k| line(corners[k], corners[(k + 1) % 4]))
-            .collect();
-        SewPiece::planar(vec![spans], name).unwrap()
-    };
-    let pieces = [
-        SewPiece::bounded(
-            ruled,
-            vec![vec![
-                line(a0, a1),
-                line(a1, b1),
-                Span::new(b.clone(), 1.0, 0.0),
-                line(b0, a0),
-            ]],
-            "ruled",
-        ),
-        SewPiece::planar(
-            vec![vec![
-                Span::new(b, 0.0, 1.0),
-                line(b1, foot(b1)),
-                line(foot(b1), foot(b0)),
-                line(foot(b0), b0),
-            ]],
-            "back",
-        )
-        .unwrap(),
-        flat([a0, a1, foot(a1), foot(a0)], "front"),
-        flat([a0, b0, foot(b0), foot(a0)], "left"),
-        flat([a1, b1, foot(b1), foot(a1)], "right"),
-        flat([a0, a1, b1, b0].map(foot), "bottom"),
-    ];
-    let body = sew(&pieces, tol::LINEAR, "wedge").unwrap();
-    assert!(check(&body).is_empty());
+    let (a, a_len) = Line::through(Point3::ZERO, Point3::new(10.0, 0.0, 0.0)).unwrap();
+    let body = ruled_wedge(Curve::Line(a), (0.0, a_len), b, (0.0, 1.0));
     let lines = outline_lines(&body, Vec3::new(0.3, 1.0, 0.0));
     for p in lines.iter().flatten() {
         let (u, v) = (p.x / 10.0, p.y / 10.0);
@@ -1318,6 +1327,39 @@ fn a_ruled_face_draws_a_branch_between_two_close_roots_of_an_end() {
         let k = f64::from(k) / 20.0;
         for u in [0.47 * k, start + (0.49 - start) * k] {
             assert!(distance(&lines, on(u)) <= CHORD, "{:?} is not drawn", on(u));
+        }
+    }
+}
+
+#[test]
+fn a_ruled_face_draws_its_branch_past_a_span_seen_edge_on() {
+    // Ruled from (10u, 0, 0) to (10u, 10, 0) up to the knot u = k, and from there from
+    // (10u, 0, (u − k) / (1 − k)): along (1, 1, 0) the first span is seen edge on, and on the
+    // second (S_u × S_v)·d = 10(u − k − 1 + v) / (1 − k), zero at v = 1 + k − u.
+    for k in [0.4, 0.5] {
+        let corners = [(0.0, 0.0), (10.0 * k, 0.0), (10.0, 1.0)];
+        let a = BSpline::new(
+            1,
+            vec![0.0, 0.0, k, 1.0, 1.0],
+            corners.map(|(x, z)| Point3::new(x, 0.0, z)).to_vec(),
+        )
+        .unwrap();
+        let (b, b_len) =
+            Line::through(Point3::new(0.0, 10.0, 0.0), Point3::new(10.0, 10.0, 0.0)).unwrap();
+        let body = ruled_wedge(Curve::BSpline(a), (0.0, 1.0), Curve::Line(b), (0.0, b_len));
+        let lines = outline_lines(&body, Vec3::new(1.0, 1.0, 0.0));
+        let on = |u: f64| Point3::new(10.0 * u, 10.0 * (1.0 + k - u), (u - k).powi(2) / (1.0 - k));
+        for p in lines.iter().flatten() {
+            let u = p.x / 10.0;
+            assert!(p.dist(on(u)) <= 1e-9, "k = {k}: {p:?}");
+        }
+        for j in 0..=20 {
+            let u = k + (1.0 - k) * f64::from(j) / 20.0;
+            assert!(
+                distance(&lines, on(u)) <= CHORD,
+                "k = {k}: {:?} is not drawn",
+                on(u)
+            );
         }
     }
 }
