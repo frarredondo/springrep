@@ -18,7 +18,7 @@ pub use curve::{Circle, Curve, Ellipse, Line};
 pub(crate) use intersection::SHORT_BRANCH;
 pub use intersection::{IntersectionCurve, UvPair};
 pub(crate) use intersection::{
-    distance_to, refine_across, refine_across_near, refine_on_contour, refine_onto_both,
+    creases, distance_to, refine_across, refine_across_near, refine_on_contour, refine_onto_both,
     refine_onto_both_near, roots_across, roots_across_near,
 };
 pub(crate) use nurbs::Bezier;
