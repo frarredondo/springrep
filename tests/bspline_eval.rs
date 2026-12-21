@@ -1,6 +1,6 @@
-//! A spline evaluated only a few times works out just the spans it is evaluated on, with no heap
-//! memory, and gives the same bits as it does once repeated evaluation has built every span's
-//! polynomials.
+//! A spline evaluated only a few times, or a clone of one, works out just the spans it is evaluated
+//! on, with no heap memory, and gives the same bits as it does once repeated evaluation has built
+//! every span's polynomials.
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::f64::consts::TAU;
@@ -74,6 +74,15 @@ fn a_few_evaluations_allocate_nothing_and_match_repeated_ones() {
     let many: Vec<f64> = (0..1000)
         .map(|k| t0 + (t1 - t0) * k as f64 / 999.0)
         .collect();
+    let parent = BSpline::interpolate(&pts).unwrap();
+    sweep(&parent, &many[..101]);
+    let clone = parent.clone();
+    let cloned = allocated(|| sweep(&clone, &many[..30]));
+    assert_eq!(
+        cloned, 0,
+        "a few evaluations of a clone of a lightly evaluated spline allocated {cloned} B"
+    );
+
     let built = allocated(|| sweep(&helix, &many));
     assert!(
         built > 0,
