@@ -22,10 +22,11 @@ use crate::{
     tol,
 };
 
-/// Halvings of a patch before a piece whose polynomial changes sign and is monotone across
+/// Halvings of a patch before a piece whose polynomial may change sign and is monotone across
 /// neither parameter is taken as a point where its gradient vanishes too. Where the polynomial
-/// lies within the margin for zero over the piece, the view grazes it throughout, as beside a
-/// round's tangent edge, and nothing is drawn; elsewhere the search fails.
+/// keeps one sign over the piece, nothing grazes there; where it lies within the margin for zero,
+/// the view grazes the piece throughout, as beside a round's tangent edge, and nothing is drawn;
+/// elsewhere the search fails.
 const DEPTH: u32 = 32;
 
 /// Steps of each arc traced across a piece.
@@ -257,7 +258,7 @@ impl Search {
             }
         }
         if depth >= DEPTH {
-            return if within(range, self.negligible) {
+            return if clear(range, 0.0) || within(range, self.negligible) {
                 Ok(())
             } else {
                 Err(Error::Numerical(
