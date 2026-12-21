@@ -1810,3 +1810,70 @@ fn pieces_joined_where_the_data_bends_converge_at_fourth_order() {
         assert!(w[0] / w[1] > 12.0, "errors {errs:?}");
     }
 }
+
+#[test]
+fn a_tangent_end_across_a_cone_s_apex_is_bounded_on_either_nappe() {
+    // An edge 6e-8 from the axis of a cone of half angle 1e-6 passes its apex, where the point's
+    // foot crosses from one nappe to the other and the tangent plane turns by twice the half angle.
+    // Sides that leave square to the edge lie in both planes. Sides that lean with the planes
+    // beside the edge's ends cannot follow the turn, and do not settle.
+    let cone = Surface::Cone(crate::geom::Cone {
+        frame: Frame::WORLD,
+        radius: 0.0,
+        half_angle: 1e-6,
+    });
+    let corners = [
+        Vec2::new(-0.05, 6e-8),
+        Vec2::new(0.05, 6e-8),
+        Vec2::new(0.05, 1.0),
+        Vec2::new(-0.05, 1.0),
+    ];
+    let segments = (0..4)
+        .map(|i| crate::profile::NamedSegment {
+            segment: crate::profile::Segment::Line {
+                a: corners[i],
+                b: corners[(i + 1) % 4],
+            },
+            names: Names::new(),
+        })
+        .collect();
+    let profile = Profile {
+        loops: vec![ProfileLoop { segments }],
+    };
+    let at_y = |y: f64| Frame::new(Vec3::Y * y, Vec3::Y, Vec3::Z).unwrap();
+    let sections = [sec(profile.clone(), at_y(0.0)), sec(profile, at_y(1.0))];
+    let plane = |origin: Vec3, normal: Vec3| {
+        Surface::Plane(Plane {
+            frame: Frame::new(origin, normal, Vec3::X).unwrap(),
+        })
+    };
+    for lean in [0.0, 0.5] {
+        let beside = vec![
+            cone.clone(),
+            plane(Vec3::Z * 0.05, Vec3::new(0.0, -lean, 1.0)),
+            Surface::Plane(Plane {
+                frame: Frame::new(Vec3::X, Vec3::X, Vec3::Z).unwrap(),
+            }),
+            plane(-Vec3::Z * 0.05, Vec3::new(0.0, -lean, -1.0)),
+        ];
+        let options = LoftOptions::default().start(tangent(vec![beside]));
+        let b = loft_with(&sections, None, false, &options, "lf");
+        if lean != 0.0 {
+            assert!(matches!(b, Err(Error::Numerical(_))), "{b:?}");
+            continue;
+        }
+        let b = b.unwrap();
+        let face = b
+            .face_ids()
+            .find(|&f| !matches!(b.face(f).surface, Surface::Plane(_)))
+            .unwrap();
+        let side = &b.face(face).surface;
+        for i in 0..=2000 {
+            let (p, _, across) = side.d1(i as f64 / 2000.0, 0.0);
+            let uv = cone.project(p);
+            let normal = cone.normal(uv.x, uv.y).unit().unwrap();
+            let out = across.unit().unwrap().dot(normal).abs();
+            assert!(out <= tol::ANGULAR, "at {i}: {out:e}");
+        }
+    }
+}
