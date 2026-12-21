@@ -807,7 +807,7 @@ fn outlines(
         }
         Surface::Torus(t) if t.major > t.minor => return Ok(torus_outlines(t, d)),
         Surface::Revolution(r) => return Ok(revolution_outlines(s, r, polys, d)),
-        Surface::Ruled(r) => return Ok(ruled_outlines(s, r, polys, d)),
+        Surface::Ruled(r) => return ruled_outlines(s, r, polys, d),
         Surface::Nurbs(n) => return spline::outlines(ctx, s, n, polys, d),
         _ => return Ok(Vec::new()),
     };
@@ -1218,18 +1218,17 @@ fn revolution_switches(
 /// The outline of a ruled face over the parameter box of `polys`: lines along the rulings on which
 /// the line of sight grazes the surface from end to end, and between them and the `u` where it
 /// leaves `v` in `[0, 1]`, the branch where `(S_u × S_v)·d` changes sign along the ruling. Where
-/// that sign changes along an end is found exactly where the ends are polynomial or rational in
-/// one parameter (see [`rational::ruled_pieces`]), and from 32 samples a span elsewhere, which
-/// miss two roots in one sample's step.
+/// that sign changes along an end is found exactly, so the ends must be polynomial or rational in
+/// one parameter (see [`rational::ruled_pieces`]): a face whose ends are not is refused.
 fn ruled_outlines(
     s: &Surface,
     r: &Ruled,
     polys: &[Vec<Vec2>],
     d: Vec3,
-) -> Vec<(StrokeCurve, f64, f64)> {
+) -> Result<Vec<(StrokeCurve, f64, f64)>> {
     let (lo, hi) = uv_bounds(polys);
     if lo.x >= hi.x {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     // `n·d` at either end of the ruling at `u`, zero where an end has no normal, as at an apex.
     let cosines = |u: f64| {
@@ -1253,19 +1252,15 @@ fn ruled_outlines(
             steepest = steepest.max(c0.abs()).max(c1.abs());
         }
     }
-    match ruled_end_roots(r, d, &ends) {
-        Some(roots) => cuts.extend(roots),
-        None => {
-            for span in ends.windows(2) {
-                for end in [0, 1] {
-                    cuts.extend(roots(&mut |u| cosines(u)[end], span[0], span[1], 32));
-                }
-            }
-        }
-    }
+    let Some(roots) = ruled_end_roots(r, d, &ends) else {
+        return Err(Error::Numerical(
+            "a ruled face's ends share no one parameter to find its outline over".into(),
+        ));
+    };
+    cuts.extend(roots);
     // A face that grazes the line of sight throughout, as a plane seen edge on, has its edges.
     if steepest <= tol::ANGULAR {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     cuts.sort_by(f64::total_cmp);
     let near = 1e-9 * (hi.x - lo.x);
@@ -1296,7 +1291,7 @@ fn ruled_outlines(
             out.push((branch.clone(), t0, t1));
         }
     }
-    out
+    Ok(out)
 }
 
 /// The `u` over `stretches` where `(S_u × S_v)·d` changes sign along either end of `r`, or `None`
