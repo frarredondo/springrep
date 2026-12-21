@@ -2404,7 +2404,7 @@ impl<'a> Work<'a> {
                 };
                 let (xa, xb) = (&self.faces[fa], &self.faces[fb]);
                 let faces = ssi::Faces {
-                    a: self.breps[xa.side].memo(xa.id),
+                    a: self.breps[xa.side].held_memo(xa.id),
                     b: self.breps[xb.side].held_memo(xb.id),
                 };
                 let given = self.cuts.get(&(fa, fb)).cloned();

@@ -1,7 +1,7 @@
 use crate::hash::{HashMap, HashSet};
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use crate::{
     error::Result,
@@ -65,6 +65,15 @@ pub(crate) struct FaceMemo {
     /// point it is the foot of: the foot, the outward normal there and its parameters
     /// (`blend::rolling::Roll::foot_on_at`). Given only for that point, to the bit.
     pub feet: Mutex<Vec<KeptFoot>>,
+}
+
+impl Drop for FaceMemo {
+    fn drop(&mut self) {
+        self.meetings
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner)
+            .drop_memo();
+    }
 }
 
 impl Default for FaceMemo {
