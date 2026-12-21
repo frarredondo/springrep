@@ -246,9 +246,13 @@ point, up to its length and, off a cone, a gap between its signed radius and the
 axis. So on a span, the derivative's products with the normal, with itself and with the normal's
 length are polynomials in homogeneous form, and their Bernstein coefficients bound the sine of the
 angle by which it leaves the plane. The cone's gap is taken at the span's middle and what is left
-bounded too. Other surfaces are unsupported. Where a span's bound passes `ANGULAR`, the column's
-rails are first raised to cubics, as below that the collocation holds the direction only to second
-order, and then each such span is halved on every rail of the column, for at most sixteen rounds.
+bounded too. Other surfaces' normals are not polynomial in the point, so beside them the derivative
+is checked only at `SAMPLES` = 16 points evenly spaced inside each knot span, and a span failing at
+any of them is refined as one whose bound fails. On the round-to-square duct, eight points per span
+let the sides leave its spline faces by up to 1.01e-10 between them, measured at 20,000 points per
+edge; sixteen held them within `ANGULAR`. Where a span's bound passes `ANGULAR`, the column's rails
+are first raised to cubics, as below that the collocation holds the direction only to second order,
+and then each such span is halved on every rail of the column, for at most sixteen rounds.
 Halving the spans never doubles a knot and keeps them even, so the direction settles at fourth
 order, and the coefficients follow it within a factor that rests on the degree alone. A straight
 segment on a plane and a circle on a cone or cylinder about its axis need no refining, as the

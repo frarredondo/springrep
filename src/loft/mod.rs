@@ -628,12 +628,13 @@ pub fn loft_to_point(
 ///
 /// A [`Tangent`](EndCondition::Tangent) end sets each control point's derivative so that the
 /// sides leave as the condition says at the section's Greville points, then refines the section
-/// by knot insertion until a bound over every knot span holds the derivative within the angular
-/// tolerance of the tangent plane beside it, everywhere along the section. It returns
-/// [`Error::Numerical`] if that takes more than sixteen rounds. Where a vertex's direction leans
-/// along a segment, the
-/// derivative inside the segment turns from square to it by an angle running between the two
-/// vertices' turns, so it has no jump to follow.
+/// by knot insertion until the derivative lies within the angular tolerance of the tangent plane
+/// beside it. Beside a plane, cylinder, cone or sphere a bound over every knot span holds it there
+/// everywhere along the section; beside any other surface it is checked only at sixteen points
+/// evenly spaced inside each knot span. It returns [`Error::Numerical`] if that takes more than
+/// sixteen rounds. Where a vertex's direction leans along a segment, the derivative inside the
+/// segment turns from square to it by an angle running between the two vertices' turns, so it has
+/// no jump to follow.
 ///
 /// Returns [`Error::InvalidInput`] for a condition on a ruled loft or at the apex, if the
 /// magnitude is not finite and positive, for a tangent end without one list of surfaces for each
@@ -644,8 +645,7 @@ pub fn loft_to_point(
 /// sections, or for a path whose range does not increase, does not cross a section's plane after
 /// the section before, or runs in a section's plane at its place. Returns [`Error::Unsupported`]
 /// for connections between sections with holes or stretches with unequal edge counts, for guides
-/// with a tangent end, for a tangent end beside a surface other than a plane, cylinder, cone or
-/// sphere, or for a path with an apex, an end condition, connections or guides.
+/// with a tangent end, or for a path with an apex, an end condition, connections or guides.
 pub fn loft_with(
     sections: &[Section],
     apex: Option<Point3>,
