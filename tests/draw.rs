@@ -1054,6 +1054,53 @@ fn a_revolved_barrel_seen_obliquely_draws_its_outline() {
     }
 }
 
+#[test]
+fn a_revolved_wall_seen_near_its_axis_draws_its_outline_through_a_short_inflection() {
+    // The wall r = 3 − 1.8x + 80x³ at height z = 6x + 1.2, x from −0.2 to 0.11, seen 0.3 rad off
+    // its axis: its normal (cos u, sin u, −r′/6) is square to the view where cos u =
+    // −r′/(6 tan 0.3). The outline turns round the axis faster than it runs along the wall but
+    // within about 0.002 of the inflection at x = 0.
+    let (x0, x1) = (-0.2, 0.11);
+    let radius = |x: f64| 3.0 - 1.8 * x + 80.0 * x.powi(3);
+    let slope = |x: f64| -1.8 + 240.0 * x * x;
+    let at = |x: f64| Vec2::new(radius(x), 6.0 * x + 1.2);
+    let step = (x1 - x0) / 3.0;
+    let ctrl = [
+        at(x0),
+        at(x0) + Vec2::new(slope(x0), 6.0) * step,
+        at(x1) - Vec2::new(slope(x1), 6.0) * step,
+        at(x1),
+    ];
+    let wall = spline(3, vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0], &ctrl);
+    let (foot, top) = (Vec2::ZERO, Vec2::new(0.0, at(x1).y));
+    let body = revolved(vec![
+        NamedSegment::line(foot, at(x0), "bottom"),
+        NamedSegment::new(wall, "wall"),
+        NamedSegment::line(at(x1), top, "top"),
+        NamedSegment::line(top, foot, "axis"),
+    ]);
+    let tilt = 0.3_f64;
+    let d = Vec3::new(tilt.sin(), 0.0, -tilt.cos());
+    let lines = outline_lines(&body, d);
+    let cosine = |x: f64| -slope(x) / (6.0 * tilt.tan());
+    for p in lines.iter().flatten() {
+        let x = (p.z - 1.2) / 6.0;
+        assert!((p.x.hypot(p.y) - radius(x)).abs() <= 1e-9, "{p:?}");
+        let u = p.y.atan2(p.x);
+        assert!((u.cos() - cosine(x)).abs() <= 1e-9, "{p:?}");
+    }
+    for k in 0..=100 {
+        let x = x0 + (x1 - x0) * f64::from(k) / 100.0;
+        if cosine(x).abs() >= 1.0 {
+            continue;
+        }
+        for u in [cosine(x).acos(), -cosine(x).acos()] {
+            let p = Point3::new(radius(x) * u.cos(), radius(x) * u.sin(), 6.0 * x + 1.2);
+            assert!(distance(&lines, p) <= CHORD, "{p:?} is not drawn");
+        }
+    }
+}
+
 /// A smooth loft through circles of radius 2, 3 and 2 on z = 0, 5 and 10: its side is one spline
 /// face, every point of which lies at radius `2 + 0.4z − 0.04z²`.
 fn lofted_barrel() -> Brep {
