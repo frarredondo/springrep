@@ -11,7 +11,7 @@
 //! say where an answer is kept and looked for: a memo can pass to a face a hair away from its
 //! own, so the bits of both surfaces are compared all the same.
 
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, MutexGuard, Weak};
 
 use super::SsiCurve;
 use crate::{
@@ -34,14 +34,19 @@ const MOST: usize = 16;
 /// What the trace finds is kept on `a`'s memo, for `b`'s.
 #[derive(Clone, Copy)]
 pub(crate) struct Faces<'a> {
-    pub a: &'a FaceMemo,
+    pub a: &'a Arc<FaceMemo>,
     pub b: &'a Arc<FaceMemo>,
 }
 
 /// The traces kept on a face's memo (see [`FaceMemo::meetings`]), for the builder alone: the
 /// checker never reads them.
 #[derive(Debug, Default)]
-pub(crate) struct Meetings(Vec<Meeting>);
+pub(crate) struct Meetings {
+    entries: Vec<Meeting>,
+    /// Memos whose `entries` hold a trace against this memo, kept weakly so dropping this memo
+    /// reclaims those entries right away.
+    owners: Vec<Weak<FaceMemo>>,
+}
 
 /// One kept trace: the memo of the face it was traced against, held weakly so the entry goes
 /// once that memo does, its two surfaces in order, the bits of its region and seeds, and its
@@ -56,9 +61,183 @@ struct Meeting {
 }
 
 impl Meetings {
-    /// Drops every entry whose other face's memo is gone: no face can meet that face again.
-    fn prune(&mut self) {
-        self.0.retain(|m| m.other.strong_count() > 0);
+    /// Removes every entry whose other face's memo is gone, returning them so the caller can drop
+    /// them after releasing the lock.
+    fn take_dead(&mut self) -> Vec<Meeting> {
+        let mut dead = Vec::new();
+        let mut i = 0;
+        while i < self.entries.len() {
+            if self.entries[i].other.strong_count() == 0 {
+                dead.push(self.entries.remove(i));
+            } else {
+                i += 1;
+            }
+        }
+        if self.entries.is_empty() {
+            self.entries = Vec::new();
+        }
+        dead
+    }
+
+    fn has_partner(&self, partner: *const FaceMemo) -> bool {
+        self.entries
+            .iter()
+            .any(|m| std::ptr::eq(m.other.as_ptr(), partner))
+    }
+
+    fn add_owner(&mut self, owner: &Arc<FaceMemo>) {
+        self.owners.retain(|w| w.strong_count() > 0);
+        let ptr = Arc::as_ptr(owner);
+        if !self.owners.iter().any(|w| std::ptr::eq(w.as_ptr(), ptr)) {
+            self.owners.push(Arc::downgrade(owner));
+        }
+    }
+
+    fn remove_owner(&mut self, owner: *const FaceMemo) {
+        self.owners
+            .retain(|w| w.strong_count() > 0 && !std::ptr::eq(w.as_ptr(), owner));
+        self.shrink_owners();
+    }
+
+    fn prune_owners(&mut self) {
+        self.owners.retain(|w| w.strong_count() > 0);
+        self.shrink_owners();
+    }
+
+    fn shrink_owners(&mut self) {
+        if self.owners.is_empty() {
+            self.owners = Vec::new();
+        } else if self.owners.capacity() > MOST && self.owners.len() * 4 <= self.owners.capacity() {
+            self.owners.shrink_to(self.owners.len().max(MOST));
+        }
+    }
+
+    /// Reclaims every trace other faces kept against this memo and unregisters this memo from the
+    /// partners of every trace it kept. Called only from [`FaceMemo::drop`], once this memo's
+    /// strong count has already reached zero.
+    pub(crate) fn drop_memo(&mut self) {
+        if self.entries.is_empty() && self.owners.is_empty() {
+            return;
+        }
+        let entries = std::mem::take(&mut self.entries);
+        let owners = std::mem::take(&mut self.owners);
+        for owner in owners {
+            if let Some(owner) = owner.upgrade() {
+                let dead = owner
+                    .meetings
+                    .lock()
+                    .map(|mut kept| kept.take_dead())
+                    .unwrap_or_default();
+                drop(dead);
+                drop(owner);
+            }
+        }
+        // Keep `entries` alive through the scan so every `Weak::as_ptr` stays distinct.
+        let mut seen = Vec::new();
+        for entry in &entries {
+            let ptr = entry.other.as_ptr();
+            if !seen.iter().any(|&p| std::ptr::eq(p, ptr)) {
+                seen.push(ptr);
+                if let Some(partner) = entry.other.upgrade() {
+                    if let Ok(mut kept) = partner.meetings.lock() {
+                        kept.prune_owners();
+                    }
+                    drop(partner);
+                }
+            }
+        }
+        drop(entries);
+    }
+}
+
+/// Locks two distinct memos' meeting tables in `FaceMemo::id` order so concurrent threads never
+/// deadlock.
+fn lock_pair<'a>(
+    a: &'a FaceMemo,
+    b: &'a FaceMemo,
+) -> Option<(MutexGuard<'a, Meetings>, MutexGuard<'a, Meetings>)> {
+    debug_assert_ne!(a.id, b.id);
+    if a.id < b.id {
+        let ga = a.meetings.lock().ok()?;
+        let gb = b.meetings.lock().ok()?;
+        Some((ga, gb))
+    } else {
+        let gb = b.meetings.lock().ok()?;
+        let ga = a.meetings.lock().ok()?;
+        Some((ga, gb))
+    }
+}
+
+/// If `evicted` was the last entry on `owner` for a still-live partner other than `owner` itself
+/// and `incoming` (which is about to be pushed), returns that partner so the caller can unregister
+/// `owner` from its reverse links after releasing the current locks.
+fn evicted_partner(
+    kept: &Meetings,
+    owner: &Arc<FaceMemo>,
+    incoming: &Arc<FaceMemo>,
+    evicted: &Meeting,
+) -> Option<Arc<FaceMemo>> {
+    let ptr = evicted.other.as_ptr();
+    if std::ptr::eq(ptr, Arc::as_ptr(owner))
+        || std::ptr::eq(ptr, Arc::as_ptr(incoming))
+        || kept.has_partner(ptr)
+    {
+        return None;
+    }
+    evicted.other.upgrade()
+}
+
+fn detach_owner(owner: &Arc<FaceMemo>, partner: &Arc<FaceMemo>) {
+    if let Some((kept_owner, mut kept_partner)) = lock_pair(owner, partner)
+        && !kept_owner.has_partner(Arc::as_ptr(partner))
+    {
+        kept_partner.remove_owner(Arc::as_ptr(owner));
+    }
+}
+
+fn push_entry(
+    kept: &mut Meetings,
+    owner: &Arc<FaceMemo>,
+    incoming: &Arc<FaceMemo>,
+    entry: Meeting,
+) -> (Vec<Meeting>, Option<Arc<FaceMemo>>) {
+    let mut dropped = kept.take_dead();
+    let mut evicted = None;
+    if kept.entries.len() >= MOST {
+        let old = kept.entries.remove(0);
+        evicted = evicted_partner(kept, owner, incoming, &old);
+        dropped.push(old);
+    }
+    kept.entries.push(entry);
+    (dropped, evicted)
+}
+
+fn store(faces: Faces, a: &Surface, b: &Surface, key: Vec<u8>, answer: &Traced) {
+    let entry = Meeting {
+        other: Arc::downgrade(faces.b),
+        a: a.clone(),
+        b: b.clone(),
+        rest: key,
+        answer: answer.clone(),
+    };
+    let (dropped, evicted) = if Arc::ptr_eq(faces.a, faces.b) {
+        faces
+            .a
+            .meetings
+            .lock()
+            .map(|mut kept| push_entry(&mut kept, faces.a, faces.b, entry))
+            .unwrap_or_default()
+    } else if let Some((mut kept_a, mut kept_b)) = lock_pair(faces.a, faces.b) {
+        let out = push_entry(&mut kept_a, faces.a, faces.b, entry);
+        kept_b.add_owner(faces.a);
+        out
+    } else {
+        (Vec::new(), None)
+    };
+    drop(dropped);
+    if let Some(partner) = evicted {
+        detach_owner(faces.a, &partner);
+        drop(partner);
     }
 }
 
@@ -123,19 +302,26 @@ pub(super) fn traced(
     };
     let other = Arc::as_ptr(faces.b);
     let key = rest(region, seeds);
-    let found = faces.a.meetings.lock().ok().and_then(|mut kept| {
-        kept.prune();
-        kept.0
-            .iter()
-            .find(|m| {
-                // The weak hold keeps the memo's allocation, so no other memo lies at its address.
-                std::ptr::eq(m.other.as_ptr(), other)
-                    && m.rest == key
-                    && same(&m.a, a)
-                    && same(&m.b, b)
-            })
-            .map(|m| m.answer.clone())
-    });
+    let (found, dead) = match faces.a.meetings.lock() {
+        Ok(mut kept) => {
+            let dead = kept.take_dead();
+            let found = kept
+                .entries
+                .iter()
+                .find(|m| {
+                    // The weak hold keeps the memo's allocation, so no other memo lies at its
+                    // address.
+                    std::ptr::eq(m.other.as_ptr(), other)
+                        && m.rest == key
+                        && same(&m.a, a)
+                        && same(&m.b, b)
+                })
+                .map(|m| m.answer.clone());
+            (found, dead)
+        }
+        Err(_) => (None, Vec::new()),
+    };
+    drop(dead);
     if let Some(answer) = found {
         // In tests every kept answer is held to the one traced again.
         #[cfg(test)]
@@ -155,19 +341,7 @@ pub(super) fn traced(
     if matches!(answer, Err(crate::Error::Canceled)) {
         return answer;
     }
-    if let Ok(mut kept) = faces.a.meetings.lock() {
-        kept.prune();
-        if kept.0.len() >= MOST {
-            kept.0.remove(0);
-        }
-        kept.0.push(Meeting {
-            other: Arc::downgrade(faces.b),
-            a: a.clone(),
-            b: b.clone(),
-            rest: key,
-            answer: answer.clone(),
-        });
-    }
+    store(faces, a, b, key, &answer);
     answer
 }
 
@@ -203,7 +377,27 @@ thread_local! {
 #[cfg(test)]
 pub(crate) fn forget(b: &crate::topo::Brep) {
     for f in b.face_ids() {
-        b.memo(f).meetings.lock().unwrap().0.clear();
+        let owner = b.held_memo(f);
+        let entries = {
+            let mut kept = owner
+                .meetings
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            std::mem::take(&mut kept.entries)
+        };
+        let mut seen = Vec::new();
+        for entry in &entries {
+            let ptr = entry.other.as_ptr();
+            if !std::ptr::eq(ptr, Arc::as_ptr(owner)) && !seen.iter().any(|&p| std::ptr::eq(p, ptr))
+            {
+                seen.push(ptr);
+                if let Some(partner) = entry.other.upgrade() {
+                    detach_owner(owner, &partner);
+                    drop(partner);
+                }
+            }
+        }
+        drop(entries);
     }
 }
 
@@ -213,7 +407,7 @@ pub(crate) fn kept(b: &crate::topo::Brep) -> usize {
     let mut seen = std::collections::BTreeSet::new();
     b.face_ids()
         .filter(|&f| seen.insert(b.memo(f).id))
-        .map(|f| b.memo(f).meetings.lock().unwrap().0.len())
+        .map(|f| b.memo(f).meetings.lock().unwrap().entries.len())
         .sum()
 }
 
@@ -334,18 +528,31 @@ mod tests {
     fn a_face_keeps_few_traces_and_none_against_a_face_that_is_gone() {
         let (a, b) = tube(1);
         forget(&a);
-        boolean::intersection(&a, &b).unwrap();
+        let first = boolean::intersection(&a, &b).unwrap();
+        let want = geometry(&first);
+        let want_faces = first.face_count();
+        let want_vol = measure::volume(&first);
         let one = kept(&a);
         assert!(one > 0);
         // The same box again, with faces of its own: as many traces again.
         let (_, again) = tube(1);
         let r = boolean::intersection(&a, &again).unwrap();
         assert_eq!(kept(&a), 2 * one);
-        // Once that box and the result, which shares its faces' memos, are gone, the next trace
-        // the faces make drops what they kept against it.
+        // Once that box and the result, which shares its faces' memos, are gone, their traces are
+        // reclaimed right away without waiting for another boolean.
         drop((again, r));
-        boolean::intersection(&a, &b).unwrap();
         assert_eq!(kept(&a), one);
+        // Traces against the surviving `b` still hit and give the bit-identical solid.
+        let was = hits();
+        let repeated = boolean::intersection(&a, &b).unwrap();
+        assert!(hits() > was);
+        assert_eq!(repeated.face_count(), want_faces);
+        assert_eq!(measure::volume(&repeated).to_bits(), want_vol.to_bits());
+        assert!(geometry(&repeated) == want);
+        assert_eq!(kept(&a), one);
+        // Dropping `b` and both results leaves nothing kept on `a`.
+        drop((b, first, repeated));
+        assert_eq!(kept(&a), 0);
         // However many solids a face is traced against, it keeps at most `MOST` traces.
         let others: Vec<_> = (0..MOST + 2)
             .map(|_| {
@@ -355,10 +562,11 @@ mod tests {
             })
             .collect();
         for f in a.face_ids() {
-            assert!(a.memo(f).meetings.lock().unwrap().0.len() <= MOST);
+            assert!(entries_len(a.memo(f)) <= MOST);
         }
         assert!(kept(&a) > one);
         drop(others);
+        assert_eq!(kept(&a), 0);
     }
 
     #[test]
@@ -404,11 +612,11 @@ mod tests {
             max: Vec3::new(6.0, 6.0, 6.0),
         };
         let faces = Faces {
-            a: can.memo(side),
+            a: can.held_memo(side),
             b: ring.held_memo(tube),
         };
         let swapped = Faces {
-            a: ring.memo(tube),
+            a: ring.held_memo(tube),
             b: can.held_memo(side),
         };
         let bits = |r: Result<ssi::Ssi>| match r.unwrap() {
@@ -458,5 +666,250 @@ mod tests {
         traced(swapped, sb, sa, &region, first);
         assert_eq!(hits(), was + 1);
         assert_eq!(kept(&ring), 1);
+    }
+
+    fn entries_len(m: &FaceMemo) -> usize {
+        m.meetings.lock().unwrap().entries.len()
+    }
+
+    fn owners_len(m: &FaceMemo) -> usize {
+        m.meetings.lock().unwrap().owners.len()
+    }
+
+    fn mock_trace(owner: &Arc<FaceMemo>, partner: &Arc<FaceMemo>, tag: f64) {
+        let s = Surface::Plane(crate::geom::Plane {
+            frame: Frame::WORLD,
+        });
+        let region = Aabb {
+            min: Vec3::new(tag, 0.0, 0.0),
+            max: Vec3::new(tag + 1.0, 1.0, 1.0),
+        };
+        let faces = Faces {
+            a: owner,
+            b: partner,
+        };
+        let _ = traced(Some(faces), &s, &s, &region, &[], || {
+            Ok((Vec::new(), Vec::new()))
+        });
+    }
+
+    #[test]
+    fn helical_cut_reclaims_traces_on_drop_and_preserves_geometry() {
+        use crate::profile::NamedSegment as S;
+        use std::f64::consts::TAU;
+
+        let make_blank = || {
+            let plate = primitive::block(
+                &Frame::new(Vec3::new(-4.0, -4.0, 0.0), Vec3::Z, Vec3::X).unwrap(),
+                Vec3::new(8.0, 8.0, 6.0),
+                "pl",
+            )
+            .unwrap();
+            let bore = primitive::cylinder(
+                &Frame::new(Vec3::new(0.0, 0.0, -1.0), Vec3::Z, Vec3::X).unwrap(),
+                1.85,
+                8.0,
+                "b",
+            )
+            .unwrap();
+            boolean::difference(&plate, &bore).unwrap()
+        };
+        let make_clipped_helix = || {
+            let prof = Profile::outline(vec![
+                S::line(Vec2::new(1.80, -0.22), Vec2::new(2.00, -0.10), "a"),
+                S::line(Vec2::new(2.00, -0.10), Vec2::new(2.00, 0.10), "b"),
+                S::line(Vec2::new(2.00, 0.10), Vec2::new(1.80, 0.22), "c"),
+                S::line(Vec2::new(1.80, 0.22), Vec2::new(1.80, -0.22), "d"),
+            ]);
+            let fr = Frame::new(Vec3::new(0.0, 0.0, -0.4), -Vec3::Y, Vec3::X).unwrap();
+            let hx = sweep::Helix {
+                origin: Vec3::ZERO,
+                axis: Vec3::Z,
+                rise: 0.7 / TAU,
+                sign: 1.0,
+            };
+            let swept = sweep::helix(&prof, &fr, &hx, 10.0 * TAU, "hx").unwrap();
+            let lim = primitive::cylinder(&Frame::WORLD, 4.0, 6.0, "lim").unwrap();
+            boolean::intersection(&swept, &lim).unwrap()
+        };
+
+        let blank = make_blank();
+        let clipped = make_clipped_helix();
+        let out = boolean::difference(&blank, &clipped).unwrap();
+        let want_geom = geometry(&out);
+        let want_faces = out.face_count();
+        let want_vol = measure::volume(&out);
+        assert!(kept(&blank) > 0);
+
+        // Repeating while both live reuses kept traces and gives the bit-identical solid.
+        let was = hits();
+        let again = boolean::difference(&blank, &clipped).unwrap();
+        assert!(hits() > was);
+        assert_eq!(again.face_count(), want_faces);
+        assert_eq!(measure::volume(&again).to_bits(), want_vol.to_bits());
+        assert!(geometry(&again) == want_geom);
+
+        // Once the tool and results are gone, every trace kept on `blank` is reclaimed.
+        drop((clipped, out, again));
+        assert_eq!(kept(&blank), 0);
+    }
+
+    #[test]
+    fn self_meeting_and_multi_entry_partner_drop_reclaim_cleanly() {
+        let owner = Arc::new(FaceMemo::default());
+        let partner = Arc::new(FaceMemo::default());
+        let survivor = Arc::new(FaceMemo::default());
+
+        // Self-meeting plus multiple distinct entries for the same partner and one for a survivor.
+        mock_trace(&owner, &owner, 0.0);
+        mock_trace(&owner, &partner, 1.0);
+        mock_trace(&owner, &partner, 2.0);
+        mock_trace(&owner, &survivor, 3.0);
+        assert_eq!(entries_len(&owner), 4);
+
+        drop(partner);
+        // Both entries for `partner` go; the self-meeting and `survivor`'s entry stay.
+        assert_eq!(entries_len(&owner), 2);
+
+        drop(survivor);
+        assert_eq!(entries_len(&owner), 1);
+    }
+
+    #[test]
+    fn fifo_eviction_and_owner_drop_leave_no_dead_entries_or_stale_links() {
+        let partner = Arc::new(FaceMemo::default());
+        let owners: Vec<_> = (0..256).map(|_| Arc::new(FaceMemo::default())).collect();
+        for o in &owners {
+            mock_trace(o, &partner, 0.0);
+            assert_eq!(entries_len(o), 1);
+        }
+
+        // Fill each owner past `MOST` with distinct live fillers so `partner` is evicted from every
+        // owner, then drop the fillers.
+        let fillers: Vec<_> = (0..MOST).map(|_| Arc::new(FaceMemo::default())).collect();
+        for o in &owners {
+            for (k, f) in fillers.iter().enumerate() {
+                mock_trace(o, f, (k + 1) as f64);
+            }
+            assert_eq!(entries_len(o), MOST);
+        }
+        drop(fillers);
+
+        for o in &owners {
+            assert_eq!(entries_len(o), 0);
+            assert_eq!(owners_len(o), 0);
+            assert_eq!(Arc::weak_count(o), 0);
+        }
+        assert_eq!(owners_len(&partner), 0);
+        assert_eq!(Arc::weak_count(&partner), 0);
+
+        // Dropping owners that hold traces against a long-lived partner leaves no weak hold on
+        // `partner` and no dead reverse-link slots on `partner`.
+        for _ in 0..256 {
+            let temp = Arc::new(FaceMemo::default());
+            mock_trace(&temp, &partner, 0.0);
+        }
+        assert_eq!(owners_len(&partner), 0);
+        assert_eq!(Arc::weak_count(&partner), 0);
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn concurrent_insert_evict_and_drop_leave_no_dead_entries_or_stale_links() {
+        let owner = Arc::new(FaceMemo::default());
+        let partners: Vec<_> = (0..33).map(|_| Arc::new(FaceMemo::default())).collect();
+        let workers = 6usize;
+
+        std::thread::scope(|s| {
+            for t in 0..workers {
+                let owner = Arc::clone(&owner);
+                let partners = &partners;
+                s.spawn(move || {
+                    for round in 0..100usize {
+                        let base = (t * 7 + round * 5) % partners.len();
+                        for step in 0..20usize {
+                            let p = &partners[(base + step) % partners.len()];
+                            let tag = ((t * 1000 + round) * 32 + step) as f64;
+                            // Cycle `owner` past `MOST` live partners so concurrent inserts race
+                            // with FIFO evictions of live partners' last entries.
+                            mock_trace(&owner, p, tag);
+                            if step % 5 == 0 {
+                                mock_trace(p, &owner, tag);
+                            }
+                        }
+                        let temp = Arc::new(FaceMemo::default());
+                        let tag = (1_000_000 + t * 1000 + round) as f64;
+                        mock_trace(&owner, &temp, tag);
+                        mock_trace(&temp, &owner, tag);
+                        let p = &partners[(t + round) % partners.len()];
+                        mock_trace(&temp, p, tag);
+                        mock_trace(p, &temp, tag);
+                        if round % 3 == 0 {
+                            let peer = Arc::new(FaceMemo::default());
+                            mock_trace(&temp, &peer, tag);
+                            mock_trace(&peer, &temp, tag);
+                            drop(peer);
+                        }
+                        drop(temp);
+                    }
+                });
+            }
+        });
+
+        // Before any serial cleanup, check exact forward/reverse link consistency on `owner` and
+        // every live partner.
+        assert!(entries_len(&owner) <= MOST);
+        let owner_targets: Vec<*const FaceMemo> = {
+            let kept = owner.meetings.lock().unwrap();
+            kept.entries.iter().map(|m| m.other.as_ptr()).collect()
+        };
+        let mut expected_owner_weaks = 0usize;
+        let mut evicted_live = 0usize;
+        for p in &partners {
+            let p_ptr = Arc::as_ptr(p);
+            let owner_entries_for_p = owner_targets
+                .iter()
+                .filter(|&&ptr| std::ptr::eq(ptr, p_ptr))
+                .count();
+            if owner_entries_for_p == 0 {
+                evicted_live += 1;
+            }
+            let p_kept = p.meetings.lock().unwrap();
+            let p_entries_for_owner = p_kept
+                .entries
+                .iter()
+                .filter(|m| std::ptr::eq(m.other.as_ptr(), Arc::as_ptr(&owner)))
+                .count();
+            let owner_in_p_links = p_kept
+                .owners
+                .iter()
+                .filter(|w| std::ptr::eq(w.as_ptr(), Arc::as_ptr(&owner)))
+                .count();
+            assert_eq!(owner_in_p_links, usize::from(owner_entries_for_p > 0));
+            assert_eq!(p_kept.owners.len(), owner_in_p_links);
+            assert!(p_kept.entries.len() <= MOST);
+            assert_eq!(p_kept.entries.len(), p_entries_for_owner);
+            drop(p_kept);
+
+            let p_in_owner_links = owner
+                .meetings
+                .lock()
+                .unwrap()
+                .owners
+                .iter()
+                .filter(|w| std::ptr::eq(w.as_ptr(), p_ptr))
+                .count();
+            assert_eq!(p_in_owner_links, usize::from(p_entries_for_owner > 0));
+            assert_eq!(Arc::weak_count(p), owner_entries_for_p + p_in_owner_links);
+
+            expected_owner_weaks += p_entries_for_owner + owner_in_p_links;
+        }
+        assert!(evicted_live >= partners.len() - MOST);
+        assert_eq!(Arc::weak_count(&owner), expected_owner_weaks);
+
+        drop(partners);
+        assert_eq!(entries_len(&owner), 0);
+        assert_eq!(owners_len(&owner), 0);
+        assert_eq!(Arc::weak_count(&owner), 0);
     }
 }
