@@ -289,10 +289,10 @@ impl BSpline {
         Some(self.build_polys())
     }
 
-    /// Builds every span's polynomials now if `n` more evaluations would reach
+    /// Builds every span's polynomials now if `n` more evaluations, at least one, would reach
     /// [`BSpline::evals_worth_polys`], as a sweep across most of the spline does.
     fn expect_evals(&self, n: usize) {
-        if self.polys.evals.load(Ordering::Relaxed) + n >= self.evals_worth_polys() {
+        if n > 0 && self.polys.evals.load(Ordering::Relaxed) + n >= self.evals_worth_polys() {
             self.build_polys();
         }
     }
