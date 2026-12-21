@@ -55,7 +55,8 @@ impl PartialEq for SpanCache {
 /// about its end, by span number: evaluating one is a Horner pass with no basis recurrence.
 /// Building them works out two series a span, so they wait until the spline has been evaluated
 /// that many times; until then an evaluation works out its own span's series alone, by the same
-/// arithmetic. They depend only on the spline, so they never take part in equality.
+/// arithmetic. They depend only on the spline, so they never take part in equality, and a clone
+/// shares them once built; until then it counts its own evaluations from none.
 #[derive(Debug, Default)]
 struct PolyCache {
     spans: OnceLock<Arc<Vec<Option<SpanSeries>>>>,
@@ -69,7 +70,7 @@ impl Clone for PolyCache {
     fn clone(&self) -> PolyCache {
         PolyCache {
             spans: self.spans.clone(),
-            evals: AtomicUsize::new(self.evals.load(Ordering::Relaxed)),
+            evals: AtomicUsize::new(0),
         }
     }
 }
