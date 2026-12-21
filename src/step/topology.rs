@@ -72,7 +72,8 @@ pub(super) struct Raw {
     /// The instance each point was read from, or that the read made it for.
     pub vertex_ids: Vec<u64>,
     /// The `VERTEX_POINT`s each point was read from: one, more where the read joined coincident
-    /// points, none for a point the read made.
+    /// points, none for a point the read made. Kept with the points only where a solid is read for
+    /// an [`super::Import`]: sewing, rebuilding and parts give no sources.
     pub vertex_sources: Vec<Vec<u64>>,
     pub edges: Vec<RawEdge>,
     pub faces: Vec<RawFace>,
@@ -2238,9 +2239,9 @@ fn file_track(
     })
 }
 
-/// The `EDGE_CURVE`s each edge of a solid read comes from and the `VERTEX_POINT` each vertex comes
-/// from, by id, as [`super::Import`] gives them. An edge or vertex past the end of either, as the
-/// degenerate edges the arena adds itself, has none.
+/// The `EDGE_CURVE`s each edge of a solid read comes from and the `VERTEX_POINT`s each vertex
+/// comes from, by id, as [`super::Import`] gives them. An edge or vertex past the end of either, as
+/// the degenerate edges the arena adds itself, has none.
 pub(super) type EdgeVertexSources = (Vec<Vec<EdgeSource>>, Vec<Vec<u64>>);
 
 /// A solid read, its faces' STEP ids and names in order, its edges' and vertices' sources, how far
@@ -3606,14 +3607,13 @@ fn sew_raw(ctx: &Ctx, mut raw: Raw, tolerance: f64) -> Result<Brep> {
         }
     }
     let mut point_at = vec![usize::MAX; raw.points.len()];
-    let (mut points, mut ids, mut sources) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut points, mut ids) = (Vec::new(), Vec::new());
     for e in &mut raw.edges {
         for v in [&mut e.start, &mut e.end] {
             if point_at[*v] == usize::MAX {
                 point_at[*v] = points.len();
                 points.push(raw.points[*v]);
                 ids.push(raw.vertex_ids[*v]);
-                sources.push(raw.vertex_sources[*v].clone());
             }
             *v = point_at[*v];
         }
@@ -3625,14 +3625,12 @@ fn sew_raw(ctx: &Ctx, mut raw: Raw, tolerance: f64) -> Result<Brep> {
                 point_at[*p] = points.len();
                 points.push(raw.points[*p]);
                 ids.push(raw.vertex_ids[*p]);
-                sources.push(raw.vertex_sources[*p].clone());
             }
             *p = point_at[*p];
         }
     }
     raw.points = points;
     raw.vertex_ids = ids;
-    raw.vertex_sources = sources;
     raw.edges.iter_mut().for_each(|e| e.faces.clear());
     for (fi, f) in raw.faces.iter().enumerate() {
         for (_, us) in &f.bounds {
@@ -3658,7 +3656,6 @@ pub(crate) fn rebuilt(
 ) -> Result<Brep> {
     let mut raw = Raw {
         vertex_ids: (0..points.len() as u64).collect(),
-        vertex_sources: vec![Vec::new(); points.len()],
         points,
         ..Raw::default()
     };
@@ -3853,7 +3850,6 @@ fn raw_of(parts: &Parts) -> (Raw, Vec<usize>) {
                         if point_at[*v] == usize::MAX {
                             point_at[*v] = raw.points.len();
                             raw.vertex_ids.push(raw.points.len() as u64);
-                            raw.vertex_sources.push(Vec::new());
                             raw.points.push(parts.points[*v]);
                         }
                         *v = point_at[*v];
