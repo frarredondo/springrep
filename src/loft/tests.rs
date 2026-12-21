@@ -597,6 +597,27 @@ fn tangent_ends_refuse_bad_counts_magnitudes_and_surfaces_ruled_sides_and_an_ape
     ));
 }
 
+#[test]
+fn a_tangent_end_follows_a_connection() {
+    // A connection between the middles of the squares' +x edges splits them. That column leaves
+    // upright beside the box as the corners do, and its path, √125 long, joins the eight corner
+    // control points' paths, √150 long, in the mean `L`. So each slice is a square of half side
+    // s = 5 + 7.5v² − 2.5v³ at height z, a cubic with z(0) = 0 and z'(0) = L, through 10 at v = 1
+    // with no second derivative there.
+    let sections = [square(10.0, 0.0), square(20.0, 10.0)];
+    let options = connected(&[&[[5.0, 0.0, 0.0], [10.0, 0.0, 10.0]]])
+        .start(tangent(vec![square_sides(5.0, 0.0, 0.0)]));
+    let b = loft_with(&sections, None, false, &options, "lf").unwrap();
+    let l = (8.0 * 150f64.sqrt() + 2.0 * 125f64.sqrt()) / 10.0;
+    let e = (l - 10.0) / 2.0;
+    let want = square_slice_volume([5.0, 0.0, 7.5, -2.5], [0.0, l, -3.0 * e, e], 1.0);
+    assert!(
+        rel(volume(&b), want) < tol::ANGULAR,
+        "{} vs {want}",
+        volume(&b)
+    );
+}
+
 fn connected(connections: &[&[[f64; 3]]]) -> LoftOptions {
     connections
         .iter()
