@@ -3,6 +3,7 @@
 
 use crate::hash::{HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hasher};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use std::fmt;
 
@@ -24,7 +25,7 @@ use crate::{
     math::{Aabb, Point3, Vec2, Vec3},
     measure,
     mesh::bvh::Bvh,
-    tol,
+    threads, tol,
     topo::{
         Brep, CoedgeId, EdgeId, FaceId, FaceMemo, LoopId, PCurve, ShellId, SolidId, VertexId,
         pcurve::spline_uv,
@@ -2651,9 +2652,42 @@ fn crossings(
     b: &Brep,
     each: bool,
     cache: &mut PairCache,
+    open: Option<&mut IdSet<SolidId>>,
+    enough: &dyn Fn(&Crossing) -> bool,
+) -> Result<Vec<Crossing>> {
+    crossings_on(ctx, usize::MAX, b, each, cache, open, enough)
+}
+
+/// Minimum sum of spline surface control points across a candidate `(edge, face)` batch before
+/// spreading it over worker threads, so small spline solids do not pay thread startup.
+const PARALLEL_SPLINE_WORK: usize = 16_384;
+
+/// Maximum uncached `(edge, spline-face)` tasks collected per worker thread in one deferred batch,
+/// bounding speculative work ahead of an early stop.
+const BATCH_PER_THREAD: usize = 16;
+
+/// Maximum candidate face pairs examined while gathering one deferred spline batch, bounding
+/// lookahead across non-spline faces in an overlapping `x` cluster.
+const COLLECT_PAIR_LIMIT: usize = 1024;
+
+/// [`crossings`], spreading spline `(edge, face)` checks over at most `threads` threads with the
+/// same result on any number.
+fn crossings_on(
+    ctx: &Ctx,
+    threads: usize,
+    b: &Brep,
+    each: bool,
+    cache: &mut PairCache,
     mut open: Option<&mut IdSet<SolidId>>,
     enough: &dyn Fn(&Crossing) -> bool,
 ) -> Result<Vec<Crossing>> {
+    enum PairState {
+        Skip,
+        Taken,
+        Clear,
+        Check { searched: bool },
+    }
+
     let hidden = open.is_some();
     let faces: Vec<FaceId> = b.face_ids().collect();
     let solid_of = |f: FaceId| b.face(f).shell.and_then(|s| b.shell(s).solid);
@@ -2697,30 +2731,44 @@ fn crossings(
             }
         }
     };
+    let pair_state = |i: usize, j: usize| -> PairState {
+        let (fa, fb) = (faces[i], faces[j]);
+        if !boxes_meet(&boxes[i], &boxes[j])
+            || adjacent.contains(&(fa, fb))
+            || (each && solid_of(fa) != solid_of(fb))
+        {
+            return PairState::Skip;
+        }
+        let (ma, mb) = (b.memo(fa), b.memo(fb));
+        if ma.clear.lock().is_ok_and(|s| s.contains(&mb.id)) {
+            return PairState::Skip;
+        }
+        let (sa, sb) = (&b.face(fa).surface, &b.face(fb).surface);
+        // Found apart by an earlier check's edges, though not clear: searched again where the
+        // curves the surfaces meet in may be known, and otherwise left open.
+        let taken = ma.apart.lock().is_ok_and(|s| s.contains(&mb.id));
+        let searched = hidden && analytic(sa) && analytic(sb);
+        if taken && !searched {
+            return PairState::Taken;
+        }
+        // Where either face's box is clear of the other's surface, they cannot meet.
+        if (analytic(sb) && clear_of(&boxes[i], sb)) || (analytic(sa) && clear_of(&boxes[j], sa)) {
+            return PairState::Clear;
+        }
+        PairState::Check { searched }
+    };
 
+    let workers = threads.min(std::thread::available_parallelism().map_or(1, |n| n.get()));
+    let mut scan_from = if workers > 1 { 0 } else { order.len() };
     let mut out = Vec::new();
     for (k, &i) in order.iter().enumerate() {
         ctx.poll()?;
-        for &j in &order[k + 1..] {
+        for (j_pos, &j) in order[k + 1..].iter().enumerate() {
             if boxes[j].min.x > boxes[i].max.x {
                 break;
             }
             let (fa, fb) = (faces[i], faces[j]);
-            if !boxes_meet(&boxes[i], &boxes[j])
-                || adjacent.contains(&(fa, fb))
-                || (each && solid_of(fa) != solid_of(fb))
-            {
-                continue;
-            }
             let (ma, mb) = (b.memo(fa), b.memo(fb));
-            let (sa, sb) = (&b.face(fa).surface, &b.face(fb).surface);
-            if ma.clear.lock().is_ok_and(|s| s.contains(&mb.id)) {
-                continue;
-            }
-            // Found apart by an earlier check's edges, though not clear: searched again where the
-            // curves the surfaces meet in may be known, and otherwise left open.
-            let taken = ma.apart.lock().is_ok_and(|s| s.contains(&mb.id));
-            let searched = hidden && analytic(sa) && analytic(sb);
             let leave_open = |open: &mut Option<&mut IdSet<SolidId>>| {
                 if let (Some(open), Some(s)) = (open.as_mut(), solid_of(fa))
                     && solid_of(fb) == Some(s)
@@ -2728,19 +2776,20 @@ fn crossings(
                     open.insert(s);
                 }
             };
-            if taken && !searched {
-                apart(ma, mb);
-                leave_open(&mut open);
-                continue;
-            }
-            // Where either face's box is clear of the other's surface, they cannot meet.
-            if (analytic(sb) && clear_of(&boxes[i], sb))
-                || (analytic(sa) && clear_of(&boxes[j], sa))
-            {
-                apart(ma, mb);
-                clear(ma, mb);
-                continue;
-            }
+            let searched = match pair_state(i, j) {
+                PairState::Skip => continue,
+                PairState::Taken => {
+                    apart(ma, mb);
+                    leave_open(&mut open);
+                    continue;
+                }
+                PairState::Clear => {
+                    apart(ma, mb);
+                    clear(ma, mb);
+                    continue;
+                }
+                PairState::Check { searched } => searched,
+            };
             ctx.poll()?;
             let mut hit = None;
             'pair: for (x, y, ybox) in [(fa, fb, &boxes[j]), (fb, fa, &boxes[i])] {
@@ -2752,6 +2801,104 @@ fn crossings(
                         };
                         if !boxes_meet(&eb, ybox) {
                             continue;
+                        }
+                        if !cache.meetings.contains_key(&(e, y))
+                            && k >= scan_from
+                            && matches!(b.face(y).surface, Surface::Nurbs(_))
+                        {
+                            let batch_limit = workers.saturating_mul(BATCH_PER_THREAD);
+                            let mut tasks: Vec<(EdgeId, Aabb, FaceId, Aabb)> = Vec::new();
+                            let mut seen: IdSet<(EdgeId, FaceId)> = IdSet::default();
+                            let mut work = 0usize;
+                            let mut examined = 0usize;
+                            let mut cluster_max = boxes[i].max.x;
+                            let mut stopped_at = order.len();
+                            'collect: for (bk, &bi) in order[k..].iter().enumerate() {
+                                ctx.poll()?;
+                                if bk > 0 && boxes[bi].min.x > cluster_max {
+                                    stopped_at = k + bk;
+                                    break;
+                                }
+                                cluster_max = cluster_max.max(boxes[bi].max.x);
+                                let start = if bk == 0 { j_pos } else { 0 };
+                                for &bj in &order[k + bk + 1 + start..] {
+                                    if boxes[bj].min.x > boxes[bi].max.x {
+                                        break;
+                                    }
+                                    examined += 1;
+                                    if examined > COLLECT_PAIR_LIMIT {
+                                        stopped_at = k + bk + 1;
+                                        break 'collect;
+                                    }
+                                    let (p_a, p_b) = (faces[bi], faces[bj]);
+                                    if (!matches!(b.face(p_a).surface, Surface::Nurbs(_))
+                                        && !matches!(b.face(p_b).surface, Surface::Nurbs(_)))
+                                        || !matches!(pair_state(bi, bj), PairState::Check { .. })
+                                    {
+                                        continue;
+                                    }
+                                    for (sx, sy, sybox) in
+                                        [(p_a, p_b, boxes[bj]), (p_b, p_a, boxes[bi])]
+                                    {
+                                        let Surface::Nurbs(n) = &b.face(sy).surface else {
+                                            continue;
+                                        };
+                                        for &slp in &b.face(sx).loops {
+                                            for &sc in &b.lp(slp).coedges {
+                                                let se = b.coedge(sc).edge;
+                                                let Some(seb) = cache.edge_box(b, se) else {
+                                                    continue;
+                                                };
+                                                if boxes_meet(&seb, &sybox)
+                                                    && !cache.meetings.contains_key(&(se, sy))
+                                                    && seen.insert((se, sy))
+                                                {
+                                                    work = work
+                                                        .saturating_add(n.control_points().len());
+                                                    tasks.push((se, seb, sy, sybox));
+                                                    if tasks.len() >= batch_limit {
+                                                        stopped_at = k + bk + 1;
+                                                        break 'collect;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if tasks.len() > 1 && work >= PARALLEL_SPLINE_WORK {
+                                let next = AtomicUsize::new(0);
+                                let runs = threads::spread(tasks.len().min(workers), || {
+                                    let mut local = PairCache::default();
+                                    let mut mine = Vec::new();
+                                    loop {
+                                        let idx = next.fetch_add(1, Ordering::Relaxed);
+                                        if idx >= tasks.len() {
+                                            break Ok(mine);
+                                        }
+                                        ctx.poll()?;
+                                        let (te, teb, ty, tybox) = tasks[idx];
+                                        local.edge_boxes.entry(te).or_insert(teb);
+                                        let m = edge_meets_face(
+                                            b,
+                                            te,
+                                            ty,
+                                            &tybox,
+                                            &verts[&ty],
+                                            &mut local,
+                                        );
+                                        mine.push(((te, ty), m));
+                                    }
+                                });
+                                let chunks: Vec<_> = runs.into_iter().collect::<Result<_>>()?;
+                                for chunk in chunks {
+                                    for (key, m) in chunk {
+                                        cache.meetings.insert(key, m);
+                                    }
+                                }
+                            } else {
+                                scan_from = stopped_at;
+                            }
                         }
                         hit = match cache.meetings.get(&(e, y)) {
                             Some(&m) => m,
@@ -2899,17 +3046,9 @@ fn near_ranges_by(
         }
         let m = 0.5 * (t0 + t1);
         let p = c.eval(m);
-        let (g, away) = match s {
-            Surface::Nurbs(_) => {
-                let uv = s.project(p);
-                let foot = s.eval(uv.x, uv.y);
-                (foot.dist(p), (p - foot).unit().filter(|_| along))
-            }
-            _ => (gap(s, p), None),
-        };
         // Off the analytic surfaces a distance costs a projection: the one from the curve's middle
         // also bounds the stretch, which lies within the box's farthest corner of it.
-        if !analytic(s) {
+        let reach = if !analytic(s) {
             let mut reach: f64 = 0.0;
             for k in 0..8 {
                 let corner = Vec3::new(
@@ -2919,10 +3058,26 @@ fn near_ranges_by(
                 );
                 reach = reach.max(corner.dist(p));
             }
-            if g > reach + tol::LINEAR {
-                return;
+            reach
+        } else {
+            0.0
+        };
+        let (g, away) = match s {
+            Surface::Nurbs(n) => {
+                let Some(uv) = n.point_within(p, reach + tol::LINEAR) else {
+                    return;
+                };
+                let foot = n.eval(uv.x, uv.y);
+                (foot.dist(p), (p - foot).unit().filter(|_| along))
             }
-        }
+            _ => {
+                let g = gap(s, p);
+                if !analytic(s) && g > reach + tol::LINEAR {
+                    return;
+                }
+                (g, None)
+            }
+        };
         // Where the curve's own middle is on the surface, halving drops nothing that matters: the
         // stretch is sampled whole.
         if depth == 0 || g <= tol::LINEAR {
@@ -5934,6 +6089,590 @@ mod tests {
                 matches!(check_in(&Ctx::canceling_at(k), &b), Err(Error::Canceled)),
                 "poll {k} of {polls}"
             );
+        }
+    }
+
+    #[test]
+    fn near_ranges_keeps_crossings_on_closely_spaced_folded_nurbs_sheets() {
+        use crate::geom::Line;
+        // A degree (2, 1) surface folded back on itself with flat sheets at z = 0 and z = 0.05
+        // over x in [0, 3], y in [0, 4], joined by a bend near x = 4.
+        let profile = [
+            (0.0, 0.0),
+            (2.0, 0.0),
+            (4.0, 0.0),
+            (4.0, 0.05),
+            (1.0, 0.05),
+            (0.0, 0.05),
+        ];
+        let mut pts = Vec::with_capacity(profile.len() * 2);
+        for &(x, z) in &profile {
+            pts.push(Point3::new(x, 0.0, z));
+            pts.push(Point3::new(x, 4.0, z));
+        }
+        let surface = Surface::Nurbs(Box::new(
+            NurbsSurface::new(
+                (2, 1),
+                (
+                    vec![0.0, 0.0, 0.0, 0.25, 0.5, 0.75, 1.0, 1.0, 1.0],
+                    vec![0.0, 0.0, 1.0, 1.0],
+                ),
+                (profile.len(), 2),
+                pts,
+                None,
+            )
+            .unwrap(),
+        ));
+        let Surface::Nurbs(n) = &surface else {
+            unreachable!()
+        };
+        let bound = padded_box(n.hull_box());
+        let search = |curve: &Curve, range: (f64, f64), along: bool| {
+            let mut boxes = CurveBoxes::default();
+            let whole = padded_box(boxes.bbox(curve, range.0, range.1));
+            let ranges = near_ranges_by(curve, range, whole, &surface, &bound, along, &mut boxes);
+            let mut ts = Vec::new();
+            let mut on_surface = false;
+            for &r in &ranges {
+                let hits = crate::boolean::csi::proved_curve_surface(curve, r, &surface)
+                    .unwrap_or_else(|| curve_surface_in(curve, r, &surface, &mut boxes));
+                on_surface |= hits.on_surface;
+                ts.extend(hits.ts);
+            }
+            ts.sort_by(f64::total_cmp);
+            (ranges, ts, on_surface)
+        };
+
+        // 1. Transverse line piercing both closely spaced sheets at z = 0 and z = 0.05.
+        let both = Curve::Line(Line {
+            origin: Point3::new(1.0, 2.0, -1.0),
+            dir: Vec3::Z,
+        });
+        for along in [true, false] {
+            let (_, ts, on_surface) = search(&both, (0.0, 2.0), along);
+            assert!(!on_surface);
+            assert_eq!(ts.len(), 2, "along={along} ts={ts:?}");
+            assert!((ts[0] - 1.0).abs() < 1e-9, "ts={ts:?}");
+            assert!((ts[1] - 1.05).abs() < 1e-9, "ts={ts:?}");
+        }
+
+        // 2. Line stopping in the gap between the sheets after crossing only the bottom sheet.
+        for along in [true, false] {
+            let (_, ts, on_surface) = search(&both, (0.0, 1.025), along);
+            assert!(!on_surface);
+            assert_eq!(ts.len(), 1, "along={along} ts={ts:?}");
+            assert!((ts[0] - 1.0).abs() < 1e-9, "ts={ts:?}");
+        }
+
+        // 3. Line lying inside the bottom sheet directly beneath the second sheet 0.05 above it.
+        let on_bottom = Curve::Line(Line {
+            origin: Point3::new(0.2, 2.0, 0.0),
+            dir: Vec3::X,
+        });
+        for along in [true, false] {
+            let (ranges, _, on_surface) = search(&on_bottom, (0.0, 2.0), along);
+            assert_eq!(ranges, vec![(0.0, 2.0)], "along={along}");
+            assert!(on_surface, "along={along}");
+        }
+
+        // 4. Line running through the gap between the sheets has no crossing, and leaves no
+        // ranges even with `along = false` (a bounded `point_within` miss inside `bound`).
+        let in_gap = Curve::Line(Line {
+            origin: Point3::new(0.2, 2.0, 0.025),
+            dir: Vec3::X,
+        });
+        for along in [true, false] {
+            let (ranges, ts, on_surface) = search(&in_gap, (0.0, 2.0), along);
+            assert!(!on_surface && ts.is_empty(), "along={along} ts={ts:?}");
+            if !along {
+                assert!(ranges.is_empty(), "along={along} ranges={ranges:?}");
+            }
+        }
+
+        // 5. Line well clear of both sheets drops its entire stretch.
+        let far = Curve::Line(Line {
+            origin: Point3::new(0.2, 2.0, 5.0),
+            dir: Vec3::X,
+        });
+        let (ranges, _, _) = search(&far, (0.0, 2.0), true);
+        assert!(ranges.is_empty(), "ranges={ranges:?}");
+
+        // 6. Oblique line whose midpoint lies on the top sheet while a seed witness lands on the
+        // bottom sheet 0.05 away; halving must still recover both exact roots (-0.0625 and 0.0).
+        let oblique = Curve::Line(Line {
+            origin: Point3::new(0.63, 2.0, 0.05),
+            dir: Vec3::new(0.6, 0.0, 0.8),
+        });
+        for along in [true, false] {
+            let (_, ts, on_surface) = search(&oblique, (-0.5, 0.5), along);
+            assert!(!on_surface);
+            assert_eq!(ts.len(), 2, "along={along} ts={ts:?}");
+            assert!((ts[0] + 0.0625).abs() < 1e-9, "along={along} ts={ts:?}");
+            assert!(ts[1].abs() < 1e-9, "along={along} ts={ts:?}");
+        }
+    }
+
+    fn crossing_sigs(xs: &[Crossing]) -> Vec<(FaceId, FaceId, [u64; 3], bool)> {
+        xs.iter()
+            .map(|x| {
+                (
+                    x.a,
+                    x.b,
+                    [x.at.x.to_bits(), x.at.y.to_bits(), x.at.z.to_bits()],
+                    x.through,
+                )
+            })
+            .collect()
+    }
+
+    fn wavy_slab(origin: Point3, size: [f64; 2], peak_left: bool, tag: &str) -> Brep {
+        // 256 x 9 cubic control net (2304 control points per spline face), so a single interacting
+        // spline cluster exceeds `PARALLEL_SPLINE_WORK` while building quickly.
+        let make_knots = |n: usize| {
+            let spans = n - 3;
+            let mut knots = vec![0.0; 4];
+            for i in 1..spans {
+                knots.push(i as f64 / spans as f64);
+            }
+            knots.extend([1.0; 4]);
+            knots
+        };
+        let (nu, nv) = (256usize, 9usize);
+        let ku = make_knots(nu);
+        let kv = make_knots(nv);
+        let heights: Vec<Vec<f64>> = (0..nu)
+            .map(|i| {
+                (0..nv)
+                    .map(|j| {
+                        let u = i as f64 / (nu - 1) as f64;
+                        let v = j as f64 / (nv - 1) as f64;
+                        if peak_left {
+                            let ridge = if i < 48 { 4.0 } else { 1.0 };
+                            ridge + 0.1 * (std::f64::consts::TAU * v).cos()
+                        } else {
+                            2.0 + 0.4
+                                * (std::f64::consts::TAU * u).sin()
+                                * (std::f64::consts::TAU * v).cos()
+                        }
+                    })
+                    .collect()
+            })
+            .collect();
+        let frame = Frame::new(origin, Vec3::Z, Vec3::X).unwrap();
+        crate::primitive::slab(&frame, size, (&ku, &kv), &heights, tag).unwrap()
+    }
+
+    fn crossing_slabs(offset_x: f64) -> Brep {
+        let mut raw = wavy_slab(Point3::new(offset_x, 0.0, 0.0), [8.0, 6.0], false, "a");
+        raw.append(&wavy_slab(
+            Point3::new(offset_x + 0.5, 0.5, 0.0),
+            [8.0, 6.0],
+            false,
+            "b",
+        ));
+        raw
+    }
+
+    fn spline_only_cluster(offset: Point3) -> Brep {
+        let mut b = wavy_slab(offset, [8.0, 6.0], false, "a");
+        b.append(&wavy_slab(
+            offset + Vec3::new(1.0, 1.0, 2.1),
+            [6.0, 4.0],
+            false,
+            "b",
+        ));
+        b
+    }
+
+    #[test]
+    fn parallel_crossings_match_single_thread_on_sound_and_crossing_spline_solids() {
+        let memo_sets = |b: &Brep| -> (Vec<Vec<usize>>, Vec<Vec<usize>>) {
+            let by_memo: HashMap<u64, usize> =
+                b.face_ids().map(|f| (b.memo(f).id, f.index())).collect();
+            let mut apart = Vec::new();
+            let mut clear = Vec::new();
+            for f in b.face_ids() {
+                let m = b.memo(f);
+                let mut a: Vec<usize> = m
+                    .apart
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .map(|id| by_memo[id])
+                    .collect();
+                let mut c: Vec<usize> = m
+                    .clear
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .map(|id| by_memo[id])
+                    .collect();
+                a.sort_unstable();
+                c.sort_unstable();
+                apart.push(a);
+                clear.push(c);
+            }
+            (apart, clear)
+        };
+
+        // Sound pair: slab A rises to z ~ 4 on the left and sits at z ~ 1 on the right, while
+        // slab B sits over the right half at z >= 2.2 so their boxes overlap without touching.
+        // Crossing pair: two wavy slabs intersecting each other.
+        let mut sound_raw = wavy_slab(Point3::ZERO, [8.0, 6.0], true, "a");
+        sound_raw.append(&wavy_slab(
+            Point3::new(4.0, 0.0, 2.2),
+            [4.0, 6.0],
+            false,
+            "b",
+        ));
+        let crossing_spline_raw = spline_only_cluster(Point3::ZERO);
+        let crossing_below_cutoff = crossing_slabs(0.0);
+
+        for (label, raw, expect_crossing) in [
+            ("sound", &sound_raw, false),
+            ("crossing_spline", &crossing_spline_raw, true),
+            ("crossing_below_cutoff", &crossing_below_cutoff, true),
+        ] {
+            for stop_early in [false, true] {
+                let mut baseline = None;
+                for threads in [1, 2, 4, usize::MAX] {
+                    let cold = rebuilt(raw, |_| false, false);
+                    let mut cache = PairCache::default();
+                    let mut open = IdSet::default();
+                    let found = crossings_on(
+                        &Ctx::NONE,
+                        threads,
+                        &cold,
+                        false,
+                        &mut cache,
+                        Some(&mut open),
+                        &|_| stop_early,
+                    )
+                    .unwrap();
+                    assert_eq!(!found.is_empty(), expect_crossing, "{label}");
+                    if expect_crossing && stop_early {
+                        assert_eq!(found.len(), 1, "{label}");
+                    }
+                    let mut open_ids: Vec<usize> = open.iter().map(|s| s.index()).collect();
+                    open_ids.sort_unstable();
+                    let state = (crossing_sigs(&found), open_ids, memo_sets(&cold));
+                    match &baseline {
+                        None => baseline = Some(state),
+                        Some(want) => assert_eq!(
+                            &state, want,
+                            "{label} stop_early={stop_early} threads={threads}"
+                        ),
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn early_exit_skips_later_spline_work() {
+        // 1. Two overlapping blocks placed before a spline pair fail on planar faces alone, so
+        // early-stop checking must not touch any spline face.
+        let mut blocks_first = block([-9.0, 0.0, 0.0], [4.0, 4.0, 4.0]);
+        blocks_first.append(&block([-7.0, 2.0, 2.0], [4.0, 4.0, 4.0]));
+        blocks_first.append(&crossing_slabs(0.0));
+        let cold = rebuilt(&blocks_first, |_| false, false);
+        let mut cache = PairCache::default();
+        let found = crossings_on(&Ctx::NONE, 4, &cold, false, &mut cache, None, &|_| true).unwrap();
+        assert_eq!(found.len(), 1);
+        assert!(
+            cache
+                .meetings
+                .keys()
+                .all(|&(_, f)| !matches!(cold.face(f).surface, Surface::Nurbs(_))),
+            "earlier block failure should skip later spline meetings, got {} cached",
+            cache.meetings.len()
+        );
+
+        // 2. Two disjoint crossing spline clusters at x = 0 and x = 20: stopping at the first
+        // crossing in the first cluster must not evaluate meetings in the second cluster.
+        let mut two_clusters = crossing_slabs(0.0);
+        two_clusters.append(&crossing_slabs(20.0));
+        let cold = rebuilt(&two_clusters, |_| false, false);
+        let mut cache = PairCache::default();
+        let found = crossings_on(&Ctx::NONE, 4, &cold, false, &mut cache, None, &|_| true).unwrap();
+        assert_eq!(found.len(), 1);
+        let later_meetings = cache
+            .meetings
+            .keys()
+            .filter(|&&(_, f)| PairCache::default().face_box(&cold, f).min.x >= 15.0)
+            .count();
+        assert_eq!(
+            later_meetings, 0,
+            "early stop in first cluster evaluated {later_meetings} meetings in later cluster"
+        );
+
+        // 3. Two disjoint spline-only crossing clusters (planar faces are all clear of each
+        // other, so the first crossing requires spline work): stopping in the first cluster runs
+        // a parallel batch for the first cluster when workers are available while skipping the
+        // second cluster completely.
+        let mut two_spline_only = spline_only_cluster(Point3::ZERO);
+        two_spline_only.append(&spline_only_cluster(Point3::new(20.0, 0.0, 0.0)));
+        let cold_1 = rebuilt(&two_spline_only, |_| false, false);
+        let mut cache_1 = PairCache::default();
+        let found_1 =
+            crossings_on(&Ctx::NONE, 1, &cold_1, false, &mut cache_1, None, &|_| true).unwrap();
+        assert_eq!(found_1.len(), 1);
+
+        let cold_4 = rebuilt(&two_spline_only, |_| false, false);
+        let mut cache_4 = PairCache::default();
+        let found_4 =
+            crossings_on(&Ctx::NONE, 4, &cold_4, false, &mut cache_4, None, &|_| true).unwrap();
+        assert_eq!(crossing_sigs(&found_4), crossing_sigs(&found_1));
+        let first_cluster_spline = cache_4
+            .meetings
+            .keys()
+            .filter(|&&(_, f)| {
+                matches!(cold_4.face(f).surface, Surface::Nurbs(_))
+                    && PairCache::default().face_box(&cold_4, f).min.x < 15.0
+            })
+            .count();
+        let second_cluster_meetings = cache_4
+            .meetings
+            .keys()
+            .filter(|&&(_, f)| PairCache::default().face_box(&cold_4, f).min.x >= 15.0)
+            .count();
+        let multi_worker = std::thread::available_parallelism().map_or(1, |n| n.get()) > 1;
+        if multi_worker {
+            assert!(
+                first_cluster_spline > cache_1.meetings.len(),
+                "first spline-only cluster should dispatch parallel batch: par={first_cluster_spline} single={}",
+                cache_1.meetings.len()
+            );
+        }
+        assert_eq!(
+            second_cluster_meetings, 0,
+            "second spline cluster should not be evaluated on early stop: got {second_cluster_meetings}"
+        );
+
+        // 4. Same x cluster padded with many non-spline blocks before a second spline cluster at
+        // larger y: candidate lookahead must stop at the pair budget instead of scanning every
+        // block face pair and reaching the distant spline cluster.
+        let mut y_padded = spline_only_cluster(Point3::ZERO);
+        for i in 0..200 {
+            y_padded.append(&block([3.0, 12.0 + 2.0 * i as f64, 0.0], [1.0, 1.0, 1.0]));
+        }
+        y_padded.append(&spline_only_cluster(Point3::new(3.5, 500.0, 0.0)));
+        let cold_y1 = rebuilt(&y_padded, |_| false, false);
+        let found_y1 = crossings_on(
+            &Ctx::NONE,
+            1,
+            &cold_y1,
+            false,
+            &mut PairCache::default(),
+            None,
+            &|_| true,
+        )
+        .unwrap();
+        let cold_y4 = rebuilt(&y_padded, |_| false, false);
+        let mut cache_y4 = PairCache::default();
+        let found_y4 = crossings_on(&Ctx::NONE, 4, &cold_y4, false, &mut cache_y4, None, &|_| {
+            true
+        })
+        .unwrap();
+        assert_eq!(crossing_sigs(&found_y4), crossing_sigs(&found_y1));
+        let far_y_meetings = cache_y4
+            .meetings
+            .keys()
+            .filter(|&&(_, f)| PairCache::default().face_box(&cold_y4, f).min.y >= 400.0)
+            .count();
+        assert_eq!(
+            far_y_meetings, 0,
+            "collector scanned past non-spline blocks into distant y cluster: {far_y_meetings} cached"
+        );
+    }
+
+    #[test]
+    fn parallel_crossings_poll_and_cancel_cleanly_on_spline_solids() {
+        let multi_worker = std::thread::available_parallelism().map_or(1, |n| n.get()) > 1;
+
+        // 1. Above-cutoff spline-only cluster (8 tasks x 2304 = 18432 >= PARALLEL_SPLINE_WORK):
+        // verifies cancellation both inside a real parallel worker batch and across the full scan.
+        let raw = spline_only_cluster(Point3::ZERO);
+        let plain = crossings_on(
+            &Ctx::NONE,
+            1,
+            &rebuilt(&raw, |_| false, false),
+            false,
+            &mut PairCache::default(),
+            None,
+            &|_| false,
+        )
+        .unwrap();
+        assert!(!plain.is_empty());
+        let plain_sig = crossing_sigs(&plain);
+
+        let counting_early_1 = Ctx::canceling_at(u64::MAX);
+        let mut cache_early_1 = PairCache::default();
+        crossings_on(
+            &counting_early_1,
+            1,
+            &rebuilt(&raw, |_| false, false),
+            false,
+            &mut cache_early_1,
+            None,
+            &|_| true,
+        )
+        .unwrap();
+        let counting_early_4 = Ctx::canceling_at(u64::MAX);
+        let mut cache_early_4 = PairCache::default();
+        crossings_on(
+            &counting_early_4,
+            4,
+            &rebuilt(&raw, |_| false, false),
+            false,
+            &mut cache_early_4,
+            None,
+            &|_| true,
+        )
+        .unwrap();
+        let polls_early = counting_early_4.polls();
+        if multi_worker {
+            assert!(
+                cache_early_4.meetings.len() > cache_early_1.meetings.len(),
+                "expected parallel batch dispatch on spline-only cluster: par={} single={}",
+                cache_early_4.meetings.len(),
+                cache_early_1.meetings.len()
+            );
+            assert!(
+                polls_early > counting_early_1.polls(),
+                "expected collector and worker polls ({polls_early}) > single-thread ({})",
+                counting_early_1.polls()
+            );
+        }
+
+        let counting_full = Ctx::canceling_at(u64::MAX);
+        let par_out = crossings_on(
+            &counting_full,
+            4,
+            &rebuilt(&raw, |_| false, false),
+            false,
+            &mut PairCache::default(),
+            None,
+            &|_| false,
+        )
+        .unwrap();
+        assert_eq!(crossing_sigs(&par_out), plain_sig);
+        let polls_full = counting_full.polls();
+        let faces = raw.face_count() as u64;
+        let in_batch = polls_early.saturating_sub(4).max(1);
+
+        // Cancel squarely inside the dispatched worker batch on early-stop and verify no partial
+        // worker results were inserted into `cache.meetings`.
+        let cold_batch = rebuilt(&raw, |_| false, false);
+        let mut cancel_cache = PairCache::default();
+        assert!(matches!(
+            crossings_on(
+                &Ctx::canceling_at(in_batch),
+                4,
+                &cold_batch,
+                false,
+                &mut cancel_cache,
+                None,
+                &|_| true,
+            ),
+            Err(Error::Canceled)
+        ));
+        if multi_worker {
+            assert!(
+                cancel_cache.meetings.is_empty(),
+                "canceled parallel batch should not insert partial meetings, got {}",
+                cancel_cache.meetings.len()
+            );
+        }
+
+        for n in [1, faces, 2 * faces + 1, in_batch, polls_early, polls_full] {
+            let cold = rebuilt(&raw, |_| false, false);
+            assert!(
+                matches!(
+                    crossings_on(
+                        &Ctx::canceling_at(n),
+                        4,
+                        &cold,
+                        false,
+                        &mut PairCache::default(),
+                        None,
+                        &|_| false,
+                    ),
+                    Err(Error::Canceled)
+                ),
+                "poll {n} of {polls_full}"
+            );
+            let after = crossings_on(
+                &Ctx::NONE,
+                4,
+                &cold,
+                false,
+                &mut PairCache::default(),
+                None,
+                &|_| false,
+            )
+            .unwrap();
+            assert_eq!(
+                crossing_sigs(&after),
+                plain_sig,
+                "mismatch after cancel at poll {n}"
+            );
+        }
+
+        // 2. Below-cutoff serial fallback (6 tasks x 2304 = 13824 < PARALLEL_SPLINE_WORK).
+        let serial_raw = crossing_slabs(0.0);
+        let serial_plain = crossing_sigs(
+            &crossings_on(
+                &Ctx::NONE,
+                1,
+                &rebuilt(&serial_raw, |_| false, false),
+                false,
+                &mut PairCache::default(),
+                None,
+                &|_| false,
+            )
+            .unwrap(),
+        );
+        let counting_serial = Ctx::canceling_at(u64::MAX);
+        crossings_on(
+            &counting_serial,
+            4,
+            &rebuilt(&serial_raw, |_| false, false),
+            false,
+            &mut PairCache::default(),
+            None,
+            &|_| false,
+        )
+        .unwrap();
+        let sp = counting_serial.polls();
+        for n in [1, sp / 2, sp] {
+            let cold = rebuilt(&serial_raw, |_| false, false);
+            assert!(
+                matches!(
+                    crossings_on(
+                        &Ctx::canceling_at(n),
+                        4,
+                        &cold,
+                        false,
+                        &mut PairCache::default(),
+                        None,
+                        &|_| false,
+                    ),
+                    Err(Error::Canceled)
+                ),
+                "serial fallback poll {n} of {sp}"
+            );
+            let after = crossings_on(
+                &Ctx::NONE,
+                4,
+                &cold,
+                false,
+                &mut PairCache::default(),
+                None,
+                &|_| false,
+            )
+            .unwrap();
+            assert_eq!(crossing_sigs(&after), serial_plain);
         }
     }
 }
