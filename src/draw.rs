@@ -1136,13 +1136,16 @@ fn oblique_revolution_outlines(
             continue;
         }
         let mut ends = vec![a];
-        let mut spans = vec![a];
-        spans.extend(r.curve.breakpoints(a, b));
-        spans.push(b);
-        for span in spans.windows(2) {
-            let switches = roots(&mut |v| faster(v), span[0], span[1], 16);
-            ends.extend(switches.into_iter().filter(|&v| v > a && v < b));
-        }
+        let switches = revolution_switches(r, &probe, a, b).unwrap_or_else(|| {
+            let mut spans = vec![a];
+            spans.extend(r.curve.breakpoints(a, b));
+            spans.push(b);
+            let sampled = spans.windows(2);
+            sampled
+                .flat_map(|span| roots(&mut |v| faster(v), span[0], span[1], 16))
+                .collect()
+        });
+        ends.extend(switches.into_iter().filter(|&v| v > a && v < b));
         // Between two turns on one side the cosine turns back, where the outline takes `v`.
         if turn_a.is_some() && turn_a == turn_b {
             let mut bend = |v: f64| {
@@ -1191,6 +1194,25 @@ fn oblique_revolution_outlines(
     out.into_iter()
         .map(|(o, t0, t1)| (StrokeCurve::RevolutionOutline(o), t0, t1))
         .collect()
+}
+
+/// Where, from `v0` to `v1`, the outline `o` of the revolution `r` switches between turning round
+/// the axis faster than it runs along the meridian and slower, found exactly, or `None` where the
+/// meridian cannot be cut into rational Bézier pieces.
+fn revolution_switches(
+    r: &Revolution,
+    o: &RevolutionOutline,
+    v0: f64,
+    v1: f64,
+) -> Option<Vec<f64>> {
+    let arcs = rational::quarters(v1 - v0);
+    let pieces = rational::pieces(&r.curve, v0, v1, arcs)?;
+    let nets: Vec<_> = pieces
+        .iter()
+        .map(|m| rational::revolution_faster(m, r.origin, o.radial, o.axis, o.axial, o.amplitude))
+        .collect();
+    let changes = rational::sign_changes(&nets);
+    Some(changes.into_iter().map(|(i, s)| pieces[i].at(s)).collect())
 }
 
 /// The outline of a ruled face over the parameter box of `polys`: lines along the rulings on which

@@ -271,6 +271,44 @@ pub(super) fn ruled_ends(a: &Piece, b: &Piece, x: Vec3, y: Vec3) -> [Net; 2] {
     [end(rate(&ax), rate(&ay)), end(rate(&bx), rate(&by))]
 }
 
+/// The sign, where the meridian `m` is not square to the axis, of how much faster an angled
+/// revolution's outline turns round the axis than it runs along the meridian. With `h = (x, y, w)`
+/// the meridian in `radial` and `axis` from `origin`, its point is `(x, y) / w`, its tangent
+/// `(X, Y) / w²` with `X = x′w − xw′` and `Y = y′w − yw′`, and its curvature's numerator
+/// `det(h, h′, h″) / w³`, so `(r·slope_v)² − |C′|²·slope_u²` times `Y²·w⁸` is
+/// `d_z²·x²·det²·w⁴ − (X² + Y²)(A²·Y² − d_z²·X²)·Y²`, `d_z` the view's part along the axis and `A`
+/// its part across it.
+pub(super) fn revolution_faster(
+    m: &Piece,
+    origin: Point3,
+    radial: Vec3,
+    axis: Vec3,
+    axial: f64,
+    amplitude: f64,
+) -> Net {
+    let ([x, w], [y, _]) = (m.along(origin, radial), m.along(origin, axis));
+    let d = |n: &Net| n.derivative(true);
+    let (x1, y1, w1) = (d(&x), d(&y), d(&w));
+    let (x2, y2, w2) = (d(&x1), d(&y1), d(&w1));
+    let det = less(
+        &x.times(&less(&y1.times(&w2), &y2.times(&w1))),
+        &y.times(&less(&x1.times(&w2), &x2.times(&w1))),
+    );
+    let det = plus(&det, &w.times(&less(&x1.times(&y2), &x2.times(&y1))));
+    let (sx, sy) = (
+        less(&x1.times(&w), &x.times(&w1)),
+        less(&y1.times(&w), &y.times(&w1)),
+    );
+    let w2 = w.times(&w);
+    let (xx, yy) = (sx.times(&sx), sy.times(&sy));
+    let first = x.times(&x).times(&det.times(&det)).times(&w2.times(&w2));
+    let across = less(&yy.scaled(amplitude * amplitude), &xx.scaled(axial * axial));
+    less(
+        &first.scaled(axial * axial),
+        &plus(&xx, &yy).times(&across).times(&yy),
+    )
+}
+
 /// Where each of consecutive pieces' polynomials, given by their Bernstein coefficients, changes
 /// sign: inside a piece, as `(piece, s)`, or where one meets the next, as `(piece, 1)`.
 pub(super) fn sign_changes(nets: &[Net]) -> Vec<(usize, f64)> {
