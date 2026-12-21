@@ -24,6 +24,10 @@ use crate::{
 /// The most times a column's spans are halved for its derivative to lie in the tangent planes.
 const MAX_HALVINGS: usize = 16;
 
+/// The most knot spans a column's rails are cut into for its derivative to lie in the tangent
+/// planes, which keeps a column that does not settle from halving its way to millions of spans.
+const MAX_SPANS: usize = 4096;
+
 /// The degree a column is raised to before its spans are halved.
 const CUBIC: usize = 3;
 
@@ -77,13 +81,14 @@ pub(super) fn derivatives(
                 }
                 continue;
             }
-            if halvings == MAX_HALVINGS {
+            let cuts = halved_spans(&columns[j][0].knots, &wanting);
+            if halvings == MAX_HALVINGS || columns[j][0].breaks().len() + 1 + cuts.len() > MAX_SPANS
+            {
                 return Err(Error::Numerical(
                     "a tangent loft end does not settle into the faces beside its section".into(),
                 ));
             }
             halvings += 1;
-            let cuts = halved_spans(&columns[j][0].knots, &wanting);
             for rail in &mut columns[j] {
                 for &t in &cuts {
                     rail.insert(t);
@@ -326,27 +331,32 @@ fn out_of_plane(normal: &Normal, rail: &[Hom], d: &[Hom]) -> f64 {
                 .zip(rail)
                 .map(|(r, h)| r + gap * h[3])
                 .collect();
-            let n: Vec<Vec3> = radial
-                .iter()
-                .zip(&moved)
-                .map(|(&q, m)| q * cos - axis * (m * sin))
-                .collect();
             let squared = dot(&radial, &radial);
             let size = least(squared.clone());
-            let off = if sin == 0.0 {
-                0.0
-            } else if lowest(moved.iter().map(|m| m * side).collect()) <= 0.0 {
-                f64::INFINITY
+            let rise = most(d.iter().map(|d| d.dot(axis)).collect());
+            if sin != 0.0
+                && (lowest(signed.iter().map(|r| r * side).collect()) <= 0.0
+                    || lowest(moved.iter().map(|m| m * side).collect()) <= 0.0)
+            {
+                // Over a span that may reach past the apex, the point's foot can be on either
+                // nappe, so the part of the normal along the axis is only known to be at most
+                // |ρ| sin a in size.
+                let across = cos * most(dot(&radial, &d)) + sin.abs() * rise * most(squared).sqrt();
+                (across, size)
             } else {
+                let n: Vec<Vec3> = radial
+                    .iter()
+                    .zip(&moved)
+                    .map(|(&q, m)| q * cos - axis * (m * sin))
+                    .collect();
                 let rest = squared
                     .iter()
                     .zip(product(&moved, &moved, |a, b| a * b))
                     .map(|(a, b)| a - b)
                     .collect();
-                let rise = most(d.iter().map(|d| d.dot(axis)).collect());
-                sin.abs() * most(rest) / size * rise
-            };
-            (most(dot(&n, &d)) + off, size)
+                let off = sin.abs() * most(rest) / size * rise;
+                (most(dot(&n, &d)) + off, size)
+            }
         }
     };
     let below = size * least(dot(&d, &d));

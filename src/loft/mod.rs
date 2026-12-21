@@ -632,9 +632,9 @@ pub fn loft_to_point(
 /// beside it. Beside a plane, cylinder, cone or sphere a bound over every knot span holds it there
 /// everywhere along the section; beside any other surface it is checked only at sixteen points
 /// evenly spaced inside each knot span. It returns [`Error::Numerical`] if that takes more than
-/// sixteen rounds. Where a vertex's direction leans along a segment, the derivative inside the
-/// segment turns from square to it by an angle running between the two vertices' turns, so it has
-/// no jump to follow.
+/// sixteen rounds or cuts any piece of the section into more than 4,096 knot spans. Where a
+/// vertex's direction leans along a segment, the derivative inside the segment turns from square to
+/// it by an angle running between the two vertices' turns, so it has no jump to follow.
 ///
 /// Returns [`Error::InvalidInput`] for a condition on a ruled loft or at the apex, if the
 /// magnitude is not finite and positive, for a tangent end without one list of surfaces for each
