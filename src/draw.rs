@@ -1735,7 +1735,7 @@ fn sample(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::primitive;
+    use crate::{geom::NurbsSurface, primitive};
 
     #[test]
     fn each_closed_extrusion_outline_is_drawn_once_from_the_face_start() {
@@ -1940,6 +1940,69 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The patch `(u, v, u³ + uv² − cu)` over `[−1, 1]²` as a bicubic by biquadratic spline.
+    fn flat_point_patch(c: f64) -> NurbsSurface {
+        let ctrl = (0..4)
+            .flat_map(|i| {
+                (0..3).map(move |j| {
+                    let x = -1.0 + 2.0 * f64::from(i) / 3.0;
+                    let y = -1.0 + f64::from(j);
+                    let z = (-1.0_f64).powi(3 - i) + x * ((-1.0_f64).powi(2 - j) - c);
+                    Point3::new(x, y, z)
+                })
+            })
+            .collect();
+        let knots = |n: usize| [vec![0.0; n], vec![1.0; n]].concat();
+        NurbsSurface::new((3, 2), (knots(4), knots(3)), (4, 3), ctrl, None).unwrap()
+    }
+
+    #[test]
+    fn a_spline_outline_search_takes_a_piece_one_side_of_zero_at_its_depth_as_clear() {
+        // Along x, (S_u × S_v)·x = c − 3u² − v², zero only on the ellipse 3u² + v² = c. At its
+        // peak, inside the ellipse, its gradient vanishes, and its value lies just past the margin
+        // for zero, so the piece there is halved to the search's depth all one side of zero.
+        let n = flat_point_patch(1e-6);
+        let s = Surface::Nurbs(Box::new(n.clone()));
+        let polys = vec![vec![
+            Vec2::new(0.0, 0.0),
+            Vec2::new(1.0, 0.0),
+            Vec2::new(1.0, 1.0),
+            Vec2::new(0.0, 1.0),
+        ]];
+        let strokes = spline::outlines(&Ctx::NONE, &s, &n, &polys, Vec3::X).unwrap();
+        for (curve, t0, t1) in strokes {
+            for k in 0..=16 {
+                let p = curve.eval(t0 + (t1 - t0) * f64::from(k) / 16.0);
+                assert!((1e-6 - 3.0 * p.x * p.x - p.y * p.y).abs() <= 1e-12, "{p:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_spline_outline_search_stops_when_its_context_is_canceled() {
+        let hypar = |u: f64, v: f64| Point3::new(10.0 * u, 10.0 * v, 10.0 * u * v);
+        let spans = 140;
+        let at = |i: usize| i as f64 / spans as f64;
+        let ctrl = (0..=spans)
+            .flat_map(|i| (0..=spans).map(move |j| hypar(at(i), at(j))))
+            .collect();
+        let knots = [vec![0.0], (0..=spans).map(at).collect(), vec![1.0]].concat();
+        let counts = (spans + 1, spans + 1);
+        let n = NurbsSurface::new((1, 1), (knots.clone(), knots), counts, ctrl, None).unwrap();
+        let s = Surface::Nurbs(Box::new(n.clone()));
+        let polys = vec![vec![
+            Vec2::new(0.0, 0.0),
+            Vec2::new(1.0, 0.0),
+            Vec2::new(1.0, 1.0),
+            Vec2::new(0.0, 1.0),
+        ]];
+        let d = Vec3::new(1.0, -1.0, 0.0).unit().unwrap();
+        let ctx = Ctx::canceling_at(500);
+        let result = spline::outlines(&ctx, &s, &n, &polys, d);
+        assert!(matches!(result, Err(Error::Canceled)), "{result:?}");
+        assert!(spline::outlines(&Ctx::NONE, &s, &n, &polys, d).is_ok_and(|o| !o.is_empty()));
     }
 
     #[test]
