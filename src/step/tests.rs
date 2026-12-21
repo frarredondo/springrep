@@ -929,6 +929,97 @@ fn a_contact_edge_and_its_ends_list_each_step_instance_they_were_joined_from() {
     assert_eq!(listed, step_ids(&file, "VERTEX_POINT"));
 }
 
+/// The `EDGE_CURVE`s and the `VERTEX_POINT`s of the one solid in `file`, each in the order a read
+/// meets it: its shell's faces in turn, each face's bounds, each bound's edges, and each edge's
+/// `edge_start` and `edge_end`.
+fn met_in_order(file: &super::part21::File) -> (Vec<u64>, Vec<u64>) {
+    let params = |id: u64| {
+        let e = file.get(id).unwrap();
+        e.part(e.kind()).unwrap()
+    };
+    let list = |id: u64| -> Vec<u64> {
+        let a = params(id);
+        let items = a[1].as_list().unwrap();
+        items.iter().map(|p| p.as_ref().unwrap()).collect()
+    };
+    let (mut edges, mut vertices) = (Vec::new(), Vec::new());
+    let &[shell] = &step_ids(file, "CLOSED_SHELL")[..] else {
+        panic!("not one shell");
+    };
+    for face in list(shell) {
+        for bound in list(face) {
+            for used in list(params(bound)[1].as_ref().unwrap()) {
+                let edge = params(used)[3].as_ref().unwrap();
+                if edges.contains(&edge) {
+                    continue;
+                }
+                edges.push(edge);
+                let (start, end) = edge_curve_ends(file, edge);
+                for v in [start, end] {
+                    if !vertices.contains(&v) {
+                        vertices.push(v);
+                    }
+                }
+            }
+        }
+    }
+    (edges, vertices)
+}
+
+/// [`block_touching_itself_along_a_line`] written, and written again with its shell's faces listed
+/// the other way round: the read keeps the first `EDGE_CURVE` and `VERTEX_POINT` it meets along
+/// the contact and lists it first, so the two files list them in opposite orders.
+#[test]
+fn a_contact_lists_the_step_instance_the_read_kept_first() {
+    let text = write(&block_touching_itself_along_a_line(), "part").unwrap();
+    let file = super::part21::parse(text.as_bytes()).unwrap();
+    let shell = step_ids(&file, "CLOSED_SHELL")[0];
+    let line = &text[text.find(&format!("#{shell}=CLOSED_SHELL(")).unwrap()..];
+    let line = &line[..line.find(';').unwrap()];
+    let (open, close) = (line.find("(#").unwrap() + 1, line.rfind(')').unwrap() - 1);
+    let mut faces: Vec<&str> = line[open..close].split(',').collect();
+    faces.reverse();
+    let turned_line = format!("{}{}{}", &line[..open], faces.join(","), &line[close..]);
+    let turned_text = text.replace(line, &turned_line);
+    assert_ne!(turned_text, text);
+    // The contact edge's sources and its two ends', each checked against the order the read meets
+    // them.
+    let listed = |text: &str| {
+        let imp = read(text.as_bytes(), "imp").unwrap();
+        assert!(imp.rejected.is_empty(), "{:?}", imp.rejected);
+        let (edges, vertices) = met_in_order(&super::part21::parse(text.as_bytes()).unwrap());
+        let met = |ids: &[u64], order: &[u64]| {
+            let at: Vec<_> = ids
+                .iter()
+                .map(|id| order.iter().position(|m| m == id).unwrap())
+                .collect();
+            assert!(ids.len() == 2 && at.is_sorted(), "{ids:?} met at {at:?}");
+            ids.to_vec()
+        };
+        let c = &imp.brep;
+        let &[e] = &c.radial_edges().collect::<Vec<_>>()[..] else {
+            panic!("not one contact edge");
+        };
+        let sources: Vec<u64> = imp.edge_sources[e.index()]
+            .iter()
+            .map(|s| s.step_id)
+            .collect();
+        let ends = [c.edge(e).start, c.edge(e).end]
+            .map(|v| met(&imp.vertex_sources[v.index()], &vertices));
+        (met(&sources, &edges), ends)
+    };
+    let (edges, ends) = listed(&text);
+    let (turned_edges, turned_ends) = listed(&turned_text);
+    let back = |ids: &[u64]| ids.iter().rev().copied().collect::<Vec<_>>();
+    assert_eq!(turned_edges, back(&edges));
+    for end in &ends {
+        assert!(
+            turned_ends.contains(&back(end)),
+            "{turned_ends:?} vs {ends:?}"
+        );
+    }
+}
+
 /// A band of a linear extrusion read from `extrusion-band.step`, whose four closed `EDGE_CURVE`s
 /// all have `same_sense` true. The read splits two of them at a vertex of its own each, from which
 /// it runs the seams of the two curved faces: those vertices and seams come from nothing in the
