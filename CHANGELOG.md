@@ -22,7 +22,9 @@ id and whether the edge runs against it, from its `edge_end` to its
 `edge_start`, and the `VERTEX_POINT`s each vertex was read from. An edge or
 vertex the read joins from the two sides of a contact lists both, the kept one
 first, and both halves of an edge it splits list it. An edge or vertex the read
-makes, such as a seam or a pole, has none.
+makes, such as a seam or a pole, has none. Like `face_sources`, the ids name
+instances in the file read only: the same solid written again may number them
+otherwise.
 `Import::body_copy` copies one body into a `step::BodyCopy` that gives, by the
 copy's ids, the import's id of each face, edge and vertex it copies, so each of
 the import's tables by id reads through it (#772).

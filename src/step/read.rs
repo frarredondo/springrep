@@ -86,17 +86,19 @@ pub struct Import {
     /// The faces the file gives a colour of their own, apart from their body's.
     pub face_colours: Vec<(FaceId, [f64; 3])>,
     /// The STEP instance each face was read from (`ADVANCED_FACE` or `FACE_SURFACE`), by face
-    /// id in `brep`. Zero for a face the read made, as in a tessellated solid.
+    /// id in `brep`. Zero for a face the read made, as in a tessellated solid. The ids name
+    /// instances in this file only: the same solid written again may number them otherwise.
     pub face_sources: Vec<u64>,
     /// The `EDGE_CURVE`s each edge was read from, by edge id in `brep`. Where the read joined
     /// coincident edges, as along a line where a solid touches itself, the kept one comes first;
     /// each piece of an edge the read split lists it. Empty for an edge the read made: a seam, a
-    /// degenerate edge, a polygon's side or a tessellated solid's.
+    /// degenerate edge, a polygon's side or a tessellated solid's. The ids name instances in this
+    /// file only, as in `face_sources`.
     pub edge_sources: Vec<Vec<EdgeSource>>,
     /// The `VERTEX_POINT`s each vertex was read from, by vertex id in `brep`. Where the read joined
     /// coincident vertices, as where a solid touches itself, the kept one comes first. Empty for a
     /// vertex the read made: a pole, the point where it split an edge, a polygon's corner or a
-    /// tessellated solid's.
+    /// tessellated solid's. The ids name instances in this file only, as in `face_sources`.
     pub vertex_sources: Vec<Vec<u64>>,
 }
 
