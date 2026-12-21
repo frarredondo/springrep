@@ -170,6 +170,117 @@ fn a_lofted_frustum_shelled_open_at_its_base_is_a_frustum_less_its_cavity() {
     }
 }
 
+// A bell lofted through the circles of radius 30 at z = 143, 42 at z = 95 and 88 at z = 0, its top
+// rim rounded 5 and shelled `t` open at its mouth (issue #860). Its wall is a surface of
+// revolution, so a solid's volume is π∮r²dz round its section through the axis (Pappus), taken
+// up the meridian (r, z) the wall turns through the three circles, whose outward normal is n. The
+// round's centre c lies 5 in from the point of the wall where that reaches z = 138. The cavity's
+// section runs up the wall moved `t` in along n from the mouth to that point, round the arc of
+// 5 − t about c to the top moved in, and back along the moved top and the axis, where dz or r is
+// nought. With t = 0 that is the rounded bell.
+#[test]
+fn a_rounded_bell_lofted_through_three_circles_is_shelled_along_its_meridian() {
+    let ring =
+        |r: f64, z: f64| springrep::loft::Section::new(Profile::circle(Vec2::ZERO, 2.0 * r), up(z));
+    let bell = springrep::loft::loft(
+        &[ring(30.0, 143.0), ring(42.0, 95.0), ring(88.0, 0.0)],
+        false,
+        "bell",
+    )
+    .unwrap();
+    let side = *picked(&bell, &["bell.side"]).first().unwrap();
+    let Surface::Nurbs(wall) = &bell.face(side).surface else {
+        panic!("the loft's wall is a spline");
+    };
+    let meridian = Curve::Nurbs(Box::new(wall.iso_curve(true, wall.domain().0.0)));
+    let (lo, hi) = meridian.domain();
+    // The point at s of the wall moved `t` in, its derivative along s, and n there.
+    let moved = |s: f64, t: f64| {
+        let (_, d1, d2) = meridian.d2(s);
+        let p = meridian.eval(s);
+        let len = d1.x.hypot(d1.z);
+        let sign = if d1.z < 0.0 { -1.0 } else { 1.0 };
+        let n = Vec2::new(d1.z, -d1.x) * (sign / len);
+        let dn = (Vec2::new(d2.z, -d2.x) - n * (sign * (d1.x * d2.x + d1.z * d2.z) / len))
+            * (sign / len);
+        (
+            Vec2::new(p.x, p.z) - n * t,
+            Vec2::new(d1.x, d1.z) - dn * t,
+            n,
+        )
+    };
+    let root = |f: &dyn Fn(f64) -> f64| {
+        let (mut a, mut b) = (lo, hi);
+        for _ in 0..200 {
+            let m = 0.5 * (a + b);
+            if (f(m) > 0.0) == (f(a) > 0.0) {
+                a = m;
+            } else {
+                b = m;
+            }
+        }
+        0.5 * (a + b)
+    };
+    for (r, z) in [(30.0, 143.0), (42.0, 95.0), (88.0, 0.0)] {
+        let p = meridian.eval(root(&|s| meridian.eval(s).z - z));
+        assert!((p.x - r).abs() < 1e-9, "{z}: {} vs {r}", p.x);
+    }
+    let tangent = root(&|s| moved(s, 5.0).0.y - 138.0);
+    let (c, _, n) = moved(tangent, 5.0);
+    let solid = |t: f64| {
+        let mouth = root(&|s| moved(s, t).0.y);
+        let mut cuts = vec![mouth.min(tangent)];
+        cuts.extend(meridian.breakpoints(mouth.min(tangent), mouth.max(tangent)));
+        cuts.push(mouth.max(tangent));
+        let f = |s: f64| {
+            let (p, d, _) = moved(s, t);
+            p.x * p.x * d.y
+        };
+        // Simpson's rule over each span of the meridian, signed from the mouth up.
+        let up_the_wall: f64 = cuts
+            .windows(2)
+            .map(|w| {
+                let k = 2000;
+                let h = (w[1] - w[0]) / k as f64;
+                let inner: f64 = (1..k)
+                    .map(|i| f(w[0] + h * i as f64) * if i % 2 == 1 { 4.0 } else { 2.0 })
+                    .sum();
+                h / 3.0 * (f(w[0]) + inner + f(w[1]))
+            })
+            .sum::<f64>()
+            * if mouth > tangent { -1.0 } else { 1.0 };
+        let rho = 5.0 - t;
+        let arc = |a: f64| {
+            let s = a.sin();
+            c.x * c.x * rho * s
+                + 2.0 * c.x * rho * rho * (a / 2.0 + (2.0 * a).sin() / 4.0)
+                + rho.powi(3) * (s - s.powi(3) / 3.0)
+        };
+        PI * (up_the_wall + arc(FRAC_PI_2) - arc(n.y.atan2(n.x)))
+    };
+    let (rim, _) = measure::edge_at(&bell, Vec3::new(30.0, 0.0, 143.0)).unwrap();
+    let rounded = springrep::blend::fillet_edges(&bell, &[rim], 5.0, "round").unwrap();
+    let whole = solid(0.0);
+    assert!(
+        (measure::volume(&rounded) - whole).abs() < 1e-9 * whole,
+        "{} vs {whole}",
+        measure::volume(&rounded)
+    );
+    let mouth: Vec<FaceId> = picked(&rounded, &["bell.end"]).into_iter().collect();
+    for t in [1.2, 2.0] {
+        let out = edit::shell(&rounded, &mouth, t, Wall::Inward, "hollow")
+            .unwrap_or_else(|e| panic!("{t}: {e}"));
+        assert!(
+            check::check(&out).is_empty(),
+            "{t}: {:?}",
+            check::check(&out)
+        );
+        // The cavity's faces are fitted offsets, each within 1e-8 of its own, over some 5.6e4 mm².
+        let (got, want) = (measure::volume(&out), whole - solid(t));
+        assert!((got - want).abs() < 6e-4, "{t}: {got} vs {want}");
+    }
+}
+
 #[test]
 fn a_shell_grown_outward_keeps_the_inside() {
     // The 20 × 20 × 10 mm block grown 2 mm out on every side but the open top: 24 · 24 · 12 − 4000.
