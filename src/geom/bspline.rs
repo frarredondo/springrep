@@ -1576,4 +1576,17 @@ mod tests {
         let s = BSpline::new(2, vec![0.0, 0.0, 0.0, 1.0, 1.0, 1e10, 1e10, 1e10], ctrl).unwrap();
         assert_eq!(s.segment(0.4, 0.8).unwrap().domain(), (0.4, 0.8));
     }
+
+    #[test]
+    fn a_sweep_that_evaluates_nothing_leaves_the_polynomials_unbuilt() {
+        let s = wobbly_ring();
+        let (a, b) = s.domain();
+        for k in 0..s.evals_worth_polys() {
+            s.eval(a + (b - a) * k as f64 / 100.0);
+        }
+        assert!(s.extremes(Vec3::X, a, a).is_empty());
+        assert!(s.polys.spans.get().is_none());
+        s.eval(a);
+        assert!(s.polys.spans.get().is_some());
+    }
 }
