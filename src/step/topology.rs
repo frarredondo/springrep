@@ -2240,7 +2240,7 @@ fn file_track(
 }
 
 /// The `EDGE_CURVE`s each edge of a solid read comes from and the `VERTEX_POINT` each vertex comes
-/// from, by id, as [`super::Sources`] gives them. An edge or vertex past the end of either, as the
+/// from, by id, as [`super::Import`] gives them. An edge or vertex past the end of either, as the
 /// degenerate edges the arena adds itself, has none.
 pub(super) type EdgeVertexSources = (Vec<Vec<EdgeSource>>, Vec<u64>);
 

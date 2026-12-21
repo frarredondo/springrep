@@ -957,50 +957,63 @@ fn the_vertices_and_seams_a_read_makes_name_no_step_instance() {
     assert!(pieces.values().flatten().all(|&reversed| !reversed));
 }
 
-/// Each instance of a two-instance assembly copied on its own: its faces, edges and vertices carry
-/// the sources the import gives those it copies.
+/// Each instance of a two-instance assembly copied on its own: each face, edge and vertex of the
+/// copy maps to the import's it copies, through which the import's sources read, and the two copies
+/// between them copy each of the import's once.
 #[test]
-fn a_body_copied_on_its_own_keeps_its_sources() {
+fn a_body_copied_on_its_own_maps_each_entity_to_the_one_it_copies() {
     let text = assembly_text(false);
     let imp = read(text.as_bytes(), "imp").unwrap();
     assert!(imp.rejected.is_empty(), "{:?}", imp.rejected);
     let b = &imp.brep;
     assert_eq!(imp.edge_sources.len(), b.edge_ids().count());
     assert_eq!(imp.vertex_sources.len(), b.vertex_ids().count());
-    // No two vertices of the two placed blocks coincide, so a copied vertex is the import's at its
-    // point, and a copied edge the import's between its ends.
-    let vertex_at = |p: Point3| {
-        b.vertex_ids()
-            .find(|&v| b.vertex(v).point.dist(p) < 1e-9)
-            .unwrap()
+    let ends = |x: &Brep, e| [x.edge(e).start, x.edge(e).end].map(|v| x.vertex(v).point);
+    let edges_of = |x: &Brep, f| -> Vec<_> {
+        x.face(f)
+            .loops
+            .iter()
+            .flat_map(|&l| x.lp(l).coedges.iter().map(|&c| x.coedge(c).edge))
+            .collect()
     };
+    let (mut faces, mut edges, mut vertices) = (Vec::new(), Vec::new(), Vec::new());
     for i in 0..2 {
-        let (copy, sources) = imp.body_sources(i);
-        assert_eq!(sources.faces, imp.body(i).1);
-        assert_eq!(sources.edges.len(), copy.edge_ids().count());
-        assert_eq!(sources.vertices.len(), copy.vertex_ids().count());
-        for v in copy.vertex_ids() {
-            let from = vertex_at(copy.vertex(v).point);
-            assert_ne!(sources.vertices[v.index()], 0);
-            assert_eq!(
-                sources.vertices[v.index()],
-                imp.vertex_sources[from.index()]
-            );
+        let copy = imp.body_copy(i);
+        let c = &copy.brep;
+        assert_eq!(copy.faces.len(), c.face_count());
+        assert_eq!(copy.edges.len(), c.edge_ids().count());
+        assert_eq!(copy.vertices.len(), c.vertex_ids().count());
+        for (v, &from) in c.vertex_ids().zip(&copy.vertices) {
+            assert_eq!(c.vertex(v).point, b.vertex(from).point);
+            assert_ne!(imp.vertex_sources[from.index()], 0);
         }
-        for e in copy.edge_ids() {
-            let ends = |x: &Brep, e| [x.edge(e).start, x.edge(e).end].map(|v| x.vertex(v).point);
-            let [p, q] = ends(&copy, e);
-            let from = b
-                .edge_ids()
-                .find(|&f| {
-                    let [s, t] = ends(b, f);
-                    s.dist(p) < 1e-9 && t.dist(q) < 1e-9
-                })
-                .unwrap();
-            assert_eq!(sources.edges[e.index()].len(), 1);
-            assert_eq!(sources.edges[e.index()], imp.edge_sources[from.index()]);
+        for (e, &from) in c.edge_ids().zip(&copy.edges) {
+            assert_eq!(ends(c, e), ends(b, from));
+            assert_eq!(imp.edge_sources[from.index()].len(), 1);
         }
+        for (f, &from) in c.face_ids().zip(&copy.faces) {
+            let copied: Vec<_> = edges_of(c, f)
+                .into_iter()
+                .map(|e| copy.edges[e.index()])
+                .collect();
+            assert_eq!(copied, edges_of(b, from));
+        }
+        let sources: Vec<_> = copy
+            .faces
+            .iter()
+            .map(|f| imp.face_sources[f.index()])
+            .collect();
+        assert_eq!(imp.body(i).1, sources);
+        faces.extend(copy.faces);
+        edges.extend(copy.edges);
+        vertices.extend(copy.vertices);
     }
+    faces.sort_unstable();
+    edges.sort_unstable();
+    vertices.sort_unstable();
+    assert_eq!(faces, b.face_ids().collect::<Vec<_>>());
+    assert_eq!(edges, b.edge_ids().collect::<Vec<_>>());
+    assert_eq!(vertices, b.vertex_ids().collect::<Vec<_>>());
 }
 
 /// [`assembly_text`] used once, 10 mm along x, by a root that gives it no shape definition.

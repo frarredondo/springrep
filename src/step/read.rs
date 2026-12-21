@@ -18,7 +18,7 @@ use crate::{
     edit::Affine,
     math::Point3,
     threads, tol,
-    topo::{Brep, FaceId, FaceName, SolidId},
+    topo::{Brep, EdgeId, FaceId, FaceName, SolidId, VertexId},
 };
 
 /// How a STEP file is read. The default makes each solid agree with itself and keeps what it can,
@@ -109,14 +109,16 @@ pub struct EdgeSource {
     pub reversed: bool,
 }
 
-/// The STEP instances one body's faces, edges and vertices were read from, by id in its own arena,
-/// as [`Import::face_sources`], [`Import::edge_sources`] and [`Import::vertex_sources`] give them.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// One placed solid of an [`Import`] copied into its own arena, with the id in [`Import::brep`] of
+/// each face, edge and vertex it copies, by the copy's id. Each table the import gives by id reads
+/// through them: the source of the copy's face `f` is `face_sources[faces[f.index()].index()]`.
+#[derive(Clone, Debug)]
 #[non_exhaustive]
-pub struct Sources {
-    pub faces: Vec<u64>,
-    pub edges: Vec<Vec<EdgeSource>>,
-    pub vertices: Vec<u64>,
+pub struct BodyCopy {
+    pub brep: Brep,
+    pub faces: Vec<FaceId>,
+    pub edges: Vec<EdgeId>,
+    pub vertices: Vec<VertexId>,
 }
 
 impl Import {
@@ -125,36 +127,33 @@ impl Import {
     ///
     /// Panics if `body`, its solid id, or a copied face's source index is out of range.
     pub fn body(&self, body: usize) -> (Brep, Vec<u64>) {
-        let (part, _, faces, _) =
-            crate::boolean::copy_solids(&self.brep, &[self.bodies[body].solid]);
-        let mut sources = vec![0; part.face_count()];
-        for (from, to) in faces {
-            sources[to.index()] = self.face_sources[from.index()];
-        }
-        (part, sources)
+        let copy = self.body_copy(body);
+        let sources = copy
+            .faces
+            .iter()
+            .map(|f| self.face_sources[f.index()])
+            .collect();
+        (copy.brep, sources)
     }
 
-    /// [`Self::body`], with the sources of the copy's edges and vertices as well.
+    /// Copies the placed solid at `body` in [`Self::bodies`] into its own arena, with the id in
+    /// [`Self::brep`] of each face, edge and vertex it copies.
     ///
-    /// Panics if `body`, its solid id, or a copied entity's source index is out of range.
-    pub fn body_sources(&self, body: usize) -> (Brep, Sources) {
-        let (part, edges, faces, vertices) =
+    /// Panics if `body` or its solid id is out of range.
+    pub fn body_copy(&self, body: usize) -> BodyCopy {
+        let (brep, edges, faces, vertices) =
             crate::boolean::copy_solids(&self.brep, &[self.bodies[body].solid]);
-        let mut sources = Sources {
-            faces: vec![0; part.face_count()],
-            edges: vec![Vec::new(); part.edge_ids().count()],
-            vertices: vec![0; part.vertex_ids().count()],
-        };
-        for (from, to) in faces {
-            sources.faces[to.index()] = self.face_sources[from.index()];
+        fn by_copy<I: Copy + Ord>(copied: HashMap<I, I>) -> Vec<I> {
+            let mut pairs: Vec<_> = copied.into_iter().collect();
+            pairs.sort_unstable_by_key(|&(_, to)| to);
+            pairs.into_iter().map(|(from, _)| from).collect()
         }
-        for (from, to) in edges {
-            sources.edges[to.index()].clone_from(&self.edge_sources[from.index()]);
+        BodyCopy {
+            brep,
+            faces: by_copy(faces),
+            edges: by_copy(edges),
+            vertices: by_copy(vertices),
         }
-        for (from, to) in vertices {
-            sources.vertices[to.index()] = self.vertex_sources[from.index()];
-        }
-        (part, sources)
     }
 }
 

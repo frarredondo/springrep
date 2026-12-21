@@ -23,8 +23,9 @@ id and whether the edge runs against it, from its `edge_end` to its
 read joins from the two sides of a contact lists both, the kept one first, and
 both halves of an edge it splits list it. An edge or vertex the read makes, such
 as a seam or a pole, has none.
-`Import::body_sources` copies one body with a `step::Sources` that gives its
-faces', edges' and vertices' sources by the copy's ids (#772).
+`Import::body_copy` copies one body into a `step::BodyCopy` that gives, by the
+copy's ids, the import's id of each face, edge and vertex it copies, so each of
+the import's tables by id reads through it (#772).
 
 `step::Body` has `material`, a `step::Material` with an `id` and a `name`: the
 material of the product whose shape holds the solid. It is read from a
