@@ -371,6 +371,32 @@ pub(crate) trait Ad: Copy {
     fn cos(self) -> Self;
     /// Its values widened by `e` either way.
     fn widen(self, e: f64) -> Self;
+    /// The interval of its values.
+    fn iv(self) -> Iv;
+    /// It where its values lie in `v`, a part of them: the derivatives' bounds as they are.
+    fn within(self, v: Iv) -> Self;
+    /// Bounds holding both it and `o`.
+    fn hull(self, o: Self) -> Self;
+    /// `g` of it, from bounds over its values of `g` and of `g`'s first three derivatives: the
+    /// chain rule, to the order the kind carries (Faà di Bruno's formula).
+    fn lift(self, g: [Iv; 4]) -> Self;
+    /// `1 / self`, `None` where its values hold zero.
+    fn inverse(self) -> Option<Self> {
+        let r = self.iv().recip()?;
+        let (r2, r3) = (r.sqr(), r.sqr().mul(r));
+        Some(self.lift([r, r2.neg(), r3.scale(2.0), r2.sqr().scale(-6.0)]))
+    }
+    /// The square root, `None` where its values do not stay above zero.
+    fn root(self) -> Option<Self> {
+        let x = self.iv();
+        if x.lo <= 0.0 {
+            return None;
+        }
+        let q = x.sqrt()?;
+        let r = q.recip()?;
+        let (r3, r5) = (r.sqr().mul(r), r.sqr().sqr().mul(r));
+        Some(self.lift([q, r.scale(0.5), r3.scale(-0.25), r5.scale(0.375)]))
+    }
 }
 
 impl Ad for D {
@@ -402,6 +428,24 @@ impl Ad for D {
         D {
             v: self.v.spread(e),
             ..self
+        }
+    }
+    fn iv(self) -> Iv {
+        self.v
+    }
+    fn within(self, v: Iv) -> D {
+        D { v, ..self }
+    }
+    fn hull(self, o: D) -> D {
+        D {
+            v: self.v.hull(o.v),
+            d: self.d.hull(o.d),
+        }
+    }
+    fn lift(self, g: [Iv; 4]) -> D {
+        D {
+            v: g[0],
+            d: g[1].mul(self.d),
         }
     }
 }
@@ -494,6 +538,34 @@ impl Ad for D2 {
         D2 {
             v: self.v.spread(e),
             ..self
+        }
+    }
+    fn iv(self) -> Iv {
+        self.v
+    }
+    fn within(self, v: Iv) -> D2 {
+        D2 { v, ..self }
+    }
+    fn hull(self, o: D2) -> D2 {
+        D2 {
+            v: self.v.hull(o.v),
+            d: self.d.hull(o.d),
+            dd: self.dd.hull(o.dd),
+            ddd: self.ddd.hull(o.ddd),
+        }
+    }
+    // With g1, g2, g3 the derivatives of g: (g(f))'' = g2 f'^2 + g1 f'', and the third is
+    // g3 f'^3 + 3 g2 f' f'' + g1 f(3).
+    fn lift(self, g: [Iv; 4]) -> D2 {
+        let sq = self.d.sqr();
+        D2 {
+            v: g[0],
+            d: g[1].mul(self.d),
+            dd: g[2].mul(sq).add(g[1].mul(self.dd)),
+            ddd: g[3]
+                .mul(sq.mul(self.d))
+                .add(g[2].mul(self.d.mul(self.dd)).scale(3.0))
+                .add(g[1].mul(self.ddd)),
         }
     }
 }

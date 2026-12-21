@@ -518,7 +518,7 @@ fn graph_of(
         | Surface::Torus(_) => {
             return Ok(None);
         }
-        // Under a motion whose velocity the funnel cannot bound, as one along a path, an
+        // Under a motion whose velocity the funnel cannot bound, as one along a circle, an
         // extrusion keeps its closed form; a spline face, which has none, is refused below.
         Surface::Extrusion(_) if !bounded || funnel::spline_form(surface, uv).is_none() => {
             return Ok(None);

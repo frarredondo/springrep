@@ -2568,3 +2568,45 @@ fn a_square_on_a_planet_carrier_is_bounded_where_it_never_holds_a_point() {
     let b = solid(&tool, &motion, "cut").unwrap();
     bounded_where_never_held(&b, &motion, &inside);
 }
+
+/// A frame riding the cubic Bézier curve through (0, 0, 0), (10, 0, 0), (20, 20, 0) and
+/// (30, 20, 0), its z up.
+fn carried_along_a_bezier() -> Motion {
+    let path = crate::geom::BSpline::new(
+        3,
+        vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+        vec![
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(10.0, 0.0, 0.0),
+            Vec3::new(20.0, 20.0, 0.0),
+            Vec3::new(30.0, 20.0, 0.0),
+        ],
+    )
+    .unwrap();
+    Motion::Along {
+        path: crate::geom::Curve::BSpline(path),
+        range: (0.0, 1.0),
+        up: Vec3::Z,
+    }
+}
+
+// A leaning ring carried along a spline path, turning with the path's tangent: its grazing curves
+// move over it as the path's bend changes. A point is in the sweep where, at some instant, it
+// lies within the tube's radius of the ring's core circle.
+#[test]
+fn a_leaning_ring_carried_along_a_spline_is_bounded_where_it_never_holds_a_point() {
+    let (o, axis) = (
+        Point3::new(0.0, 0.0, 0.5),
+        Vec3::new(1.0, 0.3, 1.0).unit().unwrap(),
+    );
+    let (major, minor) = (1.5, 0.5);
+    let wheel = Frame::new(o, axis, Vec3::Y).unwrap();
+    let ring = crate::primitive::torus(&wheel, major, minor, "ring").unwrap();
+    let motion = carried_along_a_bezier();
+    let b = solid(&ring, &motion, "carried").unwrap();
+    bounded_where_never_held(&b, &motion, &|p: Point3| {
+        let h = (p - o).dot(axis);
+        let rho = (p - o - axis * h).norm();
+        minor - (rho - major).hypot(h)
+    });
+}

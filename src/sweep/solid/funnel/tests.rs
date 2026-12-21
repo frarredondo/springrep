@@ -557,6 +557,74 @@ fn the_twist_bounds_hold_the_motion() {
     }
 }
 
+/// A frame riding a cubic Bézier curve that bends out of its plane.
+fn along_a_bezier() -> Motion {
+    let path = crate::geom::BSpline::new(
+        3,
+        vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+        vec![
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(10.0, 0.0, 1.0),
+            Vec3::new(20.0, 16.0, -1.0),
+            Vec3::new(30.0, 20.0, 2.0),
+        ],
+    )
+    .unwrap();
+    Motion::Along {
+        path: Curve::BSpline(path),
+        range: (0.1, 0.9),
+        up: Vec3::Z,
+    }
+}
+
+// The bounds of a path motion's twist hold its value and its rate at instants across each span,
+// and close in on them as the span shrinks.
+#[test]
+fn the_twist_bounds_hold_a_motion_along_a_path() {
+    let m = along_a_bezier();
+    for k in 0..8 {
+        let (a, b) = (k as f64 / 8.0, (k + 1) as f64 / 8.0);
+        let (o, v) = twist(&m, D::var(a, b)).unwrap();
+        for i in 0..=16 {
+            let t = a + (b - a) * i as f64 / 16.0;
+            let tw = m.body_twist(t);
+            for c in 0..3 {
+                let (oi, vi) = (o.0[c].v, v.0[c].v);
+                assert!(
+                    oi.lo <= tw.omega[c] && tw.omega[c] <= oi.hi,
+                    "{oi:?} {}",
+                    tw.omega[c]
+                );
+                assert!(vi.lo <= tw.v[c] && tw.v[c] <= vi.hi, "{vi:?} {}", tw.v[c]);
+            }
+            if i < 16 {
+                let t2 = a + (b - a) * (i + 1) as f64 / 16.0;
+                let tw2 = m.body_twist(t2);
+                for c in 0..3 {
+                    let so = (tw2.omega[c] - tw.omega[c]) / (t2 - t);
+                    let sv = (tw2.v[c] - tw.v[c]) / (t2 - t);
+                    assert!(o.0[c].d.lo - 1e-9 <= so && so <= o.0[c].d.hi + 1e-9);
+                    assert!(v.0[c].d.lo - 1e-9 <= sv && sv <= v.0[c].d.hi + 1e-9);
+                }
+            }
+        }
+    }
+    let t = 0.37;
+    let tw = m.body_twist(t);
+    let (o, v) = twist(&m, D::var(t, t)).unwrap();
+    for c in 0..3 {
+        assert!(o.0[c].v.rad() < 1e-10 && (o.0[c].v.mid() - tw.omega[c]).abs() < 1e-10);
+        assert!(v.0[c].v.rad() < 1e-9 && (v.0[c].v.mid() - tw.v[c]).abs() < 1e-9);
+    }
+    // The second-order bounds hold the first-order ones' rates.
+    let (o2, v2) = twist2(&m, D2::var(0.25, 0.375)).unwrap();
+    let (o1, v1) = twist(&m, D::var(0.25, 0.375)).unwrap();
+    for c in 0..3 {
+        assert!(o2[c].d.lo <= o1.0[c].d.hi && o1.0[c].d.lo <= o2[c].d.hi);
+        assert!(v2[c].d.lo <= v1.0[c].d.hi && v1.0[c].d.lo <= v2[c].d.hi);
+    }
+}
+
 // The instant and core point where the ring above grazes along a whole meridian are proved the one
 // zero of the rate's two coefficients, which read the velocity of the core point along its radial
 // and along the axis; a ring slid in its own plane grazes along two whole meridians all the while,
@@ -715,4 +783,38 @@ fn a_graph_along_v_is_taken_where_there_is_one_when_asked_for_first() {
     }
     assert!(!holds(&f, 0.05, 0.5, 0.5));
     assert!(!holds(&g, 0.05, 0.5, 0.5));
+}
+
+// A path a thousand kilometres from the origin and straight to a billionth: its second
+// derivative's control points are differences of differences of points whose own rounding is a
+// tenth of a nanometre, so the hull of the second derivative along the path, whose computed
+// control points are exactly zero, is no narrower than that rounding carried through the two
+// differences, and holds the zero it bounds.
+#[test]
+fn a_nearly_straight_paths_derivative_hulls_carry_the_rounding_of_its_points() {
+    let far = 1e9;
+    let path = Curve::BSpline(
+        crate::geom::BSpline::new(
+            3,
+            vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+            vec![
+                Vec3::new(far, 0.0, 0.0),
+                Vec3::new(far + 1.0, 0.0, 0.0),
+                Vec3::new(far + 2.0, 0.0, 0.0),
+                Vec3::new(far + 3.0, 1e-9, 0.0),
+            ],
+        )
+        .unwrap(),
+    );
+    let bounds = super::path_bounds(&path, Iv::new(0.25, 0.5)).unwrap();
+    let second = bounds[2][0];
+    assert!(second.lo <= 0.0 && 0.0 <= second.hi);
+    // One rounding of a point, through `·3` and `·2` and two differences of two.
+    assert!(
+        second.hi - second.lo >= 24.0 * f64::EPSILON * far,
+        "{second:?}"
+    );
+    // The first derivative along the path is 3 throughout, and is held closely still.
+    let first = bounds[1][0];
+    assert!(first.lo <= 3.0 && 3.0 <= first.hi && first.hi - first.lo < 1e-3);
 }

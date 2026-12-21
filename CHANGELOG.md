@@ -44,6 +44,11 @@ parametrised by its length in mm does, is boxed whole. Its box held only its
 edges, so a STEP read refused a void inside such a shell as lying outside it,
 and a difference refused or dropped one (#802).
 
+`sweep::solid` sweeps a body with a torus, sphere, spline or extruded spline face
+along `Motion::Along` an open spline path. It refused every such sweep before,
+naming a motion along a path whose velocity has no bound. A torus standing so
+that it grazes along one whole meridian for the whole motion is still refused.
+
 `sweep::solid` sweeps a right prism whose motion only turns it about lines
 along its axis, at one rate that is not zero, and slides it across the axis, as
 the prism over the flat region its outline passes through, whether the outline

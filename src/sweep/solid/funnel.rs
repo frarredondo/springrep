@@ -124,7 +124,7 @@ pub(crate) fn solve(
 }
 
 /// Whether the motion's velocity over `span` has the bounds a search needs: not where it runs
-/// along a path.
+/// along a path that is no open spline, or one whose tangent comes to rest or to `up`.
 pub(crate) fn bounded(motion: &Motion, span: (f64, f64)) -> bool {
     twist(motion, D::var(span.0, span.1)).is_some()
 }
@@ -1015,13 +1015,260 @@ fn pose<T: Ad>(m: &Motion, tau: T) -> Option<Pose<T>> {
             Pose::rotation(screw.origin, k, turn.scale(screw.sign))
                 .then(&Pose::translation(along3(k * screw.rise, turn)))
         }
-        Motion::Along { .. } => return None,
+        Motion::Along { path, range, up } => pieced(
+            path,
+            *range,
+            tau,
+            &|t| Some(riding(path, *range, *up, t)?.0),
+            &|a: Pose<T>, b: Pose<T>| Pose {
+                r: std::array::from_fn(|i| hull3(a.r[i], b.r[i])),
+                t: hull3(a.t, b.t),
+            },
+        )?,
         Motion::Then(a, b) => pose(a, tau)?.then(&pose(b, tau)?),
     })
 }
 
+fn inner3<T: Ad>(a: [T; 3], b: [T; 3]) -> T {
+    a[0].mul(b[0]).add(a[1].mul(b[1])).add(a[2].mul(b[2]))
+}
+
+fn scaled3<T: Ad>(a: [T; 3], k: T) -> [T; 3] {
+    std::array::from_fn(|i| a[i].mul(k))
+}
+
+/// Bounds of a spline path and of its first five derivatives over the parameters `s`, which lie
+/// in one of its spans: the span as a Bézier curve, each derivative's control points from the
+/// differences of the last one's, cut down to `s` by de Casteljau's steps, whose hull holds the
+/// derivative there (G. Farin, "Curves and Surfaces for CAGD", 5th ed., 2002, secs. 4.3, 5.3).
+/// The control points of a piece cut past the span's end are still that polynomial's over the
+/// piece. `None` for another kind of curve, or parameters across a knot, where the higher
+/// derivatives jump.
+fn path_bounds(path: &Curve, s: Iv) -> Option<[[Iv; 3]; 6]> {
+    let Curve::BSpline(b) = path else {
+        return None;
+    };
+    if b.is_periodic() {
+        return None;
+    }
+    let (knots, p) = (b.knots(), b.degree());
+    // The span holding `s`; past either end of the path the end span's own polynomial runs on,
+    // as the path's evaluation does.
+    let spans: Vec<(f64, f64)> = knots
+        .windows(2)
+        .map(|w| (w[0], w[1]))
+        .filter(|&(x, y)| x < y)
+        .collect();
+    let last = spans.len().checked_sub(1)?;
+    let (ka, kb) = spans
+        .iter()
+        .enumerate()
+        .find(|&(i, &(x, y))| (i == 0 || x <= s.lo) && (i == last || s.hi <= y))
+        .map(|(_, &k)| k)?;
+    let piece = b.segment(ka, kb).ok()?;
+    let mut ctrl: Vec<Vec3> = piece.control_points().to_vec();
+    if ctrl.len() != p + 1 {
+        return None;
+    }
+    let h = kb - ka;
+    let (xa, xb) = ((s.lo - ka) / h, (s.hi - ka) / h);
+    let mut out = [[Iv::ZERO; 3]; 6];
+    let size = |pts: &[Vec3]| pts.iter().fold(0.0_f64, |m, q| m.max(q.norm()));
+    // What `steps` steps `a + (b − a)·x` can round off a point by, each within three roundings
+    // of the larger of the points it reads and writes, `big` the largest of them.
+    let rounded = |steps: usize, big: f64| (4 * steps) as f64 * f64::EPSILON * big;
+    // How far a point of `ctrl` may lie from the span's own at this order of derivative. At
+    // first what cutting the span out of the spline rounded off, a knot put in `p` times at each
+    // end; then, from one order to the next, what the differences below make of it.
+    let mut carried = rounded(2 * p, size(&ctrl));
+    for slot in out.iter_mut() {
+        if ctrl.is_empty() {
+            break;
+        }
+        // The piece over `[xa, xb]`: its left part to `xb`, then that part's right from `xa`.
+        let cut = |pts: &[Vec3], x: f64, left: bool| -> Vec<Vec3> {
+            let mut row = pts.to_vec();
+            let mut side = Vec::with_capacity(pts.len());
+            while !row.is_empty() {
+                side.push(if left { row[0] } else { row[row.len() - 1] });
+                row = row.windows(2).map(|w| w[0].lerp(w[1], x)).collect();
+            }
+            if !left {
+                side.reverse();
+            }
+            side
+        };
+        // Whichever order divides by the larger length.
+        let (first, second, from_left) = if xb.abs() >= 0.5 {
+            (xb, xa / xb, true)
+        } else {
+            (xa, (xb - xa) / (1.0 - xa), false)
+        };
+        let over = cut(&cut(&ctrl, first, from_left), second, !from_left);
+        // A step weighs the two points it reads by `1 − x` and `x`, which sum past one in size
+        // where the piece runs past the span's end: by that much, a step at most, the cut
+        // points and what `ctrl` carries grow, over the `n` steps of each cut, `n` the degree
+        // here. The slack is what `ctrl` carries so grown, what the two cuts' steps round off,
+        // and what the ratio placing the second cut, a rounding off, moves a point by: that
+        // share of the hull's width, at most `2n` times a control point's size.
+        let n = ctrl.len() - 1;
+        let weight = |x: f64| (1.0 - x).abs() + x.abs();
+        let grown =
+            (weight(first) * weight(second)).powi(n as i32) * (1.0 + (4 * n) as f64 * f64::EPSILON);
+        let big = grown * size(&ctrl).max(size(&over));
+        let rounding = grown * carried + rounded(2 * n, big) + rounded(n, big);
+        for (i, iv) in slot.iter_mut().enumerate() {
+            let (lo, hi) = over
+                .iter()
+                .fold((f64::INFINITY, f64::NEG_INFINITY), |m, q| {
+                    (m.0.min(q[i]), m.1.max(q[i]))
+                });
+            *iv = Iv::new(lo, hi).spread(rounding);
+        }
+        // The next order's control points are differences of these: each carries the two it is
+        // taken from, scaled, and the rounding of its own subtraction and scaling.
+        ctrl = ctrl
+            .windows(2)
+            .map(|w| (w[1] - w[0]) * (n as f64 / h))
+            .collect();
+        carried = 2.0 * carried * (n as f64 / h) + rounded(1, size(&ctrl));
+    }
+    Some(out)
+}
+
+fn hull3<T: Ad>(a: [T; 3], b: [T; 3]) -> [T; 3] {
+    std::array::from_fn(|k| a[k].hull(b[k]))
+}
+
+/// How many times [`pieced`] halves a stretch of a path whose bound fails, before it gives up:
+/// a stop, not a setting. A stretch with no bound this deep has none at any depth where the
+/// path's tangent comes to rest or to `up`, and giving up only leaves the motion unbounded,
+/// which its sweep then says.
+const HALVINGS: usize = 6;
+
+/// `f` over `tau`, a stretch of a motion along `path`: where `f` has no bound over the whole of
+/// it, as across a knot of the path or where the path turns too far for one hull of its tangent
+/// to clear zero, the stretch is cut at the path's knots and then halved, and the pieces' bounds
+/// joined by `join`. `None` where a piece [`HALVINGS`] deep still has none.
+fn pieced<T: Ad, R>(
+    path: &Curve,
+    range: (f64, f64),
+    tau: T,
+    f: &dyn Fn(T) -> Option<R>,
+    join: &dyn Fn(R, R) -> R,
+) -> Option<R> {
+    if let Some(r) = f(tau) {
+        return Some(r);
+    }
+    let at = tau.iv();
+    let dt = range.1 - range.0;
+    let mut cuts = vec![at.lo, at.hi];
+    if let (Curve::BSpline(b), true) = (path, dt != 0.0) {
+        cuts.extend(
+            b.knots()
+                .iter()
+                .map(|k| (k - range.0) / dt)
+                .filter(|&t| at.lo < t && t < at.hi),
+        );
+    }
+    cuts.sort_by(f64::total_cmp);
+    cuts.dedup();
+    fn halved<T: Ad, R>(
+        tau: T,
+        (lo, hi): (f64, f64),
+        depth: usize,
+        f: &dyn Fn(T) -> Option<R>,
+        join: &dyn Fn(R, R) -> R,
+    ) -> Option<R> {
+        if let Some(r) = f(tau.within(Iv::new(lo, hi))) {
+            return Some(r);
+        }
+        let mid = 0.5 * (lo + hi);
+        if depth == 0 || !(lo < mid && mid < hi) {
+            return None;
+        }
+        let a = halved(tau, (lo, mid), depth - 1, f, join)?;
+        Some(join(a, halved(tau, (mid, hi), depth - 1, f, join)?))
+    }
+    let mut all: Option<R> = None;
+    for w in cuts.windows(2) {
+        let r = halved(tau, (w[0], w[1]), HALVINGS, f, join)?;
+        all = Some(match all {
+            Some(a) => join(a, r),
+            None => r,
+        });
+    }
+    all
+}
+
+/// The pose of a body a frame riding `path` carries at `tau`, and the world velocity of the
+/// motion there as a field (`x` moves at `ω × x + v`), each bounded with its derivatives. The
+/// frame is [`Motion::Along`]'s: its x along the path's tangent, its z as near `up` as square to
+/// the tangent allows, and the body is drawn in the frame at the range's start. `None` where
+/// [`path_bounds`] has none, or the bounds leave the tangent's length or its angle from `up`
+/// reaching zero.
+fn riding<T: Ad>(
+    path: &Curve,
+    range: (f64, f64),
+    up: Vec3,
+    tau: T,
+) -> Option<(Pose<T>, [T; 3], [T; 3])> {
+    let dt = range.1 - range.0;
+    let at = tau.iv();
+    let s = Iv::new(range.0 + dt * at.lo, range.0 + dt * at.hi)
+        .spread(4.0 * f64::EPSILON * (range.0.abs() + range.1.abs()));
+    let b = path_bounds(path, s)?;
+    // The path's `m`th derivative along its own parameter, as a function of `tau`.
+    let der = |m: usize| -> [T; 3] {
+        std::array::from_fn(|i| {
+            tau.lift(std::array::from_fn(|k| match b.get(m + k) {
+                Some(d) => d[i].scale(dt.powi(k as i32)),
+                None => Iv::ZERO,
+            }))
+        })
+    };
+    let (c, d1, d2) = (der(0), der(1), der(2));
+    let upv: [T; 3] = constant3(up);
+    let len = inner3(d1, d1).root()?;
+    let x = scaled3(d1, len.inverse()?);
+    let dx = scaled3(sub3(d2, scaled3(x, inner3(d2, x))), len.inverse()?);
+    let w = sub3(upv, scaled3(x, inner3(upv, x)));
+    let wn = inner3(w, w).root()?;
+    let z = scaled3(w, wn.inverse()?);
+    let dw = {
+        let sum = add3(scaled3(dx, inner3(upv, x)), scaled3(x, inner3(upv, dx)));
+        sub3(constant3(Vec3::ZERO), sum)
+    };
+    let dz = scaled3(sub3(dw, scaled3(z, inner3(dw, z))), wn.inverse()?);
+    let y = cross3(z, x);
+    let dy = add3(cross3(dz, x), cross3(z, dx));
+    let axes = [x, y, z];
+    let rates = [dx, dy, dz];
+    let half = (0..3).fold(constant3::<T>(Vec3::ZERO), |sum, i| {
+        add3(sum, cross3(axes[i], rates[i]))
+    });
+    let omega: [T; 3] = std::array::from_fn(|i| half[i].scale(0.5 * dt));
+    let speed: [T; 3] = std::array::from_fn(|i| d1[i].scale(dt));
+    let v = sub3(speed, cross3(omega, c));
+    // The frame at the range's start, undone: the body is drawn there.
+    let (c0, t0, _) = path.d2(range.0);
+    let x0 = t0.unit()?;
+    let z0 = (up - x0 * up.dot(x0)).unit()?;
+    let y0 = z0.cross(x0);
+    let start = [x0, y0, z0];
+    let back = Pose {
+        r: std::array::from_fn(|i| constant3(start[i])),
+        t: std::array::from_fn(|i| T::constant(-start[i].dot(c0))),
+    };
+    let frame = Pose {
+        r: std::array::from_fn(|i| std::array::from_fn(|j| axes[j][i])),
+        t: c,
+    };
+    Some((back.then(&frame), omega, v))
+}
+
 /// The body twist `(ω, v)` over the span `tau` runs over, with its derivatives: `None` for a
-/// frame along a path. As [`Motion::body_twist_jet`], which it bounds.
+/// frame along a path [`riding`] does not bound. As [`Motion::body_twist_jet`], which it bounds.
 pub(crate) fn twist(m: &Motion, tau: D) -> Option<(D3, D3)> {
     let (o, v) = twist_of(m, tau)?;
     Some((D3(o), D3(v)))
@@ -1043,7 +1290,21 @@ fn twist_of<T: Ad>(m: &Motion, tau: T) -> Option<([T; 3], [T; 3])> {
             };
             Some((wide(tw.omega), wide(tw.v)))
         }
-        Motion::Along { .. } => None,
+        // The velocity of each point of the body as drawn: the world's, turned back by the
+        // pose, as [`Motion::body_twist`].
+        Motion::Along { path, range, up } => pieced(
+            path,
+            *range,
+            tau,
+            &|t| {
+                let (pose, omega, v) = riding(path, *range, *up, t)?;
+                Some((
+                    pose.back_vector(omega),
+                    pose.back_vector(add3(cross3(omega, pose.t), v)),
+                ))
+            },
+            &|a: ([T; 3], [T; 3]), b: ([T; 3], [T; 3])| (hull3(a.0, b.0), hull3(a.1, b.1)),
+        ),
         Motion::Then(a, b) => {
             let pa = pose(a, tau)?;
             let (oa, va) = twist_of(a, tau)?;
