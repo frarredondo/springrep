@@ -72,8 +72,9 @@ pub(super) struct Raw {
     /// The instance each point was read from, or that the read made it for.
     pub vertex_ids: Vec<u64>,
     /// The `VERTEX_POINT`s each point was read from: one, more where the read joined coincident
-    /// points, none for a point the read made. Kept with the points only where a solid is read for
-    /// an [`super::Import`]: sewing, rebuilding and parts give no sources.
+    /// points, none for a point the read made. Only a solid read for an [`super::Import`] uses
+    /// them: sewing drops those the reader gave before it joins points, and rebuilding and parts
+    /// give none.
     pub vertex_sources: Vec<Vec<u64>>,
     pub edges: Vec<RawEdge>,
     pub faces: Vec<RawFace>,
@@ -3440,6 +3441,7 @@ pub(super) fn sew(ctx: &Ctx, geo: &mut Geometry, tolerance: f64) -> Result<Brep>
 /// The faces of `raw`, each with its own vertices and edges, sewn into one solid as [`sew`] does,
 /// polling `ctx` as it goes.
 fn sew_raw(ctx: &Ctx, mut raw: Raw, tolerance: f64) -> Result<Brep> {
+    raw.vertex_sources = Vec::new();
     // Points within the tolerance of each other are one, at their mean.
     let n = raw.points.len();
     let mut rep: Vec<usize> = (0..n).collect();
