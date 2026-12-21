@@ -35,3 +35,11 @@ Never add a `thread_local!`, or a `static` that holds state, to keep work betwee
 lives in the memo of the face or solid it describes (`FaceMemo`, `ArenaMemo`), so it goes when
 that object goes. It is used only where its inputs match to the bit, and it never stores a
 cancellation or an error that came from the run rather than from the inputs.
+
+## No attribution lines
+
+Add no line that credits or advertises the agent or its maker to anything you write: commit
+messages, pull request titles and descriptions, issues, comments, reviews and replies, release
+notes, code, documents or any other text. That covers a `Co-Authored-By` trailer, a session link,
+a "Generated with" line and anything like them. The same settings are in
+[`.claude/settings.json`](.claude/settings.json).
