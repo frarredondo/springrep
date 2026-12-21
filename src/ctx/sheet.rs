@@ -69,8 +69,8 @@ pub fn revolve(
     ))
 }
 
-/// [`crate::sheet::sweep`], under `ctx`.
-pub fn sweep(
+/// [`crate::sheet::along_curve`], under `ctx`.
+pub fn along_curve(
     ctx: &Ctx,
     run: &[NamedSegment],
     sketch: &Frame,
@@ -80,7 +80,7 @@ pub fn sweep(
     feature: &str,
 ) -> Result<Brep> {
     ctx.poll()?;
-    ctx.finish(crate::sheet::sweep(
+    ctx.finish(crate::sheet::along_curve(
         run, sketch, path, range, options, feature,
     ))
 }

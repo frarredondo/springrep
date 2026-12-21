@@ -23,9 +23,9 @@ fn leans(s: &Brep, p: Vec3, n: Vec3) {
     assert!(got.dist(n) < 1e-6, "{got:?} against {n:?}");
 }
 
-fn sweep(run: &[NamedSegment], sketch: &Frame, path: &Curve, range: (f64, f64)) -> Brep {
+fn along_curve(run: &[NamedSegment], sketch: &Frame, path: &Curve, range: (f64, f64)) -> Brep {
     let options = SweepOptions::default();
-    sheet::sweep(run, sketch, path, range, &options, "s").unwrap()
+    sheet::along_curve(run, sketch, path, range, &options, "s").unwrap()
 }
 
 #[test]
@@ -36,7 +36,7 @@ fn run_swept_straight_ahead_or_back_is_its_extrusion() {
         NamedSegment::arc(p(4.0, 3.0), 3.0, -FRAC_PI_2, FRAC_PI_2, "arc"),
     ];
     for d in [5.0_f64, -5.0] {
-        let s = sweep(
+        let s = along_curve(
             &run,
             &Frame::WORLD,
             &along(Vec3::Z * d.signum()),
@@ -65,7 +65,7 @@ fn circle_swept_along_a_parabola_twisted_or_not() {
     for twist in [0.0, PI] {
         let options = SweepOptions::default().twist(twist);
         let run = &circle.loops[0].segments;
-        let s = sheet::sweep(run, &sketch, &parabola(), (0.0, 1.0), &options, "s").unwrap();
+        let s = sheet::along_curve(run, &sketch, &parabola(), (0.0, 1.0), &options, "s").unwrap();
         assert_eq!(s.face_count(), 1);
         assert_eq!(named(&s, &["s.side"]).len(), 1);
         close(measure::area(&s), 0.5 * PI * length);
@@ -80,7 +80,7 @@ fn line_swept_with_a_twist_is_a_helicoid() {
         "l",
     )];
     let options = SweepOptions::default().twist(FRAC_PI_2);
-    let s = sheet::sweep(
+    let s = sheet::along_curve(
         &run,
         &Frame::WORLD,
         &along(Vec3::Z),
@@ -106,7 +106,7 @@ fn line_swept_with_a_twist_is_a_helicoid() {
 fn half_circle_swept_to_half_scale_is_half_a_frustum() {
     let run = [NamedSegment::arc(Vec2::ZERO, 2.0, 0.0, PI, "half")];
     let options = SweepOptions::default().scale(0.5);
-    let s = sheet::sweep(
+    let s = sheet::along_curve(
         &run,
         &Frame::WORLD,
         &along(Vec3::Z),
@@ -128,7 +128,7 @@ fn run_swept_with_the_sketch_facing_back_keeps_its_front() {
     let back = Frame::new(Vec3::ZERO, -Vec3::Z, Vec3::X).unwrap();
     let half = [NamedSegment::arc(Vec2::ZERO, 2.0, 0.0, PI, "half")];
     let options = SweepOptions::default().scale(0.5);
-    let s = sheet::sweep(&half, &back, &along(Vec3::Z), (0.0, 10.0), &options, "s").unwrap();
+    let s = sheet::along_curve(&half, &back, &along(Vec3::Z), (0.0, 10.0), &options, "s").unwrap();
     close(measure::area(&s), 1.5 * PI * 101.0_f64.sqrt());
     let n = Vec3::new(0.0, -1.0, 0.1) * (1.0 / 1.01_f64.sqrt());
     leans(&s, Vec3::new(0.0, -1.5, 5.0), n);
@@ -139,7 +139,7 @@ fn run_swept_with_the_sketch_facing_back_keeps_its_front() {
         "l",
     )];
     let options = SweepOptions::default().twist(FRAC_PI_2);
-    let s = sheet::sweep(&line, &back, &along(Vec3::Z), (0.0, 10.0), &options, "s").unwrap();
+    let s = sheet::along_curve(&line, &back, &along(Vec3::Z), (0.0, 10.0), &options, "s").unwrap();
     let k = PI / 20.0;
     let strip = |r: f64| r * (1.0 + k * k * r * r).sqrt() / 2.0 + (k * r).asinh() / (2.0 * k);
     close(measure::area(&s), 10.0 * (strip(3.0) - strip(1.0)));
@@ -152,7 +152,7 @@ fn run_swept_with_the_sketch_facing_back_keeps_its_front() {
     let back = Frame::new(Vec3::ZERO, -Vec3::X, Vec3::Y).unwrap();
     let options = SweepOptions::default();
     let run = &circle.loops[0].segments;
-    let s = sheet::sweep(run, &back, &parabola(), (0.0, 1.0), &options, "s").unwrap();
+    let s = sheet::along_curve(run, &back, &parabola(), (0.0, 1.0), &options, "s").unwrap();
     let length = 17.0_f64.sqrt() + 4.0_f64.asinh() / 4.0;
     close(measure::area(&s), 0.5 * PI * length);
     leans(&s, Vec3::new(1.0, 0.25, 1.0), Vec3::Y);
@@ -169,7 +169,7 @@ fn run_swept_round_an_axis_in_its_plane_is_its_revolve() {
         frame: Frame::new(Vec3::ZERO, -Vec3::Y, Vec3::X).unwrap(),
         radius: 2.0,
     });
-    let s = sweep(&run, &at(2.0, 0.0, 0.0), &path, (0.0, FRAC_PI_2));
+    let s = along_curve(&run, &at(2.0, 0.0, 0.0), &path, (0.0, FRAC_PI_2));
     assert!(matches!(wall(&s, "s.l"), Surface::Plane(_)));
     close(measure::area(&s), 2.0 * PI);
     front(&s, Vec3::new(2.0, 0.0, 2.0) * FRAC_1_SQRT_2, -Vec3::Y);
@@ -221,7 +221,7 @@ fn run_and_path_must_be_valid() {
             o,
         ),
     ] {
-        let result = sheet::sweep(run, sketch, path, range, &options, "s");
+        let result = sheet::along_curve(run, sketch, path, range, &options, "s");
         assert!(matches!(result, Err(Error::InvalidInput(_))), "{result:?}");
     }
 }

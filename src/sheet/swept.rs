@@ -54,7 +54,7 @@ pub fn revolve(
 /// run is checked and named as in [`extrude`], and each face fronts along its segment's tangent
 /// crossed with the sketch normal, carried along the path. On a straight untwisted path square to
 /// the sketch it is [`extrude`].
-pub fn sweep(
+pub fn along_curve(
     run: &[NamedSegment],
     sketch: &Frame,
     path: &Curve,

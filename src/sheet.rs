@@ -13,7 +13,7 @@ mod thicken;
 pub use copy::{flipped, from_faces, from_faces_of};
 pub use fill::fill;
 pub use lofted::loft;
-pub use swept::{extrude, revolve, sweep};
+pub use swept::{along_curve, extrude, revolve};
 pub use thicken::{Corners, offset, thicken};
 pub(crate) use thicken::{thicken_in, twins};
 

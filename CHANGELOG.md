@@ -89,12 +89,12 @@ faces, and only those that may be the nearest are placed on the surface. A
 21-solid assembly of sectors cut from revolved spline profiles reads in 4.6 s
 instead of 21 s, and in 46 CPU seconds instead of 274 (#810).
 
-`sheet::sweep` sweeps an open or closed run of named segments along a curve, as
-`sweep::along_curve_with` sweeps a profile and under its rules for the sketch,
-frame, twist and scale, and returns the walls as a sheet without caps. The run
-is checked and named as in `sheet::extrude`, and each face fronts along its
-segment's tangent crossed with the sketch normal, carried along the path. On a
-straight untwisted path square to the sketch it is `sheet::extrude` (#771).
+`sheet::along_curve` sweeps an open or closed run of named segments along a
+curve, as `sweep::along_curve_with` sweeps a profile and under its rules for the
+sketch, frame, twist and scale, and returns the walls as a sheet without caps.
+The run is checked and named as in `sheet::extrude`, and each face fronts along
+its segment's tangent crossed with the sketch normal, carried along the path. On
+a straight untwisted path square to the sketch it is `sheet::extrude` (#771).
 
 `sheet::loft` lofts a sheet between runs of 3D spans, as `sheet::fill` takes
 them, ruled or smooth as `loft::loft` builds its sides. The runs are all open or
