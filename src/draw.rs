@@ -1806,6 +1806,32 @@ mod tests {
         }
     }
 
+    #[test]
+    fn an_angled_revolution_past_the_end_of_its_meridian_is_refused() {
+        // The face runs past the spline's domain, where it has no knots to be cut at, and its
+        // outline seen along `d` runs the whole way, the wall's slope staying under 1.
+        let ctrl = [(3.0, 0.0, 0.0), (4.0, 0.0, 3.0), (3.0, 0.0, 6.0)]
+            .map(|(x, y, z)| Point3::new(x, y, z));
+        let knots = vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+        let wall = crate::geom::BSpline::new(2, knots, ctrl.to_vec()).unwrap();
+        let mut body = Brep::default();
+        let surface = Revolution {
+            curve: Curve::BSpline(wall),
+            origin: Point3::ZERO,
+            axis: Vec3::Z,
+        };
+        let face = body.add_face(Surface::Revolution(Box::new(surface)), false, []);
+        let polys = [vec![
+            Vec2::new(0.0, 0.0),
+            Vec2::new(TAU, 0.0),
+            Vec2::new(TAU, 1.1),
+            Vec2::new(0.0, 1.1),
+        ]];
+        let d = Vec3::new(1.0, 0.0, -1.0).unit().unwrap();
+        let result = outlines(&Ctx::NONE, &body, face, &polys, d);
+        assert!(matches!(result, Err(Error::Numerical(_))), "{result:?}");
+    }
+
     fn lateral_face(body: &Brep) -> FaceId {
         body.face_ids()
             .find(|&f| {
