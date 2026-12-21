@@ -1368,7 +1368,7 @@ fn a_ruled_face_draws_its_branch_past_a_span_seen_edge_on() {
 fn a_ruled_face_whose_ends_share_no_one_parameter_is_refused() {
     // The line (10u, 0, 0) ruled to the arc (5 − 5 cos πu, 5 sin πu, 4): no one parameter makes
     // both ends polynomial or rational. Seen along d, (S_u × S_v)·d changes sign on the arc at
-    // u ≈ 0.4229 and 0.4371, closer together than a sample's step finds.
+    // u ≈ 0.423 and 0.437, closer together than a sample's step finds.
     let (bottom, len) = Line::through(Point3::ZERO, Point3::new(10.0, 0.0, 0.0)).unwrap();
     let bottom = Curve::Line(bottom);
     let arc = Curve::Circle(Circle {
