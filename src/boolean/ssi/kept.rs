@@ -334,18 +334,31 @@ mod tests {
     fn a_face_keeps_few_traces_and_none_against_a_face_that_is_gone() {
         let (a, b) = tube(1);
         forget(&a);
-        boolean::intersection(&a, &b).unwrap();
+        let first = boolean::intersection(&a, &b).unwrap();
+        let want = geometry(&first);
+        let want_faces = first.face_count();
+        let want_vol = measure::volume(&first);
         let one = kept(&a);
         assert!(one > 0);
         // The same box again, with faces of its own: as many traces again.
         let (_, again) = tube(1);
         let r = boolean::intersection(&a, &again).unwrap();
         assert_eq!(kept(&a), 2 * one);
-        // Once that box and the result, which shares its faces' memos, are gone, the next trace
-        // the faces make drops what they kept against it.
+        // Once that box and the result, which shares its faces' memos, are gone, their traces are
+        // reclaimed right away without waiting for another boolean.
         drop((again, r));
-        boolean::intersection(&a, &b).unwrap();
         assert_eq!(kept(&a), one);
+        // Traces against the surviving `b` still hit and give the bit-identical solid.
+        let was = hits();
+        let repeated = boolean::intersection(&a, &b).unwrap();
+        assert!(hits() > was);
+        assert_eq!(repeated.face_count(), want_faces);
+        assert_eq!(measure::volume(&repeated).to_bits(), want_vol.to_bits());
+        assert!(geometry(&repeated) == want);
+        assert_eq!(kept(&a), one);
+        // Dropping `b` and both results leaves nothing kept on `a`.
+        drop((b, first, repeated));
+        assert_eq!(kept(&a), 0);
         // However many solids a face is traced against, it keeps at most `MOST` traces.
         let others: Vec<_> = (0..MOST + 2)
             .map(|_| {
@@ -355,10 +368,11 @@ mod tests {
             })
             .collect();
         for f in a.face_ids() {
-            assert!(a.memo(f).meetings.lock().unwrap().0.len() <= MOST);
+            assert!(entries_len(a.memo(f)) <= MOST);
         }
         assert!(kept(&a) > one);
         drop(others);
+        assert_eq!(kept(&a), 0);
     }
 
     #[test]
@@ -458,5 +472,192 @@ mod tests {
         traced(swapped, sb, sa, &region, first);
         assert_eq!(hits(), was + 1);
         assert_eq!(kept(&ring), 1);
+    }
+
+    fn entries_len(m: &FaceMemo) -> usize {
+        m.meetings.lock().unwrap().0.len()
+    }
+
+    fn mock_trace(owner: &Arc<FaceMemo>, partner: &Arc<FaceMemo>, tag: f64) {
+        let s = Surface::Plane(crate::geom::Plane {
+            frame: Frame::WORLD,
+        });
+        let region = Aabb {
+            min: Vec3::new(tag, 0.0, 0.0),
+            max: Vec3::new(tag + 1.0, 1.0, 1.0),
+        };
+        let faces = Faces {
+            a: owner,
+            b: partner,
+        };
+        let _ = traced(Some(faces), &s, &s, &region, &[], || {
+            Ok((Vec::new(), Vec::new()))
+        });
+    }
+
+    #[test]
+    fn helical_cut_reclaims_traces_on_drop_and_preserves_geometry() {
+        use crate::profile::NamedSegment as S;
+        use std::f64::consts::TAU;
+
+        let make_blank = || {
+            let plate = primitive::block(
+                &Frame::new(Vec3::new(-4.0, -4.0, 0.0), Vec3::Z, Vec3::X).unwrap(),
+                Vec3::new(8.0, 8.0, 6.0),
+                "pl",
+            )
+            .unwrap();
+            let bore = primitive::cylinder(
+                &Frame::new(Vec3::new(0.0, 0.0, -1.0), Vec3::Z, Vec3::X).unwrap(),
+                1.85,
+                8.0,
+                "b",
+            )
+            .unwrap();
+            boolean::difference(&plate, &bore).unwrap()
+        };
+        let make_clipped_helix = || {
+            let prof = Profile::outline(vec![
+                S::line(Vec2::new(1.80, -0.22), Vec2::new(2.00, -0.10), "a"),
+                S::line(Vec2::new(2.00, -0.10), Vec2::new(2.00, 0.10), "b"),
+                S::line(Vec2::new(2.00, 0.10), Vec2::new(1.80, 0.22), "c"),
+                S::line(Vec2::new(1.80, 0.22), Vec2::new(1.80, -0.22), "d"),
+            ]);
+            let fr = Frame::new(Vec3::new(0.0, 0.0, -0.4), -Vec3::Y, Vec3::X).unwrap();
+            let hx = sweep::Helix {
+                origin: Vec3::ZERO,
+                axis: Vec3::Z,
+                rise: 0.7 / TAU,
+                sign: 1.0,
+            };
+            let swept = sweep::helix(&prof, &fr, &hx, 10.0 * TAU, "hx").unwrap();
+            let lim = primitive::cylinder(&Frame::WORLD, 4.0, 6.0, "lim").unwrap();
+            boolean::intersection(&swept, &lim).unwrap()
+        };
+
+        let blank = make_blank();
+        let clipped = make_clipped_helix();
+        let out = boolean::difference(&blank, &clipped).unwrap();
+        let want_geom = geometry(&out);
+        let want_faces = out.face_count();
+        let want_vol = measure::volume(&out);
+        assert!(kept(&blank) > 0);
+
+        // Repeating while both live reuses kept traces and gives the bit-identical solid.
+        let was = hits();
+        let again = boolean::difference(&blank, &clipped).unwrap();
+        assert!(hits() > was);
+        assert_eq!(again.face_count(), want_faces);
+        assert_eq!(measure::volume(&again).to_bits(), want_vol.to_bits());
+        assert!(geometry(&again) == want_geom);
+
+        // Once the tool and results are gone, every trace kept on `blank` is reclaimed.
+        drop((clipped, out, again));
+        assert_eq!(kept(&blank), 0);
+    }
+
+    #[test]
+    fn self_meeting_and_multi_entry_partner_drop_reclaim_cleanly() {
+        let owner = Arc::new(FaceMemo::default());
+        let partner = Arc::new(FaceMemo::default());
+        let survivor = Arc::new(FaceMemo::default());
+
+        // Self-meeting plus multiple distinct entries for the same partner and one for a survivor.
+        mock_trace(&owner, &owner, 0.0);
+        mock_trace(&owner, &partner, 1.0);
+        mock_trace(&owner, &partner, 2.0);
+        mock_trace(&owner, &survivor, 3.0);
+        assert_eq!(entries_len(&owner), 4);
+
+        drop(partner);
+        // Both entries for `partner` go; the self-meeting and `survivor`'s entry stay.
+        assert_eq!(entries_len(&owner), 2);
+
+        drop(survivor);
+        assert_eq!(entries_len(&owner), 1);
+    }
+
+    #[test]
+    fn fifo_eviction_and_owner_drop_leave_no_dead_entries_or_stale_links() {
+        let partner = Arc::new(FaceMemo::default());
+        let owners: Vec<_> = (0..256).map(|_| Arc::new(FaceMemo::default())).collect();
+        for o in &owners {
+            mock_trace(o, &partner, 0.0);
+            assert_eq!(entries_len(o), 1);
+        }
+
+        // Fill each owner past `MOST` with distinct live fillers so `partner` is evicted from every
+        // owner, then drop the fillers.
+        let fillers: Vec<_> = (0..MOST).map(|_| Arc::new(FaceMemo::default())).collect();
+        for o in &owners {
+            for (k, f) in fillers.iter().enumerate() {
+                mock_trace(o, f, (k + 1) as f64);
+            }
+            assert_eq!(entries_len(o), MOST);
+        }
+        drop(fillers);
+
+        for o in &owners {
+            assert_eq!(entries_len(o), 0);
+            assert_eq!(Arc::weak_count(o), 0);
+        }
+        assert_eq!(Arc::weak_count(&partner), 0);
+
+        // Dropping owners that hold traces against a long-lived partner leaves no weak hold on
+        // `partner`.
+        for _ in 0..256 {
+            let temp = Arc::new(FaceMemo::default());
+            mock_trace(&temp, &partner, 0.0);
+        }
+        assert_eq!(Arc::weak_count(&partner), 0);
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn concurrent_insert_evict_and_drop_leave_no_dead_entries_or_stale_links() {
+        let owner = Arc::new(FaceMemo::default());
+        let partners: Vec<_> = (0..33).map(|_| Arc::new(FaceMemo::default())).collect();
+        let workers = 6usize;
+
+        std::thread::scope(|s| {
+            for t in 0..workers {
+                let owner = Arc::clone(&owner);
+                let partners = &partners;
+                s.spawn(move || {
+                    for round in 0..100usize {
+                        let base = (t * 7 + round * 5) % partners.len();
+                        for step in 0..20usize {
+                            let p = &partners[(base + step) % partners.len()];
+                            let tag = ((t * 1000 + round) * 32 + step) as f64;
+                            // Cycle `owner` past `MOST` live partners so concurrent inserts race
+                            // with FIFO evictions of live partners' last entries.
+                            mock_trace(&owner, p, tag);
+                            if step % 5 == 0 {
+                                mock_trace(p, &owner, tag);
+                            }
+                        }
+                        let temp = Arc::new(FaceMemo::default());
+                        let tag = (1_000_000 + t * 1000 + round) as f64;
+                        mock_trace(&owner, &temp, tag);
+                        mock_trace(&temp, &owner, tag);
+                        let p = &partners[(t + round) % partners.len()];
+                        mock_trace(&temp, p, tag);
+                        mock_trace(p, &temp, tag);
+                        if round % 3 == 0 {
+                            let peer = Arc::new(FaceMemo::default());
+                            mock_trace(&temp, &peer, tag);
+                            mock_trace(&peer, &temp, tag);
+                            drop(peer);
+                        }
+                        drop(temp);
+                    }
+                });
+            }
+        });
+
+        assert!(entries_len(&owner) <= MOST);
+        drop(partners);
+        assert_eq!(entries_len(&owner), 0);
+        assert_eq!(Arc::weak_count(&owner), 0);
     }
 }
