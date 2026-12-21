@@ -71,8 +71,9 @@ pub(super) struct Raw {
     pub points: Vec<Point3>,
     /// The instance each point was read from, or that the read made it for.
     pub vertex_ids: Vec<u64>,
-    /// Each point's `VERTEX_POINT` instance, or 0 for a point the read made.
-    pub vertex_sources: Vec<u64>,
+    /// The `VERTEX_POINT`s each point was read from: one, more where the read joined coincident
+    /// points, none for a point the read made.
+    pub vertex_sources: Vec<Vec<u64>>,
     pub edges: Vec<RawEdge>,
     pub faces: Vec<RawFace>,
     pub shells: Vec<Vec<usize>>,
@@ -290,12 +291,10 @@ fn join_contacts(mut raw: Raw) -> Raw {
             }
         }
         let at: Vec<usize> = (0..n).map(|i| index[root(&mut parent, i)]).collect();
-        // The kept point's `VERTEX_POINT`, or the first joined to it where the read made it.
-        let mut sources = vec![0; points.len()];
-        for (i, &to) in at.iter().enumerate() {
-            if sources[to] == 0 {
-                sources[to] = raw.vertex_sources[i];
-            }
+        // The kept point's `VERTEX_POINT` first, as it comes first among those joined to it.
+        let mut sources = vec![Vec::new(); points.len()];
+        for (&to, from) in at.iter().zip(std::mem::take(&mut raw.vertex_sources)) {
+            sources[to].extend(from);
         }
         raw.points = points;
         raw.vertex_ids = ids;
@@ -502,7 +501,7 @@ impl<'g, 'a> Reader<'g, 'a> {
         let p = self.geo.point(self.geo.reference(id, a.get(1))?)?;
         self.raw.points.push(p);
         self.raw.vertex_ids.push(id);
-        self.raw.vertex_sources.push(id);
+        self.raw.vertex_sources.push(vec![id]);
         let v = self.raw.points.len() - 1;
         self.vertices.insert(id, v);
         Ok(v)
@@ -555,7 +554,7 @@ impl<'g, 'a> Reader<'g, 'a> {
         }
         self.raw.points.push(p);
         self.raw.vertex_ids.push(id);
-        self.raw.vertex_sources.push(0);
+        self.raw.vertex_sources.push(Vec::new());
         let v = self.raw.points.len() - 1;
         self.corners.insert(key, v);
         Ok(v)
@@ -713,7 +712,7 @@ impl<'g, 'a> Reader<'g, 'a> {
         let p = edge.curve.eval(t);
         self.raw.points.push(p);
         self.raw.vertex_ids.push(edge.id);
-        self.raw.vertex_sources.push(0);
+        self.raw.vertex_sources.push(Vec::new());
         let v = self.raw.points.len() - 1;
         self.raw.edges.push(RawEdge {
             end: v,
@@ -1258,7 +1257,7 @@ impl<'g, 'a> Reader<'g, 'a> {
         let from = self.seam_start(id, surface, pole, bounds, k)?;
         self.raw.points.push(pole);
         self.raw.vertex_ids.push(id);
-        self.raw.vertex_sources.push(0);
+        self.raw.vertex_sources.push(Vec::new());
         let apex = self.raw.points.len() - 1;
         let seam = self.seam(id, surface, from, apex)?;
         for reversed in [false, true] {
@@ -1393,7 +1392,7 @@ impl<'g, 'a> Reader<'g, 'a> {
         }
         self.raw.points.push(q);
         self.raw.vertex_ids.push(id);
-        self.raw.vertex_sources.push(0);
+        self.raw.vertex_sources.push(Vec::new());
         self.raw.points.len() - 1
     }
 
@@ -1447,7 +1446,7 @@ impl<'g, 'a> Reader<'g, 'a> {
                 [] => {
                     self.raw.points.push(other);
                     self.raw.vertex_ids.push(id);
-                    self.raw.vertex_sources.push(0);
+                    self.raw.vertex_sources.push(Vec::new());
                     self.raw.points.len() - 1
                 }
                 // Each loop lies at a pole; a second one is the other end of the seam only where
@@ -2242,7 +2241,7 @@ fn file_track(
 /// The `EDGE_CURVE`s each edge of a solid read comes from and the `VERTEX_POINT` each vertex comes
 /// from, by id, as [`super::Import`] gives them. An edge or vertex past the end of either, as the
 /// degenerate edges the arena adds itself, has none.
-pub(super) type EdgeVertexSources = (Vec<Vec<EdgeSource>>, Vec<u64>);
+pub(super) type EdgeVertexSources = (Vec<Vec<EdgeSource>>, Vec<Vec<u64>>);
 
 /// A solid read, its faces' STEP ids and names in order, its edges' and vertices' sources, how far
 /// healing moved the geometry of each of its solids it moved, by the solid's position, and the
@@ -2613,7 +2612,7 @@ fn split_read_edge(raw: &mut Raw, e: usize, t: f64) -> (usize, usize) {
     let edge = raw.edges[e].clone();
     raw.points.push(edge.curve.eval(t));
     raw.vertex_ids.push(edge.id);
-    raw.vertex_sources.push(0);
+    raw.vertex_sources.push(Vec::new());
     let v = raw.points.len() - 1;
     raw.edges[e].end = v;
     raw.edges.push(RawEdge { start: v, ..edge });
@@ -2893,7 +2892,7 @@ fn shells_of(raw: &Raw, keep: &[usize]) -> Raw {
             point_at[p] = out.points.len();
             out.points.push(raw.points[p]);
             out.vertex_ids.push(raw.vertex_ids[p]);
-            out.vertex_sources.push(raw.vertex_sources[p]);
+            out.vertex_sources.push(raw.vertex_sources[p].clone());
         }
         point_at[p]
     };
@@ -3614,7 +3613,7 @@ fn sew_raw(ctx: &Ctx, mut raw: Raw, tolerance: f64) -> Result<Brep> {
                 point_at[*v] = points.len();
                 points.push(raw.points[*v]);
                 ids.push(raw.vertex_ids[*v]);
-                sources.push(raw.vertex_sources[*v]);
+                sources.push(raw.vertex_sources[*v].clone());
             }
             *v = point_at[*v];
         }
@@ -3626,7 +3625,7 @@ fn sew_raw(ctx: &Ctx, mut raw: Raw, tolerance: f64) -> Result<Brep> {
                 point_at[*p] = points.len();
                 points.push(raw.points[*p]);
                 ids.push(raw.vertex_ids[*p]);
-                sources.push(raw.vertex_sources[*p]);
+                sources.push(raw.vertex_sources[*p].clone());
             }
             *p = point_at[*p];
         }
@@ -3659,7 +3658,7 @@ pub(crate) fn rebuilt(
 ) -> Result<Brep> {
     let mut raw = Raw {
         vertex_ids: (0..points.len() as u64).collect(),
-        vertex_sources: vec![0; points.len()],
+        vertex_sources: vec![Vec::new(); points.len()],
         points,
         ..Raw::default()
     };
@@ -3854,7 +3853,7 @@ fn raw_of(parts: &Parts) -> (Raw, Vec<usize>) {
                         if point_at[*v] == usize::MAX {
                             point_at[*v] = raw.points.len();
                             raw.vertex_ids.push(raw.points.len() as u64);
-                            raw.vertex_sources.push(0);
+                            raw.vertex_sources.push(Vec::new());
                             raw.points.push(parts.points[*v]);
                         }
                         *v = point_at[*v];

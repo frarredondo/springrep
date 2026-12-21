@@ -2843,10 +2843,10 @@ solid never pinches.
   id, or zero for a face made by the reader. `Import::body` copies one placed solid and gives the
   source ids by the copy's face ids. `edge_sources` gives each edge the `EDGE_CURVE`s it was read
   from, each an `EdgeSource` with whether the edge runs against it, from its `edge_end` to its
-  `edge_start`, and `vertex_sources` each vertex its `VERTEX_POINT`. An edge joined from the two
-  sides of a contact lists both, the kept one first, and the halves of a split edge both list it; a
-  seam, a pole, a split point, a degenerate edge, and a polygon's or a tessellated solid's sides and
-  corners have none. `Import::body_copy` copies one placed solid with the import's id of each face,
+  `edge_start`, and `vertex_sources` each vertex its `VERTEX_POINT`s. An edge or vertex joined from
+  the two sides of a contact lists both, the kept one first, and the halves of a split edge both
+  list it; a seam, a pole, a split point, a degenerate edge, and a polygon's or a tessellated solid's
+  sides and corners have none. `Import::body_copy` copies one placed solid with the import's id of each face,
   edge and vertex it copies, by the copy's ids, so each of the import's tables by id reads through
   it.
 - **Reading** walks the product structure (`NEXT_ASSEMBLY_USAGE_OCCURRENCE` with its placing

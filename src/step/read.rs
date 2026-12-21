@@ -93,10 +93,11 @@ pub struct Import {
     /// each piece of an edge the read split lists it. Empty for an edge the read made: a seam, a
     /// degenerate edge, a polygon's side or a tessellated solid's.
     pub edge_sources: Vec<Vec<EdgeSource>>,
-    /// The `VERTEX_POINT` each vertex was read from, by vertex id in `brep`: the kept one where the
-    /// read joined coincident vertices. Zero for a vertex the read made: a pole, the point where it
-    /// split an edge, a polygon's corner or a tessellated solid's.
-    pub vertex_sources: Vec<u64>,
+    /// The `VERTEX_POINT`s each vertex was read from, by vertex id in `brep`. Where the read joined
+    /// coincident vertices, as where a solid touches itself, the kept one comes first. Empty for a
+    /// vertex the read made: a pole, the point where it split an edge, a polygon's corner or a
+    /// tessellated solid's.
+    pub vertex_sources: Vec<Vec<u64>>,
 }
 
 /// An `EDGE_CURVE` an edge was read from.
@@ -1166,8 +1167,8 @@ pub(super) fn read_in(
                 let (n, m) = (edge_sources.len(), vertex_sources.len());
                 edge_sources.extend(edges.iter().cloned());
                 edge_sources.resize(n + copy.edge_ids().count(), Vec::new());
-                vertex_sources.extend(vertices);
-                vertex_sources.resize(m + copy.vertex_ids().count(), 0);
+                vertex_sources.extend(vertices.iter().cloned());
+                vertex_sources.resize(m + copy.vertex_ids().count(), Vec::new());
                 let solids = out.append(&copy);
                 let ids: Vec<FaceId> = out.face_ids().skip(first).collect();
                 face_colours.extend(own_colours.into_iter().map(|(k, c)| (ids[k], c)));
