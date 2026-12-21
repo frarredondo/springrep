@@ -8,13 +8,17 @@ use springrep::{
     boolean::{difference, union},
     check::{check, check_sheet},
     draw::{Drawing, Kind, Piece, Source, hidden_lines, scene},
-    geom::{BSpline, Circle, Curve, IntersectionCurve, NurbsCurve, Plane, Surface},
+    geom::{
+        BSpline, Circle, Curve, IntersectionCurve, Line, NurbsCurve, NurbsSurface, Plane, Ruled,
+        Surface,
+    },
+    loft::{Section, loft},
     math::{Frame, Point3, Vec2, Vec3},
     measure::edge_at,
     pick::{edges_named, faces_named},
     primitive::{block, cone, cylinder, sphere, torus},
     profile::{NamedSegment, Profile, Segment},
-    sew::Span,
+    sew::{Piece as SewPiece, Span, sew},
     sheet::{fill, flipped, from_faces},
     sweep::{extrude, revolve},
     tol,
@@ -913,11 +917,10 @@ fn assert_only_two_edges(body: &Brep, direction: Vec3) {
     assert_eq!(edges.len(), 2);
 }
 
-#[test]
-fn a_revolved_barrel_draws_outlines_only_near_its_aligned_views() {
+fn barrel() -> Brep {
     let [a, b, c, d] =
         [(0.0, 0.0), (3.0, 0.0), (3.0, 6.0), (0.0, 6.0)].map(|(x, y)| Vec2::new(x, y));
-    let body = revolved(vec![
+    revolved(vec![
         NamedSegment::line(a, b, "bottom"),
         NamedSegment::new(
             bezier(vec![b, Vec2::new(6.0, 3.0), c], vec![1.0; 3]),
@@ -925,7 +928,34 @@ fn a_revolved_barrel_draws_outlines_only_near_its_aligned_views() {
         ),
         NamedSegment::line(c, d, "top"),
         NamedSegment::line(d, a, "axis"),
-    ]);
+    ])
+}
+
+fn points(drawing: &Drawing) -> usize {
+    drawing
+        .visible
+        .iter()
+        .chain(&drawing.hidden)
+        .map(Vec::len)
+        .sum()
+}
+
+fn assert_draws_alike(a: &Drawing, b: &Drawing) {
+    for (from, to) in [
+        (&a.visible, &b.visible),
+        (&a.hidden, &b.hidden),
+        (&b.visible, &a.visible),
+        (&b.hidden, &a.hidden),
+    ] {
+        for p in from.iter().flatten() {
+            assert!(distance(to, *p) <= CHORD, "{p:?} is drawn in one only");
+        }
+    }
+}
+
+#[test]
+fn a_revolved_barrel_draws_near_its_aligned_views_what_it_draws_on_them() {
+    let body = barrel();
     let meridians = |view, radial| {
         let drawing = hidden_lines(&body, view, CHORD).unwrap();
         for side in [-1.0, 1.0] {
@@ -947,12 +977,13 @@ fn a_revolved_barrel_draws_outlines_only_near_its_aligned_views() {
     meridians(Vec3::X + Vec3::Y, (Vec3::X - Vec3::Y) / 2.0_f64.sqrt());
 
     let (sin, cos) = (2.0 * tol::ANGULAR).sin_cos();
-    for direction in [
-        Vec3::new(sin, 0.0, -cos),
-        Vec3::new(0.0, cos, sin),
-        Vec3::new(-1.0, 1.0, -1.0),
+    for (aligned, tilted) in [
+        (-Vec3::Z, Vec3::new(sin, 0.0, -cos)),
+        (Vec3::Y, Vec3::new(0.0, cos, sin)),
     ] {
-        assert_only_two_edges(&body, direction);
+        let [aligned, tilted] = [aligned, tilted].map(|d| hidden_lines(&body, d, CHORD).unwrap());
+        assert_draws_alike(&aligned, &tilted);
+        assert!(2 * points(&tilted) <= 3 * points(&aligned));
     }
 
     let slot = checked_block(
@@ -979,6 +1010,630 @@ fn a_revolved_barrel_draws_outlines_only_near_its_aligned_views() {
             (a - lo).abs() <= tol::LINEAR && (b - hi).abs() <= tol::LINEAR,
             "{a} to {b}"
         );
+    }
+}
+
+fn outline_lines(body: &Brep, direction: Vec3) -> Vec<Vec<Point3>> {
+    scene(&[body], direction, CHORD, false)
+        .unwrap()
+        .into_iter()
+        .filter(|piece| matches!(piece.source, Source::Outline(_)))
+        .map(|piece| piece.points)
+        .collect()
+}
+
+#[test]
+fn a_revolved_barrel_seen_obliquely_draws_its_outline() {
+    let lines = outline_lines(&barrel(), Vec3::new(-1.0, 1.0, -1.0));
+    // Along (−1, 1, −1), z′ c(u) = r′ d_z for r = 3 + 6t − 6t², z = 6t gives
+    // sin(u − π/4) = (2t − 1)/√2.
+    let radius = |t: f64| 3.0 + 6.0 * t - 6.0 * t * t;
+    for p in lines.iter().flatten() {
+        let t = p.z / 6.0;
+        let u = p.y.atan2(p.x);
+        assert!((p.x.hypot(p.y) - radius(t)).abs() <= 1e-9, "{p:?}");
+        assert!(
+            ((u - PI / 4.0).sin() - (2.0 * t - 1.0) / 2.0_f64.sqrt()).abs() <= 1e-9,
+            "{p:?}"
+        );
+    }
+    for k in 0..=12 {
+        let t = f64::from(k) / 12.0;
+        let turn = ((2.0 * t - 1.0) / 2.0_f64.sqrt()).asin();
+        for u in [PI / 4.0 + turn, 5.0 * PI / 4.0 - turn] {
+            let p = Point3::new(radius(t) * u.cos(), radius(t) * u.sin(), 6.0 * t);
+            assert!(distance(&lines, p) <= CHORD, "{p:?} is not drawn");
+        }
+    }
+    let widest = 4.5 / 2.0_f64.sqrt();
+    for p in [
+        Point3::new(widest, widest, 3.0),
+        Point3::new(-widest, -widest, 3.0),
+    ] {
+        assert!(distance(&lines, p) <= CHORD, "{p:?} is not drawn");
+    }
+}
+
+#[test]
+fn a_revolved_wall_seen_near_its_axis_draws_its_outline_through_a_short_inflection() {
+    // The wall r = 3 − 1.8x + 80x³ at height z = 6x + 1.2, x from −0.2 to 0.11, seen 0.3 rad off
+    // its axis: its normal (cos u, sin u, −r′/6) is square to the view where cos u =
+    // −r′/(6 tan 0.3). The outline turns round the axis faster than it runs along the wall but
+    // within about 0.002 of the inflection at x = 0.
+    let (x0, x1) = (-0.2, 0.11);
+    let radius = |x: f64| 3.0 - 1.8 * x + 80.0 * x.powi(3);
+    let slope = |x: f64| -1.8 + 240.0 * x * x;
+    let at = |x: f64| Vec2::new(radius(x), 6.0 * x + 1.2);
+    let step = (x1 - x0) / 3.0;
+    let ctrl = [
+        at(x0),
+        at(x0) + Vec2::new(slope(x0), 6.0) * step,
+        at(x1) - Vec2::new(slope(x1), 6.0) * step,
+        at(x1),
+    ];
+    let wall = spline(3, vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0], &ctrl);
+    let (foot, top) = (Vec2::ZERO, Vec2::new(0.0, at(x1).y));
+    let body = revolved(vec![
+        NamedSegment::line(foot, at(x0), "bottom"),
+        NamedSegment::new(wall, "wall"),
+        NamedSegment::line(at(x1), top, "top"),
+        NamedSegment::line(top, foot, "axis"),
+    ]);
+    let tilt = 0.3_f64;
+    let d = Vec3::new(tilt.sin(), 0.0, -tilt.cos());
+    let lines = outline_lines(&body, d);
+    let cosine = |x: f64| -slope(x) / (6.0 * tilt.tan());
+    for p in lines.iter().flatten() {
+        let x = (p.z - 1.2) / 6.0;
+        assert!((p.x.hypot(p.y) - radius(x)).abs() <= 1e-9, "{p:?}");
+        let u = p.y.atan2(p.x);
+        assert!((u.cos() - cosine(x)).abs() <= 1e-9, "{p:?}");
+    }
+    for k in 0..=100 {
+        let x = x0 + (x1 - x0) * f64::from(k) / 100.0;
+        if cosine(x).abs() >= 1.0 {
+            continue;
+        }
+        for u in [cosine(x).acos(), -cosine(x).acos()] {
+            let p = Point3::new(radius(x) * u.cos(), radius(x) * u.sin(), 6.0 * x + 1.2);
+            assert!(distance(&lines, p) <= CHORD, "{p:?} is not drawn");
+        }
+    }
+}
+
+/// A smooth loft through circles of radius 2, 3 and 2 on z = 0, 5 and 10: its side is one spline
+/// face, every point of which lies at radius `2 + 0.4z − 0.04z²`.
+fn lofted_barrel() -> Brep {
+    let sections: Vec<Section> = [(2.0, 0.0), (3.0, 5.0), (2.0, 10.0)]
+        .into_iter()
+        .map(|(radius, z)| {
+            let frame = Frame::WORLD.translated(Vec3::Z * z);
+            Section::new(Profile::circle(Vec2::ZERO, 2.0 * radius), frame)
+        })
+        .collect();
+    let body = loft(&sections, false, "loft").unwrap();
+    assert!(check(&body).is_empty());
+    let splines = body
+        .face_ids()
+        .filter(|&f| matches!(body.face(f).surface, Surface::Nurbs(_)))
+        .count();
+    assert_eq!(splines, 1);
+    body
+}
+
+fn loft_radius(z: f64) -> f64 {
+    2.0 + 0.4 * z - 0.04 * z * z
+}
+
+#[test]
+fn a_lofted_spline_face_draws_its_outline_from_the_side_and_from_above() {
+    let body = lofted_barrel();
+    let side = outline_lines(&body, -Vec3::Y);
+    for p in side.iter().flatten() {
+        assert!(p.y.abs() <= 1e-9, "{p:?}");
+        assert!((p.x.abs() - loft_radius(p.z)).abs() <= 1e-9, "{p:?}");
+    }
+    for k in 0..=20 {
+        let z = 0.5 * f64::from(k);
+        for side_x in [-1.0, 1.0] {
+            let p = Point3::new(side_x * loft_radius(z), 0.0, z);
+            assert!(distance(&side, p) <= CHORD, "{p:?} is not drawn");
+        }
+    }
+
+    let pieces = scene(&[&body], -Vec3::Z, CHORD, false).unwrap();
+    let above: Vec<_> = pieces
+        .iter()
+        .filter(|piece| matches!(piece.source, Source::Outline(_)))
+        .collect();
+    assert!(!above.is_empty());
+    for piece in &above {
+        assert!(piece.visible && piece.kind == Kind::Outline && piece.curve.is_none());
+        for p in &piece.points {
+            assert!((p.z - 5.0).abs() <= 1e-9, "{p:?}");
+            assert!((p.x.hypot(p.y) - 3.0).abs() <= 1e-9, "{p:?}");
+        }
+    }
+    let lines: Vec<_> = above.iter().map(|piece| piece.points.clone()).collect();
+    assert_covered(&lines, &[Arc::circle(Vec3::Z * 5.0, Vec3::X, Vec3::Y, 3.0)]);
+}
+
+#[test]
+fn a_lofted_spline_face_seen_obliquely_draws_where_it_grazes_the_view() {
+    let d = Vec3::new(-1.0, 1.0, -1.0).unit().unwrap();
+    let lines = outline_lines(&lofted_barrel(), d);
+    // The face is the turn of r(z) about z, with normal along (cos u, sin u, −r′(z)).
+    for p in lines.iter().flatten() {
+        let radius = p.x.hypot(p.y);
+        assert!((radius - loft_radius(p.z)).abs() <= 1e-9, "{p:?}");
+        let normal = Vec3::new(p.x / radius, p.y / radius, 0.08 * p.z - 0.4)
+            .unit()
+            .unwrap();
+        assert!(normal.dot(d).abs() < 1e-9, "{p:?}");
+    }
+    // cos(u − 3π/4) = d_z·r′ / √(d_x² + d_y²) = −r′/√2.
+    for k in 0..=20 {
+        let z = 0.5 * f64::from(k);
+        let spread = (-(0.4 - 0.08 * z) / 2.0_f64.sqrt()).acos();
+        for u in [0.75 * PI - spread, 0.75 * PI + spread] {
+            let p = Point3::new(loft_radius(z) * u.cos(), loft_radius(z) * u.sin(), z);
+            assert!(distance(&lines, p) <= CHORD, "{p:?} is not drawn");
+        }
+    }
+}
+
+/// The solid under a quadrilateral face, the face's four corners raised from the plane
+/// z = −1.
+fn under(face: SewPiece, corners: [Point3; 4], name: &str) -> Brep {
+    let line = |a: Point3, b: Point3| Span::line(a, b).unwrap();
+    let foot = |p: Point3| Point3::new(p.x, p.y, -1.0);
+    let flat = |loop_: [Point3; 4], name: &str| {
+        let spans = (0..4).map(|k| line(loop_[k], loop_[(k + 1) % 4])).collect();
+        SewPiece::planar(vec![spans], name).unwrap()
+    };
+    let mut pieces = vec![face, flat(corners.map(foot), "bottom")];
+    for k in 0..4 {
+        let (a, b) = (corners[k], corners[(k + 1) % 4]);
+        pieces.push(flat([a, b, foot(b), foot(a)], &format!("wall{k}")));
+    }
+    let body = sew(&pieces, tol::LINEAR, name).unwrap();
+    assert!(check(&body).is_empty());
+    body
+}
+
+#[test]
+fn a_ruled_face_draws_its_outline_where_it_leaves_its_rulings() {
+    // (1 − v)(u, 0, 0) + v(u, 10, u): (S_u × S_v)·(1, −1, 0) = u − 10v, so the outline is
+    // v = u/10, the parabola (u, u, u²/10).
+    let corners = [
+        (0.0, 0.0, 0.0),
+        (10.0, 0.0, 0.0),
+        (10.0, 10.0, 10.0),
+        (0.0, 10.0, 0.0),
+    ]
+    .map(|(x, y, z)| Point3::new(x, y, z));
+    let (a, a_len) = Line::through(corners[0], corners[1]).unwrap();
+    let (b, b_len) = Line::through(corners[3], corners[2]).unwrap();
+    let ruled = Surface::Ruled(Box::new(Ruled {
+        a: Curve::Line(a),
+        a_range: (0.0, a_len),
+        b: Curve::Line(b),
+        b_range: (0.0, b_len),
+    }));
+    let edges = (0..4)
+        .map(|k| Span::line(corners[k], corners[(k + 1) % 4]).unwrap())
+        .collect();
+    let body = under(
+        SewPiece::bounded(ruled, vec![edges], "ruled"),
+        corners,
+        "hypar",
+    );
+    let lines = outline_lines(&body, Vec3::new(1.0, -1.0, 0.0));
+    for p in lines.iter().flatten() {
+        assert!((p.x - p.y).abs() <= 1e-9, "{p:?}");
+        assert!((p.z - p.x * p.x / 10.0).abs() <= 1e-9, "{p:?}");
+    }
+    for k in 0..=20 {
+        let u = 0.5 * f64::from(k);
+        let p = Point3::new(u, u, u * u / 10.0);
+        assert!(distance(&lines, p) <= CHORD, "{p:?} is not drawn");
+    }
+    for end in [Point3::ZERO, Point3::new(10.0, 10.0, 10.0)] {
+        assert!(ends_at(&lines, end), "{end:?} is not an end");
+    }
+}
+
+/// The solid under the face ruled from `a` to `b`, each a curve in a vertical plane over the
+/// range of its parameter given, its four corners on the planes x = 0 and x = 10 and its foot
+/// on z = −1.
+fn ruled_wedge(a: Curve, a_range: (f64, f64), b: Curve, b_range: (f64, f64)) -> Brep {
+    let [a0, a1] = [a_range.0, a_range.1].map(|t| a.eval(t));
+    let [b0, b1] = [b_range.0, b_range.1].map(|t| b.eval(t));
+    let ruled = Surface::Ruled(Box::new(Ruled {
+        a: a.clone(),
+        a_range,
+        b: b.clone(),
+        b_range,
+    }));
+    let foot = |p: Point3| Point3::new(p.x, p.y, -1.0);
+    let line = |a, b| Span::line(a, b).unwrap();
+    let flat = |corners: [Point3; 4], name: &str| {
+        let spans = (0..4)
+            .map(|k| line(corners[k], corners[(k + 1) % 4]))
+            .collect();
+        SewPiece::planar(vec![spans], name).unwrap()
+    };
+    let wall = |c: &Curve, (t0, t1): (f64, f64), p0, p1, name: &str| {
+        let spans = vec![
+            Span::new(c.clone(), t0, t1),
+            line(p1, foot(p1)),
+            line(foot(p1), foot(p0)),
+            line(foot(p0), p0),
+        ];
+        SewPiece::planar(vec![spans], name).unwrap()
+    };
+    let pieces = [
+        SewPiece::bounded(
+            ruled,
+            vec![vec![
+                Span::new(a.clone(), a_range.0, a_range.1),
+                line(a1, b1),
+                Span::new(b.clone(), b_range.1, b_range.0),
+                line(b0, a0),
+            ]],
+            "ruled",
+        ),
+        wall(&a, a_range, a0, a1, "front"),
+        wall(&b, b_range, b0, b1, "back"),
+        flat([a0, b0, foot(b0), foot(a0)], "left"),
+        flat([a1, b1, foot(b1), foot(a1)], "right"),
+        flat([a0, a1, b1, b0].map(foot), "bottom"),
+    ];
+    let body = sew(&pieces, tol::LINEAR, "wedge").unwrap();
+    assert!(check(&body).is_empty());
+    body
+}
+
+#[test]
+fn a_ruled_face_draws_a_branch_between_two_close_roots_of_an_end() {
+    // (1 − v)(10u, 0, 0) + v·10(u, 1, q(u)), q(u) = (u − 0.47)(u − 0.49): along (0.3, 1, 0)
+    // (S_u × S_v)·d = −100(0.3·v·q′(u) + q(u)), zero at v = −q / (0.3·q′). On the end v = 0 it
+    // vanishes at u = 0.47 and 0.49, and on v = 1 at u = (36 + √3604) / 200, so the outline runs
+    // from u = 0 to 0.47 and from there to 0.49.
+    let q = |u: f64| (u - 0.47) * (u - 0.49);
+    let slope = |u: f64| 2.0 * u - 0.96;
+    let on = |u: f64| {
+        let v = -q(u) / (0.3 * slope(u));
+        Point3::new(10.0 * u, 10.0 * v, 10.0 * v * q(u))
+    };
+    let (b0, b1) = (
+        Point3::new(0.0, 10.0, 10.0 * q(0.0)),
+        Point3::new(10.0, 10.0, 10.0 * q(1.0)),
+    );
+    let middle = Point3::new(5.0, 10.0, 10.0 * (q(0.0) + slope(0.0) / 2.0));
+    let b = Curve::BSpline(
+        BSpline::new(2, vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0], vec![b0, middle, b1]).unwrap(),
+    );
+    let (a, a_len) = Line::through(Point3::ZERO, Point3::new(10.0, 0.0, 0.0)).unwrap();
+    let body = ruled_wedge(Curve::Line(a), (0.0, a_len), b, (0.0, 1.0));
+    let lines = outline_lines(&body, Vec3::new(0.3, 1.0, 0.0));
+    for p in lines.iter().flatten() {
+        let (u, v) = (p.x / 10.0, p.y / 10.0);
+        assert!((p.z - 10.0 * v * q(u)).abs() <= 1e-9, "{p:?}");
+        assert!((0.3 * v * slope(u) + q(u)).abs() <= 1e-9, "{p:?}");
+    }
+    let start = (36.0 + 3604.0_f64.sqrt()) / 200.0;
+    for k in 0..=20 {
+        let k = f64::from(k) / 20.0;
+        for u in [0.47 * k, start + (0.49 - start) * k] {
+            assert!(distance(&lines, on(u)) <= CHORD, "{:?} is not drawn", on(u));
+        }
+    }
+}
+
+#[test]
+fn a_ruled_face_draws_its_branch_past_a_span_seen_edge_on() {
+    // Ruled from (10u, 0, 0) to (10u, 10, 0) up to the knot u = k, and from there from
+    // (10u, 0, (u − k) / (1 − k)): along (1, 1, 0) the first span is seen edge on, and on the
+    // second (S_u × S_v)·d = 10(u − k − 1 + v) / (1 − k), zero at v = 1 + k − u.
+    for k in [0.4, 0.5] {
+        let corners = [(0.0, 0.0), (10.0 * k, 0.0), (10.0, 1.0)];
+        let a = BSpline::new(
+            1,
+            vec![0.0, 0.0, k, 1.0, 1.0],
+            corners.map(|(x, z)| Point3::new(x, 0.0, z)).to_vec(),
+        )
+        .unwrap();
+        let (b, b_len) =
+            Line::through(Point3::new(0.0, 10.0, 0.0), Point3::new(10.0, 10.0, 0.0)).unwrap();
+        let body = ruled_wedge(Curve::BSpline(a), (0.0, 1.0), Curve::Line(b), (0.0, b_len));
+        let lines = outline_lines(&body, Vec3::new(1.0, 1.0, 0.0));
+        let on = |u: f64| Point3::new(10.0 * u, 10.0 * (1.0 + k - u), (u - k).powi(2) / (1.0 - k));
+        for p in lines.iter().flatten() {
+            let u = p.x / 10.0;
+            assert!(p.dist(on(u)) <= 1e-9, "k = {k}: {p:?}");
+        }
+        for j in 0..=20 {
+            let u = k + (1.0 - k) * f64::from(j) / 20.0;
+            assert!(
+                distance(&lines, on(u)) <= CHORD,
+                "k = {k}: {:?} is not drawn",
+                on(u)
+            );
+        }
+    }
+}
+
+#[test]
+fn a_ruled_face_whose_ends_share_no_one_parameter_is_refused() {
+    // The line (10u, 0, 0) ruled to the arc (5 − 5 cos πu, 5 sin πu, 4): no one parameter makes
+    // both ends polynomial or rational. Seen along d, (S_u × S_v)·d changes sign on the arc at
+    // u ≈ 0.423 and 0.437, closer together than a sample's step finds.
+    let (bottom, len) = Line::through(Point3::ZERO, Point3::new(10.0, 0.0, 0.0)).unwrap();
+    let bottom = Curve::Line(bottom);
+    let arc = Curve::Circle(Circle {
+        frame: Frame::WORLD.translated(Vec3::new(5.0, 0.0, 4.0)),
+        radius: 5.0,
+    });
+    let side = Surface::Ruled(Box::new(Ruled {
+        a: bottom.clone(),
+        a_range: (0.0, len),
+        b: arc.clone(),
+        b_range: (PI, 0.0),
+    }));
+    let [a0, a1, b0, b1] =
+        [(0.0, 0.0), (10.0, 0.0), (0.0, 4.0), (10.0, 4.0)].map(|(x, z)| Point3::new(x, 0.0, z));
+    let line = |a, b| Span::line(a, b).unwrap();
+    let pieces = [
+        SewPiece::bounded(
+            side,
+            vec![vec![
+                Span::new(bottom, 0.0, len),
+                line(a1, b1),
+                Span::new(arc.clone(), 0.0, PI),
+                line(b0, a0),
+            ]],
+            "side",
+        ),
+        SewPiece::planar(
+            vec![vec![line(a0, a1), line(a1, b1), line(b1, b0), line(b0, a0)]],
+            "flat",
+        )
+        .unwrap(),
+        SewPiece::planar(vec![vec![Span::new(arc, 0.0, PI), line(b0, b1)]], "top").unwrap(),
+    ];
+    let body = sew(&pieces, tol::LINEAR, "wedge").unwrap();
+    assert!(check(&body).is_empty());
+    let d = Vec3::new(-0.044602, -0.781953, -0.621739);
+    let result = scene(&[&body], d, CHORD, false);
+    assert!(matches!(result, Err(Error::Numerical(_))), "{result:?}");
+}
+
+#[test]
+fn a_ruled_half_cylinder_draws_its_grazing_ruling_as_a_line() {
+    let (start, end) = (-FRAC_PI_2, FRAC_PI_2);
+    let rim = |z: f64| {
+        Curve::Circle(Circle {
+            frame: Frame::WORLD.translated(Vec3::Z * z),
+            radius: 5.0,
+        })
+    };
+    let side = Surface::Ruled(Box::new(Ruled {
+        a: rim(0.0),
+        a_range: (start, end),
+        b: rim(10.0),
+        b_range: (start, end),
+    }));
+    let p = |y: f64, z: f64| Point3::new(0.0, y, z);
+    let line = |a, b| Span::line(a, b).unwrap();
+    let pieces = [
+        SewPiece::bounded(
+            side,
+            vec![vec![
+                Span::new(rim(0.0), start, end),
+                line(p(5.0, 0.0), p(5.0, 10.0)),
+                Span::new(rim(10.0), end, start),
+                line(p(-5.0, 10.0), p(-5.0, 0.0)),
+            ]],
+            "side",
+        ),
+        SewPiece::planar(
+            vec![vec![
+                Span::new(rim(0.0), start, end),
+                line(p(5.0, 0.0), p(-5.0, 0.0)),
+            ]],
+            "bottom",
+        )
+        .unwrap(),
+        SewPiece::planar(
+            vec![vec![
+                Span::new(rim(10.0), start, end),
+                line(p(5.0, 10.0), p(-5.0, 10.0)),
+            ]],
+            "top",
+        )
+        .unwrap(),
+        SewPiece::planar(
+            vec![vec![
+                line(p(-5.0, 0.0), p(5.0, 0.0)),
+                line(p(5.0, 0.0), p(5.0, 10.0)),
+                line(p(5.0, 10.0), p(-5.0, 10.0)),
+                line(p(-5.0, 10.0), p(-5.0, 0.0)),
+            ]],
+            "flat",
+        )
+        .unwrap(),
+    ];
+    let body = sew(&pieces, tol::LINEAR, "half").unwrap();
+    assert!(check(&body).is_empty());
+    let outlines: Vec<_> = scene(&[&body], Vec3::Y, CHORD, false)
+        .unwrap()
+        .into_iter()
+        .filter(|piece| matches!(piece.source, Source::Outline(_)))
+        .collect();
+    assert_eq!(outlines.len(), 1, "{outlines:?}");
+    let piece = &outlines[0];
+    let Some((line @ Curve::Line(_), a, z)) = &piece.curve else {
+        panic!("{:?}", piece.curve);
+    };
+    let ends = [line.eval(*a), line.eval(*z)];
+    let (bottom, top) = (Point3::new(5.0, 0.0, 0.0), Point3::new(5.0, 0.0, 10.0));
+    assert!(
+        (ends[0].dist(bottom) <= tol::LINEAR && ends[1].dist(top) <= tol::LINEAR)
+            || (ends[1].dist(bottom) <= tol::LINEAR && ends[0].dist(top) <= tol::LINEAR),
+        "{ends:?}"
+    );
+}
+
+#[test]
+fn a_spline_hypar_draws_its_outline_through_the_corners_of_its_pieces() {
+    // (1 − v)(10u, 0, 0) + v(10u, 10, 10u) as a bilinear patch and raised to biquadratic: along
+    // (1, −1, 0) its outline is the parabola (x, x, x²/10), which runs from corner to corner of
+    // the patch and of every piece the search halves it into.
+    let hypar = |u: f64, v: f64| Point3::new(10.0 * u, 10.0 * v, 10.0 * u * v);
+    let corners = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)].map(|(u, v)| hypar(u, v));
+    for degree in [1, 2] {
+        let step = 1.0 / degree as f64;
+        let ctrl = (0..=degree)
+            .flat_map(|i| (0..=degree).map(move |j| hypar(i as f64 * step, j as f64 * step)))
+            .collect();
+        let knots = [vec![0.0; degree + 1], vec![1.0; degree + 1]].concat();
+        let counts = (degree + 1, degree + 1);
+        let patch = NurbsSurface::new((degree, degree), (knots.clone(), knots), counts, ctrl, None)
+            .unwrap();
+        let body = under(SewPiece::whole(patch, "top").unwrap(), corners, "hypar");
+        let lines = outline_lines(&body, Vec3::new(1.0, -1.0, 0.0));
+        for p in lines.iter().flatten() {
+            assert!((p.x - p.y).abs() <= 1e-9, "{p:?}");
+            assert!((p.z - p.x * p.x / 10.0).abs() <= 1e-9, "{p:?}");
+        }
+        for k in 0..=20 {
+            let x = 0.5 * f64::from(k);
+            let p = Point3::new(x, x, x * x / 10.0);
+            assert!(
+                distance(&lines, p) <= CHORD,
+                "degree {degree}: {p:?} is not drawn"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_spline_hypar_of_many_spans_draws_its_whole_outline() {
+    // The bilinear hypar above cut into 140 by 140 spans, each one piece of its search or more.
+    let hypar = |u: f64, v: f64| Point3::new(10.0 * u, 10.0 * v, 10.0 * u * v);
+    let spans = 140;
+    let at = |i: usize| i as f64 / spans as f64;
+    let ctrl = (0..=spans)
+        .flat_map(|i| (0..=spans).map(move |j| hypar(at(i), at(j))))
+        .collect();
+    let knots = [vec![0.0], (0..=spans).map(at).collect(), vec![1.0]].concat();
+    let counts = (spans + 1, spans + 1);
+    let patch = NurbsSurface::new((1, 1), (knots.clone(), knots), counts, ctrl, None).unwrap();
+    let corners = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)].map(|(u, v)| hypar(u, v));
+    let body = under(SewPiece::whole(patch, "top").unwrap(), corners, "hypar");
+    let lines = outline_lines(&body, Vec3::new(1.0, -1.0, 0.0));
+    for p in lines.iter().flatten() {
+        assert!((p.x - p.y).abs() <= 1e-9, "{p:?}");
+        assert!((p.z - p.x * p.x / 10.0).abs() <= 1e-9, "{p:?}");
+    }
+    for k in 0..=40 {
+        let x = 0.25 * f64::from(k);
+        let p = Point3::new(x, x, x * x / 10.0);
+        assert!(distance(&lines, p) <= CHORD, "{p:?} is not drawn");
+    }
+}
+
+#[test]
+fn a_ruled_cone_draws_its_grazing_ruling_up_to_its_apex() {
+    // A quarter circle of radius 5 ruled to the apex (0, 0, 10): along (1, −1, 0) the view
+    // grazes the ruling at 45°, from (5/√2, 5/√2, 0) to the apex.
+    let rim = Curve::Circle(Circle {
+        frame: Frame::WORLD,
+        radius: 5.0,
+    });
+    let apex = Point3::new(0.0, 0.0, 10.0);
+    let tip = BSpline::new(1, vec![0.0, 0.0, 1.0, 1.0], vec![apex; 2]).unwrap();
+    let side = Surface::Ruled(Box::new(Ruled {
+        a: rim.clone(),
+        a_range: (0.0, FRAC_PI_2),
+        b: Curve::BSpline(tip),
+        b_range: (0.0, 1.0),
+    }));
+    let (x, y) = (Point3::new(5.0, 0.0, 0.0), Point3::new(0.0, 5.0, 0.0));
+    let line = |a, b| Span::line(a, b).unwrap();
+    let arc = Span::new(rim, 0.0, FRAC_PI_2);
+    let pieces = [
+        SewPiece::bounded(
+            side,
+            vec![vec![arc.clone(), line(y, apex), line(apex, x)]],
+            "side",
+        ),
+        SewPiece::planar(
+            vec![vec![arc, line(y, Point3::ZERO), line(Point3::ZERO, x)]],
+            "bottom",
+        )
+        .unwrap(),
+        SewPiece::planar(
+            vec![vec![
+                line(Point3::ZERO, x),
+                line(x, apex),
+                line(apex, Point3::ZERO),
+            ]],
+            "xz",
+        )
+        .unwrap(),
+        SewPiece::planar(
+            vec![vec![
+                line(Point3::ZERO, y),
+                line(y, apex),
+                line(apex, Point3::ZERO),
+            ]],
+            "yz",
+        )
+        .unwrap(),
+    ];
+    let body = sew(&pieces, tol::LINEAR, "cone").unwrap();
+    assert!(check(&body).is_empty());
+    let lines = outline_lines(&body, Vec3::new(1.0, -1.0, 0.0));
+    let foot = Point3::new(5.0, 5.0, 0.0) / 2.0_f64.sqrt();
+    for p in lines.iter().flatten() {
+        assert!((*p - foot).cross(apex - foot).norm() <= 1e-9, "{p:?}");
+    }
+    // The face's loop closes across the pole at the apex, so the line stops just short of it.
+    for k in 0..=9 {
+        let p = foot.lerp(apex, f64::from(k) / 10.0);
+        assert!(distance(&lines, p) <= CHORD, "{p:?} is not drawn");
+    }
+}
+
+#[test]
+fn a_flat_spline_face_draws_no_outline_along_its_normal_or_edge_on() {
+    // A rational biquadratic patch, flat on z = 10 over [0, 10]².
+    let ctrl = (0..3)
+        .flat_map(|i| {
+            (0..3).map(move |j| Point3::new(5.0 * f64::from(i), 5.0 * f64::from(j), 10.0))
+        })
+        .collect();
+    let weights = vec![1.0, 1.0, 1.0, 1.0, 2.0, 1.0, 1.0, 1.0, 1.0];
+    let knots = vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+    let flat =
+        NurbsSurface::new((2, 2), (knots.clone(), knots), (3, 3), ctrl, Some(weights)).unwrap();
+    let corners =
+        [(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)].map(|(x, y)| Point3::new(x, y, 10.0));
+    let body = under(SewPiece::whole(flat, "top").unwrap(), corners, "slab");
+    for direction in [-Vec3::Z, Vec3::Z, Vec3::X, Vec3::new(1.0, 1.0, 0.0)] {
+        let pieces = scene(&[&body], direction, CHORD, false).unwrap();
+        let mut edges: Vec<_> = pieces
+            .iter()
+            .map(|piece| match piece.source {
+                Source::Edge(edge) => edge,
+                source => panic!("unexpected {source:?}"),
+            })
+            .collect();
+        edges.sort_unstable();
+        edges.dedup();
+        assert_eq!(edges.len(), 12, "{direction:?}");
     }
 }
 

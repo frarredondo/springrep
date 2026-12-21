@@ -112,6 +112,18 @@ faces, and only those that may be the nearest are placed on the surface. A
 21-solid assembly of sectors cut from revolved spline profiles reads in 4.6 s
 instead of 21 s, and in 46 CPU seconds instead of 274 (#810).
 
+`draw::scene` and `draw::hidden_lines` draw the outlines of ruled and spline
+faces from any view, and of a face turned about an axis seen off that axis and
+off square to it. They drew none before. A ruling along which the line of sight
+grazes a ruled face is drawn as a line, and its piece gives that line as its
+`curve`. The other new outlines give none, as a ring torus's seen obliquely
+does. They fail with `Error::Numerical` on a ruled face whose ends share no one
+parameter, as a line ruled to a circle, and on a turned face seen so whose
+meridian can't be cut at its knots, as past a spline's end. Both were drawn
+before, without an outline. `ctx::draw::scene` can cancel the search for a
+spline face's outline, which fails with `Error::Numerical` where its finest
+pieces leave a point of it unresolved (#773).
+
 `sheet::along_curve` sweeps an open or closed run of named segments along a
 curve, as `sweep::along_curve_with` sweeps a profile and under its rules for the
 sketch, frame, twist and scale, and returns the walls as a sheet without caps.

@@ -9,18 +9,23 @@
 //! another stroke ends on it. Each piece between cuts is then seen or hidden throughout, and the
 //! exact ray caster decides which at its middle, far from where the line of sight grazes anything.
 
+mod rational;
+mod spline;
+
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
+
+use spline::SplineOutline;
 
 use crate::{
     ctx::Ctx,
     error::{Error, Result},
     geom::{
-        Circle, Curve, Extrusion, Line, Revolution, Surface, Torus,
+        Circle, Curve, Extrusion, Line, Revolution, Ruled, Surface, Torus,
         bernstein::{bernstein_roots, binomial},
     },
     math::{Frame, Point3, Transform, Vec2, Vec3},
     measure::{bbox, in_face, in_face_in_bounds, uv_bounds, uv_polygons},
-    numeric::solve_dense,
+    numeric::{bisect, solve_dense},
     rays::Rays,
     tol,
     topo::{Brep, EdgeId, FaceId},
@@ -67,7 +72,8 @@ pub struct Piece {
     pub visible: bool,
     pub points: Vec<Point3>,
     /// The kernel curve and the parameters the stroke runs between: every edge's, and every
-    /// outline's but a torus's seen off its axis and off square to it.
+    /// outline's but a torus's or a revolution's seen off its axis and off square to it, a ruled
+    /// face's off its rulings, and a spline face's.
     pub curve: Option<(Curve, f64, f64)>,
 }
 
@@ -86,6 +92,9 @@ struct Stroke {
 enum StrokeCurve {
     Kernel(Curve),
     TorusOutline(TorusOutline),
+    RevolutionOutline(RevolutionOutline),
+    RuledOutline(RuledOutline),
+    SplineOutline(SplineOutline),
 }
 
 impl StrokeCurve {
@@ -93,6 +102,9 @@ impl StrokeCurve {
         match self {
             StrokeCurve::Kernel(c) => c.eval(t),
             StrokeCurve::TorusOutline(o) => o.d1(t).0,
+            StrokeCurve::RevolutionOutline(o) => at(&o.revolution, o.uv(t)),
+            StrokeCurve::RuledOutline(o) => at(&o.ruled, o.uv(t)),
+            StrokeCurve::SplineOutline(o) => at(o.surface(), o.uv(t)),
         }
     }
 
@@ -100,6 +112,19 @@ impl StrokeCurve {
         match self {
             StrokeCurve::Kernel(c) => c.d1(t),
             StrokeCurve::TorusOutline(o) => o.d1(t),
+            StrokeCurve::RevolutionOutline(o) => o.d1(t),
+            StrokeCurve::RuledOutline(o) => o.d1(t),
+            StrokeCurve::SplineOutline(o) => o.d1(t),
+        }
+    }
+
+    /// The point of the face's surface the stroke is at, where it is traced in its parameters.
+    fn uv(&self, t: f64) -> Option<Vec2> {
+        match self {
+            StrokeCurve::Kernel(_) | StrokeCurve::TorusOutline(_) => None,
+            StrokeCurve::RevolutionOutline(o) => Some(o.uv(t)),
+            StrokeCurve::RuledOutline(o) => Some(o.uv(t)),
+            StrokeCurve::SplineOutline(o) => Some(o.uv(t)),
         }
     }
 }
@@ -141,6 +166,119 @@ impl TorusOutline {
         let (p, su, sv) = self.torus.d1(u, v);
         (p, su * du + sv * dv)
     }
+}
+
+/// Where the line of sight grazes a surface of revolution seen off its aligned views. In the frame
+/// of the meridian, `radial` and `axis`, `S_u × S_v ∝ (z′ cos u, z′ sin u, −r′)`, so it grazes
+/// where the meridian's tangent is square to `(−d_z, c(u))`, `d_z` the view's part along the axis
+/// and `c(u) = amplitude·cos(u − phase)` its part along the radial at `u`.
+#[derive(Clone, Debug)]
+struct RevolutionOutline {
+    revolution: Surface,
+    meridian: Curve,
+    radial: Vec3,
+    axis: Vec3,
+    axial: f64,
+    amplitude: f64,
+    phase: f64,
+    parameter: RevolutionParameter,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum RevolutionParameter {
+    /// The meridian's `v`, with `cos(u − phase) = d_z·r′ / (amplitude·z′)`, `u` on the side of
+    /// `phase` that `sign` gives.
+    Meridian { sign: f64 },
+    /// The angle `u`, with `v` the one point between `from` and `to` where the meridian's tangent
+    /// is square to `(−d_z, c(u))`.
+    Angle { from: f64, to: f64 },
+}
+
+impl RevolutionOutline {
+    fn across(&self, u: f64) -> Vec3 {
+        self.radial * -self.axial + self.axis * (self.amplitude * (u - self.phase).cos())
+    }
+
+    /// `cos(u − phase)` along the outline at `v`.
+    fn cosine(&self, v: f64) -> f64 {
+        let tangent = self.meridian.d1(v).1;
+        self.axial * tangent.dot(self.radial) / (self.amplitude * tangent.dot(self.axis))
+    }
+
+    fn uv(&self, t: f64) -> Vec2 {
+        match self.parameter {
+            RevolutionParameter::Meridian { sign } => Vec2::new(
+                self.phase + sign * self.cosine(t).clamp(-1.0, 1.0).acos(),
+                t,
+            ),
+            RevolutionParameter::Angle { from, to } => {
+                let across = self.across(t);
+                let mut slope = |v: f64| self.meridian.d1(v).1.dot(across);
+                let (a, z) = (slope(from), slope(to));
+                let v = if (a < 0.0) != (z < 0.0) && a != 0.0 && z != 0.0 {
+                    bisect(&mut slope, from, to)
+                } else if a.abs() <= z.abs() {
+                    from
+                } else {
+                    to
+                };
+                Vec2::new(t, v)
+            }
+        }
+    }
+
+    fn d1(&self, t: f64) -> (Point3, Vec3) {
+        let uv = self.uv(t);
+        let (_, tangent, bend) = self.meridian.d2(uv.y);
+        // The rates of `C′(v)·(−d_z, c(u))`, zero along the outline.
+        let slope_u = -tangent.dot(self.axis) * self.amplitude * (uv.x - self.phase).sin();
+        let slope_v = bend.dot(self.across(uv.x));
+        let (p, su, sv) = self.revolution.d1(uv.x, uv.y);
+        let along = match self.parameter {
+            RevolutionParameter::Meridian { .. } => su * (-slope_v / slope_u) + sv,
+            RevolutionParameter::Angle { .. } => su + sv * (-slope_u / slope_v),
+        };
+        (p, along)
+    }
+}
+
+/// Where the line of sight grazes a ruled surface `(1 − v)·a(u) + v·b(u)` off its rulings.
+/// `(S_u × S_v)·d` is linear in `v`, so with `g₀` and `g₁` its values on `a` and `b` at `u` it
+/// vanishes at `v = g₀ / (g₀ − g₁)`.
+#[derive(Clone, Debug)]
+struct RuledOutline {
+    ruled: Surface,
+    view: Vec3,
+}
+
+impl RuledOutline {
+    fn uv(&self, u: f64) -> Vec2 {
+        let [g0, g1] = [0.0, 1.0].map(|v| grazing(&self.ruled, self.view, u, v).0);
+        Vec2::new(u, g0 / (g0 - g1))
+    }
+
+    fn d1(&self, u: f64) -> (Point3, Vec3) {
+        let uv = self.uv(u);
+        let (_, g_u, g_v) = grazing(&self.ruled, self.view, uv.x, uv.y);
+        let (p, su, sv) = self.ruled.d1(uv.x, uv.y);
+        (p, su + sv * (-g_u / g_v))
+    }
+}
+
+fn at(s: &Surface, uv: Vec2) -> Point3 {
+    s.eval(uv.x, uv.y)
+}
+
+/// `(S_u × S_v)·d` at `(u, v)`, zero where the line of sight along `d` grazes `s`, and its rates
+/// in `u` and in `v`.
+fn grazing(s: &Surface, d: Vec3, u: f64, v: f64) -> (f64, f64, f64) {
+    let (_, su, sv) = s.d1(u, v);
+    let (suu, suv, svv) = s.d2(u, v);
+    (
+        su.cross(sv).dot(d),
+        (suu.cross(sv) + su.cross(suv)).dot(d),
+        (suv.cross(sv) + su.cross(svv)).dot(d),
+    )
 }
 
 /// The drawing of `b` looking along `direction`, every chord within `tolerance` of its curve.
@@ -228,7 +366,7 @@ pub(crate) fn scene_in(
                 points,
                 curve: match &s.curve {
                     StrokeCurve::Kernel(c) => Some((c.clone(), a, z)),
-                    StrokeCurve::TorusOutline(_) => None,
+                    _ => None,
                 },
             });
         },
@@ -298,7 +436,8 @@ fn draw(
         sample(&|t| s.curve.eval(t), s.t0, s.t1, tolerance, 0, &mut ts);
         ts.push(s.t1);
         let projected: Vec<Vec2> = ts.iter().map(|&t| flat(s.curve.eval(t))).collect();
-        boxes.push(stroke_box(s, &projected, &view, &flat, pad, scene_reach));
+        let bb = stroke_box(s, &projected, &view, &flat, pad, scene_reach, tolerance);
+        boxes.push(bb);
         flats.push(projected);
         samples.push(ts);
     }
@@ -487,7 +626,7 @@ fn strokes(ctx: &Ctx, b: &Brep, d: Vec3, tolerance: f64, all_smooth: bool) -> Re
         let s = &b.face(f).surface;
         let polys = uv_polygons(b, f);
         let face_edges: Vec<&Stroke> = edges.iter().filter(|e| e.faces.contains(&f)).collect();
-        let curves = outlines(b, f, &polys, d);
+        let curves = outlines(ctx, b, f, &polys, d)?;
         if curves.is_empty() {
             continue;
         }
@@ -495,9 +634,20 @@ fn strokes(ctx: &Ctx, b: &Brep, d: Vec3, tolerance: f64, all_smooth: bool) -> Re
         for (curve, t0, t1) in curves {
             let on = |t: f64| {
                 let (p, along) = curve.d1(t);
-                (matches!(s, Surface::Revolution(_))
-                    || in_face_in_bounds(s, &polys, bounds, s.project(p)).is_some())
-                    && !runs_along(p, along, &face_edges)
+                let on_face = match curve.uv(t) {
+                    // A face's seam or edge lies on its loops, where the winding is moot.
+                    Some(uv) => [(0.0, 0.0), (1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)]
+                        .into_iter()
+                        .any(|(x, y)| {
+                            let nudge = Vec2::new(x, y) * tol::ANGULAR;
+                            in_face_in_bounds(s, &polys, bounds, uv + nudge).is_some()
+                        }),
+                    None => {
+                        matches!(s, Surface::Revolution(_))
+                            || in_face_in_bounds(s, &polys, bounds, s.project(p)).is_some()
+                    }
+                };
+                on_face && !runs_along(p, along, &face_edges)
             };
             let mut ts = Vec::new();
             sample(&|t| curve.eval(t), t0, t1, tolerance, 0, &mut ts);
@@ -626,10 +776,17 @@ fn grazing_angles(view: Vec3, half_angle: f64) -> Option<[f64; 2]> {
 /// The curves on face `f`'s surface where the line of sight along `d` grazes it, each over a
 /// parameter range that covers the face: generators of a cylinder, cone or extrusion cut where
 /// the face's loops cross them, the great circle of a ball, circles of a ring torus seen along or
-/// square to its axis within `tol::ANGULAR` and its two branches from any other view, and
-/// parallels and meridians of a revolution seen along or square to its axis. Spindle and horn tori
-/// and other surfaces have none drawn.
-fn outlines(b: &Brep, f: FaceId, polys: &[Vec<Vec2>], d: Vec3) -> Vec<(StrokeCurve, f64, f64)> {
+/// square to its axis within `tol::ANGULAR` and its two branches from any other view, parallels
+/// and meridians of a revolution seen along or square to its axis within `tol::ANGULAR` and its
+/// branches from any other view, the rulings and branches of a ruled face, and the branches and
+/// loops of a spline face. Spindle and horn tori and planes have none drawn.
+fn outlines(
+    ctx: &Ctx,
+    b: &Brep,
+    f: FaceId,
+    polys: &[Vec<Vec2>],
+    d: Vec3,
+) -> Result<Vec<(StrokeCurve, f64, f64)>> {
     let s = &b.face(f).surface;
     let us = match s {
         Surface::Cylinder(c) => grazing_angles(c.frame.dir_to_local(d), 0.0).map(Vec::from),
@@ -640,22 +797,25 @@ fn outlines(b: &Brep, f: FaceId, polys: &[Vec<Vec2>], d: Vec3) -> Vec<(StrokeCur
         }
         Surface::Sphere(sp) => {
             let Ok(frame) = Frame::new(sp.frame.origin, d, d.any_perpendicular()) else {
-                return Vec::new();
+                return Ok(Vec::new());
             };
             let circle = Circle {
                 frame,
                 radius: sp.radius,
             };
-            return vec![(StrokeCurve::Kernel(Curve::Circle(circle)), 0.0, TAU)];
+            return Ok(vec![(StrokeCurve::Kernel(Curve::Circle(circle)), 0.0, TAU)]);
         }
-        Surface::Torus(t) if t.major > t.minor => return torus_outlines(t, d),
+        Surface::Torus(t) if t.major > t.minor => return Ok(torus_outlines(t, d)),
         Surface::Revolution(r) => return revolution_outlines(s, r, polys, d),
-        _ => return Vec::new(),
+        Surface::Ruled(r) => return ruled_outlines(s, r, polys, d),
+        Surface::Nurbs(n) => return spline::outlines(ctx, s, n, polys, d),
+        _ => return Ok(Vec::new()),
     };
-    us.into_iter()
+    Ok(us
+        .into_iter()
         .flatten()
         .flat_map(|u| generator_on_face(s, polys, u))
-        .collect()
+        .collect())
 }
 
 /// The stretches of the generator at `u` that lie on the face bounded by `polys`, cut where the
@@ -834,18 +994,16 @@ fn revolution_outlines(
     r: &Revolution,
     polys: &[Vec<Vec2>],
     d: Vec3,
-) -> Vec<(StrokeCurve, f64, f64)> {
+) -> Result<Vec<(StrokeCurve, f64, f64)>> {
     let a = r.axis;
     let axial = a.cross(d).norm() <= tol::ANGULAR;
-    if !axial && a.dot(d).abs() > tol::ANGULAR {
-        return Vec::new();
-    }
+    let square = a.dot(d).abs() <= tol::ANGULAR;
     let (lo, hi) = uv_bounds(polys);
     if lo.y >= hi.y {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     let Some(mut radial) = r.meridian_radial() else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
     let off_axis = |p: Point3| {
         let q = p - r.origin;
@@ -858,14 +1016,14 @@ fn revolution_outlines(
                 .iter()
                 .any(|&p| signed_radius(p) < -tol::LINEAR) =>
         {
-            return Vec::new();
+            return Ok(Vec::new());
         }
         Curve::Nurbs(n)
             if n.control_points()
                 .iter()
                 .any(|&p| signed_radius(p) < -tol::LINEAR) =>
         {
-            return Vec::new();
+            return Ok(Vec::new());
         }
         Curve::BSpline(_) | Curve::Nurbs(_) => (),
         _ => {
@@ -876,11 +1034,14 @@ fn revolution_outlines(
                 .fold((0.0_f64, 0.0_f64), |(min, max), x| (min.min(x), max.max(x)));
             if min < -tol::LINEAR {
                 if max > tol::LINEAR {
-                    return Vec::new();
+                    return Ok(Vec::new());
                 }
                 radial = -radial;
             }
         }
+    }
+    if !axial && !square {
+        return oblique_revolution_outlines(s, r, radial, lo.y, hi.y, d);
     }
     let azimuth = a.cross(radial);
     let levels = turning_points(&r.curve, if axial { radial } else { a }, lo.y, hi.y);
@@ -919,7 +1080,236 @@ fn revolution_outlines(
             }
         }
     }
-    out
+    Ok(out)
+}
+
+/// The outline of a revolution over its meridian from `v0` to `v1`, seen along `d` off its axis
+/// and off square to it, the meridian on the side of the axis toward `radial`. Each stretch of the
+/// meridian between the turns, where the outline meets `u = phase` or `phase + π`, has a branch
+/// on either side of `phase`. A stroke takes `v` where the outline turns round the axis no faster
+/// than it runs along the meridian, in lengths, and `u` elsewhere, cut where it switches. A stroke
+/// by `u` runs through a turn from one branch to the other. Where it switches is found exactly,
+/// so a meridian that cannot be cut into rational Bézier pieces, as past a spline's end, is
+/// refused.
+fn oblique_revolution_outlines(
+    s: &Surface,
+    r: &Revolution,
+    radial: Vec3,
+    v0: f64,
+    v1: f64,
+    d: Vec3,
+) -> Result<Vec<(StrokeCurve, f64, f64)>> {
+    let axis = r.axis;
+    let azimuth = axis.cross(radial);
+    let outline = |parameter| RevolutionOutline {
+        revolution: s.clone(),
+        meridian: r.curve.clone(),
+        radial,
+        axis,
+        axial: d.dot(axis),
+        amplitude: d.dot(radial).hypot(d.dot(azimuth)),
+        phase: d.dot(azimuth).atan2(d.dot(radial)),
+        parameter,
+    };
+    let probe = outline(RevolutionParameter::Meridian { sign: 1.0 });
+    let phase = probe.phase;
+    // Each end of a stretch, and the `u − phase` of a turn there.
+    let mut cuts: Vec<(f64, Option<f64>)> = vec![(v0, None), (v1, None)];
+    for (c, turn) in [(probe.amplitude, 0.0), (-probe.amplitude, PI)] {
+        let across = (radial * -probe.axial + axis * c).unit_or_zero();
+        let turns = turning_points(&r.curve, across, v0, v1);
+        cuts.extend(turns.into_iter().map(|v| (v, Some(turn))));
+    }
+    cuts.sort_by(|a, b| a.0.total_cmp(&b.0).then(b.1.is_some().cmp(&a.1.is_some())));
+    cuts.dedup_by(|b, a| a.0 == b.0);
+    // Positive where the outline turns round the axis faster than it runs along the meridian.
+    let faster = |v: f64| {
+        let (q, tangent, bend) = r.curve.d2(v);
+        let cos = probe.cosine(v).clamp(-1.0, 1.0);
+        let slope_u = tangent.dot(axis) * probe.amplitude * (1.0 - cos * cos).sqrt();
+        let slope_v = bend.dot(radial * -probe.axial + axis * (probe.amplitude * cos));
+        let radius = (q - r.origin).cross(axis).norm();
+        (radius * slope_v).powi(2) - tangent.norm2() * slope_u.powi(2)
+    };
+    let mut out = Vec::new();
+    for w in cuts.windows(2) {
+        let ((a, turn_a), (b, turn_b)) = (w[0], w[1]);
+        if !(b > a && probe.cosine(a.midpoint(b)).abs() < 1.0) {
+            continue;
+        }
+        let mut ends = vec![a];
+        let Some(switches) = revolution_switches(r, &probe, a, b) else {
+            return Err(Error::Numerical(
+                "a revolution's meridian is not cut into pieces to find its outline over".into(),
+            ));
+        };
+        ends.extend(switches.into_iter().filter(|&v| v > a && v < b));
+        // Between two turns on one side the cosine turns back, where the outline takes `v`.
+        if turn_a.is_some() && turn_a == turn_b {
+            let mut bend = |v: f64| {
+                let (_, tangent, bend) = r.curve.d2(v);
+                bend.dot(radial) * tangent.dot(axis) - tangent.dot(radial) * bend.dot(axis)
+            };
+            ends.push(bisect(&mut bend, a, b));
+        }
+        ends.push(b);
+        ends.sort_by(f64::total_cmp);
+        ends.dedup();
+        let reach = |v: f64| probe.cosine(v).clamp(-1.0, 1.0).acos();
+        for piece in ends.windows(2) {
+            let (from, to) = (piece[0], piece[1]);
+            if faster(from.midpoint(to)) <= 0.0 {
+                for sign in [-1.0, 1.0] {
+                    out.push((outline(RevolutionParameter::Meridian { sign }), from, to));
+                }
+                continue;
+            }
+            let angle = outline(RevolutionParameter::Angle { from, to });
+            let turns = (turn_a.filter(|_| from == a), turn_b.filter(|_| to == b));
+            let (start, other) = match turns {
+                (Some(start), Some(end)) if start != end => {
+                    out.push((angle, phase, phase + TAU));
+                    continue;
+                }
+                (Some(turn), _) => (turn, to),
+                (None, Some(turn)) => (turn, from),
+                (None, None) => {
+                    for sign in [-1.0, 1.0] {
+                        let (t0, t1) = (phase + sign * reach(from), phase + sign * reach(to));
+                        out.push((angle.clone(), t0, t1));
+                    }
+                    continue;
+                }
+            };
+            let (t0, t1) = if start == 0.0 {
+                (-reach(other), reach(other))
+            } else {
+                (reach(other), TAU - reach(other))
+            };
+            out.push((angle, phase + t0, phase + t1));
+        }
+    }
+    Ok(out
+        .into_iter()
+        .map(|(o, t0, t1)| (StrokeCurve::RevolutionOutline(o), t0, t1))
+        .collect())
+}
+
+/// Where, from `v0` to `v1`, the outline `o` of the revolution `r` switches between turning round
+/// the axis faster than it runs along the meridian and slower, found exactly, or `None` where the
+/// meridian cannot be cut into rational Bézier pieces.
+fn revolution_switches(
+    r: &Revolution,
+    o: &RevolutionOutline,
+    v0: f64,
+    v1: f64,
+) -> Option<Vec<f64>> {
+    let arcs = rational::quarters(v1 - v0);
+    let pieces = rational::pieces(&r.curve, v0, v1, arcs)?;
+    let nets: Vec<_> = pieces
+        .iter()
+        .map(|m| rational::revolution_faster(m, r.origin, o.radial, o.axis, o.axial, o.amplitude))
+        .collect();
+    let changes = rational::sign_changes(&nets);
+    Some(changes.into_iter().map(|(i, s)| pieces[i].at(s)).collect())
+}
+
+/// The outline of a ruled face over the parameter box of `polys`: lines along the rulings on which
+/// the line of sight grazes the surface from end to end, and between them and the `u` where it
+/// leaves `v` in `[0, 1]`, the branch where `(S_u × S_v)·d` changes sign along the ruling. Where
+/// that sign changes along an end is found exactly, so the ends must be polynomial or rational in
+/// one parameter (see [`rational::ruled_pieces`]): a face whose ends are not is refused.
+fn ruled_outlines(
+    s: &Surface,
+    r: &Ruled,
+    polys: &[Vec<Vec2>],
+    d: Vec3,
+) -> Result<Vec<(StrokeCurve, f64, f64)>> {
+    let (lo, hi) = uv_bounds(polys);
+    if lo.x >= hi.x {
+        return Ok(Vec::new());
+    }
+    // `n·d` at either end of the ruling at `u`, zero where an end has no normal, as at an apex.
+    let cosines = |u: f64| {
+        [0.0, 1.0].map(|v| {
+            let (_, su, sv) = s.d1(u, v);
+            let n = su.cross(sv);
+            match n.norm() {
+                0.0 => 0.0,
+                norm => n.dot(d) / norm,
+            }
+        })
+    };
+    let mut ends = vec![lo.x];
+    ends.extend(s.u_breakpoints(lo.x, hi.x));
+    ends.push(hi.x);
+    let mut cuts = vec![lo.x, hi.x];
+    let mut steepest: f64 = 0.0;
+    for span in ends.windows(2) {
+        for k in 0..=32 {
+            let [c0, c1] = cosines(span[0] + (span[1] - span[0]) * f64::from(k) / 32.0);
+            steepest = steepest.max(c0.abs()).max(c1.abs());
+        }
+    }
+    let Some(roots) = ruled_end_roots(r, d, &ends) else {
+        return Err(Error::Numerical(
+            "a ruled face's ends share no one parameter to find its outline over".into(),
+        ));
+    };
+    cuts.extend(roots);
+    // A face that grazes the line of sight throughout, as a plane seen edge on, has its edges.
+    if steepest <= tol::ANGULAR {
+        return Ok(Vec::new());
+    }
+    cuts.sort_by(f64::total_cmp);
+    let near = 1e-9 * (hi.x - lo.x);
+    cuts.dedup_by(|b, a| *b - *a <= near);
+    let rulings: Vec<f64> = cuts
+        .iter()
+        .copied()
+        .filter(|&u| cosines(u).iter().all(|c| c.abs() <= tol::ANGULAR))
+        .collect();
+    let mut out: Vec<_> = rulings
+        .iter()
+        .flat_map(|&u| generator_on_face(s, polys, u))
+        .collect();
+    let branch = StrokeCurve::RuledOutline(RuledOutline {
+        ruled: s.clone(),
+        view: d,
+    });
+    for w in cuts.windows(2) {
+        let [c0, c1] = cosines(w[0].midpoint(w[1]));
+        if c0 * c1 >= 0.0 {
+            continue;
+        }
+        // On a ruling `v` is 0 / 0, so a branch there stops just short of it.
+        let ruling = |u: f64| rulings.contains(&u);
+        let t0 = if ruling(w[0]) { w[0] + near } else { w[0] };
+        let t1 = if ruling(w[1]) { w[1] - near } else { w[1] };
+        if t1 > t0 {
+            out.push((branch.clone(), t0, t1));
+        }
+    }
+    Ok(out)
+}
+
+/// The `u` over `stretches` where `(S_u × S_v)·d` changes sign along either end of `r`, or `None`
+/// where its ends are not polynomial or rational in one parameter.
+fn ruled_end_roots(r: &Ruled, d: Vec3, stretches: &[f64]) -> Option<Vec<f64>> {
+    let x = d.any_perpendicular();
+    let y = d.cross(x);
+    let pairs = rational::ruled_pieces(r, stretches)?;
+    let ends: Vec<_> = pairs
+        .iter()
+        .map(|(a, b, _)| rational::ruled_ends(a, b, x, y))
+        .collect();
+    let mut out = Vec::new();
+    for end in [0, 1] {
+        let nets: Vec<_> = ends.iter().map(|pair| pair[end].clone()).collect();
+        let changes = rational::sign_changes(&nets);
+        out.extend(changes.into_iter().map(|(i, s)| pairs[i].2.u(s)));
+    }
+    Some(out)
 }
 
 fn torus_outlines(t: &Torus, d: Vec3) -> Vec<(StrokeCurve, f64, f64)> {
@@ -1194,8 +1584,9 @@ impl Box2 {
 /// A conservative 2D box for `s` in the view plane, padded by `pad` and a rounding margin scaled
 /// from world coordinates and analytic evaluation inputs: endpoints, extrema, and projected
 /// samples for lines, circles, and ellipses, the control-point hull and projected samples for
-/// splines within their knot domain, and `None` for extended open splines or curves without a
-/// cheap enclosure (which are never pruned).
+/// splines within their knot domain, the projected samples padded by the `tolerance` their chords
+/// keep for an outline traced on a revolution, ruled or spline face, and `None` for extended open
+/// splines or curves without a cheap enclosure (which are never pruned).
 fn stroke_box(
     s: &Stroke,
     projected: &[Vec2],
@@ -1203,9 +1594,22 @@ fn stroke_box(
     flat: &dyn Fn(Point3) -> Vec2,
     pad: f64,
     scene_reach: f64,
+    tolerance: f64,
 ) -> Option<Box2> {
-    let StrokeCurve::Kernel(curve) = &s.curve else {
-        return None;
+    let curve = match &s.curve {
+        StrokeCurve::Kernel(curve) => curve,
+        StrokeCurve::TorusOutline(_) => return None,
+        StrokeCurve::RevolutionOutline(_)
+        | StrokeCurve::RuledOutline(_)
+        | StrokeCurve::SplineOutline(_) => {
+            let mut bb = Box2::EMPTY;
+            for &q in projected {
+                bb.add(q);
+            }
+            let reach = scene_reach.max(bb.min.x.abs().max(bb.min.y.abs()));
+            let reach = reach.max(bb.max.x.abs().max(bb.max.y.abs()));
+            return Some(bb.padded(pad + tolerance + 16.0 * f64::EPSILON * reach));
+        }
     };
     let (lo, hi) = (s.t0.min(s.t1), s.t0.max(s.t1));
     let mut bb = Box2::EMPTY;
@@ -1325,7 +1729,7 @@ fn sample(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::primitive;
+    use crate::{geom::NurbsSurface, numeric::roots, primitive};
 
     #[test]
     fn each_closed_extrusion_outline_is_drawn_once_from_the_face_start() {
@@ -1353,7 +1757,7 @@ mod tests {
                 Vec2::new(end, 2.0),
                 Vec2::new(1.0, 2.0),
             ]];
-            let strokes = outlines(&body, face, &polys, Vec3::X);
+            let strokes = outlines(&Ctx::NONE, &body, face, &polys, Vec3::X).unwrap();
             assert_generators(&strokes, [FRAC_PI_2, -FRAC_PI_2], 1.0, 1.0);
         }
     }
@@ -1393,8 +1797,38 @@ mod tests {
                 Vec2::new(TAU, top),
                 Vec2::new(0.0, top),
             ]];
-            assert!(outlines(&body, face, &polys, d).is_empty());
+            assert!(
+                outlines(&Ctx::NONE, &body, face, &polys, d)
+                    .unwrap()
+                    .is_empty()
+            );
         }
+    }
+
+    #[test]
+    fn an_angled_revolution_past_the_end_of_its_meridian_is_refused() {
+        // The face runs past the spline's domain, where it has no knots to be cut at, and its
+        // outline seen along `d` runs the whole way, the wall's slope staying under 1.
+        let ctrl = [(3.0, 0.0, 0.0), (4.0, 0.0, 3.0), (3.0, 0.0, 6.0)]
+            .map(|(x, y, z)| Point3::new(x, y, z));
+        let knots = vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+        let wall = crate::geom::BSpline::new(2, knots, ctrl.to_vec()).unwrap();
+        let mut body = Brep::default();
+        let surface = Revolution {
+            curve: Curve::BSpline(wall),
+            origin: Point3::ZERO,
+            axis: Vec3::Z,
+        };
+        let face = body.add_face(Surface::Revolution(Box::new(surface)), false, []);
+        let polys = [vec![
+            Vec2::new(0.0, 0.0),
+            Vec2::new(TAU, 0.0),
+            Vec2::new(TAU, 1.1),
+            Vec2::new(0.0, 1.1),
+        ]];
+        let d = Vec3::new(1.0, 0.0, -1.0).unit().unwrap();
+        let result = outlines(&Ctx::NONE, &body, face, &polys, d);
+        assert!(matches!(result, Err(Error::Numerical(_))), "{result:?}");
     }
 
     fn lateral_face(body: &Brep) -> FaceId {
@@ -1410,7 +1844,7 @@ mod tests {
 
     fn lateral_outlines(body: &Brep, direction: Vec3) -> Vec<(StrokeCurve, f64, f64)> {
         let face = lateral_face(body);
-        outlines(body, face, &uv_polygons(body, face), direction)
+        outlines(&Ctx::NONE, body, face, &uv_polygons(body, face), direction).unwrap()
     }
 
     fn assert_generators(
@@ -1494,6 +1928,173 @@ mod tests {
         let frame = Frame::new(Vec3::ZERO, Vec3::new(1.0, 2.0, 3.0), Vec3::X).unwrap();
         let body = primitive::cylinder(&frame, 5.0, 2.0, "post").unwrap();
         assert!(lateral_outlines(&body, frame.z).is_empty());
+    }
+
+    #[test]
+    fn a_rolling_ball_round_draws_its_outline_without_a_runaway_search() {
+        let post = primitive::cylinder(&Frame::WORLD, 5.0, 20.0, "post").unwrap();
+        let across = Frame::new(Point3::new(-10.0, 0.0, 10.0), Vec3::X, Vec3::Y).unwrap();
+        let bar = primitive::cylinder(&across, 3.0, 20.0, "bar").unwrap();
+        let joined = crate::boolean::union(&post, &bar).unwrap();
+        let round = crate::blend::fillet(&joined, &[("post.side", "bar.side")], 1.0, "round");
+        let round = round.unwrap();
+        // Along the axis of the post the round is tangent to it all along their edge, where the
+        // view grazes the spline face within rounding.
+        for direction in [
+            -Vec3::Z,
+            Vec3::Y,
+            Vec3::new(-1.0, 1.0, -1.0),
+            Vec3::new(1.0, 2.0, -0.5),
+        ] {
+            let d = direction.unit().unwrap();
+            let ctx = Ctx::canceling_at(100_000);
+            let pieces = scene_in(&ctx, &[&round], d, 0.01, false).unwrap();
+            for piece in pieces {
+                let Source::Outline(f) = piece.source else {
+                    continue;
+                };
+                if matches!(round.face(f).surface, Surface::Nurbs(_)) {
+                    for p in piece.points {
+                        assert!(outward(&round, f, p).dot(d).abs() <= 1e-6, "{p:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// The patch `(u, v, u³ + uv² − cu)` over `[−1, 1]²` as a bicubic by biquadratic spline.
+    fn flat_point_patch(c: f64) -> NurbsSurface {
+        let ctrl = (0..4)
+            .flat_map(|i| {
+                (0..3).map(move |j| {
+                    let x = -1.0 + 2.0 * f64::from(i) / 3.0;
+                    let y = -1.0 + f64::from(j);
+                    let z = (-1.0_f64).powi(3 - i) + x * ((-1.0_f64).powi(2 - j) - c);
+                    Point3::new(x, y, z)
+                })
+            })
+            .collect();
+        let knots = |n: usize| [vec![0.0; n], vec![1.0; n]].concat();
+        NurbsSurface::new((3, 2), (knots(4), knots(3)), (4, 3), ctrl, None).unwrap()
+    }
+
+    #[test]
+    fn a_spline_outline_search_takes_a_piece_one_side_of_zero_at_its_depth_as_clear() {
+        // Along x, (S_u × S_v)·x = c − 3u² − v², zero only on the ellipse 3u² + v² = c. At its
+        // peak, inside the ellipse, its gradient vanishes, and its value lies just past the margin
+        // for zero, so the piece there is halved to the search's depth all one side of zero.
+        let n = flat_point_patch(1e-6);
+        let s = Surface::Nurbs(Box::new(n.clone()));
+        let polys = vec![vec![
+            Vec2::new(0.0, 0.0),
+            Vec2::new(1.0, 0.0),
+            Vec2::new(1.0, 1.0),
+            Vec2::new(0.0, 1.0),
+        ]];
+        let strokes = spline::outlines(&Ctx::NONE, &s, &n, &polys, Vec3::X).unwrap();
+        for (curve, t0, t1) in strokes {
+            for k in 0..=16 {
+                let p = curve.eval(t0 + (t1 - t0) * f64::from(k) / 16.0);
+                assert!((1e-6 - 3.0 * p.x * p.x - p.y * p.y).abs() <= 1e-12, "{p:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_spline_outline_search_stops_when_its_context_is_canceled() {
+        let hypar = |u: f64, v: f64| Point3::new(10.0 * u, 10.0 * v, 10.0 * u * v);
+        let spans = 140;
+        let at = |i: usize| i as f64 / spans as f64;
+        let ctrl = (0..=spans)
+            .flat_map(|i| (0..=spans).map(move |j| hypar(at(i), at(j))))
+            .collect();
+        let knots = [vec![0.0], (0..=spans).map(at).collect(), vec![1.0]].concat();
+        let counts = (spans + 1, spans + 1);
+        let n = NurbsSurface::new((1, 1), (knots.clone(), knots), counts, ctrl, None).unwrap();
+        let s = Surface::Nurbs(Box::new(n.clone()));
+        let polys = vec![vec![
+            Vec2::new(0.0, 0.0),
+            Vec2::new(1.0, 0.0),
+            Vec2::new(1.0, 1.0),
+            Vec2::new(0.0, 1.0),
+        ]];
+        let d = Vec3::new(1.0, -1.0, 0.0).unit().unwrap();
+        let ctx = Ctx::canceling_at(500);
+        let result = spline::outlines(&ctx, &s, &n, &polys, d);
+        assert!(matches!(result, Err(Error::Canceled)), "{result:?}");
+        assert!(spline::outlines(&Ctx::NONE, &s, &n, &polys, d).is_ok_and(|o| !o.is_empty()));
+    }
+
+    #[test]
+    fn a_ruled_face_to_a_point_given_by_a_curves_one_parameter_finds_its_roots_exactly() {
+        // A quadratic ruled to the point at angle 0.3 of a circle, and a quarter circle ruled to
+        // the point at 0.4 of that quadratic: each end over one parameter is a point.
+        let bend = crate::geom::BSpline::new(
+            2,
+            vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            vec![
+                Point3::new(0.0, 0.0, 0.0),
+                Point3::new(5.0, 0.0, 6.0),
+                Point3::new(10.0, 0.0, 0.0),
+            ],
+        )
+        .unwrap();
+        let circle = Curve::Circle(Circle {
+            frame: Frame::WORLD.translated(Vec3::new(5.0, 8.0, 3.0)),
+            radius: 4.0,
+        });
+        let faces = [
+            Ruled {
+                a: Curve::BSpline(bend.clone()),
+                a_range: (0.0, 1.0),
+                b: circle.clone(),
+                b_range: (0.3, 0.3),
+            },
+            Ruled {
+                a: circle,
+                a_range: (0.0, FRAC_PI_2),
+                b: Curve::BSpline(bend),
+                b_range: (0.4, 0.4),
+            },
+        ];
+        for r in faces {
+            let s = Surface::Ruled(Box::new(r.clone()));
+            for d in [
+                Vec3::X,
+                Vec3::new(1.0, 2.0, -0.5),
+                Vec3::new(-0.3, 1.0, 0.7),
+            ] {
+                let d = d.unit().unwrap();
+                let exact = ruled_end_roots(&r, d, &[0.0, 1.0]);
+                let Some(exact) = exact else {
+                    panic!("{r:?} has no exact roots");
+                };
+                let mut sampled = Vec::new();
+                for v in [0.0, 1.0] {
+                    let mut g = |u: f64| {
+                        let (_, su, sv) = s.d1(u, v);
+                        su.cross(sv).dot(d)
+                    };
+                    // Along the end that is a point, g is zero throughout.
+                    let found = roots(&mut g, 0.0, 1.0, 20_000);
+                    if found.len() < 100 {
+                        sampled.extend(found.into_iter().filter(|&u| u > 1e-9 && u < 1.0 - 1e-9));
+                    }
+                }
+                for u in &sampled {
+                    assert!(
+                        exact.iter().any(|e| (e - u).abs() <= 1e-9),
+                        "{u} in {exact:?}"
+                    );
+                }
+                for e in exact.iter().filter(|&&e| e > 1e-9 && e < 1.0 - 1e-9) {
+                    assert!(
+                        sampled.iter().any(|u| (e - u).abs() <= 1e-9),
+                        "{e} in {sampled:?}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
