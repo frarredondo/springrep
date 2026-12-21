@@ -489,15 +489,20 @@ fn balls_touching_at_a_point_are_written_as_two_solids() {
     assert_eq!(back.solid_ids().count(), 2);
 }
 
-/// A block less a bore whose top line lies on its top face is one solid touching itself along
-/// that line: the file gives each side of the contact its own edge, and reading it joins them into
-/// the edge four faces use again.
-#[test]
-fn a_solid_touching_itself_along_a_line_is_one_solid_read_back_joined() {
+/// A block less a bore whose top line lies on its top face: one solid touching itself along that
+/// line.
+fn block_touching_itself_along_a_line() -> Brep {
     let a = block("a", [0.0, 0.0, 0.0], [12.0, 10.0, 8.0]);
     let frame = Frame::new(Vec3::new(-1.0, 5.0, 5.0), Vec3::X, Vec3::Y).unwrap();
     let bore = extrude(&Profile::circle(Vec2::ZERO, 6.0), &frame, 14.0, "c").unwrap();
-    let d = boolean::difference(&a, &bore).unwrap();
+    boolean::difference(&a, &bore).unwrap()
+}
+
+/// [`block_touching_itself_along_a_line`]: the file gives each side of the contact its own edge,
+/// and reading it joins them into the edge four faces use again.
+#[test]
+fn a_solid_touching_itself_along_a_line_is_one_solid_read_back_joined() {
+    let d = block_touching_itself_along_a_line();
     assert_eq!(d.radial_edges().count(), 1);
     let (text, back) = written_as_pieces(&d, 1);
     let (vertices, edges) = vertices_and_edges(&d);
@@ -877,16 +882,12 @@ fn an_edge_curve_written_from_its_other_end_differs_only_in_its_sense() {
     assert_eq!(changed, 1);
 }
 
-/// The block less a bore of [`a_solid_touching_itself_along_a_line_is_one_solid_read_back_joined`]:
-/// the edge read from the two `EDGE_CURVE`s along the contact lists both, each in its sense, and
-/// every other edge its one; each end of it lists the two `VERTEX_POINT`s there, and every other
-/// vertex its one.
+/// [`block_touching_itself_along_a_line`]: the edge read from the two `EDGE_CURVE`s along the
+/// contact lists both, each in its sense, and every other edge its one; each end of it lists the
+/// two `VERTEX_POINT`s there, and every other vertex its one.
 #[test]
 fn a_contact_edge_and_its_ends_list_each_step_instance_they_were_joined_from() {
-    let a = block("a", [0.0, 0.0, 0.0], [12.0, 10.0, 8.0]);
-    let frame = Frame::new(Vec3::new(-1.0, 5.0, 5.0), Vec3::X, Vec3::Y).unwrap();
-    let bore = extrude(&Profile::circle(Vec2::ZERO, 6.0), &frame, 14.0, "c").unwrap();
-    let text = write(&boolean::difference(&a, &bore).unwrap(), "part").unwrap();
+    let text = write(&block_touching_itself_along_a_line(), "part").unwrap();
     let imp = read(text.as_bytes(), "imp").unwrap();
     assert!(imp.rejected.is_empty(), "{:?}", imp.rejected);
     let file = super::part21::parse(text.as_bytes()).unwrap();
