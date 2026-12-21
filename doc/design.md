@@ -2845,11 +2845,11 @@ solid never pinches.
   from, each an `EdgeSource` with whether the edge runs against it, from its `edge_end` to its
   `edge_start`, and `vertex_sources` each vertex its `VERTEX_POINT`s. An edge or vertex joined from
   the two sides of a contact lists both, the kept one first, and the halves of a split edge both
-  list it; a seam, a pole, a split point, a degenerate edge, and a polygon's or a tessellated solid's
-  sides and corners have none. The ids name instances in the file read only: a file written again
-  may number them otherwise. `Import::body_copy` copies one placed solid with the import's id of
-  each face, edge and vertex it copies, by the copy's ids, so each of the import's tables by id
-  reads through it.
+  list it; a seam, a pole, a split point or a degenerate edge created by the reader, and a polygon's
+  or a tessellated solid's sides and corners, have none. The ids name instances in the file read
+  only: a file written again may number them otherwise. `Import::body_copy` copies one placed solid
+  with the import's id of each face, edge and vertex it copies, by the copy's ids, so each of the
+  import's tables by id reads through it.
 - **Reading** walks the product structure (`NEXT_ASSEMBLY_USAGE_OCCURRENCE` with its placing
   transformation, shape representations joined by plain relationships, mapped items) to every
   solid's placements, converts units, builds each distinct solid once (in parallel, those with the
