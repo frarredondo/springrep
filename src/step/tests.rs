@@ -1065,6 +1065,45 @@ fn the_vertices_and_seams_a_read_makes_name_no_step_instance() {
     assert!(pieces.values().flatten().all(|&reversed| !reversed));
 }
 
+/// The band of [`the_vertices_and_seams_a_read_makes_name_no_step_instance`] with its closed
+/// `EDGE_CURVE` #21 written against its circle, `same_sense` false and both its `ORIENTED_EDGE`s
+/// turned: the same solid, each piece of #21 now reversed and every other piece still not.
+#[test]
+fn a_closed_edge_curve_against_its_curve_reads_reversed() {
+    let text = std::str::from_utf8(include_bytes!("fixtures/extrusion-band.step")).unwrap();
+    let mut turned_text = text.to_owned();
+    for (from, to) in [
+        (
+            "#21=EDGE_CURVE('',#15,#15,#20,.T.)",
+            "#21=EDGE_CURVE('',#15,#15,#20,.F.)",
+        ),
+        (
+            "#46=ORIENTED_EDGE('',*,*,#21,.T.)",
+            "#46=ORIENTED_EDGE('',*,*,#21,.F.)",
+        ),
+        (
+            "#65=ORIENTED_EDGE('',*,*,#21,.F.)",
+            "#65=ORIENTED_EDGE('',*,*,#21,.T.)",
+        ),
+    ] {
+        assert_eq!(turned_text.matches(from).count(), 1, "{from}");
+        turned_text = turned_text.replace(from, to);
+    }
+    let (imp, turned) = (
+        read(text.as_bytes(), "tube").unwrap(),
+        read(turned_text.as_bytes(), "tube").unwrap(),
+    );
+    assert!(turned.rejected.is_empty(), "{:?}", turned.rejected);
+    let (vb, vc) = (measure::volume(&imp.brep), measure::volume(&turned.brep));
+    assert!((vb - vc).abs() <= 1e-12 * vb, "volume {vc} vs {vb}");
+    assert_eq!(imp.edge_sources.len(), turned.edge_sources.len());
+    let pieces: Vec<_> = turned.edge_sources.iter().flatten().collect();
+    assert_eq!(pieces.iter().filter(|s| s.step_id == 21).count(), 2);
+    for s in pieces {
+        assert_eq!(s.reversed, s.step_id == 21, "{s:?}");
+    }
+}
+
 /// Each instance of a two-instance assembly copied on its own: each face, edge and vertex of the
 /// copy maps to the import's it copies, through which the import's sources read, and the two copies
 /// between them copy each of the import's once.
