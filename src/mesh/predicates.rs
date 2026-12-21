@@ -33,34 +33,39 @@ fn exact_orient(a: Vec2, b: Vec2, c: Vec2) -> f64 {
         (a.y, c.x),
         (c.y, b.x),
     ];
-    let mut e: Vec<f64> = Vec::with_capacity(12);
+    let mut e = [0.0; 12];
+    let mut len = 0;
     for (p, q) in terms {
         let hi = p * q;
         let lo = p.mul_add(q, -hi);
-        grow(&mut e, lo);
-        grow(&mut e, hi);
+        len = grow(&mut e, len, lo);
+        len = grow(&mut e, len, hi);
     }
-    e.last().copied().unwrap_or(0.0)
+    if len == 0 { 0.0 } else { e[len - 1] }
 }
 
-/// Shewchuk's Grow-Expansion with zero elimination: adds `b` to the expansion `e`, which stays
-/// non-overlapping and ordered by increasing magnitude.
-fn grow(e: &mut Vec<f64>, b: f64) {
+/// Shewchuk's Grow-Expansion with zero elimination: adds `b` to the `len`-element expansion in
+/// `e`, which stays non-overlapping and ordered by increasing magnitude, and returns the new
+/// length.
+fn grow(e: &mut [f64; 12], len: usize, b: f64) -> usize {
     let mut q = b;
-    let mut out = Vec::with_capacity(e.len() + 1);
-    for &x in e.iter() {
+    let mut out = 0;
+    for i in 0..len {
+        let x = e[i];
         let s = q + x;
         let bv = s - q;
         let err = (q - (s - bv)) + (x - bv);
         if err != 0.0 {
-            out.push(err);
+            e[out] = err;
+            out += 1;
         }
         q = s;
     }
     if q != 0.0 {
-        out.push(q);
+        e[out] = q;
+        out += 1;
     }
-    *e = out;
+    out
 }
 
 /// Whether `d` lies clearly inside the circle through the counter-clockwise triangle (a, b, c).
