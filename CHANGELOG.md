@@ -100,8 +100,9 @@ faces, and only those that may be the nearest are placed on the surface. A
 instead of 21 s, and in 46 CPU seconds instead of 274 (#810).
 
 `loft::loft_with` takes `EndCondition::Tangent`, an end whose sides leave the
-section along the faces beside it: one surface for each segment of the section's
-loops, the outline's first and then each hole's. Along a segment the sides leave
+section along the faces beside it. Its `TangentEnd` holds one list of surfaces
+for each loop of the section's profile, in the profile's order, with one surface
+for each segment of the loop. Along a segment the sides leave
 square to it in its surface's tangent plane, and at a vertex along the line where
 the two surfaces meet, so a loft from a face of a solid, given the surfaces of
 the faces across that face's edges, continues them with no crease (#774).

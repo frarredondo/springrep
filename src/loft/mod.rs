@@ -77,18 +77,30 @@ pub enum EndCondition {
         /// polylines across the sections, over all loops, per unit of normalized parameter.
         magnitude: f64,
     },
-    /// Along the faces beside the section: at each point of segment `i` of its loops, outer loop
-    /// first, square to the segment within the tangent plane of `beside[i]`, pointing along the loft
-    /// toward increasing parameter at either end, as `Normal` does.
-    Tangent {
-        /// One surface for each segment of the section's loops, the outer loop's first and then
-        /// each hole's in the order the profile lists them. At a vertex the sides leave along the
-        /// line where the surfaces on either side meet.
-        beside: Vec<Surface>,
-        /// As for [`Normal`](EndCondition::Normal), the derivative's length at each of the
-        /// section's Greville points.
-        magnitude: f64,
-    },
+    /// Along the faces beside the section: at each point of a segment of its loops, square to the
+    /// segment within the tangent plane of the segment's surface in the [`TangentEnd`], pointing
+    /// along the loft toward increasing parameter at either end, as `Normal` does.
+    Tangent(TangentEnd),
+}
+
+/// The surfaces beside a [`Tangent`](EndCondition::Tangent) end's section, and how fast the sides
+/// leave it.
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+pub struct TangentEnd {
+    /// One list for each of the section's [`loops`](Profile::loops), in their order, with one
+    /// surface for each segment of its loop. At a vertex the sides leave along the line where the
+    /// surfaces on either side meet.
+    pub beside: Vec<Vec<Surface>>,
+    /// As for [`Normal`](EndCondition::Normal), the derivative's length at each of the section's
+    /// Greville points.
+    pub magnitude: f64,
+}
+
+impl TangentEnd {
+    pub const fn new(beside: Vec<Vec<Surface>>, magnitude: f64) -> TangentEnd {
+        TangentEnd { beside, magnitude }
+    }
 }
 
 /// End conditions, connections, guides and a path for [`loft_with`].
@@ -622,8 +634,9 @@ pub fn loft_to_point(
 /// vertices' turns, so it has no jump to follow.
 ///
 /// Returns [`Error::InvalidInput`] for a condition on a ruled loft or at the apex, if the
-/// magnitude is not finite and positive, for a tangent end without one surface for each of its
-/// section's segments, with a segment off its surface by more than the linear tolerance, or with
+/// magnitude is not finite and positive, for a tangent end without one list of surfaces for each
+/// of its section's loops and one surface in it for each segment of the loop, with a segment off
+/// its surface by more than the linear tolerance, or with
 /// a surface whose direction square to the segment lies in the section's plane, for a connection
 /// that does not take one point on each section's outline or that crosses another between
 /// sections, or for a path whose range does not increase, does not cross a section's plane after
@@ -663,17 +676,14 @@ pub fn loft_with(
         return invalid("a loft to a point takes no end condition at the point");
     }
     for end in ends {
-        if let EndCondition::Normal { magnitude } | EndCondition::Tangent { magnitude, .. } = *end
+        if let EndCondition::Normal { magnitude }
+        | EndCondition::Tangent(TangentEnd { magnitude, .. }) = *end
             && !(magnitude.is_finite() && magnitude > 0.0)
         {
             return invalid("an end condition's magnitude must be finite and positive");
         }
     }
-    if !options.guides.is_empty()
-        && ends
-            .iter()
-            .any(|e| matches!(e, EndCondition::Tangent { .. }))
-    {
+    if !options.guides.is_empty() && ends.iter().any(|e| matches!(e, EndCondition::Tangent(_))) {
         return Err(Error::Unsupported(
             "a guided loft with a tangent end".into(),
         ));
@@ -850,12 +860,24 @@ fn prepare(sections: &[Section], apex: Option<Point3>) -> Result<(Vec<Profile>, 
     Ok((profiles, along))
 }
 
-/// Where each segment of each loop of `normalized`, the normalized `given`, stands among `given`'s
-/// segments taken loop by loop, the outer loop first and then the others as listed; there must be
-/// `count` of them.
-fn segment_order(given: &Profile, normalized: &Profile, count: usize) -> Result<Vec<Vec<usize>>> {
-    if count != given.loops.iter().map(|l| l.segments.len()).sum() {
-        return invalid("a tangent loft end takes one surface for each segment of its section");
+/// Where each segment of each loop of `normalized`, the normalized `given`, stands in `beside`:
+/// the loop of `given` it comes from and its place in that loop.
+fn segment_order(
+    given: &Profile,
+    normalized: &Profile,
+    beside: &[Vec<Surface>],
+) -> Result<Vec<Vec<(usize, usize)>>> {
+    if beside.len() != given.loops.len() {
+        return invalid(
+            "a tangent loft end takes one list of surfaces for each loop of its section",
+        );
+    }
+    for (k, (lp, surfaces)) in given.loops.iter().zip(beside).enumerate() {
+        if surfaces.len() != lp.segments.len() {
+            return Err(Error::InvalidInput(format!(
+                "a tangent loft end takes one surface for each segment of loop {k} of its section"
+            )));
+        }
     }
     let turned = |lp: &ProfileLoop| {
         let mut lp = lp.clone();
@@ -874,13 +896,6 @@ fn segment_order(given: &Profile, normalized: &Profile, count: usize) -> Result<
         })
         .collect::<Option<_>>()
         .ok_or_else(|| Error::Numerical("a normalized profile lost a loop".into()))?;
-    let outer = places[0].0;
-    let mut first = vec![0; given.loops.len()];
-    let mut next = given.loops[outer].segments.len();
-    for (k, lp) in given.loops.iter().enumerate().filter(|&(k, _)| k != outer) {
-        first[k] = next;
-        next += lp.segments.len();
-    }
     Ok(normalized
         .loops
         .iter()
@@ -888,7 +903,7 @@ fn segment_order(given: &Profile, normalized: &Profile, count: usize) -> Result<
         .map(|(lp, (k, turned))| {
             let n = lp.segments.len();
             (0..n)
-                .map(|i| first[k] + if turned { n - 1 - i } else { i })
+                .map(|i| (k, if turned { n - 1 - i } else { i }))
                 .collect()
         })
         .collect())
@@ -1128,15 +1143,15 @@ fn lofted(
     let frames =
         frames.ok_or_else(|| Error::InvalidInput("a loft section has no outline".into()))?;
     let given = std::array::from_fn(|i| match *ends[i] {
-        EndCondition::Free | EndCondition::Natural | EndCondition::Tangent { .. } => None,
+        EndCondition::Free | EndCondition::Natural | EndCondition::Tangent(_) => None,
         EndCondition::Normal { magnitude } => {
             Some(frames[i].z * (magnitude * (length / points as f64)))
         }
     });
     let mut tangents = [None, None];
     for (i, s) in [0, sections.len() - 1].into_iter().enumerate() {
-        if let EndCondition::Tangent { beside, magnitude } = ends[i] {
-            let order = segment_order(&sections[s].profile, &profiles[s], beside.len())?;
+        if let EndCondition::Tangent(TangentEnd { beside, magnitude }) = ends[i] {
+            let order = segment_order(&sections[s].profile, &profiles[s], beside)?;
             let length = magnitude * (length / points as f64);
             tangents[i] = Some(Beside {
                 surfaces: beside,
@@ -1216,8 +1231,8 @@ fn lofted(
 /// A tangent end's surfaces, where each segment of each normalized loop of its section stands
 /// among them, and the derivative's length.
 struct Beside<'a> {
-    surfaces: &'a [Surface],
-    order: Vec<Vec<usize>>,
+    surfaces: &'a [Vec<Surface>],
+    order: Vec<Vec<(usize, usize)>>,
     length: f64,
 }
 
@@ -1244,7 +1259,10 @@ fn column_ends(
                 .iter()
                 .map(|p| {
                     p.segment
-                        .map(|s| &surfaces[order[li][s]])
+                        .map(|s| {
+                            let (k, i) = order[li][s];
+                            &surfaces[k][i]
+                        })
                         .ok_or_else(|| Error::Numerical("a tangent loft end on a point".into()))
                 })
                 .collect::<Result<_>>()?;

@@ -230,8 +230,8 @@ apex, measured on the matched columns before further refinement. With either end
 across the sections is a cubic spline in homogeneous coordinates, knotted at every section even
 for two rows. A free end then takes the natural condition of zero second derivative in the fit.
 
-A tangent end takes one surface for each segment of the section's loops, the outline's first and
-then each hole's as the profile lists them, found on the normalized loops by their segments. Each
+A tangent end takes one list of surfaces for each loop of the section's profile as it lists them,
+one surface for each segment, found on the normalized loops by their segments. Each
 column's derivative at its control points on that row is set by collocation at the Greville points
 of its rail there. At a vertex it runs along the line where the surfaces on either side meet, or
 square to the section in their tangent plane where they agree within `ANGULAR`. At an inner point it

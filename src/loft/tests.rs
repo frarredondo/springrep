@@ -266,11 +266,8 @@ fn end_conditions_refuse_ruled_sides_an_apex_end_and_bad_magnitudes() {
     }
 }
 
-fn tangent(beside: Vec<Surface>) -> EndCondition {
-    EndCondition::Tangent {
-        beside,
-        magnitude: 1.0,
-    }
+fn tangent(beside: Vec<Vec<Surface>>) -> EndCondition {
+    EndCondition::Tangent(TangentEnd::new(beside, 1.0))
 }
 
 /// The planes beside the edges of a square centred on the z axis, in the order of
@@ -292,7 +289,7 @@ fn square_sides(half: f64, z: f64, lean: f64) -> Vec<Surface> {
 fn a_tangent_end_beside_upright_sides_leaves_as_a_normal_end() {
     let sections = [square(10.0, 0.0), square(20.0, 10.0)];
     let d = 150f64.sqrt();
-    let start = LoftOptions::default().start(tangent(square_sides(5.0, 0.0, 0.0)));
+    let start = LoftOptions::default().start(tangent(vec![square_sides(5.0, 0.0, 0.0)]));
     let b = loft_with(&sections, None, false, &start, "lf").unwrap();
     let want = 7000.0 / 3.0 - 730.0 / 21.0 * d;
     assert!(
@@ -300,7 +297,7 @@ fn a_tangent_end_beside_upright_sides_leaves_as_a_normal_end() {
         "{} vs {want}",
         volume(&b)
     );
-    let both = start.end(tangent(square_sides(10.0, 10.0, 0.0)));
+    let both = start.end(tangent(vec![square_sides(10.0, 10.0, 0.0)]));
     let b = loft_with(&sections, None, false, &both, "lf").unwrap();
     let want = 7000.0 / 3.0 + 80.0 / 21.0 * d;
     assert!(
@@ -316,7 +313,7 @@ fn a_tangent_end_continues_a_frustum_s_sides_with_no_crease() {
     // (5, 5, 0) leaves along the frustum's edge (−5, −5, 10), √150 long, so a corner's column is
     // s = 5 − 5v + 15v² − 5v³, z = 10v, and the volume ∫ (2s)² dz.
     let sections = [square(10.0, 0.0), square(20.0, 10.0)];
-    let options = LoftOptions::default().start(tangent(square_sides(5.0, 0.0, 0.5)));
+    let options = LoftOptions::default().start(tangent(vec![square_sides(5.0, 0.0, 0.5)]));
     let b = loft_with(&sections, None, false, &options, "lf").unwrap();
     let want = 35200.0 / 21.0;
     assert!(
@@ -362,7 +359,7 @@ fn a_tangent_end_on_a_cone_leaves_along_its_generators() {
         radius: 5.0,
         half_angle: -0.5f64.atan(),
     });
-    let options = LoftOptions::default().start(tangent(vec![cone]));
+    let options = LoftOptions::default().start(tangent(vec![vec![cone]]));
     let b = loft_with(&sections, None, false, &options, "lf").unwrap();
     let l = (5.0 * 125f64.sqrt() + 4.0 * 150f64.sqrt()) / 9.0;
     let natural = |a: f64, b: f64, end: f64| {
@@ -442,7 +439,7 @@ fn a_tangent_end_beside_a_round_to_square_duct_leaves_in_its_faces() {
         .map(|&(name, _)| named_surface(&duct, &FaceName::new("duct", name)))
         .collect();
     let sections = [square(10.0, 0.0), square(20.0, 10.0)];
-    let options = LoftOptions::default().start(tangent(beside.clone()));
+    let options = LoftOptions::default().start(tangent(vec![beside.clone()]));
     let b = loft_with(&sections, None, false, &options, "lf").unwrap();
     for ((name, out), duct_side) in edges.into_iter().zip(&beside) {
         let side = named_surface(&b, &FaceName::new("lf", name));
@@ -460,21 +457,9 @@ fn a_tangent_end_beside_a_round_to_square_duct_leaves_in_its_faces() {
 }
 
 #[test]
-fn a_tangent_end_takes_the_outline_s_surfaces_then_each_hole_s() {
-    // Upright sides beside the outline and the hole at both ends leave as normal ends do.
-    let sections = [
-        sec(hollow_square(10.0, 5.0), at_z(0.0)),
-        sec(hollow_square(20.0, 10.0), at_z(10.0)),
-    ];
-    let beside = |outside: f64, z: f64| {
-        let mut sides = square_sides(outside / 2.0, z, 0.0);
-        sides.extend(square_sides(outside / 4.0, z, 0.0));
-        tangent(sides)
-    };
-    let options = LoftOptions::default()
-        .start(beside(10.0, 0.0))
-        .end(beside(20.0, 10.0));
-    let b = loft_with(&sections, None, false, &options, "lf").unwrap();
+fn a_tangent_end_takes_one_list_of_surfaces_for_each_loop_as_the_profile_lists_them() {
+    // Upright sides beside the outline and the hole at both ends leave as normal ends do, with the
+    // outline listed before its hole or after it.
     let d = (150f64.sqrt() + 112.5f64.sqrt()) / 2.0;
     let want = 0.75
         * square_slice_volume(
@@ -482,18 +467,39 @@ fn a_tangent_end_takes_the_outline_s_surfaces_then_each_hole_s() {
             height_with_equal_end_slopes(d),
             1.0,
         );
-    assert!(
-        rel(volume(&b), want) < tol::ANGULAR,
-        "{} vs {want}",
-        volume(&b)
-    );
+    for hole_first in [false, true] {
+        let section = |outside: f64, z: f64| {
+            let mut profile = hollow_square(outside, outside / 2.0);
+            let mut beside = vec![
+                square_sides(outside / 2.0, z, 0.0),
+                square_sides(outside / 4.0, z, 0.0),
+            ];
+            if hole_first {
+                profile.loops.reverse();
+                beside.reverse();
+            }
+            (sec(profile, at_z(z)), tangent(beside))
+        };
+        let (first, start) = section(10.0, 0.0);
+        let (last, end) = section(20.0, 10.0);
+        let options = LoftOptions::default().start(start).end(end);
+        let b = loft_with(&[first, last], None, false, &options, "lf").unwrap();
+        assert!(
+            rel(volume(&b), want) < tol::ANGULAR,
+            "{hole_first}: {} vs {want}",
+            volume(&b)
+        );
+    }
 }
 
 #[test]
 fn tangent_ends_refuse_bad_counts_magnitudes_and_surfaces_ruled_sides_and_an_apex_end() {
     let sections = [square(10.0, 0.0), square(20.0, 10.0)];
     let start = |beside: Vec<Surface>, magnitude| {
-        LoftOptions::default().start(EndCondition::Tangent { beside, magnitude })
+        LoftOptions::default().start(EndCondition::Tangent(TangentEnd::new(
+            vec![beside],
+            magnitude,
+        )))
     };
     let refused = |apex, ruled, options: LoftOptions| {
         matches!(
@@ -503,8 +509,10 @@ fn tangent_ends_refuse_bad_counts_magnitudes_and_surfaces_ruled_sides_and_an_ape
     };
     let sides = square_sides(5.0, 0.0, 0.0);
     assert!(refused(None, false, start(sides[..3].to_vec(), 1.0)));
+    let twice = tangent(vec![sides.clone(), sides.clone()]);
+    assert!(refused(None, false, LoftOptions::default().start(twice)));
     assert!(refused(None, true, start(sides.clone(), 1.0)));
-    let apex_end = LoftOptions::default().end(tangent(square_sides(10.0, 10.0, 0.0)));
+    let apex_end = LoftOptions::default().end(tangent(vec![square_sides(10.0, 10.0, 0.0)]));
     assert!(refused(Some(Vec3::Z * 20.0), false, apex_end));
     for magnitude in [0.0, f64::NAN] {
         assert!(
