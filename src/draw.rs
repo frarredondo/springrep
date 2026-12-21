@@ -9,6 +9,7 @@
 //! another stroke ends on it. Each piece between cuts is then seen or hidden throughout, and the
 //! exact ray caster decides which at its middle, far from where the line of sight grazes anything.
 
+mod rational;
 mod spline;
 
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
@@ -19,7 +20,7 @@ use crate::{
     ctx::Ctx,
     error::{Error, Result},
     geom::{
-        Circle, Curve, Extrusion, Line, Revolution, Surface, Torus,
+        Circle, Curve, Extrusion, Line, Revolution, Ruled, Surface, Torus,
         bernstein::{bernstein_roots, binomial},
     },
     math::{Frame, Point3, Transform, Vec2, Vec3},
@@ -806,7 +807,7 @@ fn outlines(
         }
         Surface::Torus(t) if t.major > t.minor => return Ok(torus_outlines(t, d)),
         Surface::Revolution(r) => return Ok(revolution_outlines(s, r, polys, d)),
-        Surface::Ruled(_) => return Ok(ruled_outlines(s, polys, d)),
+        Surface::Ruled(r) => return Ok(ruled_outlines(s, r, polys, d)),
         Surface::Nurbs(n) => return spline::outlines(ctx, s, n, polys, d),
         _ => return Ok(Vec::new()),
     };
@@ -1194,8 +1195,16 @@ fn oblique_revolution_outlines(
 
 /// The outline of a ruled face over the parameter box of `polys`: lines along the rulings on which
 /// the line of sight grazes the surface from end to end, and between them and the `u` where it
-/// leaves `v` in `[0, 1]`, the branch where `(S_u × S_v)·d` changes sign along the ruling.
-fn ruled_outlines(s: &Surface, polys: &[Vec<Vec2>], d: Vec3) -> Vec<(StrokeCurve, f64, f64)> {
+/// leaves `v` in `[0, 1]`, the branch where `(S_u × S_v)·d` changes sign along the ruling. Where
+/// that sign changes along an end is found exactly where the ends are polynomial or rational in
+/// one parameter (see [`rational::ruled_pieces`]), and from 32 samples a span elsewhere, which
+/// miss two roots in one sample's step.
+fn ruled_outlines(
+    s: &Surface,
+    r: &Ruled,
+    polys: &[Vec<Vec2>],
+    d: Vec3,
+) -> Vec<(StrokeCurve, f64, f64)> {
     let (lo, hi) = uv_bounds(polys);
     if lo.x >= hi.x {
         return Vec::new();
@@ -1221,8 +1230,15 @@ fn ruled_outlines(s: &Surface, polys: &[Vec<Vec2>], d: Vec3) -> Vec<(StrokeCurve
             let [c0, c1] = cosines(span[0] + (span[1] - span[0]) * f64::from(k) / 32.0);
             steepest = steepest.max(c0.abs()).max(c1.abs());
         }
-        for end in [0, 1] {
-            cuts.extend(roots(&mut |u| cosines(u)[end], span[0], span[1], 32));
+    }
+    match ruled_end_roots(r, d, &ends) {
+        Some(roots) => cuts.extend(roots),
+        None => {
+            for span in ends.windows(2) {
+                for end in [0, 1] {
+                    cuts.extend(roots(&mut |u| cosines(u)[end], span[0], span[1], 32));
+                }
+            }
         }
     }
     // A face that grazes the line of sight throughout, as a plane seen edge on, has its edges.
@@ -1259,6 +1275,25 @@ fn ruled_outlines(s: &Surface, polys: &[Vec<Vec2>], d: Vec3) -> Vec<(StrokeCurve
         }
     }
     out
+}
+
+/// The `u` over `stretches` where `(S_u × S_v)·d` changes sign along either end of `r`, or `None`
+/// where its ends are not polynomial or rational in one parameter.
+fn ruled_end_roots(r: &Ruled, d: Vec3, stretches: &[f64]) -> Option<Vec<f64>> {
+    let x = d.any_perpendicular();
+    let y = d.cross(x);
+    let pairs = rational::ruled_pieces(r, stretches)?;
+    let ends: Vec<_> = pairs
+        .iter()
+        .map(|(a, b, _)| rational::ruled_ends(a, b, x, y))
+        .collect();
+    let mut out = Vec::new();
+    for end in [0, 1] {
+        let nets: Vec<_> = ends.iter().map(|pair| pair[end].clone()).collect();
+        let changes = rational::sign_changes(&nets);
+        out.extend(changes.into_iter().map(|(i, s)| pairs[i].2.u(s)));
+    }
+    Some(out)
 }
 
 fn torus_outlines(t: &Torus, d: Vec3) -> Vec<(StrokeCurve, f64, f64)> {
