@@ -408,16 +408,68 @@ fn named_surface(b: &Brep, name: &FaceName) -> Surface {
 }
 
 #[test]
-fn a_tangent_end_beside_a_round_to_square_duct_leaves_in_its_faces() {
-    // The duct's sides turn from the square's edges to the circle's quarters between its corners,
-    // so the plane beside each edge turns along it, and the sides must leave in it all along the
-    // edge, not only where they are set.
+fn a_tangent_end_beside_a_tilted_cylinder_leaves_in_it_all_round() {
+    // A cylinder of radius 5 tilted 45° about the y axis meets z = 0 in an ellipse of semi-axes
+    // 5√2 and 5. The plane beside it turns along it, so the sides must leave in it everywhere, not
+    // only where they are set and checked.
+    let tilt = PI / 4.0;
+    let axis = Vec3::new(tilt.sin(), 0.0, tilt.cos());
+    let cylinder = Surface::Cylinder(crate::geom::Cylinder {
+        frame: Frame::new(Vec3::ZERO, axis, Vec3::Y).unwrap(),
+        radius: 5.0,
+    });
+    let ellipse = |scale: f64, z: f64| {
+        let segment = crate::profile::NamedSegment {
+            segment: crate::profile::Segment::Ellipse {
+                center: Vec2::ZERO,
+                rotation: 0.0,
+                major: 5.0 / tilt.cos() * scale,
+                minor: 5.0 * scale,
+                start: 0.5,
+                sweep: 2.0 * PI,
+            },
+            names: Names::new(),
+        };
+        let profile = Profile {
+            loops: vec![ProfileLoop {
+                segments: vec![segment],
+            }],
+        };
+        sec(profile, at_z(z))
+    };
+    let options = LoftOptions::default().start(tangent(vec![vec![cylinder.clone()]]));
+    let b = loft_with(
+        &[ellipse(1.0, 0.0), ellipse(2.0, 10.0)],
+        None,
+        false,
+        &options,
+        "lf",
+    )
+    .unwrap();
+    let face = b
+        .face_ids()
+        .find(|&f| !matches!(b.face(f).surface, Surface::Plane(_)))
+        .unwrap();
+    let side = &b.face(face).surface;
+    for i in 0..20000 {
+        let (p, _, across) = side.d1(i as f64 / 20000.0, 0.0);
+        let uv = cylinder.project(p);
+        let normal = cylinder.normal(uv.x, uv.y).unit().unwrap();
+        let out = across.unit().unwrap().dot(normal).abs();
+        assert!(out <= tol::ANGULAR, "at {i}: {out:e}");
+    }
+}
+
+#[test]
+fn a_tangent_end_refuses_surfaces_whose_tangent_planes_it_cannot_bound() {
+    // A duct's sides from a square to a circle are splines, along which the loft cannot bound how
+    // far its sides leave them.
     let quarters = (0..4)
         .map(|i| crate::profile::NamedSegment {
             segment: crate::profile::Segment::Arc {
                 center: Vec2::ZERO,
                 radius: 8.0,
-                start: (2 * i - 3) as f64 * PI / 4.0,
+                start: (2 * i - 3) as f64 * PI / 4.0 + 0.2,
                 sweep: PI / 2.0,
             },
             names: Names::new(),
@@ -428,32 +480,16 @@ fn a_tangent_end_beside_a_round_to_square_duct_leaves_in_its_faces() {
     };
     let round = sec(round, at_z(-10.0));
     let duct = loft(&[square(10.0, 0.0), round], true, "duct").unwrap();
-    let edges = [
-        ("v_min", -Vec3::Y),
-        ("u_max", Vec3::X),
-        ("v_max", Vec3::Y),
-        ("u_min", -Vec3::X),
-    ];
-    let beside: Vec<Surface> = edges
-        .iter()
-        .map(|&(name, _)| named_surface(&duct, &FaceName::new("duct", name)))
+    let beside: Vec<Surface> = ["v_min", "u_max", "v_max", "u_min"]
+        .into_iter()
+        .map(|name| named_surface(&duct, &FaceName::new("duct", name)))
         .collect();
     let sections = [square(10.0, 0.0), square(20.0, 10.0)];
-    let options = LoftOptions::default().start(tangent(vec![beside.clone()]));
-    let b = loft_with(&sections, None, false, &options, "lf").unwrap();
-    for ((name, out), duct_side) in edges.into_iter().zip(&beside) {
-        let side = named_surface(&b, &FaceName::new("lf", name));
-        let along = Vec3::Z.cross(out);
-        for i in 1..50 {
-            let p = out * 5.0 + along * (i as f64 / 5.0 - 5.0);
-            let normal = |s: &Surface| {
-                let uv = s.project(p);
-                s.normal(uv.x, uv.y).unit().unwrap()
-            };
-            let crease = normal(&side).cross(normal(duct_side)).norm();
-            assert!(crease < tol::ANGULAR, "{name} at {i}: {crease:e}");
-        }
-    }
+    let options = LoftOptions::default().start(tangent(vec![beside]));
+    assert!(matches!(
+        loft_with(&sections, None, false, &options, "lf"),
+        Err(Error::Unsupported(_))
+    ));
 }
 
 #[test]
