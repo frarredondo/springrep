@@ -166,7 +166,7 @@ pub(super) fn lofted(
                 }
             }
             let names: Vec<_> = pieces[0].iter().map(|p| p.names.clone()).collect();
-            let s = skin::add_sides(&mut b, &pieces, &columns, &bands, &names, feature)?;
+            let s = skin::add_sides(&mut b, &pieces, &columns, &bands, &names, true, feature)?;
             faces.extend(s.faces);
             first.push(s.first);
             last.push(s.last);
@@ -238,5 +238,5 @@ fn fit(
         }
         tracks.push(rails);
     }
-    smooth_band(&tracks, vs.len(), &world).map(Some)
+    smooth_band(&tracks, vs.len(), &world, true).map(Some)
 }

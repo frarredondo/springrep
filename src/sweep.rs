@@ -12,7 +12,7 @@ mod solid;
 mod until;
 
 pub use curve::{FrameMode, SweepOptions, along_curve, along_curve_with};
-pub(crate) use curve::{Station, column_at, stations};
+pub(crate) use curve::{Station, along_curve_run, column_at, stations};
 pub(crate) use helix::SCREW_FIT;
 pub(crate) use helix::helix_in;
 #[cfg(test)]

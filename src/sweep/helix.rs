@@ -19,9 +19,9 @@ use crate::{
     geom::{Curve, Cylinder, NurbsCurve, NurbsSurface, Plane, Steady, Surface, Swept},
     loft::rail::{Hom, Rail, hom, point},
     math::{Frame, Point3, Transform, Vec2, Vec3},
-    profile::{Names, Profile},
+    profile::{Names, Profile, ProfileLoop},
     tol,
-    topo::{Brep, CoedgeSpec, EdgeId, FaceName, PCurve, VertexId},
+    topo::{Brep, CoedgeSpec, EdgeId, FaceId, FaceName, PCurve, VertexId},
 };
 
 /// How far a column may stray from its helix. A helix crosses a plane square to its axis, or a
@@ -240,6 +240,26 @@ fn split(pw: &[Hom]) -> (Vec<Point3>, Option<Vec<f64>>) {
 pub(crate) struct Seg {
     pub rail: Rail,
     pub name: Names,
+}
+
+/// The segments of `lp` placed on `sketch`, polling `ctx` as it goes.
+pub(super) fn segs(ctx: &Ctx, lp: &ProfileLoop, sketch: &Frame) -> Result<Vec<Seg>> {
+    lp.segments
+        .iter()
+        .map(|s| {
+            ctx.poll()?;
+            let placed = s.segment.place(sketch);
+            let (t0, t1) = if placed.forward {
+                placed.range
+            } else {
+                (placed.range.1, placed.range.0)
+            };
+            Ok(Seg {
+                rail: Rail::of_curve(&placed.curve, t0, t1)?,
+                name: s.names.clone(),
+            })
+        })
+        .collect()
 }
 
 /// Where the swept profile would meet itself: the profile must keep to one side of the axis, and
@@ -520,49 +540,45 @@ pub(crate) fn helix_in(
     let loops: Vec<Vec<Seg>> = profile
         .loops
         .iter()
-        .map(|lp| {
-            lp.segments
-                .iter()
-                .map(|s| {
-                    ctx.poll()?;
-                    let placed = s.segment.place(&sketch);
-                    let (t0, t1) = if placed.forward {
-                        placed.range
-                    } else {
-                        (placed.range.1, placed.range.0)
-                    };
-                    Ok(Seg {
-                        rail: Rail::of_curve(&placed.curve, t0, t1)?,
-                        name: s.names.clone(),
-                    })
-                })
-                .collect::<Result<Vec<_>>>()
-        })
+        .map(|lp| segs(ctx, lp, &sketch))
         .collect::<Result<_>>()?;
-    // A rational rail's inner control points lie off the profile, up to √2 its radius away.
-    let far = loops
+    let nodes = nodes(angle, reach(&loops, &screw, radius));
+    let motion = screwed(&screw, angle, &nodes, &frame);
+    assemble(ctx, &loops, frame, &motion, feature)
+}
+
+/// The farthest any rail's control point lies from `screw`'s axis, or `radius` if farther. A
+/// rational rail's inner control points lie off the profile, up to √2 its radius away.
+pub(super) fn reach(loops: &[Vec<Seg>], screw: &Helix, radius: f64) -> f64 {
+    loops
         .iter()
         .flatten()
         .flat_map(|s| s.rail.pw.iter())
         .map(|&h| {
             let q = point(h) - screw.origin;
-            (q - axis * q.dot(axis)).norm()
+            (q - screw.axis * q.dot(screw.axis)).norm()
         })
-        .fold(radius, f64::max);
-    let nodes = nodes(angle, far);
-    let ku = knots(&nodes);
-    let end_frame = frame.transformed(&screw.transform(angle));
-    let motion = Motion {
+        .fold(radius, f64::max)
+}
+
+/// The motion of `screw` through `angle`, each column in Hermite pieces between `nodes`, with the
+/// end cap in `frame` carried to the end.
+pub(super) fn screwed<'a>(
+    screw: &'a Helix,
+    angle: f64,
+    nodes: &'a [f64],
+    frame: &Frame,
+) -> Motion<'a> {
+    Motion {
         degree: DEGREE,
-        knots: ku,
+        knots: knots(nodes),
         range: (0.0, angle),
-        column: Box::new(|p| column(&screw, p, &nodes)),
-        at_end: Box::new(|p| screw.at(p, angle)),
-        velocity: Box::new(|p| screw.d3(p, 0.0)[1]),
-        end_frame,
-        screw: Some(screw),
-    };
-    assemble(ctx, &loops, frame, &motion, feature)
+        column: Box::new(move |p| column(screw, p, nodes)),
+        at_end: Box::new(move |p| screw.at(p, angle)),
+        velocity: Box::new(move |p| screw.d3(p, 0.0)[1]),
+        end_frame: frame.transformed(&screw.transform(angle)),
+        screw: Some(*screw),
+    }
 }
 
 /// How a profile moves along a sweep: each point's track as a curve of `degree` on `knots` over
@@ -580,13 +596,8 @@ pub(crate) struct Motion<'a> {
     pub screw: Option<Helix>,
 }
 
-/// The solid `loops` sweep moving by `m` from the start cap in `frame`: its caps, and a side face
-/// for each segment whose `u` runs along the motion and `v` along the segment.
-///
-/// A screw's segment along its axis, a thread's crest, sweeps a strip of a cylinder, which it is
-/// made exactly, so that a boolean meeting a shank of that radius finds the two faces on one
-/// surface. A cylinder's angle runs once round, so the strip is cut at each whole turn, and with
-/// it the helices along every corner of the profile, each other face bounded by their pieces.
+/// The solid `loops` sweep moving by `m` from the start cap in `frame`: its caps, and its
+/// [`walls`].
 pub(crate) fn assemble(
     ctx: &Ctx,
     loops: &[Vec<Seg>],
@@ -594,6 +605,63 @@ pub(crate) fn assemble(
     m: &Motion,
     feature: &str,
 ) -> Result<Brep> {
+    let end_frame = m.end_frame;
+    let mut b = Brep::new();
+    let start = b.add_face(
+        Surface::Plane(Plane { frame }),
+        true,
+        [FaceName::new(feature, FaceName::START)],
+    );
+    let end = b.add_face(
+        Surface::Plane(Plane { frame: end_frame }),
+        false,
+        [FaceName::new(feature, FaceName::END)],
+    );
+    let mut faces = vec![start, end];
+    for segs in loops {
+        let k = segs.len();
+        let corners: Vec<Point3> = segs.iter().map(|s| s.rail.start()).collect();
+        let (e0, e1) = walls(ctx, &mut b, segs, true, m, feature, &mut faces)?;
+        let lo: Vec<CoedgeSpec> = (0..k)
+            .rev()
+            .map(|i| coedge(e0[i], true, plane_seed(&frame, corners[(i + 1) % k])))
+            .collect();
+        b.add_loop(start, lo);
+        let hi: Vec<CoedgeSpec> = (0..k)
+            .map(|i| coedge(e1[i], false, plane_seed(&end_frame, (m.at_end)(corners[i]))))
+            .collect();
+        b.add_loop(end, hi);
+    }
+    let shell = b.add_shell(faces);
+    b.add_solid(vec![shell]);
+    let issues = check::check_in(ctx, &b)?;
+    if issues.is_empty() {
+        Ok(b)
+    } else {
+        Err(Error::InvalidResult(
+            issues.into_iter().map(|i| i.to_string()).collect(),
+        ))
+    }
+}
+
+/// The faces `segs` sweep moving by `m`, added to `faces`: one for each segment, whose `u` runs
+/// along the motion and `v` along the segment, fronting along the segment's direction crossed
+/// with the motion's velocity. The segments run end to end, and back to the first's start where
+/// `closed`. Returns each segment's edge where the motion starts and where it ends.
+///
+/// A screw's segment along its axis, a thread's crest, sweeps a strip of a cylinder, which it is
+/// made exactly, so that a boolean meeting a shank of that radius finds the two faces on one
+/// surface. A cylinder's angle runs once round, so the strip is cut at each whole turn, and with
+/// it the helices along every corner of the profile, each other face bounded by their pieces.
+pub(crate) fn walls(
+    ctx: &Ctx,
+    b: &mut Brep,
+    segs: &[Seg],
+    closed: bool,
+    m: &Motion,
+    feature: &str,
+    faces: &mut Vec<FaceId>,
+) -> Result<(Vec<EdgeId>, Vec<EdgeId>)> {
     let helix = |p: Point3| -> Result<Curve> {
         let c = NurbsCurve::new(m.degree, m.knots.clone(), (m.column)(p), None)?;
         Ok(Curve::Nurbs(Box::new(c)))
@@ -625,269 +693,248 @@ pub(crate) fn assemble(
             None,
         )?)))
     };
-    let end_frame = m.end_frame;
-    let mut b = Brep::new();
-    let start = b.add_face(
-        Surface::Plane(Plane { frame }),
-        true,
-        [FaceName::new(feature, FaceName::START)],
-    );
-    let end = b.add_face(
-        Surface::Plane(Plane { frame: end_frame }),
-        false,
-        [FaceName::new(feature, FaceName::END)],
-    );
-    let mut faces = vec![start, end];
-    for segs in loops {
-        let k = segs.len();
-        let corners: Vec<Point3> = segs.iter().map(|s| s.rail.start()).collect();
-        // Each corner's vertex at every cut, and its helix in a piece between each two.
-        let verts: Vec<Vec<VertexId>> = corners
-            .iter()
-            .map(|&p| {
-                ctx.poll()?;
-                Ok((0..=pieces).map(|c| b.add_vertex(at(p, c))).collect())
-            })
-            .collect::<Result<_>>()?;
-        let rings: Vec<Vec<EdgeId>> = (0..k)
-            .map(|i| {
-                ctx.poll()?;
-                let curve = helix(corners[i])?;
-                (0..pieces)
-                    .map(|c| {
-                        ctx.poll()?;
-                        Ok(b.add_edge(
-                            curve.clone(),
-                            (cuts[c], cuts[c + 1]),
-                            verts[i][c],
-                            verts[i][c + 1],
-                        ))
-                    })
-                    .collect()
-            })
-            .collect::<Result<_>>()?;
-        let mut e0 = Vec::with_capacity(k);
-        let mut e1 = Vec::with_capacity(k);
-        for (i, s) in segs.iter().enumerate() {
+    let k = segs.len();
+    let mut corners: Vec<Point3> = segs.iter().map(|s| s.rail.start()).collect();
+    if !closed && let Some(last) = segs.last() {
+        corners.push(last.rail.end());
+    }
+    // Each corner's vertex at every cut, and its helix in a piece between each two.
+    let verts: Vec<Vec<VertexId>> = corners
+        .iter()
+        .map(|&p| {
             ctx.poll()?;
-            let r = &s.rail;
-            let (pts, w) = split(&r.pw);
-            let at_end: Vec<Hom> =
-                r.pw.iter()
-                    .map(|&h| hom((m.at_end)(point(h)), h[3]))
-                    .collect();
-            let (end_pts, _) = split(&at_end);
-            let j = (i + 1) % k;
-            let c0 = NurbsCurve::new(r.degree, r.knots.clone(), pts.clone(), w.clone())?;
-            let c1 = NurbsCurve::new(r.degree, r.knots.clone(), end_pts, w.clone())?;
-            e0.push(b.add_edge(
-                Curve::Nurbs(Box::new(c0)),
-                (0.0, 1.0),
-                verts[i][0],
-                verts[j][0],
-            ));
-            e1.push(b.add_edge(
-                Curve::Nurbs(Box::new(c1)),
-                (0.0, 1.0),
-                verts[i][pieces],
-                verts[j][pieces],
-            ));
-            let name = FaceName::all(feature, &s.name);
-            let widest = cuts.windows(2).map(|w| w[1] - w[0]).fold(0.0, f64::max);
-            let strip = m.screw.as_ref().and_then(|sc| {
-                along_axis(sc, &pts, &w)
-                    .map(|(h0, dh, radius)| (sc, h0, dh, radius, 0.0))
-                    // An arc's strip must fit one turn of its cylinder's angle.
-                    .or_else(|| {
-                        about_axis(sc, r)
-                            .filter(|&(_, _, sweep)| sweep.abs() + widest <= TAU - 1e-9)
-                            .map(|(h0, radius, sweep)| (sc, h0, 0.0, radius, sweep * sc.sign))
-                    })
-            });
-            if let Some((sc, h0, dh, radius, round)) = strip {
-                // The cylinder of the strip, angle 0 where the turn `c` starts and z along the
-                // turning, so the angle runs with the screw's turn: at turn t and segment
-                // parameter s the angle is `round·s + t − t0` (for an arc, at the angle it has
-                // turned by s) and the height along z `sign·(h0 + rise·t + s·dh)`.
-                let z = sc.axis * sc.sign;
-                let (sign, rise) = (sc.sign, sc.rise);
-                let seps: Vec<EdgeId> = (0..=pieces)
-                    .map(|c| {
-                        ctx.poll()?;
-                        match c {
-                            0 => Ok(e0[i]),
-                            c if c == pieces => Ok(e1[i]),
-                            c if round == 0.0 => Ok(b.add_edge(
-                                line(at(corners[i], c), at(corners[j], c))?,
+            Ok((0..=pieces).map(|c| b.add_vertex(at(p, c))).collect())
+        })
+        .collect::<Result<_>>()?;
+    let rings: Vec<Vec<EdgeId>> = (0..corners.len())
+        .map(|i| {
+            ctx.poll()?;
+            let curve = helix(corners[i])?;
+            (0..pieces)
+                .map(|c| {
+                    ctx.poll()?;
+                    Ok(b.add_edge(
+                        curve.clone(),
+                        (cuts[c], cuts[c + 1]),
+                        verts[i][c],
+                        verts[i][c + 1],
+                    ))
+                })
+                .collect()
+        })
+        .collect::<Result<_>>()?;
+    let mut e0 = Vec::with_capacity(k);
+    let mut e1 = Vec::with_capacity(k);
+    for (i, s) in segs.iter().enumerate() {
+        ctx.poll()?;
+        let r = &s.rail;
+        let (pts, w) = split(&r.pw);
+        let at_end: Vec<Hom> =
+            r.pw.iter()
+                .map(|&h| hom((m.at_end)(point(h)), h[3]))
+                .collect();
+        let (end_pts, _) = split(&at_end);
+        let j = (i + 1) % corners.len();
+        let c0 = NurbsCurve::new(r.degree, r.knots.clone(), pts.clone(), w.clone())?;
+        let c1 = NurbsCurve::new(r.degree, r.knots.clone(), end_pts, w.clone())?;
+        e0.push(b.add_edge(
+            Curve::Nurbs(Box::new(c0)),
+            (0.0, 1.0),
+            verts[i][0],
+            verts[j][0],
+        ));
+        e1.push(b.add_edge(
+            Curve::Nurbs(Box::new(c1)),
+            (0.0, 1.0),
+            verts[i][pieces],
+            verts[j][pieces],
+        ));
+        let name = FaceName::all(feature, &s.name);
+        let widest = cuts.windows(2).map(|w| w[1] - w[0]).fold(0.0, f64::max);
+        let strip = m.screw.as_ref().and_then(|sc| {
+            along_axis(sc, &pts, &w)
+                .map(|(h0, dh, radius)| (sc, h0, dh, radius, 0.0))
+                // An arc's strip must fit one turn of its cylinder's angle.
+                .or_else(|| {
+                    about_axis(sc, r)
+                        .filter(|&(_, _, sweep)| sweep.abs() + widest <= TAU - 1e-9)
+                        .map(|(h0, radius, sweep)| (sc, h0, 0.0, radius, sweep * sc.sign))
+                })
+        });
+        if let Some((sc, h0, dh, radius, round)) = strip {
+            // The cylinder of the strip, angle 0 where the turn `c` starts and z along the
+            // turning, so the angle runs with the screw's turn: at turn t and segment
+            // parameter s the angle is `round·s + t − t0` (for an arc, at the angle it has
+            // turned by s) and the height along z `sign·(h0 + rise·t + s·dh)`.
+            let z = sc.axis * sc.sign;
+            let (sign, rise) = (sc.sign, sc.rise);
+            let seps: Vec<EdgeId> = (0..=pieces)
+                .map(|c| {
+                    ctx.poll()?;
+                    match c {
+                        0 => Ok(e0[i]),
+                        c if c == pieces => Ok(e1[i]),
+                        c if round == 0.0 => Ok(b.add_edge(
+                            line(at(corners[i], c), at(corners[j], c))?,
+                            (0.0, 1.0),
+                            verts[i][c],
+                            verts[j][c],
+                        )),
+                        c => {
+                            let turned: Vec<Hom> =
+                                r.pw.iter()
+                                    .map(|&h| hom(sc.at(point(h), cuts[c]), h[3]))
+                                    .collect();
+                            let (ctrl, wts) = split(&turned);
+                            let arc = NurbsCurve::new(r.degree, r.knots.clone(), ctrl, wts)?;
+                            Ok(b.add_edge(
+                                Curve::Nurbs(Box::new(arc)),
                                 (0.0, 1.0),
                                 verts[i][c],
                                 verts[j][c],
-                            )),
-                            c => {
-                                let turned: Vec<Hom> =
-                                    r.pw.iter()
-                                        .map(|&h| hom(sc.at(point(h), cuts[c]), h[3]))
-                                        .collect();
-                                let (ctrl, wts) = split(&turned);
-                                let arc = NurbsCurve::new(r.degree, r.knots.clone(), ctrl, wts)?;
-                                Ok(b.add_edge(
-                                    Curve::Nurbs(Box::new(arc)),
-                                    (0.0, 1.0),
-                                    verts[i][c],
-                                    verts[j][c],
-                                ))
-                            }
+                            ))
                         }
-                    })
-                    .collect::<Result<_>>()?;
-                for c in 0..pieces {
-                    ctx.poll()?;
-                    let p = at(corners[i], c) - sc.origin;
-                    let x = (p - sc.axis * p.dot(sc.axis)).unit().ok_or_else(|| {
-                        Error::InvalidInput("a screw's crest lies on its axis".into())
-                    })?;
-                    let surface = Surface::Cylinder(Cylinder {
-                        frame: Frame::new(sc.origin, z, x)?,
-                        radius,
-                    });
-                    let (t0, t1) = (cuts[c], cuts[c + 1]);
-                    let v = |t: f64, s: f64| sign * (h0 + rise * t + s * dh);
-                    // A line's end is affine in its parameter; an arc's angle is not in its
-                    // rational one, so its end is placed by projection.
-                    let across = |t: f64| {
-                        if round == 0.0 {
-                            affine(Vec2::new(t - t0, v(t, 0.0)), Vec2::new(0.0, sign * dh))
-                        } else {
-                            PCurve::Projected {
-                                seed: Vec2::new(t - t0, v(t, 0.0)),
-                            }
-                        }
-                    };
-                    // Outward where the motion and the segment's direction say, as below.
-                    let (_, su, sv) = surface.d1(0.5 * round, v(t0, 0.5));
-                    let (pm, d) = r_mid(r);
-                    let outward = d.cross((m.velocity)(pm));
-                    let face = b.add_face(surface, su.cross(sv).dot(outward) < 0.0, name.clone());
-                    b.add_loop(
-                        face,
-                        vec![
-                            coedge(seps[c], false, across(t0)),
-                            coedge(
-                                rings[j][c],
-                                false,
-                                affine(
-                                    Vec2::new(round - t0, v(0.0, 1.0)),
-                                    Vec2::new(1.0, sign * rise),
-                                ),
-                            ),
-                            coedge(seps[c + 1], true, across(t1)),
-                            coedge(
-                                rings[i][c],
-                                true,
-                                affine(Vec2::new(-t0, v(0.0, 0.0)), Vec2::new(1.0, sign * rise)),
-                            ),
-                        ],
-                    );
-                    faces.push(face);
-                }
-                continue;
-            }
-            let nv = pts.len();
-            let mut net = Vec::with_capacity(nv * (m.knots.len() - m.degree - 1));
-            let mut cols: Vec<Vec<Point3>> = Vec::with_capacity(nv);
-            for &p in &pts {
-                ctx.poll()?;
-                cols.push((m.column)(p));
-            }
-            let nu = cols[0].len();
-            for row in 0..nu {
-                ctx.poll()?;
-                net.extend(cols.iter().map(|c| c[row]));
-            }
-            let weights = match &w {
-                Some(w) => {
-                    let mut out = Vec::with_capacity(nu * w.len());
-                    for _ in 0..nu {
-                        ctx.poll()?;
-                        out.extend(w.iter().copied());
                     }
-                    Some(out)
-                }
-                None => None,
-            };
-            let mut spline = NurbsSurface::new(
-                (m.degree, r.degree),
-                (m.knots.clone(), r.knots.clone()),
-                (nu, nv),
-                net,
-                weights,
-            )?;
-            // A screw's face is its segment carried along the screw from turn 0, as a sheet is,
-            // and as near it as its columns are to their helices only where every weight is
-            // positive.
-            if let Some(sc) = &m.screw
-                && m.range.0 == 0.0
-                && w.iter().flatten().all(|&x| x > 0.0)
-            {
-                let generator = NurbsCurve::new(r.degree, r.knots.clone(), pts.clone(), w)?;
-                let motion = Steady {
-                    origin: sc.origin,
-                    axis: sc.axis,
-                    turn: sc.sign,
-                    rise: sc.rise,
+                })
+                .collect::<Result<_>>()?;
+            for c in 0..pieces {
+                ctx.poll()?;
+                let p = at(corners[i], c) - sc.origin;
+                let x = (p - sc.axis * p.dot(sc.axis)).unit().ok_or_else(|| {
+                    Error::InvalidInput("a screw's crest lies on its axis".into())
+                })?;
+                let surface = Surface::Cylinder(Cylinder {
+                    frame: Frame::new(sc.origin, z, x)?,
+                    radius,
+                });
+                let (t0, t1) = (cuts[c], cuts[c + 1]);
+                let v = |t: f64, s: f64| sign * (h0 + rise * t + s * dh);
+                // A line's end is affine in its parameter; an arc's angle is not in its
+                // rational one, so its end is placed by projection.
+                let across = |t: f64| {
+                    if round == 0.0 {
+                        affine(Vec2::new(t - t0, v(t, 0.0)), Vec2::new(0.0, sign * dh))
+                    } else {
+                        PCurve::Projected {
+                            seed: Vec2::new(t - t0, v(t, 0.0)),
+                        }
+                    }
                 };
-                spline = spline.swept_by(Swept { generator, motion });
+                // Outward where the motion and the segment's direction say, as below.
+                let (_, su, sv) = surface.d1(0.5 * round, v(t0, 0.5));
+                let (pm, d) = r_mid(r);
+                let outward = d.cross((m.velocity)(pm));
+                let face = b.add_face(surface, su.cross(sv).dot(outward) < 0.0, name.clone());
+                b.add_loop(
+                    face,
+                    vec![
+                        coedge(seps[c], false, across(t0)),
+                        coedge(
+                            rings[j][c],
+                            false,
+                            affine(
+                                Vec2::new(round - t0, v(0.0, 1.0)),
+                                Vec2::new(1.0, sign * rise),
+                            ),
+                        ),
+                        coedge(seps[c + 1], true, across(t1)),
+                        coedge(
+                            rings[i][c],
+                            true,
+                            affine(Vec2::new(-t0, v(0.0, 0.0)), Vec2::new(1.0, sign * rise)),
+                        ),
+                    ],
+                );
+                faces.push(face);
             }
-            let surface = Surface::Nurbs(Box::new(spline));
-            // At the start turn, where the surface's column points are the profile's own.
-            let (_, su, sv) = surface.d1(m.range.0, 0.5);
-            let (p, d) = r_mid(r);
-            let outward = d.cross((m.velocity)(p));
-            let face = b.add_face(surface, su.cross(sv).dot(outward) < 0.0, name);
-            let mut lp = vec![coedge(
-                e0[i],
-                false,
-                affine(Vec2::new(m.range.0, 0.0), Vec2::new(0.0, 1.0)),
-            )];
-            lp.extend(
-                rings[j]
-                    .iter()
-                    .map(|&e| coedge(e, false, affine(Vec2::new(0.0, 1.0), Vec2::new(1.0, 0.0)))),
-            );
-            lp.push(coedge(
-                e1[i],
-                true,
-                affine(Vec2::new(m.range.1, 0.0), Vec2::new(0.0, 1.0)),
-            ));
-            lp.extend(
-                rings[i]
-                    .iter()
-                    .rev()
-                    .map(|&e| coedge(e, true, affine(Vec2::ZERO, Vec2::new(1.0, 0.0)))),
-            );
-            b.add_loop(face, lp);
-            faces.push(face);
+            continue;
         }
-        let lo: Vec<CoedgeSpec> = (0..k)
-            .rev()
-            .map(|i| coedge(e0[i], true, plane_seed(&frame, corners[(i + 1) % k])))
-            .collect();
-        b.add_loop(start, lo);
-        let hi: Vec<CoedgeSpec> = (0..k)
-            .map(|i| coedge(e1[i], false, plane_seed(&end_frame, (m.at_end)(corners[i]))))
-            .collect();
-        b.add_loop(end, hi);
+        let nv = pts.len();
+        let mut net = Vec::with_capacity(nv * (m.knots.len() - m.degree - 1));
+        let mut cols: Vec<Vec<Point3>> = Vec::with_capacity(nv);
+        for &p in &pts {
+            ctx.poll()?;
+            cols.push((m.column)(p));
+        }
+        let nu = cols[0].len();
+        for row in 0..nu {
+            ctx.poll()?;
+            net.extend(cols.iter().map(|c| c[row]));
+        }
+        let weights = match &w {
+            Some(w) => {
+                let mut out = Vec::with_capacity(nu * w.len());
+                for _ in 0..nu {
+                    ctx.poll()?;
+                    out.extend(w.iter().copied());
+                }
+                Some(out)
+            }
+            None => None,
+        };
+        let mut spline = NurbsSurface::new(
+            (m.degree, r.degree),
+            (m.knots.clone(), r.knots.clone()),
+            (nu, nv),
+            net,
+            weights,
+        )?;
+        // A screw's face is its segment carried along the screw from turn 0, as a sheet is,
+        // and as near it as its columns are to their helices only where every weight is
+        // positive.
+        if let Some(sc) = &m.screw
+            && m.range.0 == 0.0
+            && w.iter().flatten().all(|&x| x > 0.0)
+        {
+            let generator = NurbsCurve::new(r.degree, r.knots.clone(), pts.clone(), w)?;
+            let motion = Steady {
+                origin: sc.origin,
+                axis: sc.axis,
+                turn: sc.sign,
+                rise: sc.rise,
+            };
+            spline = spline.swept_by(Swept { generator, motion });
+        }
+        let surface = Surface::Nurbs(Box::new(spline));
+        // At the start turn, where the surface's column points are the profile's own.
+        let (_, su, sv) = surface.d1(m.range.0, 0.5);
+        let (p, d) = r_mid(r);
+        let outward = d.cross((m.velocity)(p));
+        let reversed = su.cross(sv).dot(outward) < 0.0;
+        let face = b.add_face(surface, reversed, name);
+        let mut lp = vec![coedge(
+            e0[i],
+            false,
+            affine(Vec2::new(m.range.0, 0.0), Vec2::new(0.0, 1.0)),
+        )];
+        lp.extend(
+            rings[j]
+                .iter()
+                .map(|&e| coedge(e, false, affine(Vec2::new(0.0, 1.0), Vec2::new(1.0, 0.0)))),
+        );
+        lp.push(coedge(
+            e1[i],
+            true,
+            affine(Vec2::new(m.range.1, 0.0), Vec2::new(0.0, 1.0)),
+        ));
+        lp.extend(
+            rings[i]
+                .iter()
+                .rev()
+                .map(|&e| coedge(e, true, affine(Vec2::ZERO, Vec2::new(1.0, 0.0)))),
+        );
+        // The loop runs clockwise in (u, v), as a face fronting against its surface's normal
+        // needs; one fronting with it, as a sheet whose sketch faces back, runs the other way.
+        if !reversed {
+            lp.reverse();
+            for c in &mut lp {
+                c.reversed = !c.reversed;
+            }
+        }
+        b.add_loop(face, lp);
+        faces.push(face);
     }
-    let shell = b.add_shell(faces);
-    b.add_solid(vec![shell]);
-    let issues = check::check_in(ctx, &b)?;
-    if issues.is_empty() {
-        Ok(b)
-    } else {
-        Err(Error::InvalidResult(
-            issues.into_iter().map(|i| i.to_string()).collect(),
-        ))
-    }
+    Ok((e0, e1))
 }
 
 /// Where a rail is a straight run along the screw's axis at a radius off it: its height along
