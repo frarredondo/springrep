@@ -78,9 +78,11 @@ pub enum EndCondition {
         /// polylines across the sections, over all loops, per unit of normalized parameter.
         magnitude: f64,
     },
-    /// Along the faces beside the section: at each point of a segment of its loops, square to the
-    /// segment within the tangent plane of the segment's surface in the [`TangentEnd`], pointing
-    /// along the loft toward increasing parameter at either end, as `Normal` does.
+    /// Along the faces beside the section: along each segment of its loops, within the angular
+    /// tolerance of the tangent plane of the segment's surface in the [`TangentEnd`], and at a
+    /// vertex along the line where the surfaces on either side meet, pointing along the loft toward
+    /// increasing parameter at either end, as `Normal` does. [`loft_with`] says how far the sides
+    /// turn from square to a segment.
     Tangent(TangentEnd),
 }
 
@@ -99,6 +101,8 @@ pub struct TangentEnd {
 }
 
 impl TangentEnd {
+    /// A tangent end beside `beside`, one list of surfaces for each loop of the section, whose
+    /// sides leave at `magnitude` as a [`Normal`](EndCondition::Normal) end's do.
     pub const fn new(beside: Vec<Vec<Surface>>, magnitude: f64) -> TangentEnd {
         TangentEnd { beside, magnitude }
     }
