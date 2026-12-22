@@ -1579,7 +1579,8 @@ fn behind_itself(
 }
 
 /// The spline `c` runs along over `range`, projected along `view`, and what to add to its
-/// parameters to have `c`'s; `None` where `range` runs past an open spline's ends.
+/// parameters to have `c`'s; `None` where `range` runs past an open spline's ends, or past the two
+/// turns a closed one is unrolled over.
 fn projected_spline(c: &Curve, range: (f64, f64), view: &Frame) -> Option<(Spline, f64)> {
     let to_view = view.to_transform().inverse();
     let mut spline = match c {
@@ -1593,8 +1594,11 @@ fn projected_spline(c: &Curve, range: (f64, f64), view: &Frame) -> Option<(Splin
         None if lo >= first && hi <= last => lo,
         None => return None,
     };
-    let end = (start + (hi - lo)).min(spline.knots[spline.homogeneous.len()]);
-    spline.domain = (start, end);
+    let (end, unrolled) = (start + (hi - lo), spline.knots[spline.homogeneous.len()]);
+    if end > unrolled + 1e-12 * (last - first) {
+        return None;
+    }
+    spline.domain = (start, end.min(unrolled));
     (start < end).then_some((spline, lo - start))
 }
 
