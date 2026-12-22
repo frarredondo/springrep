@@ -20,6 +20,10 @@ is too thin to classify the overlapping slabs of the cut (#882).
 round centered on the bore's original floor edge and clips it at the new
 top. A shallow bore could come out too wide (#877).
 
+`loft::loft_developable` accepts equal circles on perpendicular planes
+with distinct centers on their common line less than a diameter apart.
+This includes the oloid (#888).
+
 `measure::volume` keeps more digits for a thin pipe swept along a helix.
 Evaluating the derivatives across a tiny section far from the origin could
 lose enough precision to shift the volume by several parts per million (#878).

@@ -22,6 +22,7 @@ use crate::{
     tol,
     topo::Brep,
 };
+mod crossing;
 
 /// Tangent directions closer than this are one direction.
 const SAME_DIRECTION: f64 = 1e-9;
@@ -259,7 +260,11 @@ fn angle_close(a: f64, b: f64) -> bool {
     d.min(TAU - d) <= SAME_DIRECTION
 }
 
-/// Lofts between two convex sections on parallel planes along the rulings that join points where
+/// For equal circles in perpendicular planes with centers on the intersection
+/// line and separated by less than a diameter, joins the contacts of common
+/// supporting planes. The hull has only `side` faces, fitted ruled splines.
+///
+/// Otherwise lofts between two convex sections on parallel planes along the rulings that join points where
 /// their tangents run the same way: the convex hull of the two outlines. A side between two
 /// parallel straight edges is a trapezoid, between a corner and a straight edge a triangle, between
 /// a corner and a curved edge a piece of the cone over that edge with its apex at the corner, and
@@ -272,6 +277,9 @@ pub fn loft_developable(sections: &[Section], feature: &str) -> Result<Brep> {
     }
     let normal = sections[0].frame.z;
     if sections[1].frame.z.cross(normal).norm() > tol::ANGULAR {
+        if sections[1].frame.z.dot(normal).abs() <= tol::ANGULAR {
+            return crossing::hull(&sections[0], &sections[1], feature);
+        }
         return invalid("a developable loft's sections lie on parallel planes");
     }
     let (profiles, along) = prepare(sections, None)?;
