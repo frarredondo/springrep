@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+Filleting every edge of a convex polyhedron can now round away a face,
+including a clipped corner or the top of a tapered block (#883).
+
 `edit::shell` can hollow a nearly complete ball at its flat cut when the
 inner sphere lies entirely below the cut and the opening seals (#881).
 

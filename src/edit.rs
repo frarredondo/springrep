@@ -28,7 +28,7 @@ mod delete;
 mod local;
 pub(crate) mod near;
 mod offset_convex;
-pub(crate) use offset_convex::rounded_polytope;
+pub(crate) use offset_convex::{rounded_past_faces, rounded_polytope};
 mod offset_drilled;
 mod offset_turned;
 mod parallel;

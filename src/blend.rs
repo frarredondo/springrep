@@ -1173,6 +1173,39 @@ fn blend_with(
             made => made,
         };
     }
+    if let Kind::Fillet { radius } = kind
+        && spines.is_empty()
+        && picked.len() == body.edge_ids().count()
+        && body
+            .face_ids()
+            .all(|f| matches!(body.face(f).surface, Surface::Plane(_)))
+    {
+        let picks: HashMap<_, _> = picked.iter().map(|pk| (pk.edge, &pk.pairs)).collect();
+        if picks.len() == picked.len() {
+            return blend_selected(
+                ctx,
+                body,
+                pairs,
+                skip,
+                picked.clone(),
+                kind,
+                feature,
+                spines,
+            )
+            .or_else(|e| match e {
+                Error::Unsupported(_) => {
+                    crate::edit::rounded_past_faces(ctx, body, radius, feature, |edge| {
+                        picks[&edge]
+                            .iter()
+                            .map(|&p| kind.face_name(feature, p))
+                            .collect()
+                    })
+                    .map_err(crate::error::unless_canceled(e))
+                }
+                _ => Err(e),
+            });
+        }
+    }
     blend_selected(ctx, body, pairs, skip, picked, kind, feature, spines)
 }
 

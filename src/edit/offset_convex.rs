@@ -253,6 +253,59 @@ pub(crate) fn rounded_polytope(
     checked(out)
 }
 
+/// When a face disappears, the centers of the inscribed balls still fill
+/// the intersection of the inward half-spaces. Clip the original convex
+/// body (which contains that intersection) and grow the remaining core.
+pub(crate) fn rounded_past_faces(
+    ctx: &crate::ctx::Ctx,
+    s: &Brep,
+    r: f64,
+    feature: &str,
+    names: impl Fn(EdgeId) -> std::collections::BTreeSet<FaceName>,
+) -> Result<Brep> {
+    let p = polytope(s)?;
+    let mut core = s.clone();
+    for &f in &p.faces {
+        ctx.poll()?;
+        let (n, h) = p.normal[&f];
+        let mut half = crate::boolean::half_space(s, n * (h - r), -n)?;
+        for g in half.face_ids().collect::<Vec<_>>() {
+            half.set_face_names(g, s.face(f).names.clone());
+        }
+        core = crate::boolean::twins::intersection_in(ctx, &core, &half)?;
+        if core.face_count() == 0 {
+            return unsupported("no room for the fillet ball");
+        }
+    }
+    let inner = polytope(&core)?;
+    if inner.faces.len() >= p.faces.len() {
+        return unsupported("no face closed");
+    }
+    let (mut out, faces, _) = grown_faces(&core, &inner, r, feature)?;
+    let original = |f: FaceId| {
+        let (m, k) = inner.normal[&f];
+        p.faces.iter().copied().find(|g| {
+            let (n, h) = p.normal[g];
+            m.dot(n) > 0. && m.cross(n).norm() < tol::ANGULAR && (k + r - h).abs() < tol::LINEAR
+        })
+    };
+    for (&(_, e), &f) in inner.edges.iter().zip(&faces[inner.faces.len()..]) {
+        let (a, b) = inner.sides[&e];
+        let pair = (original(a), original(b));
+        if let Some(&(_, old)) = p.edges.iter().find(|&&(_, id)| {
+            let (x, y) = p.sides[&id];
+            pair == (Some(x), Some(y)) || pair == (Some(y), Some(x))
+        }) {
+            out.face_mut(f).names = names(old);
+        } else {
+            out.face_mut(f).names = [FaceName::new(feature, "corner")].into_iter().collect();
+        }
+    }
+    let shell = out.add_shell(faces);
+    out.add_solid(vec![shell]);
+    checked(out)
+}
+
 /// The faces of polyhedron `p` of `s` grown by `d`, as [`grown_polytope`] builds them, in no shell
 /// yet: the solid built, its faces, and the moved face built for each face of `p`.
 pub(super) fn grown_faces(
@@ -452,6 +505,39 @@ pub(super) mod tests {
         boolean::intersection, math::Transform, measure, primitive, profile::Profile,
         sweep::extrude,
     };
+
+    #[test]
+    fn all_edge_rounds_can_erase_a_corner_cut_or_a_top() {
+        let round = |s: &Brep, r| {
+            crate::blend::fillet_edges(s, &convex_edges(s).unwrap(), r, "round").unwrap()
+        };
+        let block = primitive::block(&Frame::WORLD, Vec3::new(20., 14., 10.), "box").unwrap();
+        let (cut, _) = crate::boolean::split(&block, Vec3::X * 6., Vec3::new(2., 3., 6.)).unwrap();
+        // At r = 3 the center (r,r,r) is exactly r from the cut plane.
+        for r in [3., 4.] {
+            let out = round(&cut, r);
+            assert!(check::check(&out).is_empty());
+            // The core box, six face slabs, twelve quarter cylinders and eight octants.
+            let (a, b, c) = (20. - 2. * r, 14. - 2. * r, 10. - 2. * r);
+            let pi = std::f64::consts::PI;
+            let want = a * b * c
+                + 2. * r * (a * b + b * c + c * a)
+                + pi * r * r * (a + b + c)
+                + 4. * pi * r.powi(3) / 3.;
+            assert!((measure::volume(&out) - want).abs() < 1e-7);
+        }
+        let b = primitive::block(&Frame::WORLD, Vec3::new(24., 16., 20.), "box").unwrap();
+        let sides: Vec<_> = b
+            .face_ids()
+            .filter(|&f| matches!(&b.face(f).surface,Surface::Plane(p) if p.frame.z.z.abs()<0.5))
+            .collect();
+        let a = 15_f64.to_radians();
+        let tapered = crate::edit::draft(&b, &sides, &Frame::WORLD, a).unwrap();
+        let out = round(&tapered, 4.);
+        assert!(check::check(&out).is_empty());
+        let top = (8. * a.cos() - 4.) / a.sin() + 4.;
+        assert!((measure::bbox(&out).max.z - top).abs() < 1e-6);
+    }
 
     /// Each face's names with its surface's kind, counted.
     fn faces(b: &Brep) -> BTreeMap<(String, Vec<String>), usize> {
