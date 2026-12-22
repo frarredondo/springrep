@@ -8,6 +8,9 @@ bore even when the round's slab cannot be built (#902).
 `edit::move_faces_by` can translate a through bore into an open notch
 where it crosses the outside wall (#907).
 
+A shaft shoulder moved into a coaxial round groove trims the groove
+as the cylindrical land disappears (#914).
+
 Revolving an arc tangent to the axis now keeps the pole of a horn torus
 when placing the sketch away from the origin, including in STEP (#897).
 

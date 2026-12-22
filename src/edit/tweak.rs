@@ -374,6 +374,13 @@ pub(crate) fn offset_faces_traced(
 /// distance meet where the slabs leave a sharp corner (moved in at a convex edge, out at a concave
 /// one) or tangentially. Otherwise an error.
 fn slabbed(ctx: &Ctx, b: &Brep, by: &HashMap<FaceId, f64>) -> Result<Brep> {
+    let shoulder = if by.len() == 1 {
+        by.iter()
+            .next()
+            .and_then(|(&f, &d)| groove_shoulder(b, f, d))
+    } else {
+        None
+    };
     let refuse = || unsupported("moving faces whose slabs do not make the moved solid");
     let convex = crate::pick::convex_edges_in(ctx, b)?;
     let concave = crate::pick::concave_edges_in(ctx, b)?;
@@ -470,7 +477,7 @@ fn slabbed(ctx: &Ctx, b: &Brep, by: &HashMap<FaceId, f64>) -> Result<Brep> {
                 outside(p + n * d)
                     && (!whole || (1..8).any(|j| !outside(p + n * (d * j as f64 / 8.0))))
             });
-            if past {
+            if past && !shoulder.is_some_and(|edges| edges.contains(&e)) {
                 return Err(Error::InvalidInput(
                     "a face moved past the face it meets".into(),
                 ));
@@ -500,6 +507,60 @@ fn slabbed(ctx: &Ctx, b: &Brep, by: &HashMap<FaceId, f64>) -> Result<Brep> {
     }
     let cut = crate::boolean::twins::union_all_in(ctx, &cut.iter().collect::<Vec<_>>())?;
     crate::boolean::twins::difference_in(ctx, &grown, &cut)
+}
+
+/// A full annular shoulder moving into a coaxial round groove. The
+/// inner wall extends while the outer land disappears. Until the
+/// groove bottom the slab clips the round without reaching the stem.
+fn groove_shoulder(b: &Brep, f: FaceId, d: f64) -> Option<[EdgeId; 2]> {
+    let face = b.face(f);
+    let Surface::Plane(p) = &face.surface else {
+        return None;
+    };
+    let [outer, inner] = face.loops[..] else {
+        return None;
+    };
+    let n = if face.reversed { -p.frame.z } else { p.frame.z };
+    let rim = |lp| {
+        let [co] = b.lp(lp).coedges[..] else {
+            return None;
+        };
+        let e = b.coedge(co).edge;
+        let Some(Curve::Circle(c)) = &b.edge(e).curve else {
+            return None;
+        };
+        let wall = b.face(b.coedge_face(b.partner(co)?));
+        if wall.reversed || !matches!(wall.surface, Surface::Cylinder(_)) {
+            return None;
+        }
+        Some((e, c, wall))
+    };
+    let (a, large, wall) = rim(outer)?;
+    let (bore, small, _) = rim(inner)?;
+    if d >= 0. || large.frame.origin.dist(small.frame.origin) > tol::LINEAR {
+        return None;
+    }
+    for &lp in &wall.loops {
+        for &co in &b.lp(lp).coedges {
+            let other = b.face(b.coedge_face(b.partner(co)?));
+            if let Surface::Torus(t) = &other.surface
+                && other.reversed
+            {
+                let delta = t.frame.origin - large.frame.origin;
+                let depth = delta.dot(n);
+                if t.frame.z.cross(n).norm() <= tol::ANGULAR
+                    && delta.cross(n).norm() <= tol::LINEAR
+                    && (t.major - large.radius).abs() <= tol::LINEAR
+                    && t.major - t.minor > small.radius + tol::LINEAR
+                    && depth <= d + tol::LINEAR
+                    && d < depth + t.minor
+                {
+                    return Some([a, bore]);
+                }
+            }
+        }
+    }
+    None
 }
 
 /// Where points of `f`'s edges go in its surface's parameters, to first order, as each face moves

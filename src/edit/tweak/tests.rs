@@ -46,6 +46,31 @@ fn a_bore_translated_through_the_rim_opens_a_notch() {
     }
 }
 
+#[test]
+fn a_shoulder_can_trim_a_groove_at_its_bottom() {
+    use crate::{
+        boolean::{difference, union},
+        primitive::{cylinder, torus},
+    };
+    use std::f64::consts::PI;
+    let at = |z| Frame::WORLD.translated(Vec3::Z * z);
+    let base = cylinder(&at(-10.), 10., 14., "box").unwrap();
+    let tip = cylinder(&at(4.), 6., 6., "tip").unwrap();
+    let groove = torus(&Frame::WORLD, 10., 2., "groove").unwrap();
+    let part = difference(&union(&base, &tip).unwrap(), &groove).unwrap();
+    let out = move_faces_by(
+        &part,
+        &[face(&part, "end")],
+        &Transform::translation(-Vec3::Z * 4.),
+    )
+    .unwrap();
+    // Remove a quarter disk of area π swept around the axis at
+    // its centroid radius 10 − 8/(3π) from the two plain cylinders.
+    let volume = 1360. * PI - 2. * PI * PI * (10. - 8. / (3. * PI));
+    assert!((measure::volume(&out) - volume).abs() < 1e-7);
+    assert!((measure::area(&out) - 436. * PI - 20. * PI * PI).abs() < 1e-7);
+}
+
 // The 10 mm cube's top raised 5 mm: 10 · 10 · 15.
 #[test]
 fn raising_the_top_stretches_the_sides() {
