@@ -1943,7 +1943,11 @@ fn sample(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{geom::NurbsSurface, numeric::roots, primitive};
+    use crate::{
+        geom::{BSpline, NurbsSurface},
+        numeric::roots,
+        primitive,
+    };
 
     #[test]
     fn each_closed_extrusion_outline_is_drawn_once_from_the_face_start() {
@@ -2135,6 +2139,25 @@ mod tests {
             false,
         );
         assert!(matches!(drawn, Err(Error::Canceled)));
+    }
+
+    #[test]
+    fn a_range_past_the_turns_of_a_closed_spline_searched_is_left_to_its_chords() {
+        let corners = [Vec3::X, Vec3::Y, -Vec3::X, -Vec3::Y];
+        let closed = Curve::BSpline(BSpline::periodic_uniform(3, &corners).unwrap());
+        let period = closed.period().unwrap();
+        let turns = |start: f64, n: f64| {
+            let range = (start * period, (start + n) * period);
+            projected_spline(&closed, range, &Frame::WORLD).map(|(spline, shift)| {
+                let (from, to) = spline.domain;
+                assert!((from + shift - range.0).abs() <= 1e-12 * period);
+                (to - from) / period
+            })
+        };
+        for start in [0.0, 0.4, -1e-18, 3.7] {
+            assert!(turns(start, 1.0).is_some_and(|n| (n - 1.0).abs() <= 1e-12));
+        }
+        assert_eq!(turns(0.4, 2.0), None);
     }
 
     #[test]
