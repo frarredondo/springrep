@@ -27,7 +27,7 @@ pub use read::{
     Body, BodyCopy, Crossed, EdgeSource, Healing, Import, Material, PlacementAdjustment,
     ReadOptions, Separated, Tolerant, TurnedBound,
 };
-pub(crate) use topology::{PartFace, Parts, parts_of, rebuilt, sewn, solid_of};
+pub(crate) use topology::{PartFace, Parts, parts_of, rebuilt, sewn, sewn_sheet, solid_of};
 pub use write::{Instance, Part, WriteOptions};
 
 /// The functions of [`crate::ctx::step`]: each function of this module that can take a while,

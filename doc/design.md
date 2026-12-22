@@ -2333,6 +2333,11 @@ an edge only one of them uses is on the sheet's boundary. Each piece of faces jo
 one shell. A sheet's front is the side its faces' normals point to; `sheet::flipped` turns it over,
 reversing each face and each loop.
 
+`sheet::from_piece` makes a sheet of one face from a [`sew::Piece`](#sewing), the way for a caller to
+get a face of a surface it made itself. The piece goes through the sewing's own steps, which make its
+seams and poles, up to the point where a solid would be closed, and keeps its front. Healing would
+move a loop onto its surface, so one that starts more than `tol::LINEAR` off it is refused first.
+
 `check::check_sheet` holds a sheet to the rules of [Validity](#validity) with two changes: every
 non-degenerate edge is used once, on the boundary, or twice, by coedges that run opposite ways in
 faces of one shell, never more; and every shell is in no solid. The volume, inside-out and nesting

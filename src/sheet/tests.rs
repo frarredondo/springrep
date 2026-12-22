@@ -1,5 +1,6 @@
 mod filling;
 mod lofting;
+mod pieces;
 mod sweeping;
 
 use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2, PI, TAU};

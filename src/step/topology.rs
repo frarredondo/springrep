@@ -3234,6 +3234,21 @@ fn turned_round(raw: &Raw, turned: &[(SolidId, ShellId, bool)]) -> Raw {
 
 /// The arena of a solid read as `raw`, as the file orients it, unchecked.
 fn build(raw: &Raw, ranges: &[(f64, f64)], tolerated: Option<&heal::Tolerated>) -> Result<Brep> {
+    let (mut b, shells) = build_shells(raw, ranges, tolerated)?;
+    b.add_solid(shells);
+    // A solid that touches itself along an edge uses it four times; the file does not say which
+    // faces pair across the material there, the faces round it do.
+    b.pair_radial();
+    rejoin(&mut b);
+    Ok(b)
+}
+
+/// The faces of `raw` in its shells, which are in no solid yet.
+fn build_shells(
+    raw: &Raw,
+    ranges: &[(f64, f64)],
+    tolerated: Option<&heal::Tolerated>,
+) -> Result<(Brep, Vec<ShellId>)> {
     let mut bld = Builder::new(raw, ranges);
     for (&v, &x) in &raw.held {
         bld.b.set_vertex_tolerance(bld.vertices[v], x);
@@ -3260,17 +3275,16 @@ fn build(raw: &Raw, ranges: &[(f64, f64)], tolerated: Option<&heal::Tolerated>) 
         base += sh.len();
         shells.push(b.add_shell(ids));
     }
-    b.add_solid(shells);
-    // A solid that touches itself along an edge uses it four times; the file does not say which
-    // faces pair across the material there, the faces round it do.
-    b.pair_radial();
-    // The tracks above follow each edge's samples point to point, the arena its curve; where
-    // the two part, on a spline, a coedge starts where the one before it ends in the arena.
+    Ok((b, shells))
+}
+
+/// Starts each coedge of `b` where the one before it ends. The tracks [`build_shells`] lays follow
+/// each edge's samples point to point, the arena its curve, and the two part on a spline.
+fn rejoin(b: &mut Brep) {
     let loops: Vec<_> = b.face_ids().flat_map(|f| b.face(f).loops.clone()).collect();
     for lp in loops {
         b.rejoin_loop(lp);
     }
-    Ok(b)
 }
 
 /// An AP242 `TESSELLATED_SOLID`: each triangle of its `TRIANGULATED_FACE`s and
@@ -3440,7 +3454,15 @@ pub(super) fn sew(ctx: &Ctx, geo: &mut Geometry, tolerance: f64) -> Result<Brep>
 
 /// The faces of `raw`, each with its own vertices and edges, sewn into one solid as [`sew`] does,
 /// polling `ctx` as it goes.
-fn sew_raw(ctx: &Ctx, mut raw: Raw, tolerance: f64) -> Result<Brep> {
+fn sew_raw(ctx: &Ctx, raw: Raw, tolerance: f64) -> Result<Brep> {
+    let (raw, ranges) = joined(ctx, raw, tolerance)?;
+    assemble(ctx, &raw, &ranges, None)
+}
+
+/// The faces of `raw`, each with its own vertices and edges, in one shell: points within
+/// `tolerance` of each other one, edges that then lie together one, the faces turned to agree
+/// across them and healed. With each edge's range on its curve.
+fn joined(ctx: &Ctx, mut raw: Raw, tolerance: f64) -> Result<(Raw, Vec<(f64, f64)>)> {
     raw.vertex_sources = Vec::new();
     // Points within the tolerance of each other are one, at their mean.
     let n = raw.points.len();
@@ -3643,7 +3665,7 @@ fn sew_raw(ctx: &Ctx, mut raw: Raw, tolerance: f64) -> Result<Brep> {
     }
     raw.shells = vec![(0..raw.faces.len()).collect()];
     let (ranges, _) = heal::heal_remembering(ctx, &mut raw, &mut heal::Held::default())?;
-    assemble(ctx, &raw, &ranges, None)
+    Ok((raw, ranges))
 }
 
 /// `b` with each vertex at `points[v]`, each edge on `curves[e]` and each face on `surfaces[f]`,
@@ -3823,6 +3845,24 @@ pub(crate) fn sewn(ctx: &Ctx, parts: &Parts, tolerance: f64) -> Result<Brep> {
     let mut out = sew_raw(ctx, raw, tolerance)?;
     named(&mut out, parts, &order);
     Ok(out)
+}
+
+/// [`sewn`], as a sheet: the faces in one shell of no solid, facing as `parts` has them, so an edge
+/// may be one face's alone.
+pub(crate) fn sewn_sheet(ctx: &Ctx, parts: &Parts, tolerance: f64) -> Result<Brep> {
+    let (raw, order) = raw_of(parts);
+    let (raw, ranges) = joined(ctx, raw, tolerance)?;
+    let (mut out, _) = build_shells(&raw, &ranges, None)?;
+    rejoin(&mut out);
+    named(&mut out, parts, &order);
+    let issues = check::check_sheet_in(ctx, &out)?;
+    if issues.is_empty() {
+        Ok(out)
+    } else {
+        Err(Error::InvalidResult(
+            issues.into_iter().map(|i| i.message).collect(),
+        ))
+    }
 }
 
 /// Gives each face of `out`, built in `order` from `parts`, its part's names.

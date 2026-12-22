@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+`sheet::from_piece` makes a sheet of one face from a `sew::Piece`, so a caller
+with a surface of its own, such as a B-spline fitted to measured points, can
+have a face of it. A loop more than the linear tolerance off the surface is
+refused as invalid. `sew::sew` refuses a piece with no loop as invalid too,
+where it panicked (#666).
+
 `edit::offset` can shrink a block with rounded edges and a shallow blind
 bore even when the round's slab cannot be built (#902).
 

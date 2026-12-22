@@ -1,6 +1,7 @@
 //! Solids sewn from pieces of given surfaces: each [`Piece`] a surface and the loops of curves that
 //! bound it, and [`sew`] joins the pieces along the edges they share into one closed solid, as a
-//! STEP file's open shells are sewn (doc/design.md, "Sewing").
+//! STEP file's open shells are sewn (doc/design.md, "Sewing"). [`crate::sheet::from_piece`] makes a
+//! sheet of one piece.
 
 use std::f64::consts::TAU;
 
@@ -10,7 +11,7 @@ use crate::{
     error::invalid,
     geom::{Circle, Curve, NurbsCurve, NurbsSurface, Plane, Surface},
     math::{Frame, Point3, Vec2, Vec3},
-    step::{PartFace, Parts, sewn},
+    step::{PartFace, Parts, sewn, sewn_sheet},
     tol,
     topo::{Brep, FaceName},
 };
@@ -160,6 +161,10 @@ impl Piece {
             name: name.into(),
             reversed: Some(false),
         })
+    }
+
+    pub(crate) fn name(&self) -> &str {
+        &self.name
     }
 
     /// The loops that bound the piece, the outer loop first.
@@ -381,6 +386,69 @@ pub(crate) fn sew_in(
     if pieces.is_empty() {
         return invalid("nothing to sew");
     }
+    let b = sewn(ctx, &parts_of(ctx, pieces, tolerance, names)?, tolerance)?;
+    let issues = check::check(&b);
+    if issues.is_empty() {
+        Ok(b)
+    } else {
+        Err(Error::InvalidResult(
+            issues.into_iter().map(|i| i.to_string()).collect(),
+        ))
+    }
+}
+
+/// `piece` alone as a checked sheet of one face named `name`, its front the piece's. Its loops must
+/// lie on its surface: healing would otherwise move them there.
+pub(crate) fn sheet_of(ctx: &Ctx, piece: &Piece, name: FaceName) -> Result<Brep> {
+    let name = [name].into();
+    let parts = parts_of(ctx, std::slice::from_ref(piece), tol::LINEAR, |_| {
+        std::collections::BTreeSet::clone(&name)
+    })?;
+    for (l, lp) in piece.loops.iter().enumerate() {
+        ctx.poll()?;
+        let off = off_surface(&piece.surface, lp);
+        if off > tol::LINEAR {
+            return invalid(format!(
+                "loop {l} of the piece ({}) leaves its surface by {off:.1e} mm",
+                piece.name
+            ));
+        }
+    }
+    sewn_sheet(ctx, &parts, tol::LINEAR)
+}
+
+/// How far a loop strays from `s`, at samples of its spans. Each is projected near the one before,
+/// which a loop on the surface follows, and over the whole surface where that leaves a gap.
+fn off_surface(s: &Surface, lp: &[Span]) -> f64 {
+    let gap = |p: Point3, uv: Vec2| s.eval(uv.x, uv.y).dist(p);
+    let (mut off, mut last) = (0.0_f64, None);
+    for p in lp.iter().flat_map(|sp| sp.samples(8)) {
+        let near = last.map(|uv| s.project_near(p, uv));
+        let uv = match near {
+            Some(uv) if gap(p, uv) <= tol::LINEAR => uv,
+            _ => {
+                let far = s.project(p);
+                near.filter(|&uv| gap(p, uv) <= gap(p, far)).unwrap_or(far)
+            }
+        };
+        let g = gap(p, uv);
+        if !g.is_finite() {
+            return f64::INFINITY;
+        }
+        off = off.max(g);
+        last = Some(uv);
+    }
+    off
+}
+
+/// `pieces` as faces with points and edges of their own, for [`sewn`] to join: holes turned
+/// against their outer loops, and circular spans split at each other's ends.
+fn parts_of(
+    ctx: &Ctx,
+    pieces: &[Piece],
+    tolerance: f64,
+    names: impl Fn(usize) -> std::collections::BTreeSet<FaceName>,
+) -> Result<Parts> {
     let mut parts = Parts::default();
     let rims: Vec<_> = pieces
         .iter()
@@ -392,6 +460,9 @@ pub(crate) fn sew_in(
         .collect();
     for (k, piece) in pieces.iter().enumerate() {
         ctx.poll()?;
+        if piece.loops.is_empty() {
+            return invalid(format!("piece {k} ({}) has no loop", piece.name));
+        }
         let reversed = piece.runs_clockwise();
         let mut loops = Vec::new();
         for (l, lp) in piece.loops.iter().enumerate() {
@@ -440,15 +511,7 @@ pub(crate) fn sew_in(
             shell: 0,
         });
     }
-    let b = sewn(ctx, &parts, tolerance)?;
-    let issues = check::check(&b);
-    if issues.is_empty() {
-        Ok(b)
-    } else {
-        Err(Error::InvalidResult(
-            issues.into_iter().map(|i| i.to_string()).collect(),
-        ))
-    }
+    Ok(parts)
 }
 
 #[cfg(test)]
