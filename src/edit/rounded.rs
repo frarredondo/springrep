@@ -33,6 +33,17 @@ fn concave_apex(s: &Brep, f: FaceId) -> bool {
 /// edge rounded at `d`, or, where that cannot be followed, `s` less the points within `d` of its
 /// faces, concave edges and concave corners. A solid the distance splits keeps every piece.
 pub(super) fn shrunk(ctx: &Ctx, s: &Brep, d: f64, feature: &str) -> Result<Brep> {
+    // If the round reaches the new top before reaching the wall, a fillet
+    // of the moved faces can slide its centre off the original floor rim.
+    // Cut the tube about that rim instead, clipped by the top's slab.
+    for f in s.face_ids() {
+        ctx.poll()?;
+        if matches!(s.face(f).surface, Surface::Cylinder(_))
+            && super::offset_drilled::blind(s, f, d).is_some()
+        {
+            return near_inside(ctx, s, &[], d, feature);
+        }
+    }
     moved_and_rounded(ctx, s, &[], -d, feature)
         .or_else(|e| near_inside(ctx, s, &[], d, feature).map_err(crate::error::unless_canceled(e)))
 }

@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+`edit::offset` shrinking a solid past the depth of a blind bore keeps the
+round centered on the bore's original floor edge and clips it at the new
+top. A shallow bore could come out too wide (#877).
+
 ## 2.6.0
 
 `step::write`, `step::write_with` and `step::write_faces` write an arena of

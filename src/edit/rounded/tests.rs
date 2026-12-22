@@ -65,6 +65,23 @@ fn a_block_shrunk_keeps_its_edges_sharp() {
 }
 
 #[test]
+fn shrinking_a_shallow_bore_clips_the_round_at_the_new_top() {
+    let stock = primitive::block(&Frame::WORLD, Vec3::new(20., 20., 10.), "stock").unwrap();
+    for depth in [0.008, 0.5, 1., 1.5] {
+        let base = Frame::new(Vec3::new(10., 10., 10. - depth), Vec3::Z, Vec3::X).unwrap();
+        let drill = primitive::cylinder(&base, 3., depth + 1., "drill").unwrap();
+        let b = boolean::difference(&stock, &drill).unwrap();
+        let out = offset(&b, -1., "shrink").unwrap();
+        assert!(crate::check::check(&out).is_empty());
+        // At z below the original floor the bore radius is 3 + sqrt(1 - z²).
+        // Integrate the disk down to z = 1; above the floor its radius is 4.
+        let disk = |z: f64| 10. * z - z.powi(3) / 3. + 3. * (z * (1. - z * z).sqrt() + z.asin());
+        let void = PI * (disk(1.) - disk((1. - depth).max(0.)) + 16. * (depth - 1.).max(0.));
+        close(measure::volume(&out), 18. * 18. * 8. - void);
+    }
+}
+
+#[test]
 fn an_l_prism_shrunk_rounds_its_concave_edge_both_ways() {
     // The section 150 in area and 70 round, shrunk by d: A − P·d + k·d², where each of the five
     // convex right corners gives back d² and the concave one, rounded, takes π·d²/4; 8 − 2d tall.
