@@ -31,6 +31,9 @@ well past the point where it turns away from the viewer (#892).
 `sew::sew` matches circular boundaries whose pieces put their seams
 at different angles (#903).
 
+Booleans can retry a failed cylinder crossing without redundant
+rational arc joins and with free seams away from the crossing (#911).
+
 `sweep::helix` no longer leaves a vanishingly short edge when a pipe
 ends just past a whole turn (#901).
 

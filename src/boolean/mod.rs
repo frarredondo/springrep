@@ -228,6 +228,17 @@ fn combined(ctx: &Ctx, a: &Brep, b: &Brep, op: Op, facts: &Known) -> Result<Brep
     if err == Error::Canceled {
         return Err(err);
     }
+    if facts.contacts.is_empty() && matches!(err, Error::InvalidResult(_)) {
+        let (left, right) = (reseamed(a, b), reseamed(b, a));
+        if left.is_some() || right.is_some() {
+            let (a, b) = (left.as_ref().unwrap_or(a), right.as_ref().unwrap_or(b));
+            match combined_as(ctx, a, b, op, facts).and_then(|out| not_lost(a, b, op, out)) {
+                Err(Error::Canceled) => return Err(Error::Canceled),
+                Ok(out) => return Ok(out),
+                Err(_) => {}
+            }
+        }
+    }
     // Shapes a hair off each other that the boolean could not place, retried with them on one
     // surface: the answer then differs from the exact one by at most the gap times their area.
     match snap::snapped(a, b, snap::Reach::Grazing) {
@@ -236,6 +247,100 @@ fn combined(ctx: &Ctx, a: &Brep, b: &Brep, op: Op, facts: &Known) -> Result<Brep
             .map_err(crate::error::unless_canceled(err)),
         None => Err(err),
     }
+}
+
+/// Near the two branch points of crossing cylinders a seam can
+/// intersect both branches within the same grazing band. Move only
+/// free seams, and only after the original arrangement failed.
+fn reseamed(b: &Brep, other: &Brep) -> Option<Brep> {
+    if let Some(out) = round_extrusion(b) {
+        return Some(out);
+    }
+    let mut out = None;
+    for f in b.face_ids() {
+        if let Surface::Cylinder(c) = &b.face(f).surface
+            && other.face_ids().any(|g| {
+                matches!(&other.face(g).surface, Surface::Cylinder(k)
+                    if (c.radius - k.radius).abs() <= tol::LINEAR
+                        && c.frame.z.cross(k.frame.z).norm() > tol::ANGULAR)
+            })
+            && b.band_turns_freely(f, &c.frame)
+        {
+            let angle = PI / 4.;
+            let turn = crate::math::Transform::rotation(c.frame.origin, c.frame.z, angle);
+            out.get_or_insert_with(|| b.clone())
+                .turn_seam(f, &turn, angle);
+        }
+    }
+    out
+}
+
+/// With two disk caps and every wall on one cylinder, the joins of
+/// rational arcs are redundant seams. Preserve the common wall names.
+fn round_extrusion(b: &Brep) -> Option<Brep> {
+    if b.solid_ids().count() != 1 {
+        return None;
+    }
+    let mut caps = Vec::new();
+    let mut wall = None;
+    for f in b.face_ids() {
+        let face = b.face(f);
+        if face.loops.len() != 1 {
+            return None;
+        }
+        match &face.surface {
+            Surface::Plane(p) => caps.push((
+                p.frame.origin,
+                if face.reversed { -p.frame.z } else { p.frame.z },
+                &face.names,
+            )),
+            Surface::Extrusion(e) => {
+                let Curve::Nurbs(n) = &e.curve else {
+                    return None;
+                };
+                let (lo, hi) = n.domain();
+                let arc = crate::sew::simplest(crate::sew::Span::new(e.curve.clone(), lo, hi));
+                let Curve::Circle(c) = arc.curve else {
+                    return None;
+                };
+                if c.frame.z.cross(e.dir).norm() > tol::ANGULAR {
+                    return None;
+                }
+                let (first, names) = wall.get_or_insert((c.clone(), &face.names));
+                if *names != &face.names
+                    || (c.radius - first.radius).abs() > tol::LINEAR
+                    || (c.frame.origin - first.frame.origin)
+                        .cross(first.frame.z)
+                        .norm()
+                        > tol::LINEAR
+                    || c.frame.z.cross(first.frame.z).norm() > tol::ANGULAR
+                {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+    }
+    let (circle, names) = wall?;
+    let &[(a, n, lower), (z, m, upper)] = caps.as_slice() else {
+        return None;
+    };
+    if (m + n).norm() > tol::ANGULAR || m.cross(circle.frame.z).norm() > tol::ANGULAR {
+        return None;
+    }
+    let o = circle.frame.origin;
+    let frame = Frame::from_axis(o + m * (a - o).dot(m), m).ok()?;
+    let mut out = crate::primitive::cylinder(&frame, circle.radius, (z - a).dot(m), "").ok()?;
+    for f in out.face_ids().collect::<Vec<_>>() {
+        let face = out.face(f);
+        let set = match &face.surface {
+            Surface::Plane(p) if (p.frame.z.dot(m) > 0.) != face.reversed => upper,
+            Surface::Plane(_) => lower,
+            _ => names,
+        };
+        out.set_face_names(f, set.clone());
+    }
+    Some(out)
 }
 
 /// `out`, the result of `op` on `a` and `b`, unless it is empty where the two share material.

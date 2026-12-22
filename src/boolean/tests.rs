@@ -26,6 +26,43 @@ fn assert_valid_parts(parts: &[(Brep, Vec<FaceId>)], volumes: &[f64]) {
 }
 
 #[test]
+fn a_rational_circle_seam_near_a_cylinder_branch_point() {
+    let (s, c) = 37f64.to_radians().sin_cos();
+    let axis = Vec3::new(s, 0., c);
+    let tilted = Frame::from_axis(axis * -30., axis).unwrap();
+    let tool = crate::primitive::cylinder(&tilted, 6., 60., "tool").unwrap();
+    let ends = [
+        Vec2::new(6., 0.),
+        Vec2::new(0., 6.),
+        Vec2::new(-6., 0.),
+        Vec2::new(0., -6.),
+    ];
+    let profile = Profile::outline(
+        (0..4)
+            .map(|i| {
+                let (a, b) = (ends[i], ends[(i + 1) % 4]);
+                NamedSegment::new(
+                    Segment::Bezier {
+                        ctrl: vec![a, a + b, b],
+                        weights: vec![1., std::f64::consts::FRAC_1_SQRT_2, 1.],
+                    },
+                    "side",
+                )
+            })
+            .collect(),
+    );
+    for angle in [89.91_f64, 89.99991] {
+        let (y, x) = angle.to_radians().sin_cos();
+        let frame = Frame::new(-Vec3::Z * 30., Vec3::Z, Vec3::new(x, y, 0.)).unwrap();
+        let body = extrude(&profile, &frame, 60., "body").unwrap();
+        let out = union(&body, &tool).unwrap();
+        // At height y the overlap is a rhombus of area 4(r²-y²)/sin θ.
+        let volume = 2. * PI * 36. * 60. - 16. * 216. / (3. * s);
+        assert!((measure::volume(&out) - volume).abs() < 1e-6);
+    }
+}
+
+#[test]
 fn outer_parts_at_an_edge_keep_the_void_and_map_faces() {
     let first = block([0.0; 3], [10.0; 3]);
     let second = block([10.0, 10.0, 0.0], [20.0, 20.0, 10.0]);
