@@ -22,6 +22,11 @@ when the face covers its whole profile. The bands guarding its curved trims
 reach past the profile's ends, where the face has no points, and the twin was
 refused for not reaching there. Such faces have been refused since 2.6.0 (#924).
 
+A boolean can now cut a flat floor within the tolerance of a hole's rim where
+the rim turns back on a shallow bore. The floor's curve on the bore was not cut
+where it leaves the bore's face into the hole, and the cut failed with edges
+used by one face (#891).
+
 Revolving an arc tangent to the axis now keeps the pole of a horn torus
 when placing the sketch away from the origin, including in STEP (#897).
 

@@ -2041,6 +2041,7 @@ impl<'a> Work<'a> {
                 cuts.entry((fa.min(fb), fa.max(fb))).or_default().push(bi);
             }
         }
+        let mut placed = Vec::with_capacity(hits.len());
         for h in hits {
             let (mut p, mut t, mut on) = (h.p, h.t, None);
             // The steepest crossing, then one on an exact curve, then the nearest. Crossings as
@@ -2084,7 +2085,66 @@ impl<'a> Work<'a> {
             if h.sine <= tol::TANGENT {
                 self.met.push((v, h.base, h.face));
             }
+            placed.push((h, v));
         }
+        for (h, v) in placed {
+            let own = edge_faces.get(&h.base).map_or(&[][..], Vec::as_slice);
+            for &f in own {
+                let key = (f.min(h.face), f.max(h.face));
+                for &ci in cuts.get(&key).map_or(&[][..], Vec::as_slice) {
+                    for p in self.crossings_beside(ci, h, v, own) {
+                        self.vertex(p);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Where intersection curve `ci` crosses the edge of hit `h` at no vertex, either side of where
+    /// it passes the hit's vertex `v` too far off to be cut there. An edge that dips through a face
+    /// by no more than the tolerance meets it once, though it crosses it on both sides of the dip.
+    /// Between the two crossings the curve lies outside the edge's other face by the dip's depth
+    /// over the sine between the faces it is cut from, however far that is: it is cut at each.
+    fn crossings_beside(&self, ci: usize, h: Hit, v: usize, own: &[usize]) -> Vec<Point3> {
+        let (cut, edge) = (&self.bases[ci], &self.bases[h.base]);
+        let (Some(c), Some(e), BaseKind::Cut { fa, fb, .. }, [f, g]) =
+            (&cut.curve, &edge.curve, cut.kind, own)
+        else {
+            return Vec::new();
+        };
+        let pair = (fa.min(fb), fa.max(fb));
+        let cut_at = |u: usize, p: Point3| {
+            let met = self.meetings.get(&u).into_iter().flatten();
+            let reach = met.filter(|m| (m.0, m.1) == pair).map(|m| m.2);
+            self.pool[u].dist(p) <= reach.fold(self.vtol[u], f64::max)
+        };
+        let (_, s) = csi::curve_distance(c, cut.range, self.pool[v]);
+        let q = c.eval(s);
+        let on_edge = |p: Point3| csi::curve_distance(e, edge.range, p).1;
+        let dips = csi::signed_distance(&self.faces[h.face].dom.surface, e.eval(on_edge(q)));
+        if cut_at(v, q) || dips.abs() > tol::LINEAR || self.cut_inside_both(ci, q) {
+            return Vec::new();
+        }
+        let across = &self.faces[if *f == fa || *f == fb { *g } else { *f }]
+            .dom
+            .surface;
+        let before = csi::curve_surface(c, (cut.range.0, s), across).ts;
+        let after = csi::curve_surface(c, (s, cut.range.1), across).ts;
+        let round = |x: Option<&f64>| x.copied().filter(|_| cut.closed);
+        let sides = [
+            before.last().copied().or(round(after.last())),
+            after.first().copied().or(round(before.first())),
+        ];
+        sides
+            .into_iter()
+            .flatten()
+            .filter_map(|x| {
+                let p = c.eval(x);
+                let t = on_edge(p);
+                let (p, ..) = self.crossing(ci, Hit { p, t, ..h }, own)?;
+                (0..self.pool.len()).all(|u| !cut_at(u, p)).then_some(p)
+            })
+            .collect()
     }
 
     /// Where intersection curve `ci`, of one of the faces `own` of the hit's edge and the hit's face,
