@@ -2165,6 +2165,19 @@ mod tests {
     }
 
     #[test]
+    fn a_strokes_search_for_its_own_crossings_can_be_canceled() {
+        // Seen from the side, the post's rim lies on itself.
+        let post = primitive::cylinder(&Frame::WORLD, 17.5, 60.0, "post").unwrap();
+        let across = Frame::new(Vec3::new(-40.0, 0.0, 0.0), Vec3::X, Vec3::Y).unwrap();
+        let cope = primitive::cylinder(&across, 20.0, 80.0, "cope").unwrap();
+        let coped = crate::boolean::difference(&post, &cope).unwrap();
+        // The rest of the drawing polls about 1400 times.
+        let ctx = Ctx::canceling_at(2000);
+        let drawn = crate::ctx::draw::scene(&ctx, &[&coped], Vec3::Y, 0.01, false);
+        assert!(matches!(drawn, Err(Error::Canceled)));
+    }
+
+    #[test]
     fn an_axial_view_of_a_tilted_cylinder_draws_no_generators() {
         let frame = Frame::new(Vec3::ZERO, Vec3::new(1.0, 2.0, 3.0), Vec3::X).unwrap();
         let body = primitive::cylinder(&frame, 5.0, 2.0, "post").unwrap();
