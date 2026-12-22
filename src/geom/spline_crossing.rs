@@ -473,3 +473,48 @@ pub(crate) fn search(mut searches: Vec<Search>, keep: &dyn Fn(&Vec2) -> bool) ->
     }
     finest.map(|(_, p)| p)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// y = x²/10 for |x| ≤ 1, a loop back below it, and y = x²/10 + `slope`·(x − `at`).
+    fn there_and_back(slope: f64, at: f64) -> Spline {
+        let line = |x: f64| slope * (x - at);
+        let points = [
+            (-1.0, 0.1),
+            (-1.0 / 3.0, -0.1 / 3.0),
+            (1.0 / 3.0, -0.1 / 3.0),
+            (1.0, 0.1),
+            (4.0, 1.0),
+            (-4.0, 4.0),
+            (-1.0, 0.1 + line(-1.0)),
+            (-1.0 / 3.0, -0.1 / 3.0 + line(-1.0 / 3.0)),
+            (1.0 / 3.0, -0.1 / 3.0 + line(1.0 / 3.0)),
+            (1.0, 0.1 + line(1.0)),
+        ];
+        Spline {
+            degree: 3,
+            knots: [vec![0.0; 4], vec![1.0; 3], vec![2.0; 3], vec![3.0; 4]].concat(),
+            homogeneous: points.iter().map(|&(x, y)| [x, y, 0.0, 1.0]).collect(),
+            domain: (0.0, 3.0),
+        }
+    }
+
+    #[test]
+    fn strands_that_cross_at_a_slight_angle_are_found_wherever_they_do() {
+        // An angle above `tol::TANGENT` is a crossing, however near the strands stay to each other.
+        for slope in [1.05e-6, 1.6e-6, 1e-5, 1e-3] {
+            for k in 0..200 {
+                let at = 0.009 * (f64::from(k) - 99.5);
+                let beside = |t: f64| (2.0 * t - 1.0 - at).abs() < 0.05;
+                assert!(
+                    own_crossings(&there_and_back(slope, at))
+                        .iter()
+                        .any(|&(a, b)| beside(a) && beside(b - 2.0)),
+                    "slope {slope} at x = {at}"
+                );
+            }
+        }
+    }
+}
