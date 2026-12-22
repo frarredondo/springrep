@@ -130,6 +130,24 @@ pub(super) fn offset_curve(
     let surface = &sheet.face(sheet.coedge_face(c)).surface;
     let outward = |t| coedge_normal(sheet, c, t);
     let (p0, p1) = (curve.eval(range.0), curve.eval(range.1));
+    // The normal along a parallel of a surface of revolution turns with
+    // the parallel. Its offset is another circle with the same parameter.
+    if let (Curve::Circle(c), Surface::Revolution(rev)) = (curve, surface)
+        && c.frame.z.cross(rev.axis).norm() <= tol::ANGULAR
+        && (c.frame.origin - rev.origin).cross(rev.axis).norm() <= tol::LINEAR
+    {
+        let radial = (p0 - c.frame.origin)
+            .unit()
+            .ok_or_else(|| Error::InvalidInput("a rim on the axis".into()))?;
+        let delta = outward(range.0) * d;
+        let radius = c.radius + delta.dot(radial);
+        if radius > tol::LINEAR {
+            return Ok(Curve::Circle(crate::geom::Circle {
+                frame: c.frame.translated(c.frame.z * delta.dot(c.frame.z)),
+                radius,
+            }));
+        }
+    }
     if let Curve::Line(l) = curve {
         let n = outward(range.0);
         if plane_fixed(surface, p0, p1, n) {

@@ -378,6 +378,38 @@ fn an_outward_offset_of_a_cone_joined_from_halves_caps_its_apex() {
 }
 
 #[test]
+fn thickening_a_revolved_parabola_keeps_circular_rims_for_step() {
+    let curve = BSpline::new(
+        2,
+        vec![0., 0., 0., 1., 1., 1.],
+        vec![
+            Vec3::new(5., -2., 0.),
+            Vec3::new(3., 0., 0.),
+            Vec3::new(5., 2., 0.),
+        ],
+    )
+    .unwrap();
+    let run = [NamedSegment::new(
+        Segment::Spline {
+            curve,
+            reversed: false,
+        },
+        "side",
+    )];
+    let s = sheet::revolve(&run, &Frame::WORLD, Vec3::ZERO, Vec3::Y, TAU, "body").unwrap();
+    let out = thicken(&s, 0.25, 0.25, Corners::Sharp, "wall").unwrap();
+    // At each end the meridian has slope ±1, so each parallel
+    // moves radially by the wall distance divided by √2.
+    for r in [5. - 0.25 * FRAC_1_SQRT_2, 5. + 0.25 * FRAC_1_SQRT_2] {
+        assert!(out.edge_ids().any(|id| {
+            matches!(&out.edge(id).curve, Some(Curve::Circle(c))
+                if (c.radius - r).abs() < tol::LINEAR)
+        }));
+    }
+    crate::step::write(&out, "wall").unwrap();
+}
+
+#[test]
 fn an_hourglass_meeting_at_one_apex_is_offset_without_a_cap() {
     // Two nappes of one double cone, each from radius 2 to the apex over 3. Moved d out along
     // (3, 2)/L, each runs from radius 2 + 3d/L at its rim to 13d/3L where the two meet.
