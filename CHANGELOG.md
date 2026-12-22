@@ -62,6 +62,10 @@ curved face beside it ends on it. The outline could stop beside the edge, and
 the edge, such as the rim of a coped post, was then drawn hidden or visible
 well past the point where it turns away from the viewer (#892).
 
+`draw::scene` and `draw::hidden_lines` also cut an edge or an outline where
+it crosses itself in the drawing. The far part of a coped post's rim, which
+passes behind the near part, was drawn visible past that crossing (#917).
+
 `sew::sew` matches circular boundaries whose pieces put their seams
 at different angles (#903).
 
