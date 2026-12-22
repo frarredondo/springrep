@@ -2421,3 +2421,104 @@ fn a_short_arc_of_a_large_circle_keeps_its_visibility_cuts() {
         );
     }
 }
+
+/// The lengths drawn visible and hidden, seen along `d`, of `body`'s edges whose curve `is_rim`
+/// picks. A point of them must be visible where `turned(p) < 0` and hidden where it is above 0.
+fn rim_lengths(
+    body: &Brep,
+    d: Vec3,
+    is_rim: impl Fn(&Curve) -> bool,
+    turned: impl Fn(Point3) -> f64,
+) -> [f64; 2] {
+    let mut lengths = [0.0; 2];
+    for piece in scene(&[body], d, CHORD, false).unwrap() {
+        let edge = matches!(piece.source, Source::Edge(_));
+        if !edge || !piece.curve.as_ref().is_some_and(|(c, ..)| is_rim(c)) {
+            continue;
+        }
+        for &p in &piece.points {
+            let past = if piece.visible { turned(p) } else { -turned(p) };
+            assert!(past <= 1e-6, "{d:?}: {p:?} is {past} past the turn");
+        }
+        let length: f64 = piece.points.windows(2).map(|w| w[0].dist(w[1])).sum();
+        lengths[usize::from(!piece.visible)] += length;
+    }
+    lengths
+}
+
+#[test]
+fn a_coped_posts_rim_is_seen_just_where_the_posts_side_faces_the_viewer() {
+    let across = Frame::new(Vec3::new(-40.0, 0.0, 0.0), Vec3::X, Vec3::Y).unwrap();
+    let cope = cylinder(&across, 20.0, 80.0, "cope").unwrap();
+    for radius in [17.5, 10.0] {
+        let post = cylinder(&Frame::WORLD, radius, 60.0, "post").unwrap();
+        let coped = difference(&post, &cope).unwrap();
+        // The rim is z = √(400 − y²) round the post, alike on either side of any plane through
+        // the post's axis, and the sum over whole turns converges faster than any power of n.
+        let n = 720;
+        let half = (0..n)
+            .map(|k| {
+                let (sin, cos) = (TAU * f64::from(k) / f64::from(n)).sin_cos();
+                let z = (400.0 - (radius * sin).powi(2)).sqrt();
+                radius.hypot(radius * radius * sin * cos / z) * PI / f64::from(n)
+            })
+            .sum::<f64>();
+        for (x, y, z) in [
+            (-1.0, 1.0, -1.0),
+            (2.0, 1.0, -3.0),
+            (3.0, -1.0, -4.0),
+            (-3.0, -1.0, -4.0),
+            (-1.0, -3.0, -6.0),
+        ] {
+            let d = Vec3::new(x, y, z);
+            let turned = |p: Point3| (p.x * x + p.y * y) / x.hypot(y);
+            let is_rim = |c: &Curve| matches!(c, Curve::Intersection(_));
+            for length in rim_lengths(&coped, d, is_rim, turned) {
+                assert!(
+                    (length - half).abs() <= CHORD,
+                    "radius {radius}, view {d:?}: {length}, not {half}"
+                );
+            }
+            for piece in scene(&[&coped], d, CHORD, false).unwrap() {
+                if piece.kind == Kind::Outline && piece.visible {
+                    let ends = [piece.points[0], piece.points[piece.points.len() - 1]];
+                    let foot = ends.into_iter().min_by(|p, q| p.z.total_cmp(&q.z)).unwrap();
+                    let rim = (400.0 - foot.y * foot.y).sqrt();
+                    assert!(
+                        (foot.z - rim).abs() <= tol::LINEAR,
+                        "{foot:?} is off the rim"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_sliced_balls_rim_is_seen_just_where_the_ball_faces_the_viewer() {
+    let (radius, height) = (12.0, 4.0);
+    let ball = sphere(&Frame::WORLD, radius, "ball").unwrap();
+    let up = Vec3::new(1.0, 2.0, 3.0).unit().unwrap();
+    let slice = Frame::new(up * height, up, up.any_perpendicular()).unwrap();
+    let corner = slice.translated((slice.x + slice.y) * -20.0);
+    let tool = block(&corner, Vec3::new(40.0, 40.0, 40.0), "tool").unwrap();
+    let sliced = difference(&ball, &tool).unwrap();
+    let rim = (radius * radius - height * height).sqrt();
+    for (x, y, z) in [(1.0, 0.0, 0.5), (3.0, 1.0, 0.0), (-1.0, 0.4, 1.0)] {
+        // The flat is turned away, so the rim shows where the ball itself faces the viewer:
+        // p·d < 0 at p = height·up + rim·(cos t, sin t), t from where d leans out of the slice.
+        let d = Vec3::new(x, y, z).unit().unwrap();
+        let cos = d.dot(up);
+        assert!(cos > 0.0);
+        let turn = (-height * cos / (rim * (1.0 - cos * cos).sqrt())).acos();
+        let is_rim = |c: &Curve| matches!(c, Curve::Circle(_));
+        let [visible, hidden] = rim_lengths(&sliced, d, is_rim, |p| p.dot(d));
+        for (length, angle) in [(visible, PI - turn), (hidden, turn)] {
+            let expected = 2.0 * rim * angle;
+            assert!(
+                (length - expected).abs() <= CHORD,
+                "view {d:?}: {length}, not {expected}"
+            );
+        }
+    }
+}
