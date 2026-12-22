@@ -689,6 +689,15 @@ fn moved_and_rounded_by(
     let mut by: HashMap<FaceId, f64> = s.face_ids().map(|f| (f, distance)).collect();
     let mut shallow = Vec::new();
     for f in s.face_ids() {
+        // Once the base reaches a post's top rim, a fillet on the moved
+        // stock can shift its centre out to reach the base. Leave this to
+        // `grown`: the slab of the base clips the tube about the original rim.
+        if matches!(s.face(f).surface, Surface::Cylinder(_))
+            && !s.face(f).reversed
+            && offset_drilled::short_post(s, f, distance)
+        {
+            return Err(Error::Unsupported("a post shorter than the offset".into()));
+        }
         if matches!(&s.face(f).surface, Surface::Cylinder(c) if s.face(f).reversed && c.radius >= distance + tol::LINEAR)
             && let Some(bore) = offset_drilled::blind(s, f, distance)
         {
@@ -1209,6 +1218,27 @@ mod tests {
         assert!(
             (got - want).abs() < 1e-7 * want.max(1.0),
             "{got} against {want}"
+        );
+    }
+
+    #[test]
+    fn the_grown_plate_clips_the_round_about_a_short_posts_original_rim() {
+        let plate = prism(&[[-10., -10.], [10., -10.], [10., 10.], [-10., 10.]], 4.);
+        let at = Frame::WORLD.translated(Vec3::Z * 4.);
+        let post = crate::primitive::cylinder(&at, 3., 0.5, "post").unwrap();
+        let part = boolean::union(&plate, &post).unwrap();
+        let out = offset(&part, 1., "grow").unwrap();
+        // Steiner's formula for the box, then discs of radius 3 + √(1-z²)
+        // from z = 1/2 to 1 above the original top of the post.
+        let base = 1600. + 1120. + 44. * PI + 4. * PI / 3.;
+        let cap = PI * (5. - 7. / 24. + 6. * (PI / 6. - 3_f64.sqrt() / 8.));
+        close(measure::volume(&out), base + cap);
+        // Replace the footprint by the top disc and the exposed torus band.
+        let area = 1120. + 88. * PI + 4. * PI;
+        let footprint = PI * (3. + 3_f64.sqrt() / 2.).powi(2);
+        close(
+            measure::area(&out),
+            area - footprint + 9. * PI + TAU * (PI + 0.5),
         );
     }
 

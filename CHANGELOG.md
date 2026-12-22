@@ -5,6 +5,9 @@
 Revolving an arc tangent to the axis now keeps the pole of a horn torus
 when placing the sketch away from the origin, including in STEP (#897).
 
+Growing a solid past the height of a cylindrical post clips the round
+about its original rim where it meets the grown base (#896).
+
 ## 2.6.1
 
 A boolean can now cut a pin whose flat floor meets the crease on a lofted

@@ -172,8 +172,35 @@ pub(super) fn blind(s: &Brep, f: FaceId, max_depth: f64) -> Option<Blind> {
     })
 }
 
-/// The common wall and rim checks for through and blind bores.
 fn bore(s: &Brep, f: FaceId) -> Result<Hole> {
+    if !s.face(f).reversed {
+        return unsupported("not an inward cylinder");
+    }
+    cylinder_ends(s, f)
+}
+
+/// A post whose grown base plane reaches the original top rim.
+pub(super) fn short_post(s: &Brep, f: FaceId, distance: f64) -> bool {
+    let Ok(Hole {
+        ends: [mut base, mut top],
+        ..
+    }) = cylinder_ends(s, f)
+    else {
+        return false;
+    };
+    if s.face(base.cap).loops.len() == 1 {
+        std::mem::swap(&mut base, &mut top);
+    }
+    let height = (top.centre - base.centre).dot(base.up);
+    s.face(base.cap).loops.len() > 1
+        && s.face(top.cap).loops.len() == 1
+        && top.up.dot(base.up) > 0.
+        && height > tol::LINEAR
+        && height < distance
+}
+
+/// The common wall and rim checks for through and blind bores and posts.
+fn cylinder_ends(s: &Brep, f: FaceId) -> Result<Hole> {
     let face = s.face(f);
     let Surface::Cylinder(cyl) = &face.surface else {
         return unsupported("a face is not a plane or a cylinder");
@@ -182,7 +209,7 @@ fn bore(s: &Brep, f: FaceId) -> Result<Hole> {
         return unsupported("a hole's wall has more than one loop");
     };
     let coedges = &s.lp(lp).coedges;
-    if !face.reversed || coedges.len() != 4 {
+    if coedges.len() != 4 {
         return unsupported("a cylinder that is not a hole's wall of two rims and a seam");
     }
     let (z, r) = (cyl.frame.z, cyl.radius);
