@@ -22,6 +22,21 @@ fn about_z(pitch: f64, sign: f64) -> Helix {
 }
 
 #[test]
+fn a_pipe_just_past_a_whole_turn_keeps_the_full_rise() {
+    let screw = about_z(1., 1.);
+    let tangent = Vec3::new(0., 1., screw.rise);
+    let start = Frame::new(Vec3::X, tangent, Vec3::X).unwrap();
+    let disk = Profile::circle(Vec2::ZERO, 0.2);
+    for turns in [1.000000002, 4.000000004] {
+        let angle = turns * TAU;
+        let pipe = helix(&disk, &start, &screw, angle, "pipe").unwrap();
+        let length = angle * tangent.norm();
+        assert!(rel(measure::volume(&pipe), PI * 0.01 * length) < 1e-10);
+        assert!(rel(measure::area(&pipe), TAU * 0.1 * (length + 0.1)) < 1e-10);
+    }
+}
+
+#[test]
 fn a_thin_pipe_holds_its_section_times_its_length() {
     let screw = about_z(5., 1.);
     let tangent = Vec3::new(0., 10., screw.rise);

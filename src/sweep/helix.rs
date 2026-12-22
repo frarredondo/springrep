@@ -651,7 +651,7 @@ pub(crate) fn assemble(
 ///
 /// A screw's segment along its axis, a thread's crest, sweeps a strip of a cylinder, which it is
 /// made exactly, so that a boolean meeting a shank of that radius finds the two faces on one
-/// surface. A cylinder's angle runs once round, so the strip is cut at each whole turn, and with
+/// surface. A cylinder's angle runs once round, so the strip is cut at most a turn apart, and with
 /// it the helices along every corner of the profile, each other face bounded by their pieces.
 pub(crate) fn walls(
     ctx: &Ctx,
@@ -666,12 +666,27 @@ pub(crate) fn walls(
         let c = NurbsCurve::new(m.degree, m.knots.clone(), (m.column)(p), None)?;
         Ok(Curve::Nurbs(Box::new(c)))
     };
-    // The turns the sweep is cut at: its ends, and each whole turn of a screw between them.
+    let k = segs.len();
+    let mut corners: Vec<Point3> = segs.iter().map(|s| s.rail.start()).collect();
+    if !closed && let Some(last) = segs.last() {
+        corners.push(last.rail.end());
+    }
+    // Normally cut at whole turns. If the last cut would leave a corner
+    // within tolerance of its endpoint, share the last two spans equally.
+    // Neither exceeds one turn and the requested end stays exact.
     let mut cuts = vec![m.range.0];
-    if m.screw.is_some() {
+    if let Some(sc) = &m.screw {
         let mut t = m.range.0 + TAU;
         while t < m.range.1 - tol::ANGULAR {
-            cuts.push(t);
+            if m.range.1 - t < TAU / 2.
+                && corners
+                    .iter()
+                    .any(|&p| sc.at(p, t).dist((m.at_end)(p)) <= tol::LINEAR)
+            {
+                cuts.push((t - TAU + m.range.1) / 2.);
+            } else {
+                cuts.push(t);
+            }
             t += TAU;
         }
     }
@@ -693,11 +708,6 @@ pub(crate) fn walls(
             None,
         )?)))
     };
-    let k = segs.len();
-    let mut corners: Vec<Point3> = segs.iter().map(|s| s.rail.start()).collect();
-    if !closed && let Some(last) = segs.last() {
-        corners.push(last.rail.end());
-    }
     // Each corner's vertex at every cut, and its helix in a piece between each two.
     let verts: Vec<Vec<VertexId>> = corners
         .iter()
