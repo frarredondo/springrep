@@ -1393,6 +1393,50 @@ mod tests {
     }
 
     #[test]
+    fn a_fit_ending_on_a_crease_runs_along_its_own_side_there() {
+        // A roof z = -|x| as one spline, creased along its ridge at u = 1, cut by the plane
+        // z = (1 - y) / 4: a V of two straight legs, y = 1 + 4|x|, that turns by 153° at its tip
+        // (0, 1, 0) on the ridge. Each leg, run from the tip or to it, is fitted straight.
+        let at = |x: f64, y: f64| Vec3::new(x, y, -x.abs());
+        let ctrl = [-1.0, 0.0, 1.0]
+            .iter()
+            .flat_map(|&x| [at(x, 0.0), at(x, 8.0)]);
+        let roof = crate::geom::NurbsSurface::new(
+            (1, 1),
+            (vec![0.0, 0.0, 1.0, 2.0, 2.0], vec![0.0, 0.0, 1.0, 1.0]),
+            (3, 2),
+            ctrl.collect(),
+            None,
+        )
+        .unwrap();
+        let roof = Surface::Nurbs(Box::new(roof));
+        let n = Vec3::new(0.0, 0.25, 1.0).unit().unwrap();
+        let plane = Surface::Plane(Plane {
+            frame: Frame::new(Vec3::new(0.0, 1.0, 0.0), n, Vec3::X).unwrap(),
+        });
+        for side in [-1.0, 1.0] {
+            let mut leg: Vec<Vec3> = (0..5)
+                .map(|i| 0.2 * f64::from(i))
+                .map(|x| at(side * x, 1.0 + 4.0 * x))
+                .collect();
+            let mut along = Vec3::new(side, 4.0, -1.0).unit().unwrap();
+            for from_tip in [true, false] {
+                let fit = IntersectionCurve::fit(&leg, roof.clone(), plane.clone(), false)
+                    .unwrap_or_else(|e| panic!("side {side}, from the tip {from_tip}: {e}"));
+                let (t0, t1) = fit.approx.domain();
+                let tip = if from_tip { t0 } else { t1 };
+                let off = fit.approx.eval_ders(tip, 1)[1].unit().unwrap().dist(along);
+                assert!(
+                    off <= 1e-9,
+                    "side {side}, from the tip {from_tip}: off by {off}"
+                );
+                leg.reverse();
+                along = -along;
+            }
+        }
+    }
+
+    #[test]
     fn crossing_cylinders_fit_within_tolerance() {
         let a = Surface::Cylinder(Cylinder {
             frame: Frame::WORLD,

@@ -2,7 +2,8 @@
 //! its flat floor at the height of the bore's top (issue #863). The bore's top face has a double
 //! knot along x = 0, where its normal turns by 0.07°, and the floor meets the face at so shallow an
 //! angle there that their intersection turns by about 15° where it crosses that line. Where the
-//! bore's top runs nearly level along the bore, at z = 200, it turns by nearly a right angle.
+//! bore's top runs nearly level along the bore, at z = 200, it turns by nearly a right angle, and
+//! past one at z = 100 and 150 (issue #868).
 //!
 //! Inside its footprint the pin takes the bar from the floor, or from the bore's top where that is
 //! higher, up to the bar's top. So it takes the cylinder from the floor to the top, less the
@@ -139,4 +140,14 @@ fn pins_floored_where_the_bores_top_is_nearly_level_take_the_bar_above_the_bore(
     // Here the top line rises only from y = 20.642944 to 20.653498 across the footprint, and the
     // floor's intersection with the bore turns by 86° to 90° where it crosses it.
     pins_take_the_bar_above_the_bore(200.0, &[20.644, 20.648, 20.652]);
+}
+
+#[test]
+fn pins_floored_where_the_floor_meets_the_bores_top_line_in_a_sharp_v_take_the_bar_above_the_bore()
+{
+    // The top line falls from y = 20.556292 to 20.554996 across the first footprint, and rises from
+    // 20.569992 to 20.574621 across the second. The floors between turn back at a sharp V where
+    // they cross it: by 166° at 20.556 and by 139° at 20.572.
+    pins_take_the_bar_above_the_bore(100.0, &[20.55, 20.5555, 20.556, 20.56]);
+    pins_take_the_bar_above_the_bore(150.0, &[20.565, 20.571, 20.572, 20.575]);
 }
