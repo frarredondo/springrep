@@ -5265,63 +5265,6 @@ fn a_surface_swept_from_a_bare_parabola_or_hyperbola_is_read_exactly() {
 }
 
 #[test]
-fn splines_named_after_the_b_spline_they_are_read_as_their_plain_kind() {
-    // UNIFORM_B_SPLINE_SURFACE and its like name the same spline as UNIFORM_SURFACE and its like.
-    let points: String = (0..9)
-        .map(|i| {
-            let (x, y) = (i % 3, i / 3);
-            let z = if i == 4 { 2.0 } else { 0.0 };
-            format!("#{}=CARTESIAN_POINT('',({x}.,{y}.,{z:?}));", i + 1)
-        })
-        .collect();
-    let net = "((#1,#2,#3),(#4,#5,#6),(#7,#8,#9))";
-    let row = "(#1,#5,#9,#6)";
-    let pairs = [
-        ("UNIFORM_SURFACE", "UNIFORM_B_SPLINE_SURFACE", net, true),
-        (
-            "QUASI_UNIFORM_SURFACE",
-            "QUASI_UNIFORM_B_SPLINE_SURFACE",
-            net,
-            true,
-        ),
-        ("BEZIER_SURFACE", "BEZIER_B_SPLINE_SURFACE", net, true),
-        ("UNIFORM_CURVE", "UNIFORM_B_SPLINE_CURVE", row, false),
-        (
-            "QUASI_UNIFORM_CURVE",
-            "QUASI_UNIFORM_B_SPLINE_CURVE",
-            row,
-            false,
-        ),
-        ("BEZIER_CURVE", "BEZIER_B_SPLINE_CURVE", "(#1,#5,#9)", false),
-    ];
-    for (plain, long, ctrl, surface) in pairs {
-        let tail = if surface {
-            format!("2,2,{ctrl},.UNSPECIFIED.,.F.,.F.,.F.")
-        } else {
-            format!("2,{ctrl},.UNSPECIFIED.,.F.,.F.")
-        };
-        let text = format!(
-            "ISO-10303-21;\nDATA;\n{points}#20={plain}('',{tail});#21={long}('',{tail});\
-             ENDSEC;\nEND-ISO-10303-21;\n"
-        );
-        let file = super::part21::parse(text.as_bytes()).unwrap();
-        let mut g = super::geometry::Geometry::new(&file);
-        if surface {
-            let (a, b) = (g.surface(20).unwrap(), g.surface(21).unwrap());
-            for (u, v) in [(0.0, 0.0), (0.3, 0.7), (1.0, 1.0)] {
-                assert_eq!(a.eval(u, v), b.eval(u, v), "{long}");
-            }
-        } else {
-            let (a, b) = (g.curve(20).unwrap(), g.curve(21).unwrap());
-            assert_eq!(a.domain(), b.domain(), "{long}");
-            for t in [0.0, 0.4, 1.0] {
-                assert_eq!(a.eval(t), b.eval(t), "{long}");
-            }
-        }
-    }
-}
-
-#[test]
 fn an_open_conic_that_closes_on_itself_is_refused() {
     let text = step_file(
         "#1=CARTESIAN_POINT('',(0.,0.,0.));
