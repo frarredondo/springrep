@@ -1226,9 +1226,20 @@ fn classify(axis: &Axis, s: &PlacedSegment) -> Sweep {
                 // revolution projects onto the arc itself.
                 return revolution(axis, &s.curve);
             }
+            // A meridian tangent to the axis ends at the pole of a horn
+            // torus. Subtracting the placed centre and axis origins can
+            // lose a few bits: even a one-ulp gap would remove that pole.
+            let tangent = [s.range.0, s.range.1].into_iter().any(|t| {
+                let phi = phi0 + sign * t;
+                phi.cos() < 0.0 && phi.sin().abs() <= tol::ANGULAR
+            });
             let surface = Surface::Torus(Torus {
                 frame,
-                major: rho,
+                major: if tangent && (rho - c.radius).abs() <= tol::LINEAR {
+                    c.radius
+                } else {
+                    rho
+                },
                 minor: c.radius,
             });
             Sweep::Curved {

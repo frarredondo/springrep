@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+Revolving an arc tangent to the axis now keeps the pole of a horn torus
+when placing the sketch away from the origin, including in STEP (#897).
+
 ## 2.6.1
 
 A boolean can now cut a pin whose flat floor meets the crease on a lofted

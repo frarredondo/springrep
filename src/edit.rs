@@ -1817,7 +1817,11 @@ mod tests {
         // of volume 2π∫₀^d ρ(d − √(d² − (d − ρ)²)) dρ = 2πd³(5/6 − π/4). Its area: the box's grown,
         // A₀ = 2(ab + bc + ca) + 2π(a + b + c)d + 4πd², less the disk πd² over each end and plus
         // the torus inside the rim, 2π∫ρ ds = 2πd²(π/2 − 1).
-        for (a, b, c, d) in [(20.0, 20.0, 4.0, 3.0), (30.0, 24.0, 2.0, 10.0)] {
+        for (a, b, c, d) in [
+            (20.0, 20.0, 4.0, 3.0),
+            (30.0, 24.0, 2.0, 10.0),
+            (20., 20., 4., 1.1),
+        ] {
             let plate =
                 crate::primitive::block(&Frame::WORLD, Vec3::new(a, b, c), "plate").unwrap();
             let at = Frame::WORLD.translated(Vec3::new(a / 2.0, b / 2.0, -1.0));
@@ -1825,6 +1829,16 @@ mod tests {
             let s = boolean::difference(&plate, &drill).unwrap();
             let out = offset(&s, d, "o").unwrap();
             assert!(crate::check::check(&out).is_empty());
+            // Both dimples end on the axis. Even one ulp between the radii
+            // would give the exported torus a different topology.
+            let mut horns = 0;
+            for f in out.face_ids() {
+                if let Surface::Torus(t) = &out.face(f).surface {
+                    assert_eq!(t.major, t.minor);
+                    horns += 1;
+                }
+            }
+            assert_eq!(horns, 2);
             let v0 = a * b * c
                 + 2.0 * (a * b + b * c + c * a) * d
                 + PI * (a + b + c) * d * d
