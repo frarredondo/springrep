@@ -200,37 +200,41 @@ fn never_cross_abreast(x: &Stretch, y: &Stretch) -> bool {
     }
     let ((a, b), (p, q)) = (y.ends(), x.ends());
     let length = a.dist(b);
+    if length == 0.0 {
+        return false;
+    }
     let chord = (b - a) / length;
     let [from, to] = [p, q].map(|end| (end - a).dot(chord) / length);
     let way = (to - from).signum();
     // A stretch with a step back along the chord may lie over itself, so no part of it is known.
     let runs_on = |s: &Stretch, way: f64| {
-        let mut steps = s.points.windows(2).map(|w| w[1] - w[0]);
+        let mut steps = steps(&s.points);
         steps.all(|step| step.dot(chord) * way > 0.0 || step == Vec2::ZERO)
     };
-    if !(runs_on(x, way) && runs_on(y, 1.0)) {
+    if from == to || !(runs_on(x, way) && runs_on(y, 1.0)) {
         return false;
     }
-    let on_x = [0.0, 1.0].map(|f| ((f - from) / (to - from)).clamp(0.0, 1.0));
-    let on_y = on_x.map(|f| (from + (to - from) * f).clamp(0.0, 1.0));
-    let part = |s: &Stretch, [f, g]: [f64; 2]| {
-        let [start, end] = [f, g].map(|f| s.range.0 + (s.range.1 - s.range.0) * f);
-        if start < end {
-            return s.spline.stretch((start, end), 0).points;
-        }
-        // Abreast only where one ends and the other starts.
-        vec![if f < 0.5 { s.ends().0 } else { s.ends().1 }]
+    let on_y = [from.min(to).max(0.0), from.max(to).min(1.0)];
+    // Two that only follow each other don't cross, but for rounding. Where both end on a crossing,
+    // the pairs that lie abreast up to it have it.
+    if (on_y[1] - on_y[0]) * length <= tol::LINEAR * 1e-3 {
+        return true;
+    }
+    let mut on_x = on_y.map(|f| ((f - from) / (to - from)).clamp(0.0, 1.0));
+    on_x.sort_by(f64::total_cmp);
+    let part = |s: &Stretch, on: [f64; 2]| {
+        let [start, end] = on.map(|f| s.range.0 + (s.range.1 - s.range.0) * f);
+        (start < end).then(|| s.spline.stretch((start, end), 0).points)
     };
-    let on_x = if way < 0.0 { [on_x[1], on_x[0]] } else { on_x };
-    let (mut beside, over) = (part(x, on_x), part(y, on_y));
+    let (Some(mut beside), Some(over)) = (part(x, on_x), part(y, on_y)) else {
+        return false;
+    };
     if way < 0.0 {
         beside.reverse();
     }
-    let slope = |s: &Stretch, way: f64| {
-        s.points
-            .windows(2)
-            .map(|w| w[1] - w[0])
-            .map(|step| chord.cross(step).abs() / (step.dot(chord) * way))
+    let slope = |s: &Stretch| {
+        steps(&s.points)
+            .map(|step| (chord.cross(step) / step.dot(chord)).abs())
             .fold(0.0, f64::max)
     };
     let gaps = |axis: Vec2| {
@@ -240,10 +244,14 @@ fn never_cross_abreast(x: &Stretch, y: &Stretch) -> bool {
         })
     };
     let (along, across) = (gaps(chord), gaps(chord.perp()));
-    let slack = (slope(x, way) + slope(y, 1.0)) * along.1.max(-along.0);
+    let slack = (slope(x) + slope(y)) * along.1.max(-along.0);
     let (least, most) = (across.0 - slack, across.1 + slack);
     let touching = tol::LINEAR.min(tol::TANGENT * length.min(p.dist(q)));
     least > tol::LINEAR || most < -tol::LINEAR || most.max(-least) <= touching
+}
+
+fn steps(points: &[Vec2]) -> impl Iterator<Item = Vec2> {
+    points.windows(2).map(|w| w[1] - w[0])
 }
 
 pub(crate) enum Search<'a> {
