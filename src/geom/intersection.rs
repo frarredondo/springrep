@@ -496,6 +496,20 @@ fn span_distance(c: &BSpline, p: Point3, (lo, hi): (f64, f64), f: f64, first: [P
     c.eval(t).dist(p)
 }
 
+/// Moves `uv`, where it is on one of a surface's C⁰ `lines` to rounding, just off the line on the
+/// side `from` is on. The surface's normal turns across the line, and on it is one side's alone.
+fn onto_side(uv: &mut Vec2, from: Vec2, lines: &[Vec<(f64, bool)>; 2]) {
+    let [u_lines, v_lines] = lines;
+    for (at, from, lines) in [(&mut uv.x, from.x, u_lines), (&mut uv.y, from.y, v_lines)] {
+        for &(x, _) in lines.iter().filter(|&&(_, c0)| c0) {
+            let nudge = 1e-11 * x.abs().max(1.0);
+            if (*at - x).abs() <= nudge && (from - x).abs() > nudge {
+                *at = x + nudge.copysign(from - x);
+            }
+        }
+    }
+}
+
 /// Fitting is internal: a failure in it is numerical, not the caller's input.
 fn numerical(e: Error) -> Error {
     match e {
@@ -606,6 +620,14 @@ impl IntersectionCurve {
         let mut joins: Vec<(Point3, usize, usize, f64, bool)> = Vec::new();
         if !closed && lines.iter().flatten().any(|l| !l.is_empty()) {
             nodes = forward(distinct(nodes, closed)?, closed)?;
+            // An end on a line along which a surface is C⁰ takes its normal from the side the
+            // branch is on: the far side's can point the curve back the way it came.
+            let last = nodes.len() - 1;
+            for (end, beside) in [(0, 1), (last, last - 1)] {
+                let from = nodes[beside].uv;
+                onto_side(&mut nodes[end].uv.0, from.0, &lines[0]);
+                onto_side(&mut nodes[end].uv.1, from.1, &lines[1]);
+            }
             let mut out: Vec<Node> = Vec::with_capacity(nodes.len() + 4);
             for (i, &n0) in nodes.iter().enumerate() {
                 out.push(n0);
@@ -1390,6 +1412,50 @@ mod tests {
             .windows(2)
             .any(|w| w[0] == w[1] && w[0] > knots[0] && c.approx.eval(w[0]).dist(at(1.0)) <= 1e-9);
         assert!(joined, "no C¹ node at the crossing: knots {knots:?}");
+    }
+
+    #[test]
+    fn a_fit_ending_on_a_crease_runs_along_its_own_side_there() {
+        // A roof z = -|x| as one spline, creased along its ridge at u = 1, cut by the plane
+        // z = (1 - y) / 4: a V of two straight legs, y = 1 + 4|x|, that turns by 153° at its tip
+        // (0, 1, 0) on the ridge. Each leg, run from the tip or to it, is fitted straight.
+        let at = |x: f64, y: f64| Vec3::new(x, y, -x.abs());
+        let ctrl = [-1.0, 0.0, 1.0]
+            .iter()
+            .flat_map(|&x| [at(x, 0.0), at(x, 8.0)]);
+        let roof = crate::geom::NurbsSurface::new(
+            (1, 1),
+            (vec![0.0, 0.0, 1.0, 2.0, 2.0], vec![0.0, 0.0, 1.0, 1.0]),
+            (3, 2),
+            ctrl.collect(),
+            None,
+        )
+        .unwrap();
+        let roof = Surface::Nurbs(Box::new(roof));
+        let n = Vec3::new(0.0, 0.25, 1.0).unit().unwrap();
+        let plane = Surface::Plane(Plane {
+            frame: Frame::new(Vec3::new(0.0, 1.0, 0.0), n, Vec3::X).unwrap(),
+        });
+        for side in [-1.0, 1.0] {
+            let mut leg: Vec<Vec3> = (0..5)
+                .map(|i| 0.2 * f64::from(i))
+                .map(|x| at(side * x, 1.0 + 4.0 * x))
+                .collect();
+            let mut along = Vec3::new(side, 4.0, -1.0).unit().unwrap();
+            for from_tip in [true, false] {
+                let fit = IntersectionCurve::fit(&leg, roof.clone(), plane.clone(), false)
+                    .unwrap_or_else(|e| panic!("side {side}, from the tip {from_tip}: {e}"));
+                let (t0, t1) = fit.approx.domain();
+                let tip = if from_tip { t0 } else { t1 };
+                let off = fit.approx.eval_ders(tip, 1)[1].unit().unwrap().dist(along);
+                assert!(
+                    off <= 1e-9,
+                    "side {side}, from the tip {from_tip}: off by {off}"
+                );
+                leg.reverse();
+                along = -along;
+            }
+        }
     }
 
     #[test]

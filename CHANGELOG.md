@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+A boolean can now cut a pin whose flat floor meets the crease on a lofted
+bore's top in a sharp V; it failed with edges used by one face. A curve that
+ends on a spline face's crease could be fitted there to the direction of the far
+side, and now runs along its own (#868).
+
 Filleting every edge of a convex polyhedron can now round away a face,
 including a clipped corner or the top of a tapered block (#883).
 
