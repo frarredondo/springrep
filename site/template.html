@@ -287,8 +287,8 @@ section.sec { padding-block: 104px; }
 #bench .sh { grid-template-columns: auto minmax(0, 1fr); column-gap: 56px; align-items: start; }
 #bench .sh p { max-width: 72ch; margin-top: var(--cap-drop, 0px); }
 @media (max-width: 1000px) { #bench .sh { grid-template-columns: minmax(0, 1fr); } }
-/* The brep-conformance results site's leaderboard: one bar per kernel, each case coloured by the
-   tightest tolerance it passed. Colours are its grade scale. */
+/* The brep-conformance results site's leaderboard: one bar per kernel, each case coloured by its
+   result. Colours are its grade scale. */
 #bench {
   --g7: var(--ink-1); --g5: #93A6BA; --g3: #5E7186; --gfail: #FF4A2E; --gquiet: #45484C;
 }
@@ -328,10 +328,6 @@ tr.us .tbar [data-g="1e-7"] { --c: var(--accent); }
   box-shadow: inset 0 0 0 1px var(--fg-3);
 }
 .tbar [data-g="quiet"] { --c: var(--gquiet); }
-.tbar [data-g="refusal"], .legend [data-g="refusal"] {
-  background: repeating-linear-gradient(135deg, var(--g7) 0 2px, transparent 2px 5px);
-  box-shadow: inset 0 0 0 1px var(--g7);
-}
 @media (prefers-reduced-motion: reduce) { .tbar span { transition: opacity var(--dur) linear; } }
 /* A phone stacks each kernel: its name, the whole-width bar, then the three figures, each labelled
    since the table's head is gone. So does a display folded like a book, which sets the kernels in
@@ -566,7 +562,7 @@ Things to know:
       </div>
       <div class="board-wrap">
         <table class="board" aria-label="brep-conformance leaderboard">
-          <thead><tr><th>kernel</th><th class="l">cases by tightest tolerance passed, mm</th><th>pass at <span class="num">1e-7</span> mm</th><th>pass at <span class="num">1e-5</span> mm</th><th>speed <span class="lower">lower is better</span></th></tr></thead>
+          <thead><tr><th>kernel</th><th class="l">cases by result</th><th>pass at <span class="num">1e-7</span> mm</th><th>pass at <span class="num">1e-5</span> mm</th><th>speed <span class="lower">lower is better</span></th></tr></thead>
           <tbody id="board"></tbody>
         </table>
       </div>
@@ -1193,15 +1189,17 @@ let BOARD
 const GRADES = ["1e-7", "refusal", "1e-6", "1e-5", "1e-3", "fail", "unsupported", "quiet"]
 // The bar shows 1e-6 with 1e-5, so neighbouring segments always differ clearly in colour.
 const BANDS = [
-  { g: "1e-7", of: [0], name: "1e-7", says: "hold to 1e-7 mm" },
-  { g: "refusal", of: [1], name: "refused, as required or allowed", says: "refused where refusing is a right answer, which passes" },
+  { g: "1e-7", of: [0, 1], name: "1e-7 or correctly refused", says: "hold to 1e-7 mm, or refused where refusing is a right answer",
+    parts: ["hold to 1e-7", "correctly refused"] },
   { g: "1e-5", of: [2, 3], name: "1e-5", says: "hold to 1e-5 mm, not 1e-7" },
   { g: "1e-3", of: [4], name: "1e-3", says: "hold only to 1e-3 mm" },
   { g: "fail", of: [5], name: "fail", says: "wrong answer" },
   { g: "unsupported", of: [6], name: "unsupported", says: "operation not supported" },
-  { g: "quiet", of: [7], name: "refused / timeout / crash", says: "refused, timed out or crashed" },
+  { g: "quiet", of: [7], name: "wrongly refused / timeout / crash", says: "wrongly refused, timed out or crashed" },
 ]
 const bandCount = (k, b) => b.of.reduce((a, i) => a + k.n[i], 0)
+// A band's named parts with their counts, for the tooltip and the bar's label: the bar draws them as one.
+const bandParts = (k, b) => (b.parts || []).map((name, i) => [name, k.n[b.of[i]]]).filter(([, c]) => c)
 // The run the board shows, in the report's own fields (suite, run.unix, environment, and
 // kernel.tolerance, the precision the cases were run and graded to).
 let RUN
@@ -1274,7 +1272,10 @@ function drawBoard() {
     const bar = tr.querySelector(".tbar")
     bar.innerHTML = segs
     const shown = BANDS.filter((b) => bandCount(k, b))
-    bar.setAttribute("aria-label", shown.map((b) => b.name + " " + bandCount(k, b)).join(", ") + " of " + TOTAL)
+    bar.setAttribute("aria-label", shown.map((b) => {
+      const parts = bandParts(k, b).map(([name, c]) => name + " " + c).join(", ")
+      return b.name + " " + bandCount(k, b) + (parts && " (" + parts + ")")
+    }).join(", ") + " of " + TOTAL)
     const spans = [...bar.children]
     const cell = tr.querySelector(".bar-cell")
     cell.dataset.tip = ""
@@ -1289,11 +1290,11 @@ function drawBoard() {
       spans.forEach((s, i) => s.classList.toggle("hot", i === hot))
       bar.classList.add("picking")
       const w = Math.max(...shown.map((b) => b.name.length))
-      const rows = shown.map((b, i) => {
-        const c = bandCount(k, b)
-        const line = (i === hot ? "▸ " : "  ") + b.name.padEnd(w) + String(c).padStart(5) +
-          pct(c / TOTAL * 100).padStart(8)
-        return i === hot ? "<b>" + line + "</b>" : line
+      const figs = (name, c) => name.padEnd(w) + String(c).padStart(5) + pct(c / TOTAL * 100).padStart(8)
+      const rows = shown.flatMap((b, i) => {
+        const line = (i === hot ? "▸ " : "  ") + figs(b.name, bandCount(k, b))
+        return [i === hot ? "<b>" + line + "</b>" : line,
+          ...bandParts(k, b).map(([name, c]) => "  " + figs("  " + name, c))]
       })
       return [k.label + " " + k.ver + " · " + shown[hot].says, rows.join("\n")]
     }
