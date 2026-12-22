@@ -2084,7 +2084,7 @@ impl<'a> Work<'a> {
                         let (off, tq) = csi::curve_distance(&curve, range, q);
                         let along = (1..8).all(|k| {
                             let m = curve.eval(t + (tq - t) * k as f64 / 8.0);
-                            near(csi::signed_distance(surface, m))
+                            near(csi::signed_distance(surface, m)) || csi::near_spindle(surface, m)
                         });
                         let unplaced =
                             on.is_some() && self.unplaced.get(&i).is_some_and(|&r| d <= r);

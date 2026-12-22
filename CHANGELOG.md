@@ -24,6 +24,9 @@ top. A shallow bore could come out too wide (#877).
 Evaluating the derivatives across a tiny section far from the origin could
 lose enough precision to shift the volume by several parts per million (#878).
 
+`edit::offset` can grow a Meissner body, opening the poles of its spindle
+patches into arcs on the new spherical corners (#887).
+
 ## 2.6.0
 
 `step::write`, `step::write_with` and `step::write_faces` write an arena of

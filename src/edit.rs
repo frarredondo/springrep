@@ -30,6 +30,7 @@ pub(crate) mod near;
 mod offset_convex;
 pub(crate) use offset_convex::{rounded_past_faces, rounded_polytope};
 mod offset_drilled;
+mod offset_spindle;
 mod offset_turned;
 mod parallel;
 mod parted;
@@ -613,6 +614,11 @@ pub(crate) fn offset_in(ctx: &Ctx, s: &Brep, distance: f64, feature: &str) -> Re
         .or_else(|_| offset_turned::grown_torus(s, distance, feature))
     {
         return Ok(out);
+    }
+    match offset_spindle::grow(ctx, s, distance, feature) {
+        Ok(out) => return Ok(out),
+        Err(Error::Canceled) => return Err(Error::Canceled),
+        Err(_) => {}
     }
     moved_and_rounded(ctx, s, distance, feature)
         .or_else(|e| grown(ctx, s, distance, feature).map_err(crate::error::unless_canceled(e)))

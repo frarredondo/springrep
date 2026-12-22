@@ -56,6 +56,35 @@ pub(crate) fn signed_distance(s: &Surface, p: Point3) -> f64 {
     }
 }
 
+/// Near a spindle pole a projection can follow the other sheet. To test
+/// proximity (not side), take the nearer of the two meridian circles,
+/// just as for a spindle torus.
+pub(super) fn near_spindle(s: &Surface, p: Point3) -> bool {
+    let Surface::Revolution(r) = s else {
+        return false;
+    };
+    let Curve::Circle(c) = &r.curve else {
+        return false;
+    };
+    let q = c.frame.origin - r.origin;
+    if c.frame.z.dot(r.axis).abs() > tol::ANGULAR || c.frame.z.dot(q).abs() > tol::LINEAR {
+        return false;
+    }
+    let radial = q - r.axis * q.dot(r.axis);
+    if radial.norm() >= c.radius {
+        return false;
+    }
+    let Some(x) = radial.unit() else { return false };
+    let rho = (p - r.origin).cross(r.axis).norm();
+    let axis_point = r.origin + r.axis * (p - r.origin).dot(r.axis);
+    // Rotate the query into the meridian in both directions. Measure
+    // to the actual circle, including any departure from its plane.
+    [rho, -rho].into_iter().any(|d| {
+        let local = c.frame.to_local(axis_point + x * d);
+        (local.x.hypot(local.y) - c.radius).hypot(local.z) <= tol::LINEAR
+    })
+}
+
 /// The parameters of the point of `s` nearest `p`, where [`signed_distance`] reads the normal. A
 /// surface of revolution whose meridian crosses its axis gives each point a pair from each half of
 /// the meridian, with the natural normal opposite at the two, and which pair the projection gave

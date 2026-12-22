@@ -326,7 +326,7 @@ pub(crate) mod twins {
     }
 }
 
-fn sew_in(
+pub(crate) fn sew_in(
     ctx: &Ctx,
     pieces: &[Piece],
     tolerance: f64,
