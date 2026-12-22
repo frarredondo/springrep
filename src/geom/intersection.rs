@@ -496,6 +496,20 @@ fn span_distance(c: &BSpline, p: Point3, (lo, hi): (f64, f64), f: f64, first: [P
     c.eval(t).dist(p)
 }
 
+/// Moves `uv`, where it is on one of a surface's C⁰ `lines` to rounding, just off the line on the
+/// side `from` is on. The surface's normal turns across the line, and on it is one side's alone.
+fn onto_side(uv: &mut Vec2, from: Vec2, lines: &[Vec<(f64, bool)>; 2]) {
+    let [u_lines, v_lines] = lines;
+    for (at, from, lines) in [(&mut uv.x, from.x, u_lines), (&mut uv.y, from.y, v_lines)] {
+        for &(x, _) in lines.iter().filter(|&&(_, c0)| c0) {
+            let nudge = 1e-11 * x.abs().max(1.0);
+            if (*at - x).abs() <= nudge && (from - x).abs() > nudge {
+                *at = x + nudge.copysign(from - x);
+            }
+        }
+    }
+}
+
 /// Fitting is internal: a failure in it is numerical, not the caller's input.
 fn numerical(e: Error) -> Error {
     match e {
@@ -606,6 +620,14 @@ impl IntersectionCurve {
         let mut joins: Vec<(Point3, usize, usize, f64, bool)> = Vec::new();
         if !closed && lines.iter().flatten().any(|l| !l.is_empty()) {
             nodes = forward(distinct(nodes, closed)?, closed)?;
+            // An end on a line along which a surface is C⁰ takes its normal from the side the
+            // branch is on: the far side's can point the curve back the way it came.
+            let last = nodes.len() - 1;
+            for (end, beside) in [(0, 1), (last, last - 1)] {
+                let from = nodes[beside].uv;
+                onto_side(&mut nodes[end].uv.0, from.0, &lines[0]);
+                onto_side(&mut nodes[end].uv.1, from.1, &lines[1]);
+            }
             let mut out: Vec<Node> = Vec::with_capacity(nodes.len() + 4);
             for (i, &n0) in nodes.iter().enumerate() {
                 out.push(n0);
