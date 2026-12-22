@@ -872,6 +872,15 @@ moves to where a later hit is placed on its curve, every curve of the two faces 
 split at that vertex within the graze's reach (`LINEAR` over the sine, at most a hundred times
 `LINEAR`), and the vertex's tolerance grows to hold where each such curve passes it.
 
+An edge that dips through a face by no more than `LINEAR` has one such vertex with it too, though it
+crosses the face on both sides of the dip. Between the two crossings the curve of the face and one
+of the edge's faces lies outside the edge's other face, by the dip's depth over the sine between the
+two faces it is cut from. A pin's flat floor 8e-8 mm below a hole's rim, in a bore that meets the
+floor at a sine of 0.0045, has its curve 1.8e-5 mm from the rim. Where that is past the graze's
+reach the curve is not split at the vertex, and a wider reach would only move the limit, so
+`crossings_beside` finds where the curve itself crosses the edge's other face, at a sine of 0.02
+here against the 9e-5 at which the edge crosses the floor, and makes each crossing a vertex.
+
 Two pieces with the same ends are one where they run within the sum of their tolerances, or, where
 one is an intersection curve, within the reach to which its two surfaces fix their crossing:
 `LINEAR` plus the other's tolerance over the sine between them, or the tangent band where they are
