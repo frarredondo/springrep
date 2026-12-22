@@ -21,6 +21,20 @@ fn about_z(pitch: f64, sign: f64) -> Helix {
     }
 }
 
+#[test]
+fn a_thin_pipe_holds_its_section_times_its_length() {
+    let screw = about_z(5., 1.);
+    let tangent = Vec3::new(0., 10., screw.rise);
+    let start = Frame::new(Vec3::X * 10., tangent, Vec3::X).unwrap();
+    for r in [1.2460608401879114e-6, 2e-6, 1e-5] {
+        let p = Profile::circle(Vec2::ZERO, 2. * r);
+        let b = helix(&p, &start, &screw, 3. * TAU, "pipe").unwrap();
+        let want = PI * r * r * 3. * TAU * tangent.norm();
+        let err = rel(measure::volume(&b), want);
+        assert!(err < 1e-6, "radius {r}, relative error {err:e}");
+    }
+}
+
 // A meridian section screwed about an axis sweeps the volume it would turned the same angle
 // (Pappus): area · angle · centroid radius. A 2 mm circle 10 mm out, a quarter turn rising 2 mm:
 // π · π/2 · 10, from 1 mm below the start plane to 1 mm over the rise.

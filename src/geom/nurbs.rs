@@ -1254,6 +1254,7 @@ impl NurbsCurve {
 pub struct IsoLine<'a> {
     surface: &'a NurbsSurface,
     along_v: bool,
+    origin: Vec3,
     rows: Vec<([Vec3; 2], [f64; 2])>,
     /// Where the span polynomials evaluate the surface: the held parameter's span, its local
     /// parameter about the span's nearer end, that end, and the span's width.
@@ -1386,9 +1387,10 @@ impl IsoLine<'_> {
             a[2] += r[0] * nf[1][l];
             w[2] += rw[0] * nf[1][l];
         }
-        let pt = a[0] / w[0];
-        let held = (a[1] - pt * w[1]) / w[0];
-        let along = (a[2] - pt * w[2]) / w[0];
+        let local = a[0] / w[0];
+        let held = (a[1] - local * w[1]) / w[0];
+        let along = (a[2] - local * w[2]) / w[0];
+        let pt = local + self.origin;
         if self.along_v {
             (pt, held, along)
         } else {
@@ -2018,13 +2020,14 @@ impl NurbsSurface {
             return IsoLine {
                 surface: self,
                 along_v,
+                origin: Vec3::ZERO,
                 rows: Vec::new(),
                 held: Some((i, x, end, w)),
                 series: RefCell::new(Vec::new()),
                 last_span: Cell::new(usize::MAX),
             };
         }
-        let rows = held.ders_then(i, at, 1, |nh| {
+        let mut rows = held.ders_then(i, at, 1, |nh| {
             let mut rows = Vec::with_capacity(free.n);
             for j in 0..free.n {
                 let mut r = [Vec3::ZERO; 2];
@@ -2046,9 +2049,26 @@ impl NurbsSurface {
             }
             rows
         });
+        // A small rational section may lie far from the origin. Form its
+        // derivatives from local coordinates, before restoring the translation.
+        // Only translate if this brings every control point closer to zero.
+        let anchor = rows[0].0[0] / rows[0].1[0];
+        let origin = if rows
+            .iter()
+            .all(|(r, w)| (r[0] - anchor * w[0]).norm2() < r[0].norm2())
+        {
+            for (r, w) in &mut rows {
+                r[0] -= anchor * w[0];
+                r[1] -= anchor * w[1];
+            }
+            anchor
+        } else {
+            Vec3::ZERO
+        };
         IsoLine {
             surface: self,
             along_v,
+            origin,
             rows,
             held: None,
             series: RefCell::new(Vec::new()),
