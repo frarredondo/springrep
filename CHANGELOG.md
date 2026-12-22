@@ -14,6 +14,9 @@ when placing the sketch away from the origin, including in STEP (#897).
 Growing a solid past the height of a cylindrical post clips the round
 about its original rim where it meets the grown base (#896).
 
+A variable round can end on a sphere centered at the apex of its
+rolling cone, which clips the contact lines (#916).
+
 `draw::scene` and `draw::hidden_lines` cut an edge where the outline of a
 curved face beside it ends on it. The outline could stop beside the edge, and
 the edge, such as the rim of a coped post, was then drawn hidden or visible

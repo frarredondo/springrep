@@ -1318,7 +1318,27 @@ fn fillet_variable_raw(
                     (sec.dir(n) - normals[k]).norm() <= 1e-6
                 }
             });
-            if !holds {
+            // When the cone's apex is the spherical end's center the
+            // contact lines are radial. The sphere trims them before
+            // the last ball's feet, just as it trims the cone.
+            if !holds
+                && !s.face_ids().any(|f| {
+                    matches!(&s.face(f).surface, Surface::Sphere(ball)
+                        if (p.dist(ball.frame.origin) - ball.radius).abs() <= tol::LINEAR
+                            && !s.face(f).reversed
+                            && s.face(f).loops.iter()
+                                .flat_map(|&l| &s.lp(l).coedges)
+                                .any(|&co| {
+                                    let edge = s.edge(s.coedge(co).edge);
+                                    [edge.start, edge.end].iter()
+                                        .any(|&v| s.vertex(v).point.dist(p) <= tol::LINEAR)
+                                })
+                            && (p - ball.frame.origin).cross(dir).norm() <= tol::LINEAR
+                            && (r_from * (p1 - ball.frame.origin).dot(dir)
+                                - r_to * (p0 - ball.frame.origin).dot(dir)).abs()
+                                <= tol::LINEAR * len)
+                })
+            {
                 return Err(Error::InvalidInput(
                     "a variable fillet whose ball does not fit on its faces".into(),
                 ));
@@ -1911,6 +1931,29 @@ fn corner_cube(at: Point3, a: &[Vec3; 3], size: f64) -> Result<Brep> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_spherical_end_clips_the_radial_contact_lines() {
+        use crate::{
+            boolean::{difference, intersection},
+            measure,
+            primitive::{block, sphere},
+        };
+        let ball = |r| sphere(&Frame::WORLD, r, "ball").unwrap();
+        let wall = difference(&ball(8.), &ball(2.)).unwrap();
+        let octant = intersection(
+            &wall,
+            &block(&Frame::WORLD, Vec3::new(9., 9., 9.), "box").unwrap(),
+        )
+        .unwrap();
+        let edge = measure::edge_at(&octant, Vec3::Z * 5.).unwrap().0;
+        let root = 2f64.sqrt();
+        let out = fillet_variable(&octant, edge, Vec3::Z * 2., root, 4. * root, "round").unwrap();
+        // Solid angle by spherical excess less the small-circle segment;
+        // integrate r² dr from 2 to 8.
+        let omega = PI - 3f64.sqrt() * (1. / 3f64.sqrt()).acos();
+        assert!((measure::volume(&out) - 168. * omega).abs() < 1e-6);
+    }
 
     #[test]
     fn setback_needs_three_named_edges_at_the_same_vertex() {
