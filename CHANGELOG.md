@@ -37,6 +37,9 @@ rational arc joins and with free seams away from the crossing (#911).
 `sweep::helix` no longer leaves a vanishingly short edge when a pipe
 ends just past a whole turn (#901).
 
+A disk swept along a smooth closed path now shares its seam instead of
+leaving coincident end caps, even when the frame returns rotated (#915).
+
 Thickening a surface of revolution keeps its circular parallels exact,
 so the ruled rims can be written to STEP (#913).
 

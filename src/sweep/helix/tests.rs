@@ -707,6 +707,7 @@ fn assemble_polls_before_cloning_each_turn_piece() {
         at_end: Box::new(|p| screw.at(p, angle)),
         velocity: Box::new(|p| screw.d3(p, 0.0)[1]),
         end_frame: frame.transformed(&screw.transform(angle)),
+        periodic: false,
         screw: Some(screw),
     };
     let counting = Ctx::canceling_at(u64::MAX);
@@ -784,6 +785,7 @@ fn assemble_skips_remaining_spline_columns_after_cancellation() {
         at_end: Box::new(|p| screw.at(p, angle)),
         velocity: Box::new(|p| screw.d3(p, 0.0)[1]),
         end_frame: frame.transformed(&screw.transform(angle)),
+        periodic: false,
         screw: Some(screw),
     };
     let res = assemble(&ctx, &loops, frame, &motion, "h");

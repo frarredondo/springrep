@@ -578,6 +578,7 @@ pub(super) fn screwed<'a>(
         velocity: Box::new(move |p| screw.d3(p, 0.0)[1]),
         end_frame: frame.transformed(&screw.transform(angle)),
         screw: Some(*screw),
+        periodic: false,
     }
 }
 
@@ -594,6 +595,7 @@ pub(crate) struct Motion<'a> {
     pub end_frame: Frame,
     /// The screw, where the motion is one: then a segment along its axis sweeps a cylinder.
     pub screw: Option<Helix>,
+    pub periodic: bool,
 }
 
 /// The solid `loops` sweep moving by `m` from the start cap in `frame`: its caps, and its
@@ -607,6 +609,13 @@ pub(crate) fn assemble(
 ) -> Result<Brep> {
     let end_frame = m.end_frame;
     let mut b = Brep::new();
+    if m.periodic {
+        let mut faces = Vec::new();
+        walls(ctx, &mut b, &loops[0], true, m, feature, &mut faces)?;
+        let shell = b.add_shell(faces);
+        b.add_solid(vec![shell]);
+        return super::finish(b);
+    }
     let start = b.add_face(
         Surface::Plane(Plane { frame }),
         true,
@@ -713,7 +722,16 @@ pub(crate) fn walls(
         .iter()
         .map(|&p| {
             ctx.poll()?;
-            Ok((0..=pieces).map(|c| b.add_vertex(at(p, c))).collect())
+            let first = b.add_vertex(p);
+            Ok((0..=pieces)
+                .map(|c| {
+                    if c == 0 || (m.periodic && c == pieces) {
+                        first
+                    } else {
+                        b.add_vertex(at(p, c))
+                    }
+                })
+                .collect())
         })
         .collect::<Result<_>>()?;
     let rings: Vec<Vec<EdgeId>> = (0..corners.len())
@@ -753,12 +771,16 @@ pub(crate) fn walls(
             verts[i][0],
             verts[j][0],
         ));
-        e1.push(b.add_edge(
-            Curve::Nurbs(Box::new(c1)),
-            (0.0, 1.0),
-            verts[i][pieces],
-            verts[j][pieces],
-        ));
+        e1.push(if m.periodic {
+            e0[i]
+        } else {
+            b.add_edge(
+                Curve::Nurbs(Box::new(c1)),
+                (0.0, 1.0),
+                verts[i][pieces],
+                verts[j][pieces],
+            )
+        });
         let name = FaceName::all(feature, &s.name);
         let widest = cuts.windows(2).map(|w| w[1] - w[0]).fold(0.0, f64::max);
         let strip = m.screw.as_ref().and_then(|sc| {

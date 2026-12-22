@@ -521,6 +521,15 @@ impl<'a> Track<'a> {
         // path span has its own run of them: the frame's second derivative jumps where the path's
         // third does, which one cubic across a breakpoint follows only at second order.
         let spans = breaks.len() - 1;
+        let start = self.start;
+        let periodic = on_start
+            && scale == 1.
+            && profile.loops.len() == 1
+            && profile.loops[0].segments.len() == 1
+            && matches!(profile.loops[0].segments[0].segment,
+                crate::profile::Segment::Circle { center, .. } if center == Vec2::ZERO)
+            && path.eval(u1).dist(start) <= tol::LINEAR
+            && (path.d1(u1).1.unit_or_zero() - t0).norm() <= tol::ANGULAR;
         let scale_at = move |s: &Station| 1.0 + (scale - 1.0) * (s.along / length);
         let place = move |s: &Station, p: Vec3| axes(s).to_world(p * scale_at(s));
         let mut per = 8;
@@ -533,7 +542,21 @@ impl<'a> Track<'a> {
                 })
                 .collect();
             fine.push(u1);
-            let all = stations(path, &fine, sketch.x, &options, length)?;
+            let mut all = stations(path, &fine, sketch.x, &options, length)?;
+            if periodic {
+                // Parallel transport around a closed path may spin the
+                // frame. A disk is unchanged by spin; distribute the return
+                // angle along the path so its parameter seam closes too.
+                let last = all.last().unwrap();
+                let correction = first.x.dot(last.e2).atan2(first.x.dot(last.e1));
+                let total = last.along;
+                for s in &mut all {
+                    let (sn, cs) = (correction * s.along / total).sin_cos();
+                    (s.e1, s.e2) = (s.e1 * cs + s.e2 * sn, s.e2 * cs - s.e1 * sn);
+                }
+                let last = all.last_mut().unwrap();
+                (last.at, last.t, last.e1, last.e2) = (start, t0, first.x, first.y);
+            }
             // Fixed axes never turn the section, so it cannot fold about the centre of curvature.
             for (&u, s) in fine.iter().zip(&all).filter(|_| mode != FrameMode::Fixed) {
                 let Some((_, _, normal, radius)) = frenet::bend(path, u, length) else {
@@ -607,6 +630,7 @@ impl<'a> Track<'a> {
             velocity: Box::new(move |_| t0),
             end_frame,
             screw: None,
+            periodic,
         })
     }
 }
@@ -988,6 +1012,28 @@ mod tests {
             let r = along_curve_with(&square, &sketch, &path, (0.0, 1.0), &options, "sw");
             assert!(matches!(r, Err(Error::InvalidInput(_))));
         }
+    }
+
+    #[test]
+    fn a_disk_closes_even_when_the_frame_returns_rotated() {
+        let path = Curve::Circle(Circle {
+            frame: Frame::WORLD,
+            radius: 5.,
+        });
+        let sketch = Frame::new(Vec3::X * 5., Vec3::Y, Vec3::X).unwrap();
+        let pipe = along_curve(
+            &Profile::circle(Vec2::ZERO, 2.),
+            &sketch,
+            &path,
+            (0., 2. * PI),
+            1.,
+            "pipe",
+        )
+        .unwrap();
+        // The one-radian twist leaves the disk unchanged. Multiply its
+        // area π and perimeter 2π by the path length 10π.
+        assert!((measure::volume(&pipe) - 10. * PI * PI).abs() < 1e-5);
+        assert!((measure::area(&pipe) - 20. * PI * PI).abs() < 1e-5);
     }
 
     #[test]
