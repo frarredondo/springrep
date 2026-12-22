@@ -512,6 +512,31 @@ fn edge_faces(s: &Brep, e: EdgeId) -> Option<(FaceId, FaceId)> {
 /// and where each open face meets the walls at a right angle or less, so the walls' slabs reach it
 /// as the moved walls would; otherwise an error.
 fn hollowed(ctx: &Ctx, s: &Brep, open: &[FaceId], t: f64, feature: &str) -> Result<Brep> {
+    // A plane cutting a ball can lie strictly beyond the moved sphere.
+    // There is then no rim to follow: the whole inner ball is the cavity.
+    if let [flat] = open
+        && s.face_count() == 2
+        && let Surface::Plane(p) = &s.face(*flat).surface
+        && let Some(side) = s.face_ids().find(|f| f != flat)
+        && let Surface::Sphere(ball) = &s.face(side).surface
+        && !s.face(side).reversed
+        && ball.radius > t + tol::LINEAR
+    {
+        let n = if s.face(*flat).reversed {
+            -p.frame.z
+        } else {
+            p.frame.z
+        };
+        let r = ball.radius - t;
+        if (p.frame.origin - ball.frame.origin).dot(n) > r + tol::LINEAR {
+            let mut cavity = crate::primitive::sphere(&ball.frame, r, feature)?;
+            let inner = FaceName::new(feature, FaceName::INNER);
+            for f in cavity.face_ids().collect::<Vec<_>>() {
+                cavity.set_face_names(f, std::iter::once(inner.clone()).collect());
+            }
+            return boolean::twins::difference_in(ctx, s, &cavity);
+        }
+    }
     let refuse = || {
         Err(Error::Unsupported(
             "a shell whose moved walls cannot be followed, and whose wall is not the points near them"
@@ -1752,6 +1777,29 @@ mod tests {
         };
         let area = crate::numeric::integrate(&mut green, lo, PI - lo, 1e-13);
         close(measure::volume(&out), area * 5.0);
+    }
+
+    #[test]
+    fn shelling_a_ball_past_the_cut_leaves_a_closed_inner_sphere() {
+        let plane = Frame::new(Vec3::ZERO, -Vec3::Y, Vec3::X).unwrap();
+        for z in [4.5_f64, 4.99, 4.99999] {
+            let r = ((5. - z) * (5. + z)).sqrt();
+            let south = -PI / 2.;
+            let profile = Profile::outline(vec![
+                NamedSegment::arc(Vec2::ZERO, 5., south, z.atan2(r) - south, "sphere"),
+                NamedSegment::line(Vec2::new(r, z), Vec2::new(0., z), "flat"),
+                NamedSegment::line(Vec2::new(0., z), Vec2::new(0., -5.), "axis"),
+            ]);
+            let b = revolve(&profile, &plane, Vec3::ZERO, Vec3::Z, TAU, "ball").unwrap();
+            let flat = b
+                .face_ids()
+                .find(|&f| matches!(b.face(f).surface, Surface::Plane(_)))
+                .unwrap();
+            let out = shell(&b, &[flat], 1., Wall::Inward, "shell").unwrap();
+            assert!(crate::check::check(&out).is_empty());
+            let want = PI / 3. * ((5. + z).powi(2) * (10. - z) - 4. * 4_f64.powi(3));
+            assert!((measure::volume(&out) - want).abs() < 1e-7);
+        }
     }
 
     #[test]
