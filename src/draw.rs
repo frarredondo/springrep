@@ -6,8 +6,10 @@
 //! or an outline where the line of sight grazes a curved face, trimmed to the face) is cut where
 //! its projection crosses another's, directly for a circle and a line or two circles in parallel planes,
 //! and by Newton's method from the crossing chords. It is also cut where
-//! another stroke ends on it. Each piece between cuts is then seen or hidden throughout, and the
-//! exact ray caster decides which at its middle, far from where the line of sight grazes anything.
+//! another stroke ends on it. An outline ends where it crosses the edge itself, not the edge's
+//! chord in the face's polygon, and the edge is cut there. Each piece between cuts is then seen or
+//! hidden throughout, and the exact ray caster decides which at its middle, far from where the line
+//! of sight grazes anything.
 
 mod rational;
 mod spline;
@@ -24,7 +26,9 @@ use crate::{
         bernstein::{bernstein_roots, binomial},
     },
     math::{Frame, Point3, Transform, Vec2, Vec3},
-    measure::{bbox, in_face, in_face_in_bounds, uv_bounds, uv_polygons},
+    measure::{
+        bbox, face_params, in_face, in_face_in_bounds, uv_bounds, uv_polygon_side, uv_polygons,
+    },
     numeric::{bisect, solve_dense},
     rays::Rays,
     tol,
@@ -86,6 +90,8 @@ struct Stroke {
     faces: Vec<FaceId>,
     source: Source,
     kind: Kind,
+    /// Where the outlines of an edge's faces end on it.
+    met: Vec<f64>,
 }
 
 #[derive(Clone, Debug)]
@@ -425,6 +431,10 @@ fn draw(
 
     let near = 1e-9 * scale;
     let pad = near + tol::LINEAR;
+    // An outline and the edge it ends on are tangent there in projection. Two curves that touch
+    // and bend no more gently than the scene is wide stay within `near` of each other this far
+    // from the touch, so a crossing found that close is the end again, found less exactly.
+    let blur = (2.0 * near * scale).sqrt().min(tolerance);
 
     // Each stroke's samples, close enough for the tolerance, and their projections.
     let mut samples = Vec::with_capacity(strokes.len());
@@ -443,7 +453,7 @@ fn draw(
     }
 
     // Where each stroke is cut: crossings with the others' projections, and their ends on it.
-    let mut cuts: Vec<Vec<f64>> = vec![Vec::new(); strokes.len()];
+    let mut cuts: Vec<Vec<f64>> = strokes.iter().map(|s| s.met.clone()).collect();
     for i in 0..strokes.len() {
         ctx.poll()?;
         for j in 0..strokes.len() {
@@ -452,6 +462,11 @@ fn draw(
             }
             ctx.poll()?;
             let (a, b) = (&strokes[i], &strokes[j]);
+            let ends = outline_ends(a, b);
+            let is_end = |t: f64| {
+                let p = a.curve.eval(t);
+                ends.iter().any(|q| q.dist(p) <= blur)
+            };
             if let Some(crossings) = circle_line_crossings(a, b, &view) {
                 for (circle, line) in crossings {
                     cuts[i].push(circle);
@@ -466,7 +481,9 @@ fn draw(
                     if let Some((sa, _)) = chords_cross(w[0], w[1], x[0], x[1]) {
                         let ta = samples[i][k] + (samples[i][k + 1] - samples[i][k]) * sa;
                         let tb = samples[j][l] + (samples[j][l + 1] - samples[j][l]) * 0.5;
-                        if let Some(t) = pin_crossing(&strokes[i], &strokes[j], ta, tb, &flat) {
+                        if let Some(t) = pin_crossing(&strokes[i], &strokes[j], ta, tb, &flat)
+                            && !is_end(t)
+                        {
                             cuts[i].push(t);
                         }
                     }
@@ -478,6 +495,7 @@ fn draw(
                 }
                 if let Some(t) = foot(&strokes[i], &samples[i], &flats[i], end, &flat)
                     && flat(strokes[i].curve.eval(t)).dist(end) <= near
+                    && !is_end(t)
                 {
                     cuts[i].push(t);
                 }
@@ -583,6 +601,20 @@ fn draw(
     Ok(())
 }
 
+/// Where outlines of a face end on an edge of it, one of `a` and `b` the edge and the other an
+/// outline of that face.
+fn outline_ends(a: &Stroke, b: &Stroke) -> Vec<Point3> {
+    let (edge, face) = match (a.source, b.source) {
+        (Source::Edge(_), Source::Outline(f)) => (a, f),
+        (Source::Outline(f), Source::Edge(_)) => (b, f),
+        _ => return Vec::new(),
+    };
+    if !edge.faces.contains(&face) {
+        return Vec::new();
+    }
+    edge.met.iter().map(|&t| edge.curve.eval(t)).collect()
+}
+
 /// Edges other than seams and unrequested smooth edges, and the outlines that lie on each face
 /// between the edges already drawn there.
 fn strokes(ctx: &Ctx, b: &Brep, d: Vec3, tolerance: f64, all_smooth: bool) -> Result<Vec<Stroke>> {
@@ -618,9 +650,11 @@ fn strokes(ctx: &Ctx, b: &Brep, d: Vec3, tolerance: f64, all_smooth: bool) -> Re
                 (true, true) => Kind::Outline,
                 (true, false) => Kind::Smooth,
             },
+            met: Vec::new(),
         });
     }
-    let mut out = Vec::new();
+    let mut out: Vec<Stroke> = Vec::new();
+    let mut met = Vec::new();
     for f in b.face_ids() {
         ctx.poll()?;
         let s = &b.face(f).surface;
@@ -632,6 +666,7 @@ fn strokes(ctx: &Ctx, b: &Brep, d: Vec3, tolerance: f64, all_smooth: bool) -> Re
         }
         let bounds = uv_bounds(&polys);
         for (curve, t0, t1) in curves {
+            let first = out.len();
             let on = |t: f64| {
                 let (p, along) = curve.d1(t);
                 let on_face = match curve.uv(t) {
@@ -677,6 +712,7 @@ fn strokes(ctx: &Ctx, b: &Brep, d: Vec3, tolerance: f64, all_smooth: bool) -> Re
                             faces: vec![f],
                             source: Source::Outline(f),
                             kind: Kind::Outline,
+                            met: Vec::new(),
                         }),
                         None => start = Some(t),
                     }
@@ -690,13 +726,82 @@ fn strokes(ctx: &Ctx, b: &Brep, d: Vec3, tolerance: f64, all_smooth: bool) -> Re
                     faces: vec![f],
                     source: Source::Outline(f),
                     kind: Kind::Outline,
+                    met: Vec::new(),
                 });
             }
+            // A traced outline is not followed past its range, where another takes over.
+            let (lo, hi) = match &curve {
+                StrokeCurve::Kernel(_) => (f64::NEG_INFINITY, f64::INFINITY),
+                _ => (t0.min(t1), t0.max(t1)),
+            };
+            for stroke in &mut out[first..] {
+                for end in [&mut stroke.t0, &mut stroke.t1] {
+                    if let Some((t, e, on_edge)) = end_on_edge(b, f, &polys, &curve, *end) {
+                        *end = t.clamp(lo, hi);
+                        met.push((e, on_edge));
+                    }
+                }
+            }
+        }
+    }
+    for (e, t) in met {
+        if let Some(edge) = edges.iter_mut().find(|s| s.source == Source::Edge(e)) {
+            edge.met.push(t);
         }
     }
     edges.extend(out);
     edges.retain(|s| (s.t1 - s.t0).abs() > 0.0);
     Ok(edges)
+}
+
+/// Where an outline of face `f`, ending at `t` on a side of the face's `polys`, crosses the edge
+/// that side is a chord of: the outline's parameter, the edge and the edge's parameter. Near a
+/// side's end the crossing may lie on the stretch of edge before or after. `None` where the end is
+/// on no side, or the outline touches or follows the edge without crossing it.
+fn end_on_edge(
+    b: &Brep,
+    f: FaceId,
+    polys: &[Vec<Vec2>],
+    outline: &StrokeCurve,
+    t: f64,
+) -> Option<(f64, EdgeId, f64)> {
+    let s = &b.face(f).surface;
+    let (p, along) = outline.d1(t);
+    let uv = outline.uv(t).unwrap_or_else(|| face_params(b, f, p));
+    let wrap = |d: f64, period: Option<f64>| period.map_or(d, |turn| d - (d / turn).round() * turn);
+    let on_side = |a: Vec2, z: Vec2| {
+        let to = uv - a;
+        let to = Vec2::new(wrap(to.x, s.u_period()), wrap(to.y, s.v_period()));
+        let side = z - a;
+        let k = (to.dot(side) / side.dot(side).max(f64::MIN_POSITIVE)).clamp(0.0, 1.0);
+        to.dist(side * k) <= tol::LINEAR
+    };
+    let (l, n, k) = polys.iter().enumerate().find_map(|(l, poly)| {
+        let mut ends = poly.iter().zip(poly.iter().cycle().skip(1));
+        Some((l, poly.len(), ends.position(|(&a, &z)| on_side(a, z))?))
+    })?;
+    // Seen along the face's normal, the two cross where they meet, though the edge may lie off
+    // the surface by its tolerance.
+    let tangent = Frame::new(p, s.normal(uv.x, uv.y), along).ok()?;
+    let flat = |q: Point3| {
+        let l = tangent.to_local(q);
+        Vec2::new(l.x, l.y)
+    };
+    [k, (k + n - 1) % n, (k + 1) % n].into_iter().find_map(|k| {
+        let (e, a, z) = uv_polygon_side(b, f, l, k);
+        let (lo, hi) = (a.min(z), a.max(z));
+        let curve = b.edge(e).curve.as_ref()?;
+        let nearest = curve.project(p, lo, hi);
+        let edge = StrokeCurve::Kernel(curve.clone());
+        let (on_edge, on_outline) = settle(&edge, outline, nearest, t, &flat)?;
+        if on_edge < lo - 1e-12 || on_edge > hi + 1e-12 {
+            return None;
+        }
+        let ((q, along_edge), (r, along)) = (edge.d1(on_edge), outline.d1(on_outline));
+        let sine = along_edge.unit()?.cross(along.unit()?).norm();
+        let crosses = sine > tol::TANGENT && flat(q).dist(flat(r)) <= tol::LINEAR * sine;
+        crosses.then_some((on_outline, e, on_edge))
+    })
 }
 
 /// Whether the line of sight along `d` grazes both faces at every sample of `c` over `[t0, t1]`.
@@ -749,7 +854,7 @@ fn runs_along(p: Point3, along: Vec3, edges: &[&Stroke]) -> bool {
 /// Face `f`'s outward unit normal at its point nearest `p`.
 fn outward(b: &Brep, f: FaceId, p: Point3) -> Vec3 {
     let s = &b.face(f).surface;
-    let uv = crate::measure::face_params(b, f, p);
+    let uv = face_params(b, f, p);
     let n = s.normal(uv.x, uv.y);
     if b.face(f).reversed { -n } else { n }
 }
@@ -1507,19 +1612,36 @@ fn chords_cross(a: Vec2, b: Vec2, c: Vec2, d: Vec2) -> Option<(f64, f64)> {
     ((0.0..=1.0).contains(&t) && (0.0..=1.0).contains(&u)).then_some((t, u))
 }
 
-/// The parameter on `a` where its projection crosses `b`'s, by Newton's method on the two
-/// parameters from `(ta, tb)`; `None` where it does not settle within both strokes.
+/// The parameter on `a` where its projection crosses `b`'s, by Newton's method from `(ta, tb)`;
+/// `None` where it does not settle within both strokes.
 fn pin_crossing(
     a: &Stroke,
     b: &Stroke,
+    ta: f64,
+    tb: f64,
+    flat: &dyn Fn(Point3) -> Vec2,
+) -> Option<f64> {
+    let (ta, tb) = settle(&a.curve, &b.curve, ta, tb, flat)?;
+    let within = |s: &Stroke, t: f64| {
+        let (lo, hi) = (s.t0.min(s.t1), s.t0.max(s.t1));
+        t >= lo - 1e-12 && t <= hi + 1e-12
+    };
+    (within(a, ta) && within(b, tb)).then_some(ta)
+}
+
+/// The parameters where the projections of `a` and `b` cross, by Newton's method on the two from
+/// `(ta, tb)`; `None` where it does not settle.
+fn settle(
+    a: &StrokeCurve,
+    b: &StrokeCurve,
     mut ta: f64,
     mut tb: f64,
     flat: &dyn Fn(Point3) -> Vec2,
-) -> Option<f64> {
+) -> Option<(f64, f64)> {
     let flat_d = |v: Vec3| flat(v + Point3::ZERO) - flat(Point3::ZERO);
     for _ in 0..50 {
-        let (pa, da) = a.curve.d1(ta);
-        let (pb, db) = b.curve.d1(tb);
+        let (pa, da) = a.d1(ta);
+        let (pb, db) = b.d1(tb);
         let r = flat(pa) - flat(pb);
         let (ja, jb) = (flat_d(da), -flat_d(db));
         let det = ja.cross(jb);
@@ -1534,13 +1656,8 @@ fn pin_crossing(
             break;
         }
     }
-    let within = |s: &Stroke, t: f64| {
-        let (lo, hi) = (s.t0.min(s.t1), s.t0.max(s.t1));
-        t >= lo - 1e-12 && t <= hi + 1e-12
-    };
-    let gap = flat(a.curve.eval(ta)).dist(flat(b.curve.eval(tb)));
-    (within(a, ta) && within(b, tb) && gap <= 1e-9 * (1.0 + flat(a.curve.eval(ta)).norm()))
-        .then_some(ta)
+    let gap = flat(a.eval(ta)).dist(flat(b.eval(tb)));
+    (gap <= 1e-9 * (1.0 + flat(a.eval(ta)).norm())).then_some((ta, tb))
 }
 
 #[derive(Clone, Copy)]

@@ -35,7 +35,7 @@ use crate::{
     numeric::{KRONROD_7, KRONROD_15, gauss, solve2},
     threads, tol,
     topo::{
-        Brep, CoedgeId, FaceId, FaceVolume, IntegralKey, LoopId, PCurve, SolidId, VertexId,
+        Brep, CoedgeId, EdgeId, FaceId, FaceVolume, IntegralKey, LoopId, PCurve, SolidId, VertexId,
         pcurve::{spline_rate, spline_uv},
     },
 };
@@ -2556,8 +2556,20 @@ fn own_half<'a>(s: &'a Surface, polys: &[Vec<Vec2>]) -> Option<impl Fn(f64) -> b
     })
 }
 
+/// The sides [`uv_polygons`] draws for each edge.
+const POLYGON_SIDES: usize = 64;
+
 pub(crate) fn uv_polygons(b: &Brep, f: FaceId) -> Vec<Vec<Vec2>> {
-    uv_polygons_at(b, f, 64)
+    uv_polygons_at(b, f, POLYGON_SIDES)
+}
+
+/// The edge that side `k` of the polygon [`uv_polygons`] draws for face `f`'s loop `l` is a chord
+/// of, and the edge's parameters at the side's ends.
+pub(crate) fn uv_polygon_side(b: &Brep, f: FaceId, l: usize, k: usize) -> (EdgeId, f64, f64) {
+    let co = b.lp(b.face(f).loops[l]).coedges[k / POLYGON_SIDES];
+    let ts = coedge_params(b, co, POLYGON_SIDES);
+    let k = k % POLYGON_SIDES;
+    (b.coedge(co).edge, ts[k], ts[k + 1])
 }
 
 fn uv_polygons_at(b: &Brep, f: FaceId, n: usize) -> Vec<Vec<Vec2>> {
