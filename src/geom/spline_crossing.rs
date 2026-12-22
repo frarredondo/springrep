@@ -5,6 +5,8 @@
 use std::f64::consts::{PI, TAU};
 
 use crate::{
+    Result,
+    ctx::Ctx,
     geom::{BSpline, NurbsCurve, spline_piece},
     math::{Aabb, Vec2, Vec3},
     tol,
@@ -144,29 +146,38 @@ fn proven_crossing(x: &Stretch, y: &Stretch) -> Option<Vec2> {
 /// [`search`]. Two stretches within the tolerance of their chords that are still not proven apart
 /// may cross there or only pass near each other, which is left to the caller. Stretches may cross
 /// at the knot both end on, where only a gap of more than the tolerance proves them apart.
-pub(crate) fn own_crossings(spline: &Spline) -> Vec<(f64, f64)> {
+pub(crate) fn own_crossings(ctx: &Ctx, spline: &Spline) -> Result<Vec<(f64, f64)>> {
     let mut near = Vec::new();
-    cross_alone(&spline.whole(), &mut near);
-    near
+    cross_alone(ctx, &spline.whole(), &mut near)?;
+    Ok(near)
 }
 
-fn cross_alone(x: &Stretch, near: &mut Vec<(f64, f64)>) {
+fn cross_alone(ctx: &Ctx, x: &Stretch, near: &mut Vec<(f64, f64)>) -> Result<()> {
+    ctx.poll()?;
     if !x.is_finite() || x.is_flat() || steps_point_one_way(&[x]) {
-        return;
+        return Ok(());
     }
     if let Some((a, b)) = x.split_at_knot() {
-        cross_alone(&a, near);
-        cross_alone(&b, near);
-        cross_in_pair(&a, &b, true, near);
+        cross_alone(ctx, &a, near)?;
+        cross_alone(ctx, &b, near)?;
+        cross_in_pair(ctx, &a, &b, true, near)?;
     }
+    Ok(())
 }
 
-fn cross_in_pair(x: &Stretch, y: &Stretch, joined: bool, near: &mut Vec<(f64, f64)>) {
+fn cross_in_pair(
+    ctx: &Ctx,
+    x: &Stretch,
+    y: &Stretch,
+    joined: bool,
+    near: &mut Vec<(f64, f64)>,
+) -> Result<()> {
+    ctx.poll()?;
     if apart(x, y, tol::LINEAR)
         || (joined && steps_point_one_way(&[x, y]))
         || never_cross_abreast(x, y)
     {
-        return;
+        return Ok(());
     }
     if x.is_flat() && y.is_flat() {
         if !joined {
@@ -175,13 +186,14 @@ fn cross_in_pair(x: &Stretch, y: &Stretch, joined: bool, near: &mut Vec<(f64, f6
         }
     } else if x.bounds.diagonal() >= y.bounds.diagonal() {
         if let Some((a, b)) = x.split_at_knot() {
-            cross_in_pair(&a, y, false, near);
-            cross_in_pair(&b, y, joined, near);
+            cross_in_pair(ctx, &a, y, false, near)?;
+            cross_in_pair(ctx, &b, y, joined, near)?;
         }
     } else if let Some((c, d)) = y.split_at_knot() {
-        cross_in_pair(x, &d, false, near);
-        cross_in_pair(x, &c, joined, near);
+        cross_in_pair(ctx, x, &d, false, near)?;
+        cross_in_pair(ctx, x, &c, joined, near)?;
     }
+    Ok(())
 }
 
 /// Whether two stretches of one polynomial piece each are proven not to cross, by the gap between
@@ -532,7 +544,8 @@ mod tests {
                 let at = 0.009 * (f64::from(k) - 99.5);
                 let beside = |t: f64| (2.0 * t - 1.0 - at).abs() < 0.05;
                 assert!(
-                    own_crossings(&there_and_back(slope, at))
+                    own_crossings(&Ctx::NONE, &there_and_back(slope, at))
+                        .unwrap()
                         .iter()
                         .any(|&(a, b)| beside(a) && beside(b - 2.0)),
                     "slope {slope} at x = {at}"

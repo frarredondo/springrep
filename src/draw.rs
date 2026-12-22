@@ -466,12 +466,13 @@ fn draw(
     for i in 0..strokes.len() {
         ctx.poll()?;
         cuts[i].extend(behind_itself(
+            ctx,
             &strokes[i],
             &samples[i],
             &flats[i],
             &view,
             &flat,
-        ));
+        )?);
         for j in 0..strokes.len() {
             if i == j || boxes[i].zip(boxes[j]).is_some_and(|(a, b)| !a.meets(b)) {
                 continue;
@@ -1536,26 +1537,28 @@ fn oblique_torus_outlines(t: &Torus, d: Vec3) -> Vec<(StrokeCurve, f64, f64)> {
 /// turns by less than half a turn between two cusps and is an oval without any. [`own_crossings`]
 /// finds a spline's. An outline traced on its face has them found from its chords, as two strokes'.
 fn behind_itself(
+    ctx: &Ctx,
     s: &Stroke,
     ts: &[f64],
     qs: &[Vec2],
     view: &Frame,
     flat: &dyn Fn(Point3) -> Vec2,
-) -> Vec<f64> {
+) -> Result<Vec<f64>> {
     let near = match &s.curve {
         StrokeCurve::Kernel(Curve::Line(_) | Curve::Circle(_) | Curve::Ellipse(_))
-        | StrokeCurve::TorusOutline(_) => return Vec::new(),
+        | StrokeCurve::TorusOutline(_) => return Ok(Vec::new()),
         StrokeCurve::Kernel(c) => match projected_spline(c, (s.t0, s.t1), view) {
-            Some((spline, shift)) => own_crossings(&spline)
+            Some((spline, shift)) => own_crossings(ctx, &spline)?
                 .into_iter()
                 .map(|(a, b)| (a + shift, b + shift))
                 .collect(),
-            None => own_chords_cross(ts, qs),
+            None => own_chords_cross(ctx, ts, qs)?,
         },
-        _ => own_chords_cross(ts, qs),
+        _ => own_chords_cross(ctx, ts, qs)?,
     };
     let mut out: Vec<(f64, Point3)> = Vec::new();
     for (ta, tb) in near {
+        ctx.poll()?;
         let Some((ta, tb)) = settle(&s.curve, &s.curve, ta, tb, flat) else {
             continue;
         };
@@ -1575,7 +1578,7 @@ fn behind_itself(
             out.push(farther);
         }
     }
-    out.into_iter().map(|(t, _)| t).collect()
+    Ok(out.into_iter().map(|(t, _)| t).collect())
 }
 
 /// The spline `c` runs along over `range`, projected along `view`, and what to add to its
@@ -1603,9 +1606,10 @@ fn projected_spline(c: &Curve, range: (f64, f64), view: &Frame) -> Option<(Splin
 }
 
 /// The parameters where the chords between the samples `ts`, projected to `qs`, cross each other.
-fn own_chords_cross(ts: &[f64], qs: &[Vec2]) -> Vec<(f64, f64)> {
+fn own_chords_cross(ctx: &Ctx, ts: &[f64], qs: &[Vec2]) -> Result<Vec<(f64, f64)>> {
     let mut out = Vec::new();
     for (k, w) in qs.windows(2).enumerate() {
+        ctx.poll()?;
         for (l, x) in qs.windows(2).enumerate().skip(k + 2) {
             if let Some((sa, sb)) = chords_cross(w[0], w[1], x[0], x[1]) {
                 out.push((
@@ -1615,7 +1619,7 @@ fn own_chords_cross(ts: &[f64], qs: &[Vec2]) -> Vec<(f64, f64)> {
             }
         }
     }
-    out
+    Ok(out)
 }
 
 /// The parameters on a circle and a line segment where their projections cross.
