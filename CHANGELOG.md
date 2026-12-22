@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 2.6.1
+
 A boolean can now cut a pin whose flat floor meets the crease on a lofted
 bore's top in a sharp V; it failed with edges used by one face. A curve that
 ends on a spline face's crease could be fitted there to the direction of the far
