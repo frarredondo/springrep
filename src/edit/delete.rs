@@ -79,7 +79,7 @@ pub(crate) mod twins {
     }
 }
 
-fn delete_faces_in(ctx: &Ctx, s: &Brep, faces: &[FaceId]) -> Result<Brep> {
+pub(super) fn delete_faces_in(ctx: &Ctx, s: &Brep, faces: &[FaceId]) -> Result<Brep> {
     if faces.is_empty() {
         return Err(Error::InvalidInput("no faces to delete".into()));
     }

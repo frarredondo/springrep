@@ -5,6 +5,9 @@
 `edit::shell` can hollow a nearly complete ball at its flat cut when the
 inner sphere lies entirely below the cut and the opening seals (#881).
 
+`edit::offset` can shrink a shallow blind bore even when the remaining web
+is too thin to classify the overlapping slabs of the cut (#882).
+
 `edit::offset` shrinking a solid past the depth of a blind bore keeps the
 round centered on the bore's original floor edge and clips it at the new
 top. A shallow bore could come out too wide (#877).

@@ -65,6 +65,27 @@ fn a_block_shrunk_keeps_its_edges_sharp() {
 }
 
 #[test]
+fn shrinking_a_bore_to_a_thin_web() {
+    let d = 4.999995;
+    let h = 10. - 2. * d;
+    let depth = h * 0.875;
+    let r = h * 0.375;
+    let frame = Frame::new(Vec3::new(-10., -10., 0.), Vec3::Z, Vec3::X).unwrap();
+    let stock = primitive::block(&frame, Vec3::new(20., 20., 10.), "stock").unwrap();
+    let base = Frame::new(Vec3::Z * (10. - depth), Vec3::Z, Vec3::X).unwrap();
+    let drill = primitive::cylinder(&base, r, depth + 10., "drill").unwrap();
+    let b = boolean::difference(&stock, &drill).expect("drill");
+    let out = offset(&b, -d, "shrink").expect("shrink");
+    assert!(crate::check::check(&out).is_empty());
+    let void = PI
+        * (r * r * depth
+            + depth * depth * (d - depth / 3.)
+            + r * (d * d * ((d - depth) / d).acos()
+                - (d - depth) * (depth * (2. * d - depth)).sqrt()));
+    assert!((measure::volume(&out) / ((20. - 2. * d).powi(2) * h - void) - 1.).abs() < 1e-7);
+}
+
+#[test]
 fn shrinking_a_shallow_bore_clips_the_round_at_the_new_top() {
     let stock = primitive::block(&Frame::WORLD, Vec3::new(20., 20., 10.), "stock").unwrap();
     for depth in [0.008, 0.5, 1., 1.5] {

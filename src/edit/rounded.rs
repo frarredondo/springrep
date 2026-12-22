@@ -39,13 +39,70 @@ pub(super) fn shrunk(ctx: &Ctx, s: &Brep, d: f64, feature: &str) -> Result<Brep>
     for f in s.face_ids() {
         ctx.poll()?;
         if matches!(s.face(f).surface, Surface::Cylinder(_))
-            && super::offset_drilled::blind(s, f, d).is_some()
+            && let Some(bore) = super::offset_drilled::blind(s, f, d)
         {
-            return near_inside(ctx, s, &[], d, feature);
+            return near_inside(ctx, s, &[], d, feature).or_else(|e| match e {
+                Error::Numerical(_) => shrunk_bore(ctx, s, f, &bore, d, feature)
+                    .map_err(crate::error::unless_canceled(e)),
+                _ => Err(e),
+            });
         }
     }
     moved_and_rounded(ctx, s, &[], -d, feature)
         .or_else(|e| near_inside(ctx, s, &[], d, feature).map_err(crate::error::unless_canceled(e)))
+}
+
+/// Avoid classifying overlapping slabs in a thin web. Erosion distributes
+/// over intersection: shrink the filled stock and remove the enlarged bore.
+/// The mouth is on a supporting plane and depth < d, so all remaining stock
+/// lies below the original floor. Only the lower quarter round is needed.
+fn shrunk_bore(
+    ctx: &Ctx,
+    s: &Brep,
+    wall: FaceId,
+    bore: &super::offset_drilled::Blind,
+    d: f64,
+    feature: &str,
+) -> Result<Brep> {
+    use crate::{
+        math::{Frame, Vec2},
+        profile::{NamedSegment, Profile},
+        sweep::revolve,
+    };
+    use std::f64::consts::{FRAC_PI_2, TAU};
+    let filled = super::delete::delete_faces_in(ctx, s, &[wall, bore.floor])?;
+    if !concave_edges_in(ctx, &filled)?.is_empty() {
+        return Err(Error::Unsupported(
+            "other concave edges beside the bore".into(),
+        ));
+    }
+    let stock = moved_and_rounded(ctx, &filled, &[], -d, feature)?;
+    let o = bore.centre - bore.up * bore.depth;
+    let frame = Frame::from_axis(o, bore.up)?;
+    let r = bore.radius;
+    let a = Vec2::new(0., -d);
+    let b = Vec2::new(r, -d);
+    let c = Vec2::new(r + d, 0.);
+    let profile = Profile::outline(vec![
+        NamedSegment::line(a, b, "floor"),
+        NamedSegment::arc(Vec2::new(r, 0.), d, -FRAC_PI_2, FRAC_PI_2, "round"),
+        NamedSegment::line(c, Vec2::ZERO, "top"),
+        NamedSegment::line(Vec2::ZERO, a, "axis"),
+    ]);
+    let mut cut = revolve(
+        &profile,
+        &Frame::new(o, -frame.y, frame.x)?,
+        o,
+        bore.up,
+        TAU,
+        feature,
+    )?;
+    for f in cut.face_ids().collect::<Vec<_>>() {
+        if cut.face(f).names.iter().any(|n| n.face == "floor") {
+            cut.set_face_names(f, s.face(bore.floor).names.clone());
+        }
+    }
+    boolean::twins::difference_in(ctx, &stock, &cut)
 }
 
 /// `s` with every face but those of `open` moved `by` along its outward normal, the faces of
