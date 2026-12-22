@@ -186,10 +186,11 @@ fn cross_in_pair(x: &Stretch, y: &Stretch, joined: bool, near: &mut Vec<(f64, f6
 
 /// Whether two stretches of one polynomial piece each are proven not to cross, by the gap between
 /// them across `y`'s chord wherever they lie abreast along it: it stays more than the tolerance to
-/// one side, or within the tolerance and [`tol::TANGENT`] of the shorter's length, where they touch
-/// at most. A curve seen edge on, or nearly, has many such pairs. The differences between the control
-/// points of the parts abreast bound the gap between their points at one parameter, and the steepest
-/// control steps bound what the gap along the chord between those points adds to it.
+/// one side, or within the tolerance while they keep to one direction within [`tol::TANGENT`]. The
+/// second may still be a crossing, at an angle too slight for the caller to take as one. A curve seen
+/// edge on, or nearly, has many such pairs. The differences between the control points of the parts
+/// abreast bound the gap between their points at one parameter, and the steepest control steps bound
+/// what the gap along the chord between those points adds to it.
 fn never_cross_abreast(x: &Stretch, y: &Stretch) -> bool {
     let one_polynomial = |s: &Stretch| {
         let weights = &s.spline.homogeneous;
@@ -244,10 +245,32 @@ fn never_cross_abreast(x: &Stretch, y: &Stretch) -> bool {
         })
     };
     let (along, across) = (gaps(chord), gaps(chord.perp()));
-    let slack = (slope(x) + slope(y)) * along.1.max(-along.0);
-    let (least, most) = (across.0 - slack, across.1 + slack);
-    let touching = tol::LINEAR.min(tol::TANGENT * length.min(p.dist(q)));
-    least > tol::LINEAR || most < -tol::LINEAR || most.max(-least) <= touching
+    let steepest = slope(x) + slope(y);
+    let shift = along.1.max(-along.0);
+    let (least, most) = (across.0 - steepest * shift, across.1 + steepest * shift);
+    if least > tol::LINEAR || most < -tol::LINEAR {
+        return true;
+    }
+    // Where the parameters agree, the directions differ by at most what the control steps do, over
+    // the shortest step. Where they are `shift` apart along the chord, `y` turns between them by at
+    // most that times its curvature, which its control steps and their differences bound.
+    let (steps_x, steps_y): (Vec<_>, Vec<_>) = (steps(&beside).collect(), steps(&over).collect());
+    let shortest = steps_x
+        .iter()
+        .chain(&steps_y)
+        .map(|step| step.dot(chord))
+        .fold(f64::INFINITY, f64::min);
+    let differing = steps_x
+        .iter()
+        .zip(&steps_y)
+        .map(|(&u, &v)| u - v)
+        .map(|by| by.dot(chord.perp()).abs() + steepest * by.dot(chord).abs())
+        .fold(0.0, f64::max);
+    let bend = steps(&steps_y)
+        .flat_map(|by| steps_y.iter().map(move |step| by.cross(*step).abs()))
+        .fold(0.0, f64::max);
+    let turn = differing / shortest + shift * bend / shortest.powi(3);
+    most.max(-least) <= tol::LINEAR && turn <= tol::TANGENT
 }
 
 fn steps(points: &[Vec2]) -> impl Iterator<Item = Vec2> {
