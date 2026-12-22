@@ -34,6 +34,7 @@ mod offset_spindle;
 mod offset_turned;
 mod parallel;
 mod parted;
+mod prolate;
 mod rounded;
 pub(crate) mod tweak;
 pub(crate) mod twins;
@@ -79,6 +80,12 @@ pub(crate) fn shell_in(
         return Err(Error::InvalidInput(
             "a shell's wall must be thicker than the tolerance".into(),
         ));
+    }
+    if wall == Wall::Inward
+        && open.is_empty()
+        && let Some(cavity) = prolate::cavity(ctx, s, thickness, feature)?
+    {
+        return boolean::twins::difference_in(ctx, s, &cavity);
     }
     let direct = wall == Wall::Inward
         && local::direct_allowed()

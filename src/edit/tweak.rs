@@ -847,7 +847,7 @@ pub(crate) fn fit_offset_curve(
     fit_offset_curve_in(&Ctx::NONE, true_at, range, period, breaks)
 }
 
-fn fit_offset_curve_in(
+pub(super) fn fit_offset_curve_in(
     ctx: &Ctx,
     true_at: &dyn Fn(f64) -> Point3,
     (t0, t1): (f64, f64),

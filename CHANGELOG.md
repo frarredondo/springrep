@@ -11,6 +11,9 @@ where it crosses the outside wall (#907).
 Revolving an arc tangent to the axis now keeps the pole of a horn torus
 when placing the sketch away from the origin, including in STEP (#897).
 
+An inward shell of a prolate spheroid now trims the folded ends of its
+cavity at the axis beyond the tips' radius of curvature (#912).
+
 Growing a solid past the height of a cylindrical post clips the round
 about its original rim where it meets the grown base (#896).
 
