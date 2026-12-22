@@ -86,6 +86,28 @@ fn shrinking_a_bore_to_a_thin_web() {
 }
 
 #[test]
+fn shrinking_a_shallow_bore_in_rounded_stock() {
+    let block = primitive::block(&Frame::WORLD, Vec3::new(20., 20., 10.), "stock").unwrap();
+    let edges = crate::pick::convex_edges(&block).unwrap();
+    let stock = blend::fillet_edges(&block, &edges, 2., "round").unwrap();
+    let base = Frame::WORLD.translated(Vec3::new(10., 10., 9.5));
+    let drill = primitive::cylinder(&base, 3., 2., "drill").unwrap();
+    let drilled = boolean::difference(&stock, &drill).unwrap();
+    let out = offset(&drilled, -1., "shrink").unwrap();
+    // The remaining stock is a 16 × 16 × 6 box grown by 1. Subtract
+    // disks of radius 3 + √(1-z²) from z = 1/2 to 1 below the floor.
+    let rounded = 1536. + 896. + 38. * PI + 4. * PI / 3.;
+    let void = PI * (5. - 7. / 24. + 6. * (PI / 6. - 3_f64.sqrt() / 8.));
+    close(measure::volume(&out), rounded - void);
+    let footprint = PI * (3. + 3_f64.sqrt() / 2.).powi(2);
+    let area = 896. + 76. * PI + 4. * PI;
+    close(
+        measure::area(&out),
+        area - footprint + 9. * PI + 2. * PI * (PI + 0.5),
+    );
+}
+
+#[test]
 fn shrinking_a_shallow_bore_clips_the_round_at_the_new_top() {
     let stock = primitive::block(&Frame::WORLD, Vec3::new(20., 20., 10.), "stock").unwrap();
     for depth in [0.008, 0.5, 1., 1.5] {

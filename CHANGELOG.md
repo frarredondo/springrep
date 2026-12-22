@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+`edit::offset` can shrink a block with rounded edges and a shallow blind
+bore even when the round's slab cannot be built (#902).
+
 `edit::move_faces_by` can translate a through bore into an open notch
 where it crosses the outside wall (#907).
 

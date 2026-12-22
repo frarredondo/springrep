@@ -42,8 +42,10 @@ pub(super) fn shrunk(ctx: &Ctx, s: &Brep, d: f64, feature: &str) -> Result<Brep>
             && let Some(bore) = super::offset_drilled::blind(s, f, d)
         {
             return near_inside(ctx, s, &[], d, feature).or_else(|e| match e {
-                Error::Numerical(_) => shrunk_bore(ctx, s, f, &bore, d, feature)
-                    .map_err(crate::error::unless_canceled(e)),
+                Error::Numerical(_) | Error::Unsupported(_) => {
+                    shrunk_bore(ctx, s, f, &bore, d, feature)
+                        .map_err(crate::error::unless_canceled(e))
+                }
                 _ => Err(e),
             });
         }
@@ -52,8 +54,9 @@ pub(super) fn shrunk(ctx: &Ctx, s: &Brep, d: f64, feature: &str) -> Result<Brep>
         .or_else(|e| near_inside(ctx, s, &[], d, feature).map_err(crate::error::unless_canceled(e)))
 }
 
-/// Avoid classifying overlapping slabs in a thin web. Erosion distributes
-/// over intersection: shrink the filled stock and remove the enlarged bore.
+/// Avoid overlapping slabs in a thin web or an unsupported slab of a round.
+/// Erosion distributes over intersection: shrink the filled stock and
+/// remove the enlarged bore.
 /// The mouth is on a supporting plane and depth < d, so all remaining stock
 /// lies below the original floor. Only the lower quarter round is needed.
 fn shrunk_bore(
