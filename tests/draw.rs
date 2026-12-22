@@ -19,7 +19,7 @@ use springrep::{
     primitive::{block, cone, cylinder, sphere, torus},
     profile::{NamedSegment, Profile, Segment},
     sew::{Piece as SewPiece, Span, sew},
-    sheet::{fill, flipped, from_faces},
+    sheet::{self, fill, flipped, from_faces},
     sweep::{extrude, revolve},
     tol,
     topo::{Brep, EdgeId},
@@ -2521,4 +2521,155 @@ fn a_sliced_balls_rim_is_seen_just_where_the_ball_faces_the_viewer() {
             );
         }
     }
+}
+
+/// The pieces of a coped 17.5 mm post's rim seen along `d`: z = √(400 − y²) round the post.
+fn coped_rim(d: Vec3) -> Vec<Piece> {
+    let across = Frame::new(Vec3::new(-40.0, 0.0, 0.0), Vec3::X, Vec3::Y).unwrap();
+    let cope = cylinder(&across, 20.0, 80.0, "cope").unwrap();
+    let post = cylinder(&Frame::WORLD, 17.5, 60.0, "post").unwrap();
+    let coped = difference(&post, &cope).unwrap();
+    let mut rim = scene(&[&coped], d, CHORD, false).unwrap();
+    rim.retain(|p| matches!(p.curve, Some((Curve::Intersection(_), ..))));
+    rim
+}
+
+#[test]
+fn a_coped_posts_rim_is_hidden_from_where_it_passes_behind_itself() {
+    for up in [0.1, 0.4, 1.0, 2.0] {
+        // From P on the far side the line of sight P − s·d runs through the cope until it is back
+        // at y² + z² = 400, and P is seen where it has left the post by then. The two come at one s
+        // where the rim crosses itself, and the rim turns away from the viewer at (−14, −10.5).
+        let d = Vec3::new(-3.0, 4.0, up);
+        let at = |t: f64| {
+            let (y, x) = (17.5 * t.sin(), 17.5 * t.cos());
+            Point3::new(x, y, (400.0 - y * y).sqrt())
+        };
+        let seen = |t: f64| {
+            let p = at(t);
+            let leaves_post = 2.0 * (p.x * d.x + p.y * d.y) / 25.0;
+            let leaves_cope = 2.0 * (p.y * d.y + p.z * d.z) / (d.y * d.y + d.z * d.z);
+            leaves_cope >= leaves_post
+        };
+        let turn = PI + (10.5_f64 / 14.0).atan();
+        let (mut shown, mut covered) = (FRAC_PI_2, PI);
+        assert!(seen(shown) && !seen(covered));
+        for _ in 0..60 {
+            let t = 0.5 * (shown + covered);
+            *(if seen(t) { &mut shown } else { &mut covered }) = t;
+        }
+        let n = 20_000;
+        let step = (turn - covered) / f64::from(n);
+        let expected: f64 = (0..n)
+            .map(|k| at(covered + step * f64::from(k)).dist(at(covered + step * f64::from(k + 1))))
+            .sum();
+
+        let rim = coped_rim(d);
+        let hidden: Vec<_> = rim.iter().filter(|p| !p.visible).collect();
+        let [piece] = hidden[..] else {
+            panic!("{up}: {} hidden pieces", hidden.len());
+        };
+        let length: f64 = piece.points.windows(2).map(|w| w[0].dist(w[1])).sum();
+        assert!(
+            (length - expected).abs() <= CHORD,
+            "{up}: {length}, not {expected}"
+        );
+        let ends = [piece.points[0], piece.points[piece.points.len() - 1]];
+        for end in [at(covered), Point3::new(-14.0, -10.5, at(turn).z)] {
+            assert!(
+                ends.iter().any(|p| p.dist(end) <= 1e-6),
+                "{up}: {ends:?}, not {end:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_rim_seen_edge_on_is_not_cut_where_it_lies_on_itself() {
+    for d in [Vec3::X, Vec3::Y, -Vec3::Y] {
+        assert_eq!(coped_rim(d).len(), 1, "{d:?}");
+    }
+}
+
+/// 10·(u² − 1, u³ − u, u) for |u| ≤ `reach`, moved by 10·`aside` along y and by `ahead` of its own
+/// derivative in the plane: seen along z it crosses itself at u = ±1.
+fn looped(reach: f64, ahead: f64, aside: f64) -> Span {
+    let powers = [
+        Vec3::new(-1.0, aside - ahead, 0.0),
+        Vec3::new(2.0 * ahead, -1.0, 1.0),
+        Vec3::new(1.0, 3.0 * ahead, 0.0),
+        Vec3::new(0.0, 1.0, 0.0),
+    ];
+    // Bézier points are the cubic's polar form at the ends of the range.
+    let polar = |[r, s, t]: [f64; 3]| {
+        let sums = [
+            1.0,
+            (r + s + t) / 3.0,
+            (r * s + s * t + t * r) / 3.0,
+            r * s * t,
+        ];
+        let sum = |k: usize| powers[k] * (10.0 * sums[k]);
+        sum(0) + sum(1) + sum(2) + sum(3)
+    };
+    let ctrl = (0..4)
+        .map(|k| polar([0, 1, 2].map(|i| if i < k { reach } else { -reach })))
+        .collect();
+    let knots = [[-reach; 4], [reach; 4]].concat();
+    let curve = BSpline::new(3, knots, ctrl).unwrap();
+    Span::new(Curve::BSpline(curve), -reach, reach)
+}
+
+/// Asserts that `pieces` draw [`looped`] once and hide it just between `hidden`, in u.
+fn assert_hidden_between(hidden: (f64, f64), pieces: &[&Piece], reach: f64) {
+    let mut drawn = 0.0;
+    for piece in pieces {
+        for w in piece.points.windows(2) {
+            let u = 0.05 * (w[0].z + w[1].z);
+            assert_eq!(!piece.visible, hidden.0 < u && u < hidden.1, "at u = {u}");
+            drawn += 0.1 * (w[1].z - w[0].z).abs();
+        }
+    }
+    assert!(
+        (drawn - 2.0 * reach).abs() <= 1e-9,
+        "{drawn} of {}",
+        2.0 * reach
+    );
+}
+
+#[test]
+fn an_edge_that_crosses_itself_is_hidden_from_the_crossing() {
+    // The sheet is C(t) + (0, s, 0), 0 ≤ s ≤ 10. Over C(u) lies only t = −u, by
+    // y(u) − y(−u) = 20(u³ − u), never 10 apart: seen from above, the edge s = 0 is hidden for
+    // −1 < u < 0, and the edge s = 10 for u < −1. From below it is the other way about, for −u.
+    let reach = 1.15;
+    let (near, far) = ([looped(reach, 0.0, 0.0)], [looped(reach, 0.0, 1.0)]);
+    let sheet = sheet::loft(&[&near, &far], true, "ribbon").unwrap();
+    for (d, aside, hidden) in [
+        (-Vec3::Z, 0.0, (-1.0, 0.0)),
+        (-Vec3::Z, 1.0, (-reach, -1.0)),
+        (Vec3::Z, 0.0, (1.0, reach)),
+        (Vec3::Z, 1.0, (0.0, 1.0)),
+    ] {
+        let pieces = scene(&[&sheet], d, CHORD, false).unwrap();
+        let along = |p: &Point3| {
+            let u = 0.1 * p.z;
+            (p.y - 10.0 * (u * u * u - u + aside)).abs() <= 1e-6
+        };
+        let on_edge = |p: &&Piece| p.kind == Kind::Sharp && p.points.iter().all(along);
+        let edge: Vec<_> = pieces.iter().filter(on_edge).collect();
+        assert_hidden_between(hidden, &edge, reach);
+    }
+}
+
+#[test]
+fn an_outline_that_crosses_itself_is_hidden_from_the_crossing() {
+    // The sheet is C(t) + s·C′(t) in the plane, at the height of C(t), −0.1 ≤ s ≤ 1.2, so its
+    // outline is C. C(u) lies on the tangent at t where t² + 2ut + 1 = 0: nowhere for |u| < 1, and
+    // for u < −1 at t = −u ± √(u² − 1), above it, the lesser at an s from 0 to 1.08.
+    let reach = 1.2;
+    let (behind, ahead) = ([looped(reach, -0.1, 0.0)], [looped(reach, 1.2, 0.0)]);
+    let sheet = sheet::loft(&[&behind, &ahead], true, "tangents").unwrap();
+    let pieces = scene(&[&sheet], -Vec3::Z, 1e-3, false).unwrap();
+    let outline: Vec<_> = pieces.iter().filter(|p| p.kind == Kind::Outline).collect();
+    assert_hidden_between((-reach, -1.0), &outline, reach);
 }
