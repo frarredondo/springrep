@@ -203,6 +203,14 @@ fn never_cross_abreast(x: &Stretch, y: &Stretch) -> bool {
     let chord = (b - a) / length;
     let [from, to] = [p, q].map(|end| (end - a).dot(chord) / length);
     let way = (to - from).signum();
+    // A stretch with a step back along the chord may lie over itself, so no part of it is known.
+    let runs_on = |s: &Stretch, way: f64| {
+        let mut steps = s.points.windows(2).map(|w| w[1] - w[0]);
+        steps.all(|step| step.dot(chord) * way > 0.0 || step == Vec2::ZERO)
+    };
+    if !(runs_on(x, way) && runs_on(y, 1.0)) {
+        return false;
+    }
     let on_x = [0.0, 1.0].map(|f| ((f - from) / (to - from)).clamp(0.0, 1.0));
     let on_y = on_x.map(|f| (from + (to - from) * f).clamp(0.0, 1.0));
     let part = |s: &Stretch, [f, g]: [f64; 2]| {
@@ -222,7 +230,7 @@ fn never_cross_abreast(x: &Stretch, y: &Stretch) -> bool {
         s.points
             .windows(2)
             .map(|w| w[1] - w[0])
-            .map(|step| chord.cross(step).abs() / (step.dot(chord) * way).max(0.0))
+            .map(|step| chord.cross(step).abs() / (step.dot(chord) * way))
             .fold(0.0, f64::max)
     };
     let gaps = |axis: Vec2| {
