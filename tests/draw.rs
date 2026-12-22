@@ -2673,3 +2673,51 @@ fn an_outline_that_crosses_itself_is_hidden_from_the_crossing() {
     let outline: Vec<_> = pieces.iter().filter(|p| p.kind == Kind::Outline).collect();
     assert_hidden_between((-reach, -1.0), &outline, reach);
 }
+
+#[test]
+fn an_edge_that_turns_back_on_its_way_is_still_cut_where_it_crosses_itself() {
+    // Seen from above, the first piece is y = 0.001·(1 − 2u⁴), its second control step straight
+    // back along x, and the last is y = 0. They cross at u⁴ = 1/2, from where the last piece, at
+    // the bottom, is under the sheet between the first piece and its copy at y + 0.5.
+    let ctrl = [
+        (-0.5, 0.001, 10.0),
+        (0.2, 0.001, 10.0),
+        (0.0, 0.001, 10.0),
+        (-0.2, 0.001, 10.0),
+        (2.0, -0.001, 10.0),
+        (5.0, 2.0, 8.0),
+        (-5.0, 2.0, 5.0),
+        (-5.0, 0.0, 3.0),
+        (0.0, 0.0, 0.0),
+        (0.25, 0.0, 0.0),
+        (0.5, 0.0, 0.0),
+        (0.75, 0.0, 0.0),
+        (1.0, 0.0, 0.0),
+    ];
+    let rail = |aside: f64| {
+        let ctrl = ctrl.map(|(x, y, z)| Point3::new(x, y + aside, z)).to_vec();
+        let knots = [vec![0.0; 5], vec![1.0; 4], vec![2.0; 4], vec![3.0; 5]].concat();
+        let curve = NurbsCurve::new(4, knots, ctrl, None).unwrap();
+        [Span::new(Curve::Nurbs(Box::new(curve)), 0.0, 3.0)]
+    };
+    let sheet = sheet::loft(&[&rail(0.0), &rail(0.5)], true, "ribbon").unwrap();
+    // x over the Bernstein basis of degree 4 at u = 2^(−1/4).
+    let u = 0.5_f64.powf(0.25);
+    let v = 1.0 - u;
+    let crossing = -0.5 * v.powi(4) + 0.8 * v.powi(3) * u - 0.8 * v * u.powi(3) + 2.0 * u.powi(4);
+    let pieces = scene(&[&sheet], -Vec3::Z, 1e-4, false).unwrap();
+    for (aside, visible) in [(0.0, false), (0.5, true)] {
+        let last = pieces.iter().find(|p| {
+            let on_line = |q: &Point3| q.z.abs() <= 1e-9 && (q.y - aside).abs() <= 1e-9;
+            p.points.iter().all(on_line) && p.points.iter().any(|q| q.x >= 1.0 - 1e-9)
+        });
+        let last = last.unwrap_or_else(|| panic!("y = {aside} is not cut"));
+        let start = last
+            .points
+            .iter()
+            .map(|q| q.x)
+            .fold(f64::INFINITY, f64::min);
+        assert!((start - crossing).abs() <= 1e-6, "{start}, not {crossing}");
+        assert_eq!(last.visible, visible, "y = {aside}");
+    }
+}
