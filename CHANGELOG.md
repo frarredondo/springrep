@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+`edit::move_faces_by` can translate a through bore into an open notch
+where it crosses the outside wall (#907).
+
 Revolving an arc tangent to the axis now keeps the pole of a horn torus
 when placing the sketch away from the origin, including in STEP (#897).
 

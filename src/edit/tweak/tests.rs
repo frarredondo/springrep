@@ -21,6 +21,31 @@ fn frame(b: &Brep, f: FaceId) -> Frame {
     plane_of(&b.face(f).surface).unwrap()
 }
 
+#[test]
+fn a_bore_translated_through_the_rim_opens_a_notch() {
+    use crate::{boolean::difference, primitive::cylinder};
+    use std::f64::consts::PI;
+    let disk = cylinder(&Frame::WORLD, 10., 6., "disk").unwrap();
+    let at = Frame::WORLD.translated(Vec3::new(4., 0., -1.));
+    let tool = cylinder(&at, 4., 8., "box").unwrap();
+    let part = difference(&disk, &tool).unwrap();
+    let wall = face(&part, "side");
+    for d in [6.0001_f64, 7.] {
+        let out =
+            move_faces_by(&part, &[wall], &Transform::translation(Vec3::X * (d - 4.))).unwrap();
+        // Subtract the two circular segments of the lens. Each sector
+        // loses its triangle; together the triangles have area d·y.
+        let x = (d * d + 84.) / (2. * d);
+        let y = (100. - x * x).sqrt();
+        let p = y.atan2(x);
+        let q = y.atan2(d - x);
+        let area = 100. * PI - 100. * p - 16. * q + d * y;
+        assert!((measure::volume(&out) - 6. * area).abs() < 1e-7);
+        assert!((measure::area(&out) - 2. * area - 12. * (10. * (PI - p) + 4. * q)).abs() < 1e-7);
+        assert!(out.face(face(&out, "side")).reversed);
+    }
+}
+
 // The 10 mm cube's top raised 5 mm: 10 · 10 · 15.
 #[test]
 fn raising_the_top_stretches_the_sides() {

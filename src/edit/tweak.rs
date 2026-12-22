@@ -1954,7 +1954,8 @@ pub fn move_faces(b: &Brep, moved: &std::collections::HashMap<FaceId, Surface>) 
 
 /// `b` with each face of `faces` carried by the rigid motion `motion`, as [`move_faces`] puts
 /// each on its moved surface. As for [`offset_faces`], an end translated
-/// inward between perpendicular walls can split across a hole.
+/// inward between perpendicular walls can split across a hole. A through
+/// bore translated parallel to its end planes can break through a side.
 pub fn move_faces_by(b: &Brep, faces: &[FaceId], motion: &Transform) -> Result<Brep> {
     let r = motion.r;
     let dot = |i: usize, j: usize| (0..3).map(|k| r[k][i] * r[k][j]).sum::<f64>();
@@ -1971,6 +1972,13 @@ pub fn move_faces_by(b: &Brep, faces: &[FaceId], motion: &Transform) -> Result<B
         .map(|&f| (f, b.face(f).surface.transformed(motion)))
         .collect();
     move_faces_carried(&Ctx::NONE, b, &moved, &HashMap::default(), Some(motion)).or_else(|err| {
+        if let [f] = *faces
+            && motion.r == Transform::IDENTITY.r
+            && matches!(err, Error::InvalidResult(_))
+            && matches!(b.face(f).surface, Surface::Cylinder(_))
+        {
+            return translated_bore(b, f, motion.t).map_err(|_| err);
+        }
         // Translating one plane moves its supporting surface by the normal
         // component alone. A cut through a hole needs a change of topology;
         // use the same wall and travel checks as for an inward offset.
@@ -1990,6 +1998,33 @@ pub fn move_faces_by(b: &Brep, faces: &[FaceId], motion: &Transform) -> Result<B
         }
         Err(err)
     })
+}
+
+/// At breakout the old circular loops are no longer holes in the end
+/// faces. Heal the original wall and retrim both ends with the moved tool.
+fn translated_bore(b: &Brep, f: FaceId, shift: Vec3) -> Result<Brep> {
+    let (frame, radius, height) = super::offset_drilled::through_bore(b, f)?;
+    if shift.dot(frame.z).abs() > tol::LINEAR {
+        return invalid("a bore translated out of its end planes");
+    }
+    let stock = super::delete_faces(b, &[f])?;
+    let start = frame.translated(shift - frame.z * radius);
+    let mut tool = crate::primitive::cylinder(&start, radius, height + 2. * radius, "bore")?;
+    for g in tool.face_ids().collect::<Vec<_>>() {
+        if matches!(tool.face(g).surface, Surface::Cylinder(_)) {
+            tool.set_face_names(g, b.face(f).names.clone());
+        }
+    }
+    let out = crate::boolean::difference(&stock, &tool)?;
+    if !out.face_ids().any(|g| {
+        matches!(&out.face(g).surface, Surface::Cylinder(c)
+            if out.face(g).reversed && (c.radius - radius).abs() <= tol::LINEAR
+                && c.frame.z.cross(frame.z).norm() <= tol::ANGULAR
+                && (c.frame.origin - start.origin).cross(frame.z).norm() <= tol::LINEAR)
+    }) {
+        return invalid("the translated bore misses the stock");
+    }
+    Ok(out)
 }
 
 /// [`move_faces`], with each vertex of `pins` put at its point where that lies on every new surface

@@ -128,6 +128,32 @@ fn hole(s: &Brep, f: FaceId) -> Result<Hole> {
     })
 }
 
+/// A complete through bore between two supporting planes. Extending its
+/// cutter beyond either plane cannot reach any more of the solid.
+pub(super) fn through_bore(s: &Brep, f: FaceId) -> Result<(Frame, f64, f64)> {
+    let Hole {
+        frame,
+        radius,
+        ends: [top, bottom],
+        ..
+    } = hole(s, f)?;
+    let (lo, hi) = crate::measure::extent(s, frame.z);
+    if s.solid_ids().count() != 1
+        || lo < bottom.centre.dot(frame.z) - tol::LINEAR
+        || hi > top.centre.dot(frame.z) + tol::LINEAR
+    {
+        return unsupported("a bore not between supporting planes");
+    }
+    Ok((
+        Frame {
+            origin: bottom.centre,
+            ..frame
+        },
+        radius,
+        top.height - bottom.height,
+    ))
+}
+
 /// A blind bore with a whole disc for its floor, opening in a supporting plane.
 /// Above the mouth no other part can be nearer than the rim or floor: a point
 /// outside the cylinder is at least as far as the rim, one below the floor at
