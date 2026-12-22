@@ -230,6 +230,44 @@ fn two_arcs_between_one_pair_of_points_stay_two_edges() {
 }
 
 #[test]
+fn a_cylinder_can_be_sewn_to_caps_with_independent_seams() {
+    use crate::geom::Cylinder;
+    let up = Vec3::Z * 10.;
+    let p = Vec3::X * 5.;
+    let arc = |z, a, b| {
+        Span::new(
+            Curve::Circle(Circle {
+                frame: Frame::WORLD.translated(z),
+                radius: 5.,
+            }),
+            a,
+            b,
+        )
+    };
+    let wall = Surface::Cylinder(Cylinder {
+        frame: Frame::WORLD,
+        radius: 5.,
+    });
+    let side = vec![
+        arc(Vec3::ZERO, 0., PI),
+        arc(Vec3::ZERO, PI, TAU),
+        Span::line(p, p + up).unwrap(),
+        arc(up, TAU, 0.),
+        Span::line(p + up, p).unwrap(),
+    ];
+    let pieces = [
+        Piece::bounded(wall, vec![side], "wall"),
+        Piece::planar(vec![vec![arc(Vec3::ZERO, 0.5, 0.5 + TAU)]], "base").unwrap(),
+        Piece::planar(vec![vec![arc(up, -1., TAU - 1.)]], "lid").unwrap(),
+    ];
+    let can = sew(&pieces, 0., "can").unwrap();
+    // Three bottom arcs, two top arcs and the longitudinal seam.
+    assert_eq!(can.edge_ids().count(), 6);
+    close(measure::volume(&can), 250. * PI, 1e-9);
+    close(measure::area(&can), 150. * PI, 1e-9);
+}
+
+#[test]
 fn two_arcs_of_one_circle_stay_two_edges() {
     use crate::geom::Cylinder;
     let up = Vec3::Z * 10.;

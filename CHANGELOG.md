@@ -19,6 +19,9 @@ curved face beside it ends on it. The outline could stop beside the edge, and
 the edge, such as the rim of a coped post, was then drawn hidden or visible
 well past the point where it turns away from the viewer (#892).
 
+`sew::sew` matches circular boundaries whose pieces put their seams
+at different angles (#903).
+
 `sweep::helix` no longer leaves a vanishingly short edge when a pipe
 ends just past a whole turn (#901).
 

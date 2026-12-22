@@ -302,9 +302,51 @@ fn area(s: &Surface, lp: &[Span]) -> f64 {
         .sum::<f64>()
 }
 
+/// Split circular spans at the ends of other spans on the same circle.
+/// Each piece may choose its own seam, even on an otherwise uncut circle.
+fn split_rim(span: Span, rims: &[(&Circle, Point3, Point3)], tolerance: f64) -> Vec<Span> {
+    let Curve::Circle(circle) = &span.curve else {
+        return vec![span];
+    };
+    let (lo, hi) = (span.t0.min(span.t1), span.t0.max(span.t1));
+    let mut cuts = Vec::new();
+    for &(other, a, b) in rims {
+        if (other.radius - circle.radius).abs() > tolerance
+            || other.frame.origin.dist(circle.frame.origin) > tolerance
+            || other.frame.z.cross(circle.frame.z).norm() * circle.radius > tolerance
+        {
+            continue;
+        }
+        for p in [a, b] {
+            let t = span.curve.project(p, lo, hi);
+            let q = span.curve.eval(t);
+            if q.dist(p) <= tolerance
+                && q.dist(span.start()) > tolerance
+                && q.dist(span.end()) > tolerance
+            {
+                cuts.push(t);
+            }
+        }
+    }
+    if cuts.is_empty() {
+        return vec![span];
+    }
+    cuts.sort_by(f64::total_cmp);
+    cuts.dedup_by(|a, b| span.curve.eval(*a).dist(span.curve.eval(*b)) <= tolerance);
+    if span.t0 > span.t1 {
+        cuts.reverse();
+    }
+    cuts.insert(0, span.t0);
+    cuts.push(span.t1);
+    cuts.windows(2)
+        .map(|w| Span::new(span.curve.clone(), w[0], w[1]))
+        .collect()
+}
+
 /// The solid bounded by `pieces`, sewn along the edges they share: the ends of spans within
 /// `tolerance` of each other become one vertex, spans that then share their ends and lie together
-/// become one edge, and the pieces are turned to agree across their edges and to face out of the
+/// become one edge (circular spans are first split at each other's ends), and the pieces
+/// are turned to agree across their edges and to face out of the
 /// volume they close. Each face is named `feature.<piece's name>`. Pieces that do not close a
 /// volume, or meet anywhere but along their shared edges, are an error.
 pub fn sew(pieces: &[Piece], tolerance: f64, feature: &str) -> Result<Brep> {
@@ -340,7 +382,16 @@ pub(crate) fn sew_in(
         return invalid("nothing to sew");
     }
     let mut parts = Parts::default();
+    let rims: Vec<_> = pieces
+        .iter()
+        .flat_map(|p| p.loops.iter().flatten())
+        .filter_map(|s| match &s.curve {
+            Curve::Circle(c) => Some((c, s.start(), s.end())),
+            _ => None,
+        })
+        .collect();
     for (k, piece) in pieces.iter().enumerate() {
+        ctx.poll()?;
         let reversed = piece.runs_clockwise();
         let mut loops = Vec::new();
         for (l, lp) in piece.loops.iter().enumerate() {
@@ -371,13 +422,13 @@ pub(crate) fn sew_in(
                 }
             }
             let mut uses = Vec::new();
-            for s in &lp {
+            for s in lp.into_iter().flat_map(|s| split_rim(s, &rims, tolerance)) {
                 let (a, z) = (s.t0.min(s.t1), s.t0.max(s.t1));
                 let start = parts.points.len();
                 parts.points.push(s.curve.eval(a));
                 parts.points.push(s.curve.eval(z));
                 uses.push((parts.edges.len(), s.t0 > s.t1));
-                parts.edges.push((s.curve.clone(), start, start + 1));
+                parts.edges.push((s.curve, start, start + 1));
             }
             loops.push(uses);
         }
