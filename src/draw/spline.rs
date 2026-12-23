@@ -8,7 +8,10 @@
 //! sign from one patch to the next and be zero in neither, so the signs on the two sides of each
 //! knot line are compared too.
 
-use std::rc::Rc;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    rc::Rc,
+};
 
 use super::{StrokeCurve, grazing, parameter_line_on_face};
 use crate::{
@@ -16,7 +19,7 @@ use crate::{
     error::{Error, Result},
     geom::{
         Bezier, NurbsSurface, Surface,
-        bernstein::{Net, bernstein_roots},
+        bernstein::{Net, bernstein_roots, scalar_casteljau},
     },
     math::{Point3, Vec2, Vec3},
     measure::uv_bounds,
@@ -119,6 +122,7 @@ pub(super) fn outlines(
         hi,
         periodic: (n.u_period().is_some(), n.v_period().is_some()),
         patch: (lo, hi),
+        span: (lo, hi),
         negligible: 0.0,
         pieces: 0,
         arcs: Vec::new(),
@@ -126,6 +130,21 @@ pub(super) fn outlines(
     };
     let x = d.any_perpendicular();
     let y = d.cross(x);
+    let ((u0, u1), (v0, v1)) = n.domain();
+    let knots = [
+        [vec![u0], n.u_breakpoints(u0, u1), vec![u1]].concat(),
+        [vec![v0], n.v_breakpoints(v0, v1), vec![v1]].concat(),
+    ];
+    let span_of = |bz: &Bezier| {
+        let [(a, b), (c, d)] = [(&knots[0], bz.lo.x), (&knots[1], bz.lo.y)].map(|(knots, at)| {
+            let next = knots
+                .partition_point(|&k| k <= at)
+                .clamp(1, knots.len() - 1);
+            (knots[next - 1], knots[next])
+        });
+        (Vec2::new(a, c), Vec2::new(b, d))
+    };
+    let mut patches = Vec::new();
     for bz in n.beziers() {
         if !search.reaches(bz.lo, bz.hi) {
             continue;
@@ -133,9 +152,35 @@ pub(super) fn outlines(
         let Some((net, negligible)) = numerator(bz, n.weights().is_some(), x, y) else {
             continue;
         };
-        search.patch = (bz.lo, bz.hi);
-        search.negligible = negligible;
-        search.split(ctx, net, bz.lo, bz.hi, 0)?;
+        patches.push((bz, span_of(bz), net, negligible));
+    }
+    // A knot span is grazed throughout as a whole. So is one sign taken for the whole of a flat wall
+    // at about the tolerance, where rounding would part one patch from the next.
+    let mut spans: BTreeMap<_, (bool, (f64, f64))> = BTreeMap::new();
+    let key = |(lo, _): (Vec2, Vec2)| (lo.x.to_bits(), lo.y.to_bits());
+    for (_, span, net, negligible) in &patches {
+        let (low, high) = net.range();
+        let (grazed, range) = spans
+            .entry(key(*span))
+            .or_insert((true, (f64::INFINITY, f64::NEG_INFINITY)));
+        *grazed &= within((low, high), *negligible);
+        *range = (
+            range.0.min(low / negligible),
+            range.1.max(high / negligible),
+        );
+    }
+    let mut passed = BTreeSet::new();
+    for (bz, span, net, negligible) in patches {
+        let (grazed, range) = spans[&key(span)];
+        let at_tolerance = clear(range, 0.5) && within(range, 2.0);
+        if !grazed {
+            search.patch = (bz.lo, bz.hi);
+            search.span = span;
+            search.negligible = if at_tolerance { 0.0 } else { negligible };
+            search.split(ctx, net, bz.lo, bz.hi, 0)?;
+        } else if passed.insert(key(span)) {
+            search.pass(span);
+        }
     }
     let near = 1e-8 * (hi - lo).norm();
     let creases = search.meet_across_sides(n.domain(), near);
@@ -248,6 +293,14 @@ fn numerator(bz: &Bezier, rational: bool, x: Vec3, y: Vec3) -> Option<(Net, f64)
     Some((numerator, tol::TANGENT * scale))
 }
 
+fn clear((min, max): (f64, f64), margin: f64) -> bool {
+    min > margin || max < -margin
+}
+
+fn within((min, max): (f64, f64), margin: f64) -> bool {
+    min.abs().max(max.abs()) <= margin
+}
+
 struct Search {
     lo: Vec2,
     hi: Vec2,
@@ -255,6 +308,8 @@ struct Search {
     /// The patch searched, and the size below which a coefficient over it counts as zero.
     patch: (Vec2, Vec2),
     negligible: f64,
+    /// The knot span that holds the patch.
+    span: (Vec2, Vec2),
     /// How many pieces have been looked at, which numbers them.
     pieces: usize,
     /// The arcs found, each with the number of its piece.
@@ -262,8 +317,19 @@ struct Search {
     sides: Vec<Side>,
 }
 
-/// A stretch of a side of a patch, from `from` to `to` along it, over which `g` has one sign just
-/// inside the patch.
+/// Whether `g` is zero all along a side, within what is negligible.
+#[derive(Clone, Copy, PartialEq)]
+enum Zero {
+    No,
+    Yes,
+    /// It is, and all over the piece too.
+    Grazed,
+    /// It is, and an arc runs along the side unless the span below has the same sign there.
+    Arc,
+}
+
+/// A stretch of a side of a knot span, from `from` to `to` along it, over which `g` has one sign
+/// just inside the span.
 #[derive(Clone, Copy)]
 struct Side {
     /// Whether the side runs along `v` at `u = at`, or along `u` at `v = at`.
@@ -271,14 +337,11 @@ struct Side {
     at: f64,
     from: f64,
     to: f64,
-    /// Whether the patch lies above `at`, or below it.
+    /// Whether the span lies above `at`, or below it.
     above: bool,
     positive: bool,
-    /// Whether `g` is zero all along the side, within what is negligible.
-    zero: bool,
-    /// Whether the side is drawn as an arc if nothing lies beyond it.
-    draws: bool,
-    /// Where the patch ends on the way up from `at`, if the view grazes it throughout, so that it has
+    zero: Zero,
+    /// Where the span ends on the way up from `at`, if the view grazes it throughout, so that it has
     /// no sign.
     through: Option<f64>,
     piece: usize,
@@ -287,8 +350,11 @@ struct Side {
 impl Side {
     /// Whether `next` takes up where this stretch ends, and is like it in all else.
     fn goes_on_into(&self, next: &Side) -> bool {
-        let like = |s: &Side| (s.along_v, s.above, s.positive, s.zero, s.draws, s.through);
-        self.at == next.at && self.to == next.from && !self.draws && like(self) == like(next)
+        let like = |s: &Side| (s.along_v, s.above, s.positive, s.zero, s.through);
+        self.at == next.at
+            && self.to == next.from
+            && self.zero != Zero::Arc
+            && like(self) == like(next)
     }
 
     fn place(&self, t: f64) -> Vec2 {
@@ -313,8 +379,6 @@ impl Search {
         if !self.reaches(lo, hi) {
             return Ok(());
         }
-        let clear = |(min, max): (f64, f64), margin: f64| min > margin || max < -margin;
-        let within = |(min, max): (f64, f64), margin: f64| min.abs().max(max.abs()) <= margin;
         // A slope across the piece's own unit square shrinks with the piece, and so does its margin.
         let (from, to) = self.patch;
         let margins = [
@@ -361,9 +425,9 @@ impl Search {
         self.split(ctx, second, second_lo, hi, depth + 1)
     }
 
-    /// Whether the line at `at`, along `v` or along `u`, holds a side of the patch searched.
-    fn on_patch_side(&self, along_v: bool, at: f64) -> bool {
-        let (first, last) = self.patch;
+    /// Whether the line at `at`, along `v` or along `u`, holds a side of the span searched.
+    fn on_knot_line(&self, along_v: bool, at: f64) -> bool {
+        let (first, last) = self.span;
         if along_v {
             at == first.x || at == last.x
         } else {
@@ -371,14 +435,15 @@ impl Search {
         }
     }
 
-    /// Notes a stretch of a side of the piece `lo`–`hi`, if that is on a side of its patch: the side across which `u` (`along_v`) or
-    /// `v` is the piece's lowest (`above`) or highest, from `from` to `to` of its length.
+    /// Notes a stretch of a side of the piece `lo`–`hi`, if that is on a knot line: the side across
+    /// which `u` (`along_v`) or `v` is the piece's lowest (`above`) or highest, from `from` to `to`
+    /// of its length.
     fn side(
         &mut self,
         (lo, hi): (Vec2, Vec2),
         (along_v, above): (bool, bool),
         (from, to): (f64, f64),
-        (positive, zero, draws): (bool, bool, bool),
+        (positive, zero): (bool, Zero),
     ) {
         let end = if above { lo } else { hi };
         let (at, a, z) = if along_v {
@@ -386,7 +451,7 @@ impl Search {
         } else {
             (end.y, lo.x, hi.x)
         };
-        if from < to && self.on_patch_side(along_v, at) {
+        if from < to && self.on_knot_line(along_v, at) {
             let side = Side {
                 along_v,
                 at,
@@ -395,7 +460,6 @@ impl Search {
                 above,
                 positive,
                 zero,
-                draws,
                 through: None,
                 piece: self.pieces,
             };
@@ -410,39 +474,73 @@ impl Search {
     fn one_sided(&mut self, net: &Net, lo: Vec2, hi: Vec2, positive: bool, draws: bool) {
         for (above, end) in [(true, lo), (false, hi)] {
             for (along_v, at) in [(true, end.x), (false, end.y)] {
-                if self.on_patch_side(along_v, at) {
-                    let zero = zero_along(net, along_v, above, self.negligible);
-                    let sign = (positive, zero, draws && above && zero);
+                if self.on_knot_line(along_v, at) {
+                    let zero = match zero_along(net, along_v, above, self.negligible) {
+                        false => Zero::No,
+                        true if draws && above => Zero::Arc,
+                        true => Zero::Yes,
+                    };
+                    let sign = (positive, zero);
                     self.side((lo, hi), (along_v, above), (0.0, 1.0), sign);
                 }
             }
         }
     }
 
-    /// Notes a piece that the view grazes throughout. A whole patch has no sign, and a piece of one
-    /// has the sign that all its coefficients share.
+    /// Notes a knot span that the view grazes throughout.
+    fn pass(&mut self, (lo, hi): (Vec2, Vec2)) {
+        for (along_v, at, from, to, far) in [
+            (true, lo.x, lo.y, hi.y, hi.x),
+            (false, lo.y, lo.x, hi.x, hi.y),
+        ] {
+            self.sides.push(Side {
+                along_v,
+                at,
+                from,
+                to,
+                above: true,
+                positive: false,
+                zero: Zero::Grazed,
+                through: Some(far),
+                piece: self.pieces,
+            });
+        }
+    }
+
+    /// Notes a piece that the view grazes throughout, in a span where it does not: the signs that
+    /// `net` has along its knot lines or, where those are only rounding, all over the piece.
     fn grazed(&mut self, net: &Net, lo: Vec2, hi: Vec2) {
-        let range = net.range();
-        if (lo, hi) == self.patch {
-            for (along_v, at, from, to, far) in [
-                (true, lo.x, lo.y, hi.y, hi.x),
-                (false, lo.y, lo.x, hi.x, hi.y),
-            ] {
-                self.sides.push(Side {
-                    along_v,
-                    at,
-                    from,
-                    to,
-                    above: true,
-                    positive: false,
-                    zero: true,
-                    draws: false,
-                    through: Some(far),
-                    piece: self.pieces,
-                });
+        let rounding = self.negligible * tol::ANGULAR / tol::TANGENT;
+        let (min, max) = net.range();
+        let all_over = if min >= -rounding {
+            max
+        } else if max <= rounding {
+            min
+        } else {
+            0.0
+        };
+        for (above, end) in [(true, lo), (false, hi)] {
+            for (along_v, at) in [(true, end.x), (false, end.y)] {
+                if !self.on_knot_line(along_v, at) {
+                    continue;
+                }
+                let side = side_of(net, along_v, above);
+                let mut cuts = vec![0.0, 1.0];
+                bernstein_roots(&side, 0.0, 1.0, 32, &mut cuts);
+                cuts.sort_by(f64::total_cmp);
+                for w in cuts.windows(2) {
+                    let on_side = sign_between(w[0], w[1], |t| scalar_casteljau(&side, t));
+                    let g = if on_side.abs() > rounding {
+                        on_side
+                    } else {
+                        all_over
+                    };
+                    if g.abs() > rounding {
+                        let sign = (g > 0.0, Zero::Grazed);
+                        self.side((lo, hi), (along_v, above), (w[0], w[1]), sign);
+                    }
+                }
             }
-        } else if range.0 > 0.0 || range.1 < 0.0 {
-            self.one_sided(net, lo, hi, range.0 > 0.0, false);
         }
     }
 
@@ -460,7 +558,7 @@ impl Search {
             Vec2::new(lo.x + (hi.x - lo.x) * u, lo.y + (hi.y - lo.y) * v)
         };
         if zero[0] || zero[1] {
-            if zero[0] && !self.on_patch_side(!along_u, if along_u { lo.y } else { lo.x }) {
+            if zero[0] && !self.on_knot_line(!along_u, if along_u { lo.y } else { lo.x }) {
                 let side = (0..=STEPS).map(|k| place(k as f64 / STEPS as f64, 0.0));
                 self.arcs.push((self.pieces, side.collect()));
             }
@@ -493,7 +591,7 @@ impl Search {
                     (lo, hi),
                     (!along_u, above),
                     (w[0], w[1]),
-                    (positive, false, false),
+                    (positive, Zero::No),
                 );
             }
             if ends[0] == ends[1] {
@@ -516,17 +614,15 @@ impl Search {
             }
         };
         for (s, above) in [(0.0, true), (1.0, false)] {
-            let zero = zero_along(net, along_u, above, self.negligible);
-            let draws = above && zero;
+            let zero = match zero_along(net, along_u, above, self.negligible) {
+                false => Zero::No,
+                true if above => Zero::Arc,
+                true => Zero::Yes,
+            };
             let ends = [0.0, 1.0].map(|t| positive(s, t));
             let root = if ends[0] == ends[1] { 1.0 } else { across(s) };
             for (from, to, positive) in [(0.0, root, ends[0]), (root, 1.0, ends[1])] {
-                self.side(
-                    (lo, hi),
-                    (along_u, above),
-                    (from, to),
-                    (positive, zero, draws),
-                );
+                self.side((lo, hi), (along_u, above), (from, to), (positive, zero));
             }
         }
         for (s0, s1) in spans {
@@ -541,9 +637,9 @@ impl Search {
     /// The outline along the knot lines, where `g` has one sign just below and the other just above.
     /// Where it is zero there from both, that is an arc of its own. Elsewhere it jumps, along a
     /// crease, and each stretch of crease longer than `near` is returned: a shorter one comes from a
-    /// root found twice, once from either patch.
+    /// root found twice, once from either span.
     ///
-    /// What lies below a patch that the view grazes throughout is carried through it to what lies
+    /// What lies below a span that the view grazes throughout is carried through it to what lies
     /// above. Where nothing lies below, as at the face's end, a side that is zero is an arc.
     fn meet_across_sides(&mut self, domain: ((f64, f64), (f64, f64)), near: f64) -> Vec<Side> {
         let mut sides = std::mem::take(&mut self.sides);
@@ -599,24 +695,26 @@ impl Search {
                         let mut arcs = Vec::new();
                         let mut from = side.from;
                         for s in under {
-                            if side.draws {
+                            if side.zero == Zero::Arc {
                                 arcs.push((from, s.from));
                             }
                             from = s.to;
-                            if s.positive == side.positive {
-                                continue;
-                            }
-                            if !(s.zero && side.zero) {
-                                creases.push(Side {
+                            let changes = s.positive != side.positive;
+                            match (s.zero, side.zero) {
+                                (Zero::No, _) | (_, Zero::No) if changes => creases.push(Side {
                                     from: s.from,
                                     to: s.to,
                                     ..*side
-                                });
-                            } else if side.draws {
-                                arcs.push((s.from, s.to));
+                                }),
+                                (Zero::No, _) => {}
+                                // The sign of a grazed piece says too little to leave the arc out.
+                                (below, Zero::Arc) if changes || below == Zero::Grazed => {
+                                    arcs.push((s.from, s.to));
+                                }
+                                _ => {}
                             }
                         }
-                        if side.draws {
+                        if side.zero == Zero::Arc {
                             arcs.push((from, side.to));
                         }
                         for (a, z) in arcs.into_iter().filter(|(a, z)| a < z) {
@@ -629,7 +727,7 @@ impl Search {
             }
         }
         creases.sort_by(by_place);
-        creases.dedup_by(|next, side| {
+        let join = |next: &mut Side, side: &mut Side| {
             let joins = (next.along_v, next.at, next.positive)
                 == (side.along_v, side.at, side.positive)
                 && next.from - side.to <= near;
@@ -637,8 +735,10 @@ impl Search {
                 side.to = side.to.max(next.to);
             }
             joins
-        });
+        };
+        creases.dedup_by(join);
         creases.retain(|side| side.to - side.from > near);
+        creases.dedup_by(join);
         creases
     }
 
@@ -649,8 +749,8 @@ impl Search {
     }
 }
 
-/// The value of `f` with the sign it has from `a` to `z`, between which it may touch zero but does not
-/// cross it: the largest of three.
+/// A value of `f` between `a` and `z`, where it may touch zero but does not cross it: the largest of
+/// three, whose sign is the one `f` has there.
 fn sign_between(a: f64, z: f64, f: impl Fn(f64) -> f64) -> f64 {
     [0.25, 0.5, 0.75]
         .map(|k| f(a + (z - a) * k))
@@ -658,15 +758,21 @@ fn sign_between(a: f64, z: f64, f: impl Fn(f64) -> f64) -> f64 {
         .fold(0.0, |m: f64, x| if x.abs() > m.abs() { x } else { m })
 }
 
-/// Whether `net` is zero, within `negligible`, all along its side where `u` (`along_v`) or `v` is
-/// lowest (`above`) or highest.
-fn zero_along(net: &Net, along_v: bool, above: bool, negligible: f64) -> bool {
+/// The coefficients of `net` along its side where `u` (`along_v`) or `v` is lowest (`above`) or
+/// highest.
+fn side_of(net: &Net, along_v: bool, above: bool) -> Vec<f64> {
     let end = |count: usize| if above { 0 } else { count - 1 };
     if along_v {
-        (0..net.cols).all(|j| net.at(end(net.rows), j).abs() <= negligible)
+        (0..net.cols).map(|j| net.at(end(net.rows), j)).collect()
     } else {
-        (0..net.rows).all(|i| net.at(i, end(net.cols)).abs() <= negligible)
+        (0..net.rows).map(|i| net.at(i, end(net.cols))).collect()
     }
+}
+
+/// Whether `net` is zero, within `negligible`, all along a side that [`side_of`] takes.
+fn zero_along(net: &Net, along_v: bool, above: bool, negligible: f64) -> bool {
+    let side = side_of(net, along_v, above);
+    side.iter().all(|g| g.abs() <= negligible)
 }
 
 /// The arcs joined end to end where their ends lie within `near` of each other, but not where the
@@ -725,6 +831,7 @@ mod tests {
             hi: square.1,
             periodic: (false, false),
             patch: square,
+            span: square,
             negligible: 1e-6,
             pieces: 0,
             arcs: Vec::new(),
