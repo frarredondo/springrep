@@ -46,6 +46,9 @@ same parameter can keep the full side through an isolated tangency (#977).
 Tracing from a cusp on a folded spline follows both arms without
 skipping a nearby second cusp (#976).
 
+A shallow intersection reaching a spline boundary can now end on its
+known tangent vertex instead of missing it after the walk stalls (#967).
+
 Merging grazing meetings on an edge keeps the adjoining pieces joined,
 so a ring touching a splined bore retains its full seam and volume (#930).
 

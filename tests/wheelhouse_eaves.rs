@@ -1311,7 +1311,6 @@ fn assert_creases_smooth_to_their_ends(eaves: &Brep, rim: f64) {
 
 /// The corner's ball touches both supports at each section of the fitted strip.
 fn assert_corner_round_up(eaves: &Brep, rim: f64) {
-    assert!(eaves.has_tolerances());
     let edges: Vec<EdgeId> = corner_edges(eaves).iter().map(|c| c.0).collect();
     assert_eq!(edges.len(), 4);
     let b = fillet_edges(eaves, &edges, CORNER, "corner").unwrap_or_else(|e| panic!("{rim}: {e}"));
@@ -1388,10 +1387,9 @@ fn eaves_rolled_onto_the_rim_end_their_creases_smoothly_and_take_a_corner_round_
     // cross past each corner of the house. Where two of them cross past a back corner, their
     // surfaces close on tangency toward the vertex the crease ends at, and a point on both is
     // found only across a band microns wide; the crease's curve still ends on its vertex and
-    // runs smoothly into it. A crossing lies only a little over the tolerance, by an amount the
-    // platform's maths library moves; a rim a hair wider (1e-8) closes it on every platform, and
-    // walks the crease to stall short of its vertex there. Each eaved body is built once and
-    // checked both ways.
+    // runs smoothly into it. With the rim a hair wider the walk used to stall short of the
+    // vertex on every platform. Both walks now land on the known tangent point without
+    // widening the vertex's tolerance.
     //
     // Where a contact runs past the limit of a fitted eave it continues on the
     // next face. A projection clamped to that limit is no longer on the ball.
@@ -1399,6 +1397,9 @@ fn eaves_rolled_onto_the_rim_end_their_creases_smoothly_and_take_a_corner_round_
         let body = on_deck_rimmed(Some(rim));
         let eaves = fillet_edges(&body, &eave_edges(&body), R, "eave").unwrap();
         assert_creases_smooth_to_their_ends(&eaves, rim);
+        assert!(!eaves.has_tolerances(), "{rim}: loose eaves");
+        assert!(check::check(&eaves).is_empty());
+        assert!(watertight(&eaves));
         assert_corner_round_up(&eaves, rim);
     }
 }

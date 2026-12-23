@@ -101,6 +101,27 @@ fn params(a: &Surface, b: &Surface, p: Point3) -> UvPair {
     (a.project(p), b.project(p))
 }
 
+/// The walk heads out across a patch side at `q`. Where it can turn
+/// parallel to that side within one step, the meeting need not be an end:
+/// a second arm can run on along the side of a fillet.
+fn leaves_patch(s: &Surface, uv: Vec2, q: Point3, heading: Vec3) -> bool {
+    let Surface::Nurbs(n) = s else { return false };
+    let ((u0, u1), (v0, v1)) = n.domain();
+    let u = if uv.x - u0 < u1 - uv.x { u0 } else { u1 };
+    let v = if uv.y - v0 < v1 - uv.y { v0 } else { v1 };
+    let (_, du, dv) = s.d1(uv.x, uv.y);
+    let across = |along: Vec3, out: Vec3| {
+        let normal = along.cross(out).cross(along);
+        heading.dot(normal) > MAX_TURN.sin() * normal.norm()
+    };
+    (n.u_period().is_none()
+        && n.eval(u, uv.y).dist(q) <= tol::LINEAR
+        && across(dv, if u == u0 { -du } else { du }))
+        || (n.v_period().is_none()
+            && n.eval(uv.x, v).dist(q) <= tol::LINEAR
+            && across(du, if v == v0 { -dv } else { dv }))
+}
+
 /// Where the intersection through `p`, at parameters `uv`, meets the edge of a bounded surface's
 /// parameter domain (a spline's knot range) within `reach` of `p`: on that edge's iso-curve, at the
 /// point the other surface passes through, found by Newton's method along it.
@@ -682,6 +703,21 @@ fn walk(
                 along > tol::LINEAR && along < h && ((k - p) - t * along).norm() < 0.25 * along
             })
             .min_by(|x, y| (*x - p).dot(t).total_cmp(&(*y - p).dot(t)));
+        // At a tangent end the gap along the domain edge can be
+        // quadratic. Solving for it after stalling loses the position
+        // of an already known meeting. Keep that meeting when the
+        // branch leads to it and it lies on the bounded edge itself.
+        if kind == Walk::Traced
+            && let Some(q) = ahead_known
+            && let Some((ua, ub)) = on_both(q)
+            && a.normal(ua.x, ua.y).cross(b.normal(ub.x, ub.y)).norm() <= tol::TANGENT
+            && kappa * p.dist(q) <= MAX_TURN
+            && (leaves_patch(a, ua, q, t) || leaves_patch(b, ub, q, t))
+            && linked(q)
+        {
+            pts.push((q, (ua, ub)));
+            return (pts, false, None);
+        }
         if let Some(k) = ahead_known.filter(|_| kind != Walk::Traced) {
             h = h.min((k - p).dot(t));
             if let Some(kuv) = on_both(k)
@@ -1397,6 +1433,54 @@ mod tests {
             };
             assert!(snap(-0.003).is_none());
             assert!(snap(0.001).unwrap().0.dist(Vec3::Y * top) < tol::LINEAR);
+        }
+    }
+
+    #[test]
+    fn both_arms_reach_the_known_tip_of_a_shallow_saddle() {
+        // On x >= 0 the plane cuts z = 0.001 (y² - 0.02² x²) along
+        // y = ±0.02 x. Both arms must end at (0,0,0), even though a
+        // range of points on x = 0 lies within tolerance of the plane.
+        let square = |a: f64| [(a, a * a), ((a + 1.) / 2., a), (1., 1.)];
+        let net = square(0.)
+            .into_iter()
+            .flat_map(|(x, xx)| {
+                square(-1.).map(|(y, yy)| Vec3::new(x, y, 0.001 * (yy - 0.0004 * xx)))
+            })
+            .collect();
+        let knots = (
+            vec![0., 0., 0., 1., 1., 1.],
+            vec![-1., -1., -1., 1., 1., 1.],
+        );
+        let patch = Surface::Nurbs(Box::new(
+            crate::geom::NurbsSurface::new((2, 2), knots, (3, 3), net, None).unwrap(),
+        ));
+        let plane = Surface::Plane(Plane {
+            frame: Frame::WORLD,
+        });
+        let region = Aabb {
+            min: -Vec3::new(1., 1., 1.),
+            max: Vec3::new(1., 1., 1.),
+        };
+        for (a, b) in [(&patch, &plane), (&plane, &patch)] {
+            for slope in [-0.02, 0.02] {
+                let p = Vec3::new(0.013, slope * 0.013, 0.);
+                let uv = params(a, b, p);
+                let sign = tangent(a, b, uv).unwrap().dot(-p).signum();
+                let (pts, closed, _) = walk(
+                    a,
+                    b,
+                    &region,
+                    (p, uv),
+                    sign,
+                    0.02,
+                    &[Vec3::ZERO],
+                    Walk::Traced,
+                    None,
+                );
+                assert!(!closed);
+                assert!(pts.last().unwrap().0.norm() <= tol::LINEAR);
+            }
         }
     }
 
