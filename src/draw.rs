@@ -5,7 +5,8 @@
 //! edge or outline, or meets one. So every stroke (an edge between faces that meet at an angle,
 //! or an outline where the line of sight grazes a curved face, trimmed to the face) is cut where
 //! its projection crosses another's, directly for a circle and a line or two circles in parallel planes,
-//! and by Newton's method from the crossing chords. It is also cut where
+//! and by Newton's method from the crossing chords. Where its projection crosses itself, the strand
+//! farther from the viewer is cut the same way. It is also cut where
 //! another stroke ends on it. An outline ends where it crosses the edge itself, not the edge's
 //! chord in the face's polygon, and the edge is cut there. Each piece between cuts is then seen or
 //! hidden throughout, and the exact ray caster decides which at its middle, far from where the line
@@ -24,6 +25,7 @@ use crate::{
     geom::{
         Circle, Curve, Extrusion, Line, Revolution, Ruled, Surface, Torus,
         bernstein::{bernstein_roots, binomial},
+        spline_crossing::{Spline, own_crossings},
     },
     math::{Frame, Point3, Transform, Vec2, Vec3},
     measure::{
@@ -92,6 +94,13 @@ struct Stroke {
     kind: Kind,
     /// Where the outlines of an edge's faces end on it.
     met: Vec<f64>,
+}
+
+impl Stroke {
+    fn holds(&self, t: f64) -> bool {
+        let (lo, hi) = (self.t0.min(self.t1), self.t0.max(self.t1));
+        t >= lo - 1e-12 && t <= hi + 1e-12
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -456,6 +465,14 @@ fn draw(
     let mut cuts: Vec<Vec<f64>> = strokes.iter().map(|s| s.met.clone()).collect();
     for i in 0..strokes.len() {
         ctx.poll()?;
+        cuts[i].extend(behind_itself(
+            ctx,
+            &strokes[i],
+            &samples[i],
+            &flats[i],
+            &view,
+            &flat,
+        )?);
         for j in 0..strokes.len() {
             if i == j || boxes[i].zip(boxes[j]).is_some_and(|(a, b)| !a.meets(b)) {
                 continue;
@@ -1513,6 +1530,98 @@ fn oblique_torus_outlines(t: &Torus, d: Vec3) -> Vec<(StrokeCurve, f64, f64)> {
     out
 }
 
+/// The parameters where the projection of `s` crosses itself, on the strand farther from the viewer
+/// there: only that one can pass behind the other.
+///
+/// Seen from anywhere, a line and a conic never cross themselves. Nor does a torus's outline, which
+/// turns by less than half a turn between two cusps and is an oval without any. [`own_crossings`]
+/// finds a spline's. An outline traced on its face has them found from its chords, as two strokes'.
+fn behind_itself(
+    ctx: &Ctx,
+    s: &Stroke,
+    ts: &[f64],
+    qs: &[Vec2],
+    view: &Frame,
+    flat: &dyn Fn(Point3) -> Vec2,
+) -> Result<Vec<f64>> {
+    let near = match &s.curve {
+        StrokeCurve::Kernel(Curve::Line(_) | Curve::Circle(_) | Curve::Ellipse(_))
+        | StrokeCurve::TorusOutline(_) => return Ok(Vec::new()),
+        StrokeCurve::Kernel(c) => match projected_spline(c, (s.t0, s.t1), view) {
+            Some((spline, shift)) => own_crossings(ctx, &spline)?
+                .into_iter()
+                .map(|(a, b)| (a + shift, b + shift))
+                .collect(),
+            None => own_chords_cross(ctx, ts, qs)?,
+        },
+        _ => own_chords_cross(ctx, ts, qs)?,
+    };
+    let mut out: Vec<(f64, Point3)> = Vec::new();
+    for (ta, tb) in near {
+        ctx.poll()?;
+        let Some((ta, tb)) = settle(&s.curve, &s.curve, ta, tb, flat) else {
+            continue;
+        };
+        let ((p, along_p), (q, along_q)) = (s.curve.d1(ta), s.curve.d1(tb));
+        let [u, v] = [along_p, along_q].map(|d| flat(d + Point3::ZERO));
+        // Beside a cusp, and where a closed stroke starts and ends, both settle on one point.
+        let crosses = p.dist(q) > tol::LINEAR
+            && u.cross(v).abs() > tol::TANGENT * u.norm() * v.norm()
+            && s.holds(ta)
+            && s.holds(tb);
+        let farther = if (p - q).dot(view.z) > 0.0 {
+            (ta, p)
+        } else {
+            (tb, q)
+        };
+        if crosses && out.iter().all(|o| o.1.dist(farther.1) > tol::LINEAR) {
+            out.push(farther);
+        }
+    }
+    Ok(out.into_iter().map(|(t, _)| t).collect())
+}
+
+/// The spline `c` runs along over `range`, projected along `view`, and what to add to its
+/// parameters to have `c`'s; `None` where `range` runs past an open spline's ends, or past the two
+/// turns a closed one is unrolled over.
+fn projected_spline(c: &Curve, range: (f64, f64), view: &Frame) -> Option<(Spline, f64)> {
+    let to_view = view.to_transform().inverse();
+    let mut spline = match c {
+        Curve::Nurbs(n) => Spline::nurbs(&n.transformed(&to_view), false),
+        _ => Spline::bspline(&c.spline()?.transformed(&to_view), false),
+    };
+    let (lo, hi) = (range.0.min(range.1), range.0.max(range.1));
+    let (first, last) = c.domain();
+    let start = match c.period() {
+        Some(period) => first + (lo - first).rem_euclid(period),
+        None if lo >= first && hi <= last => lo,
+        None => return None,
+    };
+    let (end, unrolled) = (start + (hi - lo), spline.knots[spline.homogeneous.len()]);
+    if end > unrolled + 1e-12 * (last - first) {
+        return None;
+    }
+    spline.domain = (start, end.min(unrolled));
+    (start < end).then_some((spline, lo - start))
+}
+
+/// The parameters where the chords between the samples `ts`, projected to `qs`, cross each other.
+fn own_chords_cross(ctx: &Ctx, ts: &[f64], qs: &[Vec2]) -> Result<Vec<(f64, f64)>> {
+    let mut out = Vec::new();
+    for (k, w) in qs.windows(2).enumerate() {
+        ctx.poll()?;
+        for (l, x) in qs.windows(2).enumerate().skip(k + 2) {
+            if let Some((sa, sb)) = chords_cross(w[0], w[1], x[0], x[1]) {
+                out.push((
+                    ts[k] + (ts[k + 1] - ts[k]) * sa,
+                    ts[l] + (ts[l + 1] - ts[l]) * sb,
+                ));
+            }
+        }
+    }
+    Ok(out)
+}
+
 /// The parameters on a circle and a line segment where their projections cross.
 fn circle_line_crossings(circle: &Stroke, line: &Stroke, view: &Frame) -> Option<Vec<(f64, f64)>> {
     let (StrokeCurve::Kernel(Curve::Circle(c)), StrokeCurve::Kernel(Curve::Line(line_curve))) =
@@ -1622,11 +1731,7 @@ fn pin_crossing(
     flat: &dyn Fn(Point3) -> Vec2,
 ) -> Option<f64> {
     let (ta, tb) = settle(&a.curve, &b.curve, ta, tb, flat)?;
-    let within = |s: &Stroke, t: f64| {
-        let (lo, hi) = (s.t0.min(s.t1), s.t0.max(s.t1));
-        t >= lo - 1e-12 && t <= hi + 1e-12
-    };
-    (within(a, ta) && within(b, tb)).then_some(ta)
+    (a.holds(ta) && b.holds(tb)).then_some(ta)
 }
 
 /// The parameters where the projections of `a` and `b` cross, by Newton's method on the two from
@@ -1846,7 +1951,11 @@ fn sample(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{geom::NurbsSurface, numeric::roots, primitive};
+    use crate::{
+        geom::{BSpline, NurbsSurface},
+        numeric::roots,
+        primitive,
+    };
 
     #[test]
     fn each_closed_extrusion_outline_is_drawn_once_from_the_face_start() {
@@ -2037,6 +2146,38 @@ mod tests {
             0.01,
             false,
         );
+        assert!(matches!(drawn, Err(Error::Canceled)));
+    }
+
+    #[test]
+    fn a_range_past_the_turns_of_a_closed_spline_searched_is_left_to_its_chords() {
+        let corners = [Vec3::X, Vec3::Y, -Vec3::X, -Vec3::Y];
+        let closed = Curve::BSpline(BSpline::periodic_uniform(3, &corners).unwrap());
+        let period = closed.period().unwrap();
+        let turns = |start: f64, n: f64| {
+            let range = (start * period, (start + n) * period);
+            projected_spline(&closed, range, &Frame::WORLD).map(|(spline, shift)| {
+                let (from, to) = spline.domain;
+                assert!((from + shift - range.0).abs() <= 1e-12 * period);
+                (to - from) / period
+            })
+        };
+        for start in [0.0, 0.4, -1e-18, 3.7] {
+            assert!(turns(start, 1.0).is_some_and(|n| (n - 1.0).abs() <= 1e-12));
+        }
+        assert_eq!(turns(0.4, 2.0), None);
+    }
+
+    #[test]
+    fn a_strokes_search_for_its_own_crossings_can_be_canceled() {
+        // Seen from the side, the post's rim lies on itself.
+        let post = primitive::cylinder(&Frame::WORLD, 17.5, 60.0, "post").unwrap();
+        let across = Frame::new(Vec3::new(-40.0, 0.0, 0.0), Vec3::X, Vec3::Y).unwrap();
+        let cope = primitive::cylinder(&across, 20.0, 80.0, "cope").unwrap();
+        let coped = crate::boolean::difference(&post, &cope).unwrap();
+        // The rest of the drawing polls about 1400 times.
+        let ctx = Ctx::canceling_at(2000);
+        let drawn = crate::ctx::draw::scene(&ctx, &[&coped], Vec3::Y, 0.01, false);
         assert!(matches!(drawn, Err(Error::Canceled)));
     }
 

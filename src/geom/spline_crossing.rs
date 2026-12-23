@@ -5,6 +5,8 @@
 use std::f64::consts::{PI, TAU};
 
 use crate::{
+    Result,
+    ctx::Ctx,
     geom::{BSpline, NurbsCurve, spline_piece},
     math::{Aabb, Vec2, Vec3},
     tol,
@@ -67,14 +69,15 @@ impl Strip {
         })
     }
 
-    fn side(&self, p: Vec2) -> i8 {
+    /// Which side of the strip, `margin` wider either way, `p` is on.
+    fn side(&self, p: Vec2, margin: f64) -> i8 {
         let x = self.normal.dot(p - self.origin);
-        i8::from(x > self.offsets.1) - i8::from(x < self.offsets.0)
+        i8::from(x > self.offsets.1 + margin) - i8::from(x < self.offsets.0 - margin)
     }
 
-    fn holds_none_of(&self, points: &[Vec2]) -> bool {
-        let side = self.side(points[0]);
-        side != 0 && points.iter().all(|&p| self.side(p) == side)
+    fn holds_none_of(&self, points: &[Vec2], margin: f64) -> bool {
+        let side = self.side(points[0], margin);
+        side != 0 && points.iter().all(|&p| self.side(p, margin) == side)
     }
 }
 
@@ -115,11 +118,12 @@ fn steps_point_one_way(stretches: &[&Stretch]) -> bool {
     widest_gap > PI + tol::ANGULAR
 }
 
-fn apart(x: &Stretch, y: &Stretch) -> bool {
+/// Whether `x` and `y` don't cross, and the strips say so by more than `margin`.
+fn apart(x: &Stretch, y: &Stretch, margin: f64) -> bool {
     let strip_parts = |s: &Stretch, t: &Stretch| {
         s.strip
             .as_ref()
-            .is_some_and(|strip| strip.holds_none_of(&t.points))
+            .is_some_and(|strip| strip.holds_none_of(&t.points, margin))
     };
     !boxes_meet(&x.bounds, &y.bounds) || strip_parts(x, y) || strip_parts(y, x)
 }
@@ -129,13 +133,160 @@ fn apart(x: &Stretch, y: &Stretch) -> bool {
 /// meet there. Their chords meet there too.
 fn proven_crossing(x: &Stretch, y: &Stretch) -> Option<Vec2> {
     let (sx, sy) = (x.strip.as_ref()?, y.strip.as_ref()?);
-    let crosses = |s: &Strip, (p, q): (Vec2, Vec2)| s.side(p) * s.side(q) == -1;
+    let crosses = |s: &Strip, (p, q): (Vec2, Vec2)| s.side(p, 0.0) * s.side(q, 0.0) == -1;
     if !(crosses(sx, y.ends()) && crosses(sy, x.ends())) {
         return None;
     }
     let ((p, p1), (q, q1)) = (x.ends(), y.ends());
     let (r, s) = (p1 - p, q1 - q);
     Some(p + r * ((q - p).cross(s) / r.cross(s)))
+}
+
+/// A pair of parameters beside each place where `spline` crosses itself, by the subdivision of
+/// [`search`]. Two stretches within the tolerance of their chords that are still not proven apart
+/// may cross there or only pass near each other, which is left to the caller. Stretches may cross
+/// at the knot both end on, where only a gap of more than the tolerance proves them apart.
+pub(crate) fn own_crossings(ctx: &Ctx, spline: &Spline) -> Result<Vec<(f64, f64)>> {
+    let mut near = Vec::new();
+    cross_alone(ctx, &spline.whole(), &mut near)?;
+    Ok(near)
+}
+
+fn cross_alone(ctx: &Ctx, x: &Stretch, near: &mut Vec<(f64, f64)>) -> Result<()> {
+    ctx.poll()?;
+    if !x.is_finite() || x.is_flat() || steps_point_one_way(&[x]) {
+        return Ok(());
+    }
+    if let Some((a, b)) = x.split_at_knot() {
+        cross_alone(ctx, &a, near)?;
+        cross_alone(ctx, &b, near)?;
+        cross_in_pair(ctx, &a, &b, true, near)?;
+    }
+    Ok(())
+}
+
+fn cross_in_pair(
+    ctx: &Ctx,
+    x: &Stretch,
+    y: &Stretch,
+    joined: bool,
+    near: &mut Vec<(f64, f64)>,
+) -> Result<()> {
+    ctx.poll()?;
+    if apart(x, y, tol::LINEAR)
+        || (joined && steps_point_one_way(&[x, y]))
+        || never_cross_abreast(x, y)
+    {
+        return Ok(());
+    }
+    if x.is_flat() && y.is_flat() {
+        if !joined {
+            let middle = |s: &Stretch| s.range.0.midpoint(s.range.1);
+            near.push((middle(x), middle(y)));
+        }
+    } else if x.bounds.diagonal() >= y.bounds.diagonal() {
+        if let Some((a, b)) = x.split_at_knot() {
+            cross_in_pair(ctx, &a, y, false, near)?;
+            cross_in_pair(ctx, &b, y, joined, near)?;
+        }
+    } else if let Some((c, d)) = y.split_at_knot() {
+        cross_in_pair(ctx, x, &d, false, near)?;
+        cross_in_pair(ctx, x, &c, joined, near)?;
+    }
+    Ok(())
+}
+
+/// Whether two stretches of one polynomial piece each are proven not to cross, by the gap between
+/// them across `y`'s chord wherever they lie abreast along it: it stays more than the tolerance to
+/// one side, or within the tolerance while they keep to one direction within [`tol::TANGENT`]. The
+/// second may still be a crossing, at an angle too slight for the caller to take as one. A curve seen
+/// edge on, or nearly, has many such pairs. The differences between the control points of the parts
+/// abreast bound the gap between their points at one parameter, and the steepest control steps bound
+/// what the gap along the chord between those points adds to it.
+fn never_cross_abreast(x: &Stretch, y: &Stretch) -> bool {
+    let one_polynomial = |s: &Stretch| {
+        let weights = &s.spline.homogeneous;
+        s.points.len() == s.spline.degree + 1 && weights.iter().all(|h| h[3] == weights[0][3])
+    };
+    if !(one_polynomial(x) && one_polynomial(y)) {
+        return false;
+    }
+    let ((a, b), (p, q)) = (y.ends(), x.ends());
+    let length = a.dist(b);
+    if length == 0.0 {
+        return false;
+    }
+    let chord = (b - a) / length;
+    let [from, to] = [p, q].map(|end| (end - a).dot(chord) / length);
+    let way = (to - from).signum();
+    // A stretch with a step back along the chord may lie over itself, so no part of it is known.
+    let runs_on = |s: &Stretch, way: f64| {
+        let mut steps = steps(&s.points);
+        steps.all(|step| step.dot(chord) * way > 0.0 || step == Vec2::ZERO)
+    };
+    if from == to || !(runs_on(x, way) && runs_on(y, 1.0)) {
+        return false;
+    }
+    let on_y = [from.min(to).max(0.0), from.max(to).min(1.0)];
+    // Two that only follow each other don't cross, but for rounding. Where both end on a crossing,
+    // the pairs that lie abreast up to it have it.
+    if (on_y[1] - on_y[0]) * length <= tol::LINEAR * 1e-3 {
+        return true;
+    }
+    let mut on_x = on_y.map(|f| ((f - from) / (to - from)).clamp(0.0, 1.0));
+    on_x.sort_by(f64::total_cmp);
+    let part = |s: &Stretch, on: [f64; 2]| {
+        let [start, end] = on.map(|f| s.range.0 + (s.range.1 - s.range.0) * f);
+        (start < end).then(|| s.spline.stretch((start, end), 0).points)
+    };
+    let (Some(mut beside), Some(over)) = (part(x, on_x), part(y, on_y)) else {
+        return false;
+    };
+    if way < 0.0 {
+        beside.reverse();
+    }
+    let slope = |s: &Stretch| {
+        steps(&s.points)
+            .map(|step| (chord.cross(step) / step.dot(chord)).abs())
+            .fold(0.0, f64::max)
+    };
+    let gaps = |axis: Vec2| {
+        let gaps = beside.iter().zip(&over).map(|(&p, &q)| (p - q).dot(axis));
+        gaps.fold((f64::INFINITY, f64::NEG_INFINITY), |(least, most), gap| {
+            (least.min(gap), most.max(gap))
+        })
+    };
+    let (along, across) = (gaps(chord), gaps(chord.perp()));
+    let steepest = slope(x) + slope(y);
+    let shift = along.1.max(-along.0);
+    let (least, most) = (across.0 - steepest * shift, across.1 + steepest * shift);
+    if least > tol::LINEAR || most < -tol::LINEAR {
+        return true;
+    }
+    // Where the parameters agree, the directions differ by at most what the control steps do, over
+    // the shortest step. Where they are `shift` apart along the chord, `y` turns between them by at
+    // most that times its curvature, which its control steps and their differences bound.
+    let (steps_x, steps_y): (Vec<_>, Vec<_>) = (steps(&beside).collect(), steps(&over).collect());
+    let shortest = steps_x
+        .iter()
+        .chain(&steps_y)
+        .map(|step| step.dot(chord))
+        .fold(f64::INFINITY, f64::min);
+    let differing = steps_x
+        .iter()
+        .zip(&steps_y)
+        .map(|(&u, &v)| u - v)
+        .map(|by| by.dot(chord.perp()).abs() + steepest * by.dot(chord).abs())
+        .fold(0.0, f64::max);
+    let bend = steps(&steps_y)
+        .flat_map(|by| steps_y.iter().map(move |step| by.cross(*step).abs()))
+        .fold(0.0, f64::max);
+    let turn = differing / shortest + shift * bend / shortest.powi(3);
+    most.max(-least) <= tol::LINEAR && turn <= tol::TANGENT
+}
+
+fn steps(points: &[Vec2]) -> impl Iterator<Item = Vec2> {
+    points.windows(2).map(|w| w[1] - w[0])
 }
 
 pub(crate) enum Search<'a> {
@@ -274,7 +425,22 @@ impl Spline {
 impl<'a> Stretch<'a> {
     fn split(&self) -> Option<(Stretch<'a>, Stretch<'a>)> {
         let (s, e) = self.range;
-        let m = s + (e - s) * SPLIT;
+        self.split_at(s + (e - s) * SPLIT)
+    }
+
+    /// Split at the middle one of its knots, and as [`Stretch::split`] does once it has none.
+    fn split_at_knot(&self) -> Option<(Stretch<'a>, Stretch<'a>)> {
+        let (s, e) = self.range;
+        let knots = &self.spline.knots;
+        let inside = &knots[knots.partition_point(|&k| k <= s)..knots.partition_point(|&k| k < e)];
+        match inside.get(inside.len() / 2) {
+            Some(&knot) => self.split_at(knot),
+            None => self.split(),
+        }
+    }
+
+    fn split_at(&self, m: f64) -> Option<(Stretch<'a>, Stretch<'a>)> {
+        let (s, e) = self.range;
         (self.depth < MOST_SPLITS && s < m && m < e).then(|| {
             (
                 self.spline.stretch((s, m), self.depth + 1),
@@ -313,7 +479,7 @@ pub(crate) fn search(mut searches: Vec<Search>, keep: &dyn Fn(&Vec2) -> bool) ->
                 first_ends_where_second_starts: joined,
             } => {
                 if !(x.is_finite() && y.is_finite())
-                    || apart(&x, &y)
+                    || apart(&x, &y, 0.0)
                     || (joined && steps_point_one_way(&[&x, &y]))
                 {
                     continue;
@@ -341,4 +507,50 @@ pub(crate) fn search(mut searches: Vec<Search>, keep: &dyn Fn(&Vec2) -> bool) ->
         }
     }
     finest.map(|(_, p)| p)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// y = x²/10 for |x| ≤ 1, a loop back below it, and y = x²/10 + `slope`·(x − `at`).
+    fn there_and_back(slope: f64, at: f64) -> Spline {
+        let line = |x: f64| slope * (x - at);
+        let points = [
+            (-1.0, 0.1),
+            (-1.0 / 3.0, -0.1 / 3.0),
+            (1.0 / 3.0, -0.1 / 3.0),
+            (1.0, 0.1),
+            (4.0, 1.0),
+            (-4.0, 4.0),
+            (-1.0, 0.1 + line(-1.0)),
+            (-1.0 / 3.0, -0.1 / 3.0 + line(-1.0 / 3.0)),
+            (1.0 / 3.0, -0.1 / 3.0 + line(1.0 / 3.0)),
+            (1.0, 0.1 + line(1.0)),
+        ];
+        Spline {
+            degree: 3,
+            knots: [vec![0.0; 4], vec![1.0; 3], vec![2.0; 3], vec![3.0; 4]].concat(),
+            homogeneous: points.iter().map(|&(x, y)| [x, y, 0.0, 1.0]).collect(),
+            domain: (0.0, 3.0),
+        }
+    }
+
+    #[test]
+    fn strands_that_cross_at_a_slight_angle_are_found_wherever_they_do() {
+        // An angle above `tol::TANGENT` is a crossing, however near the strands stay to each other.
+        for slope in [1.05e-6, 1.6e-6, 1e-5, 1e-3] {
+            for k in 0..200 {
+                let at = 0.009 * (f64::from(k) - 99.5);
+                let beside = |t: f64| (2.0 * t - 1.0 - at).abs() < 0.05;
+                assert!(
+                    own_crossings(&Ctx::NONE, &there_and_back(slope, at))
+                        .unwrap()
+                        .iter()
+                        .any(|&(a, b)| beside(a) && beside(b - 2.0)),
+                    "slope {slope} at x = {at}"
+                );
+            }
+        }
+    }
 }
