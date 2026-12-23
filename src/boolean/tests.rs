@@ -223,6 +223,48 @@ fn block(lo: [f64; 3], hi: [f64; 3]) -> Brep {
     extrude(&p, &frame, hi[2] - lo[2], "k").unwrap()
 }
 
+#[test]
+fn a_shared_edge_keeps_its_image_past_the_last_knot() {
+    use crate::geom::{BSpline, NurbsSurface};
+    use crate::topo::PCurve;
+
+    // The unit cube's top is S(u,v) = (u,v,1). Its explicit trims
+    // reach x = 1, a little beyond the final knot. The second cube
+    // touches only along that edge, so their union has volume two.
+    let mut a = block([0.; 3], [1.; 3]);
+    let top = a
+        .face_ids()
+        .find(|&f| {
+            let face = a.face(f);
+            let n = face.surface.normal(0., 0.);
+            n.z.abs() > 0.99 && face.surface.eval(0., 0.).z > 0.5
+        })
+        .unwrap();
+    let hi = 1. - 5e-6;
+    let net = [0., hi]
+        .into_iter()
+        .flat_map(|x| [0., 1.].map(|y| Vec3::new(x, y, 1.)))
+        .collect();
+    let knots = (vec![0., 0., hi, hi], vec![0., 0., 1., 1.]);
+    a.face_mut(top).surface = Surface::Nurbs(Box::new(
+        NurbsSurface::new((1, 1), knots, (2, 2), net, None).unwrap(),
+    ));
+    for c in a.lp(a.face(top).loops[0]).coedges.clone() {
+        let e = a.edge(a.coedge(c).edge);
+        let (l, h) = e.range;
+        let pts = [e.start, e.end].map(|v| a.vertex(v).point - Vec3::Z);
+        let uv = BSpline::new(1, vec![l, l, h, h], pts.to_vec()).unwrap();
+        a.set_pcurve(c, PCurve::Spline { uv });
+    }
+    assert_eq!(crate::check::check(&a), []);
+    let b = block([1., 0., 1.], [2., 1., 2.]);
+    for (left, right) in [(&b, &a), (&a, &b)] {
+        let out = union(left, right).unwrap();
+        assert_eq!(crate::check::check(&out), []);
+        assert!((measure::volume(&out) - 2.).abs() <= tol::LINEAR);
+    }
+}
+
 fn assert_valid_parts(parts: &[(Brep, Vec<FaceId>)], volumes: &[f64]) {
     assert_eq!(parts.len(), volumes.len());
     for ((part, _), &want) in parts.iter().zip(volumes) {

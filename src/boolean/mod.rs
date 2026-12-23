@@ -1560,8 +1560,13 @@ impl<'a> Work<'a> {
         self.imprint_on_faces();
         self.dedup();
         self.ctx.poll()?;
-        let (frags, poles, intact) = self.split_faces()?;
+        let (frags, mut poles, intact) = self.split_faces()?;
         let mut kept = self.select(frags, &intact, op)?;
+        if self.keep_images(&kept) {
+            let (frags, new_poles, intact) = self.split_faces()?;
+            kept = self.select(frags, &intact, op)?;
+            poles = new_poles;
+        }
         let mut geoms = self.piece_geoms();
         self.pin_cuts(&mut kept, &mut geoms);
         geoms.extend(poles);
@@ -3381,6 +3386,73 @@ impl<'a> Work<'a> {
             }
             BaseKind::Edge => 0.0,
         }
+    }
+
+    /// A coincident edge with a different parameterization replaces the
+    /// original trim by projection. Projection stops at a spline's last
+    /// knot even when the original trim runs past it. Prefer to keep
+    /// that trim's edge where clamping would move it off the curve.
+    fn keep_images(&mut self, kept: &[OutFace]) -> bool {
+        let mut replace = HashMap::default();
+        for f in &self.faces {
+            let Surface::Nurbs(s) = &f.dom.surface else {
+                continue;
+            };
+            let ((u0, u1), (v0, v1)) = s.domain();
+            let b = self.breps[f.side];
+            for &lp in &b.face(f.id).loops {
+                for &c in &b.lp(lp).coedges {
+                    let co = b.coedge(c);
+                    let crate::topo::PCurve::Spline { uv } = &co.pcurve else {
+                        continue;
+                    };
+                    let bi = self.edge_base[f.side][co.edge.index()];
+                    for &i in &self.base_pieces[bi] {
+                        let ci = self.canon[i];
+                        if ci == i || self.pieces[ci].rank != self.pieces[i].rank {
+                            continue;
+                        }
+                        let (a, z) = self.pieces[i].range;
+                        let outside = |t| {
+                            let q = uv.eval(t);
+                            let x = if s.u_period().is_some() {
+                                q.x
+                            } else {
+                                q.x.clamp(u0, u1)
+                            };
+                            let y = if s.v_period().is_some() {
+                                q.y
+                            } else {
+                                q.y.clamp(v0, v1)
+                            };
+                            (x != q.x || y != q.y)
+                                && s.eval(q.x, q.y).dist(s.eval(x, y)) > self.bases[bi].tol
+                        };
+                        if (outside(a)
+                            || outside(z)
+                            || uv.extremes(Vec3::X, a, z).into_iter().any(outside)
+                            || uv.extremes(Vec3::Y, a, z).into_iter().any(outside))
+                            && kept.iter().any(|face| {
+                                face.side == Some(f.side)
+                                    && face.loops.iter().flatten().any(|t| t.piece == ci)
+                                    && face.surface == f.dom.surface
+                            })
+                        {
+                            replace.entry(ci).or_insert(i);
+                        }
+                    }
+                }
+            }
+        }
+        if replace.is_empty() {
+            return false;
+        }
+        for ci in &mut self.canon {
+            if let Some(&i) = replace.get(ci) {
+                *ci = i;
+            }
+        }
+        true
     }
 
     /// Step 2b: pieces that run along each other become one, the lowest-ranked.

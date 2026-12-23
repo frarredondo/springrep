@@ -64,6 +64,9 @@ apart whichever surface is first (#983).
 When merging nearby splits on a curve widens a vertex, the Boolean
 now checks whether it covers another neighbouring split (#952).
 
+Coincident edges can keep a spline trim that reaches past the last
+knot, where replacing it by projection left an open loop (#972).
+
 `sheet::from_piece` makes a sheet of one face from a `sew::Piece`, so a caller
 with a surface of its own, such as a B-spline fitted to measured points, can
 have a face of it. A loop more than the linear tolerance off the surface is
