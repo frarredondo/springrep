@@ -28,6 +28,9 @@ where it crosses the outside wall (#907).
 A shaft shoulder moved into a coaxial round groove trims the groove
 as the cylindrical land disappears (#914).
 
+The search for self-crossings along a spline's boundary can follow the
+edge in the surface parameters beside a fold, as on a worm thread (#932).
+
 `boolean::imprint` proves two copies of one spline profile lie on each other
 when the profile has many knots and lies far from the origin, as neighbouring
 layers revolved from one profile write it. The rounding allowed for their

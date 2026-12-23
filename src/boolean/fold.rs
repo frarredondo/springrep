@@ -99,6 +99,36 @@ pub(crate) fn crossings(
     all: bool,
     known: &dyn Fn(&Bezier, &Bezier) -> Known,
 ) -> Result<Vec<Crossing>, Undecided> {
+    // A boundary iso-curve supplies its exact path in the patch.
+    // A spatial box beside a fold can look as if it holds the edge
+    // even when it is on the other sheet. Restrict only the edge's
+    // side of the search; the other side can still be anywhere.
+    if let Some((Curve::Nurbs(edge), range)) = first.curve
+        && first.plane.is_none()
+        && edge.period().is_none()
+        && range.0.min(range.1) >= edge.domain().0
+        && range.0.max(range.1) <= edge.domain().1
+    {
+        let ((a, b), (c, d)) = s.domain();
+        for (along_v, at) in [(false, c), (false, d), (true, a), (true, b)] {
+            if s.iso_curve(along_v, at) == **edge {
+                let line = Curve::Line(crate::geom::Line {
+                    origin: if along_v { Vec3::X } else { Vec3::Y } * at,
+                    dir: if along_v { Vec3::Y } else { Vec3::X },
+                });
+                let lo = line.eval(range.0.min(range.1));
+                let hi = line.eval(range.0.max(range.1));
+                let on_edge = Part {
+                    plane: Some((&line, range, 0.0)),
+                    patch: &|p| {
+                        p.lo.x <= hi.x && lo.x <= p.hi.x && p.lo.y <= hi.y && lo.y <= p.hi.y
+                    },
+                    ..*first
+                };
+                return search(s, &on_edge, second, all, known, BUDGET);
+            }
+        }
+    }
     search(s, first, second, all, known, BUDGET)
 }
 
@@ -227,8 +257,9 @@ fn search(
             // An edge's part is settled on its curve, against the other part's patch.
             let along = |e: &Node, o: &Node| {
                 let (c, range) = first.curve?;
+                let exact = first.plane.is_some_and(|(_, _, pad)| pad == 0.0);
                 (e.of_first(first) && o.of_second(second))
-                    .then(|| settle_on(s, c, range, &e.bez, &o.bez, periods))
+                    .then(|| settle_on(s, c, range, &e.bez, &o.bez, periods, exact))
             };
             let settled = match first.curve {
                 Some(_) => along(&p, &q)
@@ -1344,6 +1375,7 @@ fn settle_on(
     e: &Bezier,
     o: &Bezier,
     (pu, pv): (Option<f64>, Option<f64>),
+    exact: bool,
 ) -> Settled {
     let middle = |b: &Bezier| (b.lo + b.hi) * 0.5;
     let start = s.eval(middle(e).x, middle(e).y);
@@ -1376,7 +1408,10 @@ fn settle_on(
         }
     }
     let x = curve.eval(t);
-    if x.dist(s.eval(b.x, b.y)) > tol::LINEAR {
+    // An exact path can approach the other sheet within LINEAR
+    // beside a fold without crossing it. Require Newton to converge.
+    let reach = if exact { ROOT } else { tol::LINEAR };
+    if x.dist(s.eval(b.x, b.y)) > reach {
         return Settled::Unsettled;
     }
     // The curve's own place, a hair from its point on `o`, is the same place, not a crossing.
@@ -1455,6 +1490,27 @@ mod tests {
         assert!((x.second.x.abs() - 1.0).abs() <= 1e-6, "{:?}", x.second);
         // Short of t = −1 the loop is open, and the surface crosses itself nowhere.
         assert!(everywhere(&nodal(-0.9, 2.0)).is_none());
+    }
+
+    #[test]
+    fn a_boundary_iso_curve_still_meets_the_other_sheet() {
+        let s = nodal(-2.0, 2.0);
+        let edge = Curve::Nurbs(Box::new(s.iso_curve(false, 0.)));
+        let part = Part {
+            patch: &|_| true,
+            at: &|_| true,
+            curve: None,
+            plane: None,
+        };
+        let on_edge = Part {
+            curve: Some((&edge, (-1.5, -0.5))),
+            at: &|uv| uv.x < 0. && uv.y.abs() <= tol::LINEAR,
+            ..part
+        };
+        let hits = crossings(&s, &on_edge, &part, true, &|_, _| Known::Open).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert!(hits[0].p.norm() <= tol::LINEAR);
+        assert!((hits[0].second.x - 1.).abs() <= tol::LINEAR);
     }
 
     // The plane folded flat on itself, (x, y) = (u², v): its two sheets lie one on the other, and

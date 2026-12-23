@@ -1094,3 +1094,65 @@ fn a_balls_stretches_each_keep_its_centers_way_within_the_cone_about_its_axis() 
     let slid = Motion::Slide(Vec3::new(0.0, 0.0, 7.0));
     assert!(super::seams::ball_spans(&ball, &slid).is_none());
 }
+
+#[test]
+fn a_thread_edge_in_mesh_is_searched_for_crossings_of_its_sheet() {
+    use crate::boolean::csi::curve_distance;
+    use crate::boolean::fold::{Bezier, Known, Part, crossings};
+    use crate::geom::{Curve, Surface};
+    use crate::math::{Aabb, Point3, Vec2};
+    use crate::tol;
+    // A thread's edge, a helix of radius 9.4 and 0.8 a radian about the line y = 26, z = 0 along x,
+    // turned by q.x about that line and by -q.x/24 about the z axis; q.y is the place along x.
+    let (far, radius, rise, teeth) = (26.0f64, 9.4f64, 0.8, 24.0);
+    // Where the edge at x = 0 moves along itself: there y = 0.8 * 24 = 19.2.
+    let still = ((rise * teeth - far) / radius).acos();
+    let map = |q: Vec2| {
+        let (sin, cos) = (still + q.x + q.y / rise).sin_cos();
+        let (x, y) = (q.y, far + radius * cos);
+        let (s, c) = (q.x / teeth).sin_cos();
+        Point3::new(c * x + s * y, c * y - s * x, radius * sin)
+    };
+    let (lo, hi) = (Vec2::new(-0.2, -0.5), Vec2::new(0.5, 0.0));
+    let sheet = super::fit::surface(&map, lo, hi, 20.0, &|_| true, &[], &[]).unwrap();
+    let Surface::Nurbs(net) = &sheet else {
+        panic!("a spline sheet")
+    };
+    // The path of the thread's end at x = 0 over a tenth of a radian, an edge on the sheet, asked
+    // for as `Work::sheet_hits` asks.
+    let edge = Curve::Nurbs(Box::new(net.iso_curve(false, 0.0)));
+    for range in [
+        (0.0, 0.1),
+        (0.0, 1.3e-6),
+        (0.0, 1e-4),
+        (0.0, 0.01),
+        (0.05, 0.1),
+    ] {
+        let near = edge.bbox(range.0, range.1);
+        let on_edge = Part {
+            patch: &|b: &Bezier| {
+                let bb: Aabb = b.bbox();
+                (0..3).all(|k| {
+                    bb.min[k] <= near.max[k] + tol::LINEAR && near.min[k] - tol::LINEAR <= bb.max[k]
+                }) && curve_distance(&edge, range, bb.center()).0
+                    <= 0.5 * bb.diagonal() + tol::LINEAR
+            },
+            at: &|uv: Vec2| curve_distance(&edge, range, sheet.eval(uv.x, uv.y)).0 <= tol::LINEAR,
+            curve: Some((&edge, range)),
+            plane: None,
+        };
+        let in_face = Part {
+            patch: &|_: &Bezier| true,
+            at: &|_: Vec2| true,
+            curve: None,
+            plane: None,
+        };
+        let found = crossings(net, &on_edge, &in_face, true, &|_, _| Known::Open);
+        // Seen from the thread, a point of the edge turns about the z axis and is nearest the line y = 26
+        // where it starts, so it is at the helix's radius then only: the sheet meets it nowhere else.
+        assert!(
+            found.as_ref().is_ok_and(Vec::is_empty),
+            "{range:?}: {found:?}"
+        );
+    }
+}
