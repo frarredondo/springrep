@@ -613,7 +613,16 @@ impl Search {
                 1.0
             }
         };
-        for (s, above) in [(0.0, true), (1.0, false)] {
+        let end_roots = [across(0.0), across(1.0)];
+        let across = |s: f64| match s {
+            0.0 => end_roots[0],
+            1.0 => end_roots[1],
+            _ => across(s),
+        };
+        for (s, above, end) in [(0.0, true, lo), (1.0, false, hi)] {
+            if !self.on_knot_line(along_u, if along_u { end.x } else { end.y }) {
+                continue;
+            }
             let zero = match zero_along(net, along_u, above, self.negligible) {
                 false => Zero::No,
                 true if above => Zero::Arc,
