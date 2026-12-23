@@ -696,3 +696,32 @@ fn chains(mut arcs: Vec<Vec<Vec2>>, near: f64, stops: &[Vec2]) -> Vec<Vec<Vec2>>
     }
     out
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_side_that_touches_zero_at_its_middle_keeps_its_sign() {
+        // Over the unit square, −(1 − 2v)² on the side u = 1 and lower everywhere else.
+        let net = Net {
+            rows: 2,
+            cols: 3,
+            c: vec![-2.0, -2.0, -2.0, -1.0, 1.0, -1.0],
+        };
+        let square = (Vec2::new(0.0, 0.0), Vec2::new(1.0, 1.0));
+        let mut search = Search {
+            lo: square.0,
+            hi: square.1,
+            periodic: (false, false),
+            patch: square,
+            negligible: 1e-6,
+            pieces: 0,
+            arcs: Vec::new(),
+            sides: Vec::new(),
+        };
+        search.crossed(&net, square.0, square.1, false, true);
+        assert!(search.sides.iter().all(|side| !side.positive));
+        assert!(search.arcs.is_empty());
+    }
+}

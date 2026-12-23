@@ -1,6 +1,6 @@
 //! The outlines of curved faces in a hidden-line drawing.
 
-use std::f64::consts::{FRAC_PI_2, PI, TAU};
+use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2, PI, TAU};
 
 use springrep::{
     Error,
@@ -1364,6 +1364,174 @@ fn a_spline_sheet_draws_its_outline_across_its_patches_and_along_their_crease() 
         let drawn: f64 = lines.iter().map(|line| polyline_length(line)).sum();
         let length = polyline_length(&outline);
         assert!((drawn - length).abs() <= chord, "{drawn}, not {length}");
+    }
+}
+
+/// A sheet with straight rulings 10 long along z over the points `at`, of degree 1 between the
+/// knots `at` gives, with z along v, or along u if `turned`.
+fn ruled_sheet(at: &[(f64, f64, f64)], turned: bool) -> Brep {
+    let point = |i: usize, z: f64| Point3::new(at[i].1, at[i].2, z);
+    let last = at.len() - 1;
+    let mut knots = vec![at[0].0];
+    knots.extend(at.iter().map(|p| p.0));
+    knots.push(at[last].0);
+    let rulings = vec![0.0, 0.0, 1.0, 1.0];
+    let (knots, counts, ctrl) = if turned {
+        let ctrl = [0.0, 10.0].map(|z| (0..=last).map(|i| point(i, z)).collect::<Vec<_>>());
+        ((rulings, knots), (2, last + 1), ctrl.concat())
+    } else {
+        let ctrl = (0..=last).flat_map(|i| [0.0, 10.0].map(|z| point(i, z)));
+        ((knots, rulings), (last + 1, 2), ctrl.collect())
+    };
+    let surface = NurbsSurface::new((1, 1), knots, counts, ctrl, None).unwrap();
+    sheet::from_piece(&SewPiece::whole(surface, "wall").unwrap(), "wall").unwrap()
+}
+
+#[test]
+fn a_closed_spline_face_draws_its_outline_beside_a_flat_wall_at_its_seam() {
+    // A box's four walls in one face. Its seam lies halfway along the wall at x = 5, or at that
+    // wall's corner with one more knot in the wall, and seen along y both side walls are edge on.
+    let halfway = [
+        (0.0, 5.0, 0.0),
+        (0.2, 5.0, 3.0),
+        (0.4, -5.0, 3.0),
+        (0.6, -5.0, -3.0),
+        (0.8, 5.0, -3.0),
+        (1.0, 5.0, 0.0),
+    ];
+    let corner = [
+        (0.0, 5.0, 3.0),
+        (0.2, -5.0, 3.0),
+        (0.4, -5.0, -3.0),
+        (0.6, 5.0, -3.0),
+        (0.8, 5.0, -1.0),
+        (1.0, 5.0, 3.0),
+    ];
+    for walls in [halfway, corner] {
+        for turned in [false, true] {
+            let sheet = ruled_sheet(&walls, turned);
+            // Views just off the walls, which count as along them: a ray along a wall takes long.
+            for d in [Vec3::new(5e-7, 1.0, 0.0), Vec3::new(5e-7, -1.0, 0.0)] {
+                let pieces = scene(&[&sheet], d, 1.0, false).unwrap();
+                let sides = [-5.0, 5.0].map(|x| {
+                    pieces
+                        .iter()
+                        .filter(|piece| matches!(piece.source, Source::Outline(_)))
+                        .filter(|piece| (piece.points[0].x - x).abs() < 1e-6)
+                        .map(|piece| polyline_length(&piece.points))
+                        .sum::<f64>()
+                });
+                assert!(
+                    sides.iter().all(|length| (length - 10.0).abs() < 1e-6),
+                    "{walls:?} {turned} {d:?}: {sides:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_wall_seen_edge_on_at_the_tangent_tolerance_draws_one_whole_outline() {
+    // The view leaves the flat wall by the angle within which it counts as edge on, so rounding
+    // decides on which side of it each part of the wall falls.
+    let channel = ruled_sheet(
+        &[
+            (0.0, -2.0, 0.0),
+            (1.0 / 3.0, 0.0, 2.0),
+            (2.0 / 3.0, 0.0, 8.0),
+            (1.0, -2.0, 10.0),
+        ],
+        false,
+    );
+    let round = FRAC_1_SQRT_2;
+    let arch = [
+        (-2.0, -2.0, 1.0),
+        (-2.0, 0.0, round),
+        (0.0, 0.0, 1.0),
+        (2.0, 0.0, 1.0),
+        (4.0, 0.0, 1.0),
+        (6.0, 0.0, round),
+        (6.0, -2.0, 1.0),
+    ];
+    let ctrl = arch
+        .iter()
+        .flat_map(|&(x, y, _)| [0.0, 10.0].map(|z| Point3::new(x, y, z)))
+        .collect();
+    let weights = arch.iter().flat_map(|&(_, _, w)| [w, w]).collect();
+    let knots = (
+        vec![0.0, 0.0, 0.0, 1.0, 1.0, 2.0, 2.0, 3.0, 3.0, 3.0],
+        vec![0.0, 0.0, 1.0, 1.0],
+    );
+    let arch = NurbsSurface::new((2, 1), knots, (7, 2), ctrl, Some(weights)).unwrap();
+    let arch = sheet::from_piece(&SewPiece::whole(arch, "arch").unwrap(), "arch").unwrap();
+    for (sheet, along, across) in [(channel, Vec3::Y, Vec3::X), (arch, Vec3::X, Vec3::Y)] {
+        for k in -4..=4 {
+            for tilt in [1e-6, -1e-6].map(|t| t * (1.0 + f64::from(k) * 16.0 * f64::EPSILON)) {
+                let lines = outline_lines(&sheet, along + across * tilt);
+                let lengths: Vec<f64> = lines.iter().map(|line| polyline_length(line)).collect();
+                assert!(
+                    matches!(lengths[..], [length] if (length - 10.0).abs() < 1e-6),
+                    "{along:?} tilted {tilt:e}: {lengths:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_round_walls_outline_beside_a_knot_lies_where_its_normal_turns() {
+    // A half round of radius 4 with a knot at y = 0. Seen `tilt` off y its outline is at
+    // y = −4·sin(tilt), between the knot and the end of the band that counts as zero, or past it.
+    let half = [
+        (0.0, -4.0, 1.0),
+        (4.0, -4.0, FRAC_1_SQRT_2),
+        (4.0, 0.0, 1.0),
+        (4.0, 4.0, FRAC_1_SQRT_2),
+        (0.0, 4.0, 1.0),
+    ];
+    let ctrl = half
+        .iter()
+        .flat_map(|&(x, y, _)| [0.0, 10.0].map(|z| Point3::new(x, y, z)))
+        .collect();
+    let weights = half.iter().flat_map(|&(_, _, w)| [w, w]).collect();
+    let knots = (
+        vec![0.0, 0.0, 0.0, 0.5, 0.5, 1.0, 1.0, 1.0],
+        vec![0.0, 0.0, 1.0, 1.0],
+    );
+    let surface = NurbsSurface::new((2, 1), knots, (5, 2), ctrl, Some(weights)).unwrap();
+    let sheet = sheet::from_piece(&SewPiece::whole(surface, "s").unwrap(), "s").unwrap();
+    for tilt in [5e-7, 7e-7, 1e-6, 1.5e-6] {
+        for tilt in [tilt, -tilt] {
+            let d = Vec3::new(f64::sin(tilt), f64::cos(tilt), 0.0);
+            let lines = outline_lines(&sheet, d);
+            assert_eq!(lines.len(), 1, "{tilt}");
+            for p in &lines[0] {
+                assert!((p.y + 4.0 * f64::sin(tilt)).abs() < 1e-9, "{tilt}: {}", p.y);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_crease_is_drawn_beside_a_span_that_leaves_it_edge_on() {
+    // z = −x to the left of x = 0, and z = kx² to its right. Seen along x the right side is edge on
+    // at the crease, and then leans the other way.
+    for k in [1e-5, 0.1, 5.0] {
+        let columns = [(-1.0, 1.0), (-0.5, 0.5), (0.0, 0.0), (0.5, 0.0), (1.0, k)];
+        let ctrl = columns
+            .iter()
+            .flat_map(|&(x, z)| [0.0, 1.0].map(|y| Point3::new(x, y, -z)))
+            .collect();
+        let knots = (
+            vec![0.0, 0.0, 0.0, 0.5, 0.5, 1.0, 1.0, 1.0],
+            vec![0.0, 0.0, 1.0, 1.0],
+        );
+        let surface = NurbsSurface::new((2, 1), knots, (5, 2), ctrl, None).unwrap();
+        let sheet = sheet::from_piece(&SewPiece::whole(surface, "s").unwrap(), "s").unwrap();
+        let lines = outline_lines(&sheet, Vec3::X);
+        let drawn: f64 = lines.iter().map(|line| polyline_length(line)).sum();
+        assert!((drawn - 1.0).abs() < 1e-6, "{k}: {drawn}");
+        assert!(distance(&lines, Point3::new(0.0, 0.5, 0.0)) < 1e-6, "{k}");
     }
 }
 
