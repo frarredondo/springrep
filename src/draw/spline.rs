@@ -548,6 +548,16 @@ impl Search {
     /// above. Where nothing lies below, as at the face's end, a side that is zero is an arc.
     fn meet_across_sides(&mut self, domain: ((f64, f64), (f64, f64)), near: f64) -> Vec<Side> {
         let mut sides = std::mem::take(&mut self.sides);
+        // Both ends of a closed surface are one line.
+        let ends = [(self.periodic.1, domain.1), (self.periodic.0, domain.0)];
+        let unrolled = |along_v: bool, at: f64| match ends[usize::from(along_v)] {
+            (true, (first, last)) if at == last => first,
+            _ => at,
+        };
+        for side in &mut sides {
+            side.at = unrolled(side.along_v, side.at);
+            side.through = side.through.map(|far| unrolled(side.along_v, far));
+        }
         let by_place = |a: &Side, b: &Side| {
             (a.along_v.cmp(&b.along_v))
                 .then(a.at.total_cmp(&b.at))
@@ -556,11 +566,7 @@ impl Search {
         sides.sort_by(by_place);
         let mut creases: Vec<Side> = Vec::new();
         for lines in sides.chunk_by(|a, b| a.along_v == b.along_v) {
-            let (periodic, (first, last)) = if lines[0].along_v {
-                (self.periodic.0, domain.0)
-            } else {
-                (self.periodic.1, domain.1)
-            };
+            let (periodic, _) = ends[usize::from(lines[0].along_v)];
             let lines: Vec<&[Side]> = lines.chunk_by(|a, b| a.at == b.at).collect();
             let place = |at: f64| {
                 lines
@@ -568,16 +574,12 @@ impl Search {
                     .ok()
             };
             let mut carried: Vec<Vec<Side>> = vec![Vec::new(); lines.len()];
-            let seam = place(first).zip(place(last)).filter(|_| periodic);
-            // The first time round a closed surface only finds what lies below its seam.
-            for joins in [false, true].into_iter().skip(usize::from(seam.is_none())) {
+            // The first time round a closed surface only finds what is carried up to its seam.
+            for joins in [false, true].into_iter().skip(usize::from(!periodic)) {
                 for (i, line) in lines.iter().enumerate() {
                     let mut below = std::mem::take(&mut carried[i]);
                     below.extend(line.iter().filter(|s| !s.above).copied());
                     below.sort_by(|a, b| a.from.total_cmp(&b.from));
-                    if let Some((first, _)) = seam.filter(|&(_, last)| !joins && i == last) {
-                        carried[first].clone_from(&below);
-                    }
                     for side in line.iter().filter(|s| s.above) {
                         let start = below.partition_point(|s| s.to <= side.from);
                         let under = below[start..].iter().take_while(|s| s.from < side.to);
