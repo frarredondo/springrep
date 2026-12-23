@@ -7,10 +7,10 @@
 //! its projection crosses another's, directly for a circle and a line or two circles in parallel planes,
 //! and by Newton's method from the crossing chords. Where its projection crosses itself, the strand
 //! farther from the viewer is cut the same way. It is also cut where
-//! another stroke ends on it. An outline ends where it crosses the edge itself, not the edge's
-//! chord in the face's polygon, and the edge is cut there. Each piece between cuts is then seen or
-//! hidden throughout, and the exact ray caster decides which at its middle, far from where the line
-//! of sight grazes anything.
+//! another stroke ends on it, each time it passes there. An outline ends where it crosses the edge
+//! itself, not the edge's chord in the face's polygon, and the edge is cut there. Each piece between
+//! cuts is then seen or hidden throughout, and the exact ray caster decides which at its middle, far
+//! from where the line of sight grazes anything.
 
 mod rational;
 mod spline;
@@ -25,7 +25,7 @@ use crate::{
     geom::{
         Circle, Curve, Extrusion, Line, Revolution, Ruled, Surface, Torus,
         bernstein::{bernstein_roots, binomial},
-        spline_crossing::{Spline, own_crossings},
+        spline_crossing::{Spline, Stretch, one_way, own_crossings},
     },
     math::{Frame, Point3, Transform, Vec2, Vec3},
     measure::{
@@ -463,16 +463,30 @@ fn draw(
 
     // Where each stroke is cut: crossings with the others' projections, and their ends on it.
     let mut cuts: Vec<Vec<f64>> = strokes.iter().map(|s| s.met.clone()).collect();
+    let smallest = near.max(16.0 * f64::EPSILON * scene_reach);
     for i in 0..strokes.len() {
         ctx.poll()?;
+        let spline = match &strokes[i].curve {
+            StrokeCurve::Kernel(c) => projected_spline(c, (strokes[i].t0, strokes[i].t1), &view),
+            _ => None,
+        };
         cuts[i].extend(behind_itself(
             ctx,
             &strokes[i],
+            spline.as_ref(),
             &samples[i],
             &flats[i],
             &view,
             &flat,
         )?);
+        let parts = one_way_parts(
+            ctx,
+            &strokes[i],
+            spline.as_ref(),
+            (&samples[i], &flats[i]),
+            (smallest, tolerance),
+            &flat,
+        )?;
         for j in 0..strokes.len() {
             if i == j || boxes[i].zip(boxes[j]).is_some_and(|(a, b)| !a.meets(b)) {
                 continue;
@@ -510,12 +524,8 @@ fn draw(
                 if boxes[i].is_some_and(|bb| !bb.contains(end)) {
                     continue;
                 }
-                if let Some(t) = foot(&strokes[i], &samples[i], &flats[i], end, &flat)
-                    && flat(strokes[i].curve.eval(t)).dist(end) <= near
-                    && !is_end(t)
-                {
-                    cuts[i].push(t);
-                }
+                let passes = passes(&strokes[i], &parts, end, near, &flat);
+                cuts[i].extend(passes.into_iter().filter(|&t| !is_end(t)));
             }
         }
     }
@@ -1539,22 +1549,23 @@ fn oblique_torus_outlines(t: &Torus, d: Vec3) -> Vec<(StrokeCurve, f64, f64)> {
 fn behind_itself(
     ctx: &Ctx,
     s: &Stroke,
+    spline: Option<&(Spline, f64)>,
     ts: &[f64],
     qs: &[Vec2],
     view: &Frame,
     flat: &dyn Fn(Point3) -> Vec2,
 ) -> Result<Vec<f64>> {
-    let near = match &s.curve {
-        StrokeCurve::Kernel(Curve::Line(_) | Curve::Circle(_) | Curve::Ellipse(_))
-        | StrokeCurve::TorusOutline(_) => return Ok(Vec::new()),
-        StrokeCurve::Kernel(c) => match projected_spline(c, (s.t0, s.t1), view) {
-            Some((spline, shift)) => own_crossings(ctx, &spline)?
-                .into_iter()
-                .map(|(a, b)| (a + shift, b + shift))
-                .collect(),
-            None => own_chords_cross(ctx, ts, qs)?,
-        },
-        _ => own_chords_cross(ctx, ts, qs)?,
+    let near = match (&s.curve, spline) {
+        (
+            StrokeCurve::Kernel(Curve::Line(_) | Curve::Circle(_) | Curve::Ellipse(_))
+            | StrokeCurve::TorusOutline(_),
+            _,
+        ) => return Ok(Vec::new()),
+        (_, Some((spline, shift))) => own_crossings(ctx, spline)?
+            .into_iter()
+            .map(|(a, b)| (a + shift, b + shift))
+            .collect(),
+        (_, None) => own_chords_cross(ctx, ts, qs)?,
     };
     let mut out: Vec<(f64, Point3)> = Vec::new();
     for (ta, tb) in near {
@@ -1883,22 +1894,218 @@ fn stroke_box(
     (bb.min.x <= bb.max.x).then(|| bb.padded(pad + 16.0 * f64::EPSILON * reach))
 }
 
-/// The parameter of the point of stroke `s` nearest `q` seen along the view: the nearest sample,
-/// refined by Newton's method on the projected distance.
+/// A part of a stroke that keeps, seen along the view, within 60° of `along`, and so passes any
+/// point of the drawing at most once.
+struct Part<'a> {
+    range: (f64, f64),
+    along: Vec2,
+    course: Course<'a>,
+}
+
+enum Course<'a> {
+    Line,
+    /// Farthest along at the angle `farthest`, by `reach` from `center`.
+    Conic {
+        center: Vec2,
+        farthest: f64,
+        reach: f64,
+    },
+    Spline(Stretch<'a>),
+    /// Known only by its ends, `start` one of them, and to stay within `tolerance` of the chord
+    /// between them. It may pass a point twice within that.
+    Chord {
+        start: Vec2,
+        length: f64,
+        tolerance: f64,
+    },
+}
+
+impl Part<'_> {
+    /// The parameter where the part is as far along its way as `q`, held to its ends, if it may
+    /// come within `near` of `q`.
+    fn abreast(
+        &self,
+        s: &Stroke,
+        q: Vec2,
+        near: f64,
+        flat: &dyn Fn(Point3) -> Vec2,
+    ) -> Option<f64> {
+        let (lo, hi) = self.range;
+        let mut ahead = |t: f64| (flat(s.curve.eval(t)) - q).dot(self.along);
+        let t = match &self.course {
+            Course::Line => {
+                let (from, to) = (ahead(lo), ahead(hi));
+                lo + (hi - lo) * (from / (from - to))
+            }
+            Course::Conic {
+                center,
+                farthest,
+                reach,
+            } => {
+                // The conic is as far along as `q` at two angles, one as long before `farthest` as
+                // the other is after it. The part is still on its way there.
+                let on = (q - *center).dot(self.along) / reach;
+                let t = farthest - on.clamp(-1.0, 1.0).acos();
+                t + ((lo.midpoint(hi) - t) / TAU).round() * TAU
+            }
+            Course::Spline(stretch) => {
+                if !stretch.may_reach(q, near + tol::LINEAR) {
+                    return None;
+                } else if ahead(lo) >= 0.0 {
+                    lo
+                } else if ahead(hi) <= 0.0 {
+                    hi
+                } else {
+                    bisect(&mut ahead, lo, hi)
+                }
+            }
+            &Course::Chord {
+                start,
+                length,
+                tolerance,
+            } => {
+                let on = (q - start).dot(self.along).clamp(0.0, length);
+                let near_chord = (start + self.along * on).dist(q) <= tolerance;
+                return near_chord.then(|| lo + (hi - lo) * (on / length));
+            }
+        };
+        let t = t.clamp(lo, hi);
+        // A point of the part within `near` of `q` is no farther than that along its way from this
+        // one, and at 60° or less to it, no farther than twice that away.
+        (flat(s.curve.eval(t)).dist(q) <= 4.0 * near).then_some(t)
+    }
+}
+
+/// `s` cut into [`Part`]s, in order: a line whole, a conic at the ends of its projection's axes, a
+/// spline by [`one_way`], and any other curve at its samples `ts`, projected to `qs`.
+fn one_way_parts<'a>(
+    ctx: &Ctx,
+    s: &Stroke,
+    spline: Option<&'a (Spline, f64)>,
+    (ts, qs): (&[f64], &[Vec2]),
+    (smallest, tolerance): (f64, f64),
+    flat: &dyn Fn(Point3) -> Vec2,
+) -> Result<Vec<Part<'a>>> {
+    let flat_d = |v: Vec3| flat(v + Point3::ZERO);
+    let range = (s.t0.min(s.t1), s.t0.max(s.t1));
+    let conic = match &s.curve {
+        StrokeCurve::Kernel(Curve::Line(l)) => {
+            let along = flat_d(l.dir);
+            // Seen end on, all of it is one point of the drawing.
+            let seen = along.norm() * (range.1 - range.0) > smallest;
+            let course = Course::Line;
+            return Ok(Vec::from_iter(seen.then_some(Part {
+                range,
+                along,
+                course,
+            })));
+        }
+        StrokeCurve::Kernel(Curve::Circle(c)) => Some((&c.frame, c.radius, c.radius)),
+        StrokeCurve::Kernel(Curve::Ellipse(e)) => Some((&e.frame, e.major, e.minor)),
+        _ => None,
+    };
+    if let Some((frame, major, minor)) = conic {
+        let [x, y] = [frame.x * major, frame.y * minor].map(flat_d);
+        let center = flat(frame.origin);
+        // Between the ends of its axes it keeps to one direction along either.
+        let first = 0.5 * (2.0 * x.dot(y)).atan2(x.dot(x) - y.dot(y));
+        let axis = x * first.cos() + y * first.sin();
+        let quarter = |t: f64| (t - first) / FRAC_PI_2;
+        let ends = (quarter(range.0).floor() as i64 + 1..quarter(range.1).ceil() as i64)
+            .map(|k| first + k as f64 * FRAC_PI_2);
+        let cuts: Vec<f64> = [range.0].into_iter().chain(ends).chain([range.1]).collect();
+        let part = |w: &[f64]| {
+            let middle = w[0].midpoint(w[1]);
+            let heading = y * middle.cos() - x * middle.sin();
+            let along =
+                axis * heading.dot(axis).signum() + axis.perp() * heading.dot(axis.perp()).signum();
+            let (a, b) = (x.dot(along), y.dot(along));
+            Part {
+                range: (w[0], w[1]),
+                along,
+                course: Course::Conic {
+                    center,
+                    farthest: b.atan2(a),
+                    reach: a.hypot(b),
+                },
+            }
+        };
+        return Ok(cuts.windows(2).map(part).collect());
+    }
+    if let Some((spline, shift)) = spline {
+        let part = |stretch: Stretch<'a>| Part {
+            range: (stretch.range().0 + shift, stretch.range().1 + shift),
+            along: stretch.chord(),
+            course: Course::Spline(stretch),
+        };
+        let stretches = one_way(ctx, spline, smallest)?;
+        return Ok(stretches.into_iter().map(part).collect());
+    }
+    let chords = ts.windows(2).zip(qs.windows(2)).map(|(t, q)| {
+        let k = usize::from(t[0] > t[1]);
+        let (start, end) = (q[k], q[1 - k]);
+        let length = start.dist(end).max(f64::MIN_POSITIVE);
+        Part {
+            range: (t[k], t[1 - k]),
+            along: (end - start) / length,
+            course: Course::Chord {
+                start,
+                length,
+                tolerance,
+            },
+        }
+    });
+    let mut out: Vec<_> = chords.collect();
+    if s.t0 > s.t1 {
+        out.reverse();
+    }
+    Ok(out)
+}
+
+/// The parameters where `s`, cut into `parts`, passes within `near` of `q` seen along the view, one
+/// for each pass: parts whose common end is that near share theirs. Where the stroke starts or ends
+/// there, it is not cut.
+fn passes(
+    s: &Stroke,
+    parts: &[Part],
+    q: Vec2,
+    near: f64,
+    flat: &dyn Fn(Point3) -> Vec2,
+) -> Vec<f64> {
+    let off = |t: f64| flat(s.curve.eval(t)).dist(q);
+    let mut out = Vec::new();
+    let mut at_an_end = true;
+    let mut pass: Option<(f64, f64)> = None;
+    for part in parts {
+        let Some(t) = part.abreast(s, q, near, flat) else {
+            continue;
+        };
+        if off(part.range.0) > near {
+            out.extend(pass.take().filter(|_| !at_an_end));
+            at_an_end = false;
+        }
+        let t = foot(s, t, part.range, q, flat);
+        let here = off(t);
+        if here <= near && pass.is_none_or(|(_, before)| here < before) {
+            pass = Some((t, here));
+        }
+    }
+    if parts.last().is_some_and(|part| off(part.range.1) > near) {
+        out.extend(pass.filter(|_| !at_an_end));
+    }
+    out.into_iter().map(|(t, _)| t).collect()
+}
+
+/// The parameter in `range` of the point of stroke `s` nearest `q` seen along the view, by Newton's
+/// method on the projected distance from `t`.
 fn foot(
     s: &Stroke,
-    ts: &[f64],
-    qs: &[Vec2],
+    mut t: f64,
+    (lo, hi): (f64, f64),
     q: Vec2,
     flat: &dyn Fn(Point3) -> Vec2,
-) -> Option<f64> {
-    let mut t = *ts
-        .iter()
-        .zip(qs)
-        .min_by(|(_, a), (_, b)| a.dist(q).total_cmp(&b.dist(q)))?
-        .0;
+) -> f64 {
     let flat_d = |v: Vec3| flat(v + Point3::ZERO) - flat(Point3::ZERO);
-    let (lo, hi) = (s.t0.min(s.t1), s.t0.max(s.t1));
     for _ in 0..30 {
         let (c, d1) = s.curve.d1(t);
         let h = 1e-6 * (1.0 + t.abs());
@@ -1914,7 +2121,7 @@ fn foot(
             break;
         }
     }
-    Some(t)
+    t
 }
 
 /// Parameters from `t0` toward `t1`, `t1` left out, close enough that each chord's middle and
@@ -2179,6 +2386,123 @@ mod tests {
         let ctx = Ctx::canceling_at(2000);
         let drawn = crate::ctx::draw::scene(&ctx, &[&coped], Vec3::Y, 0.01, false);
         assert!(matches!(drawn, Err(Error::Canceled)));
+    }
+
+    /// Asserts that `curve` over `range`, seen along `d`, passes the point drawn at each of `at`
+    /// just at the parameters `expected` gives for it, to within `within`.
+    fn assert_passes(
+        curve: &Curve,
+        range: (f64, f64),
+        d: Vec3,
+        at: &[f64],
+        within: f64,
+        expected: impl Fn(f64) -> Vec<f64>,
+    ) {
+        let near = 2e-8;
+        let view = Frame::from_axis(Point3::ZERO, d).unwrap();
+        let flat = |p: Point3| {
+            let l = view.to_local(p);
+            Vec2::new(l.x, l.y)
+        };
+        let block = primitive::block(&Frame::WORLD, Vec3::new(1.0, 1.0, 1.0), "block").unwrap();
+        let edge = block.edge_ids().next().unwrap();
+        // One way round and the other.
+        for (t0, t1) in [range, (range.1, range.0)] {
+            let s = Stroke {
+                curve: StrokeCurve::Kernel(curve.clone()),
+                t0,
+                t1,
+                faces: Vec::new(),
+                source: Source::Edge(edge),
+                kind: Kind::Sharp,
+                met: Vec::new(),
+            };
+            let spline = projected_spline(curve, range, &view);
+            let parts = one_way_parts(
+                &Ctx::NONE,
+                &s,
+                spline.as_ref(),
+                (&[], &[]),
+                (near, 0.01),
+                &flat,
+            )
+            .unwrap();
+            for &t in at {
+                let found = passes(&s, &parts, flat(curve.eval(t)), near, &flat);
+                let mut expected = expected(t);
+                expected.sort_by(f64::total_cmp);
+                let agree = found.len() == expected.len()
+                    && found
+                        .iter()
+                        .zip(&expected)
+                        .all(|(a, b)| (a - b).abs() <= within);
+                assert!(agree, "{d:?} at {t}: {found:?}, not {expected:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_conic_passes_a_point_of_the_drawing_once_on_each_half_that_is_there() {
+        let frame = Frame::new(Point3::new(3.0, -2.0, 5.0), Vec3::Y, Vec3::X).unwrap();
+        let circle = Curve::Circle(Circle { frame, radius: 4.0 });
+        let ellipse = Curve::Ellipse(crate::geom::Ellipse {
+            frame,
+            major: 4.0,
+            minor: 1.5,
+        });
+        let at: Vec<f64> = (1..=40).map(|k| 0.15 * f64::from(k)).chain([PI]).collect();
+        for (curve, other) in [(circle, 4.0), (ellipse, 1.5)] {
+            for tilt in [0.0, 1e-12, -1e-11, 1e-6, 1e-5, 1e-4, 1e-2, 0.5, 1.5] {
+                let d = Vec3::new(0.0, f64::sin(tilt), -f64::cos(tilt));
+                // Seen along z the halves t and −t lie on each other, and the tilt parts them.
+                assert_passes(&curve, (0.0, TAU), d, &at, 1e-7, |t| {
+                    let apart = 2.0 * (other * t.sin() * tilt.sin()).abs();
+                    let both = apart <= 2e-8 && t != PI;
+                    [t].into_iter().chain(both.then_some(TAU - t)).collect()
+                });
+                // The seam, and one end of an arc past which the other half still runs.
+                assert_passes(&curve, (0.0, TAU), d, &[0.0], 0.0, |_| Vec::new());
+                assert_passes(&curve, (-1.0, 2.0), d, &[-1.0], 1e-7, |t| {
+                    let apart = 2.0 * (other * t.sin() * tilt.sin()).abs();
+                    Vec::from_iter((apart <= 2e-8).then_some(-t))
+                });
+            }
+        }
+    }
+
+    #[test]
+    fn a_spline_passes_a_point_of_the_drawing_once_on_each_of_its_strands() {
+        // Seen along z, x = u² and y = 0, or y = 0.1·u³ where it is `parted`: a cusp at u = 0,
+        // inside a span or, where it is `cut`, at a knot.
+        for (parted, cut) in [(false, false), (false, true), (true, false), (true, true)] {
+            let lift = if parted { 0.1 } else { 0.0 };
+            let point = |[r, s, t]: [f64; 3]| {
+                Point3::new((r * s + s * t + t * r) / 3.0, lift * r * s * t, r + s + t)
+            };
+            let (knots, polar) = if cut {
+                let ends: [f64; 7] = [-2.0, -2.0, -2.0, 0.0, 2.0, 2.0, 2.0];
+                let polar = (0..5)
+                    .map(|k| [ends[k], ends[k + 1], ends[k + 2]])
+                    .collect();
+                ([vec![-2.0; 4], vec![0.0], vec![2.0; 4]].concat(), polar)
+            } else {
+                let polar = [
+                    [-2.0, -2.0, -2.0],
+                    [-2.0, -2.0, 2.0],
+                    [-2.0, 2.0, 2.0],
+                    [2.0; 3],
+                ];
+                ([[-2.0; 4], [2.0; 4]].concat(), Vec::from(polar))
+            };
+            let ctrl = polar.into_iter().map(point).collect();
+            let curve = Curve::BSpline(BSpline::new(3, knots, ctrl).unwrap());
+            let at = [-1.7, -1.0, -0.3, -0.01, 0.01, 0.4, 1.0, 1.9];
+            assert_passes(&curve, (-2.0, 2.0), Vec3::Z, &at, 1e-9, |u| {
+                let both = !parted || u.abs() < 1e-3;
+                [u].into_iter().chain(both.then_some(-u)).collect()
+            });
+            assert_passes(&curve, (-2.0, 2.0), Vec3::Z, &[0.0], 2e-4, |_| vec![0.0]);
+        }
     }
 
     #[test]

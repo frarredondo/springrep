@@ -84,6 +84,11 @@ well past the point where it turns away from the viewer (#892).
 it crosses itself in the drawing. The far part of a coped post's rim, which
 passes behind the near part, was drawn visible past that crossing (#917).
 
+`draw::scene` and `draw::hidden_lines` cut an edge or an outline each time it
+passes over the end of another in the drawing, not just once. A hole's rim seen
+edge on, half covered by a disc, was drawn visible under the disc on one of its
+two halves, or hidden past it (#893).
+
 `sew::sew` matches circular boundaries whose pieces put their seams
 at different angles (#903).
 
