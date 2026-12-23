@@ -1120,39 +1120,52 @@ fn a_thread_edge_in_mesh_is_searched_for_crossings_of_its_sheet() {
     };
     // The path of the thread's end at x = 0 over a tenth of a radian, an edge on the sheet, asked
     // for as `Work::sheet_hits` asks.
-    let edge = Curve::Nurbs(Box::new(net.iso_curve(false, 0.0)));
-    for range in [
-        (0.0, 0.1),
-        (0.0, 1.3e-6),
-        (0.0, 1e-4),
-        (0.0, 0.01),
-        (0.05, 0.1),
-    ] {
-        let near = edge.bbox(range.0, range.1);
-        let on_edge = Part {
-            patch: &|b: &Bezier| {
-                let bb: Aabb = b.bbox();
-                (0..3).all(|k| {
-                    bb.min[k] <= near.max[k] + tol::LINEAR && near.min[k] - tol::LINEAR <= bb.max[k]
-                }) && curve_distance(&edge, range, bb.center()).0
-                    <= 0.5 * bb.diagonal() + tol::LINEAR
-            },
-            at: &|uv: Vec2| curve_distance(&edge, range, sheet.eval(uv.x, uv.y)).0 <= tol::LINEAR,
-            curve: Some((&edge, range)),
-            plane: None,
-        };
-        let in_face = Part {
-            patch: &|_: &Bezier| true,
-            at: &|_: Vec2| true,
-            curve: None,
-            plane: None,
-        };
-        let found = crossings(net, &on_edge, &in_face, true, &|_, _| Known::Open);
-        // Seen from the thread, a point of the edge turns about the z axis and is nearest the line y = 26
-        // where it starts, so it is at the helix's radius then only: the sheet meets it nowhere else.
-        assert!(
-            found.as_ref().is_ok_and(Vec::is_empty),
-            "{range:?}: {found:?}"
-        );
+    let own = net.iso_curve(false, 0.0);
+    for offset in [0.0, 1e-10, 4e-9] {
+        let beside = own
+            .control_points()
+            .iter()
+            .map(|&p| p + Vec3::Z * offset)
+            .collect();
+        let edge = Curve::Nurbs(Box::new(
+            crate::geom::NurbsCurve::new(own.degree(), own.knots().to_vec(), beside, None).unwrap(),
+        ));
+        for range in [
+            (0.0, 0.1),
+            (0.0, 1.3e-6),
+            (0.0, 1e-4),
+            (0.0, 0.01),
+            (0.05, 0.1),
+        ] {
+            let near = edge.bbox(range.0, range.1);
+            let on_edge = Part {
+                patch: &|b: &Bezier| {
+                    let bb: Aabb = b.bbox();
+                    (0..3).all(|k| {
+                        bb.min[k] <= near.max[k] + tol::LINEAR
+                            && near.min[k] - tol::LINEAR <= bb.max[k]
+                    }) && curve_distance(&edge, range, bb.center()).0
+                        <= 0.5 * bb.diagonal() + tol::LINEAR
+                },
+                at: &|uv: Vec2| {
+                    curve_distance(&edge, range, sheet.eval(uv.x, uv.y)).0 <= tol::LINEAR
+                },
+                curve: Some((&edge, range)),
+                plane: None,
+            };
+            let in_face = Part {
+                patch: &|_: &Bezier| true,
+                at: &|_: Vec2| true,
+                curve: None,
+                plane: None,
+            };
+            let found = crossings(net, &on_edge, &in_face, true, &|_, _| Known::Open);
+            // Seen from the thread, a point of the edge turns about the z axis and is nearest the line y = 26
+            // where it starts, so it is at the helix's radius then only: the sheet meets it nowhere else.
+            assert!(
+                found.as_ref().is_ok_and(Vec::is_empty),
+                "{range:?} at offset {offset}: {found:?}"
+            );
+        }
     }
 }

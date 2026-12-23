@@ -95,6 +95,10 @@ as the cylindrical land disappears (#914).
 
 The search for self-crossings along a spline's boundary can follow the
 edge in the surface parameters beside a fold, as on a worm thread (#932).
+It also recognizes a separately fitted spline edge that follows the
+boundary within tolerance, even with different knots or direction.
+Beside a cusp the search follows the two sides of the fold until their
+bounds separate even where their parameter boxes are no longer neighbours.
 
 The validity check can prove that a short edge leaves a spline fold
 at its endpoint without thousands of nearest-point searches (#950).

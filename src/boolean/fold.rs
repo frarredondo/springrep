@@ -13,6 +13,8 @@
 
 use std::rc::Rc;
 
+mod boundary;
+
 pub(crate) use crate::geom::Bezier;
 use crate::{
     geom::{
@@ -103,15 +105,17 @@ pub(crate) fn crossings(
     // A spatial box beside a fold can look as if it holds the edge
     // even when it is on the other sheet. Restrict only the edge's
     // side of the search; the other side can still be anywhere.
-    if let Some((Curve::Nurbs(edge), range)) = first.curve
+    if let Some((edge, range)) = first.curve
         && first.plane.is_none()
+        && (matches!(edge, Curve::Nurbs(_)) || edge.spline().is_some())
         && edge.period().is_none()
         && range.0.min(range.1) >= edge.domain().0
         && range.0.max(range.1) <= edge.domain().1
     {
         let ((a, b), (c, d)) = s.domain();
         for (along_v, at) in [(false, c), (false, d), (true, a), (true, b)] {
-            if s.iso_curve(along_v, at) == **edge {
+            let boundary = Curve::Nurbs(Box::new(s.iso_curve(along_v, at)));
+            if let Some(range) = boundary::along(edge, range, &boundary) {
                 let line = Curve::Line(crate::geom::Line {
                     origin: if along_v { Vec3::X } else { Vec3::Y } * at,
                     dir: if along_v { Vec3::Y } else { Vec3::X },
@@ -119,6 +123,10 @@ pub(crate) fn crossings(
                 let lo = line.eval(range.0.min(range.1));
                 let hi = line.eval(range.0.max(range.1));
                 let on_edge = Part {
+                    // We are looking for a self-crossing of the sheet.
+                    // Solve on the certified boundary itself; `first.at`
+                    // still tests any crossing against the supplied edge.
+                    curve: Some((&boundary, range)),
                     plane: Some((&line, range, 0.0)),
                     patch: &|p| {
                         p.lo.x <= hi.x && lo.x <= p.hi.x && p.lo.y <= hi.y && lo.y <= p.hi.y
@@ -130,6 +138,18 @@ pub(crate) fn crossings(
         }
     }
     search(s, first, second, all, known, BUDGET)
+}
+
+/// All crossings along an edge on a face. Beside a cusp the patches
+/// either side of the fold can cease to be neighbours in the parameters
+/// before their hulls part in space. Let these pairs split on as at the
+/// fold itself, still under the same budget and tests for separation.
+pub(super) fn along_edge(
+    s: &NurbsSurface,
+    edge: &Part,
+    face: &Part,
+) -> Result<Vec<Crossing>, Undecided> {
+    crossings(s, edge, face, true, &|_, _| Known::Deeper)
 }
 
 /// [`crossings`], giving up past `budget` splits.
@@ -1623,24 +1643,97 @@ mod tests {
     }
 
     #[test]
+    fn an_edge_leaving_a_cusp_does_not_cross_the_other_sheet() {
+        // S(u,v) = (u², v, u³ + v²). Only ±u can give the same
+        // first coordinate, and their heights differ by 2u³.
+        let b = 10.0;
+        let (h, k) = (b * b, b * b * b);
+        let net = [h, -h / 3.0, -h / 3.0, h]
+            .into_iter()
+            .zip([-k, k, -k, k])
+            .flat_map(|(x, z)| {
+                [
+                    Vec3::new(x, 0.0, z),
+                    Vec3::new(x, b / 2.0, z),
+                    Vec3::new(x, b, z + h),
+                ]
+            })
+            .collect();
+        let s = NurbsSurface::new(
+            (3, 2),
+            (
+                vec![-b, -b, -b, -b, b, b, b, b],
+                vec![0.0, 0.0, 0.0, b, b, b],
+            ),
+            (4, 3),
+            net,
+            None,
+        )
+        .unwrap();
+        // The face narrows to a cusp between u=v and u=v-v²/5.
+        // Its box reaches the other side of the fold, down to u=-10.
+        let c = Curve::BSpline(
+            crate::geom::BSpline::new(
+                3,
+                vec![0.0, 0.0, 0.0, 0.0, b, b, b, b],
+                vec![
+                    Vec3::ZERO,
+                    Vec3::Y * (b / 3.0),
+                    Vec3::new(h / 3.0, 2.0 * b / 3.0, h / 3.0),
+                    Vec3::new(h, b, h + k),
+                ],
+            )
+            .unwrap(),
+        );
+        let edge = Part {
+            curve: Some((&c, (0.0, b))),
+            plane: None,
+            patch: &|p| {
+                let bb = p.bbox();
+                crate::boolean::csi::curve_distance(&c, (0.0, b), bb.center()).0
+                    <= 0.5 * bb.diagonal() + tol::LINEAR
+            },
+            at: &|u| (u.x - u.y).abs() <= tol::LINEAR,
+        };
+        let face = Part {
+            curve: None,
+            plane: None,
+            patch: &|_| true,
+            at: &|u| u.x <= u.y && u.x >= u.y - u.y * u.y / 5.0,
+        };
+        assert!(along_edge(&s, &edge, &face).unwrap().is_empty());
+    }
+
+    #[test]
     fn a_boundary_iso_curve_still_meets_the_other_sheet() {
         let s = nodal(-2.0, 2.0);
-        let edge = Curve::Nurbs(Box::new(s.iso_curve(false, 0.)));
+        let side = s.iso_curve(false, 0.);
         let part = Part {
             patch: &|_| true,
             at: &|_| true,
             curve: None,
             plane: None,
         };
-        let on_edge = Part {
-            curve: Some((&edge, (-1.5, -0.5))),
-            at: &|uv| uv.x < 0. && uv.y.abs() <= tol::LINEAR,
-            ..part
-        };
-        let hits = crossings(&s, &on_edge, &part, true, &|_, _| Known::Open).unwrap();
-        assert_eq!(hits.len(), 1);
-        assert!(hits[0].p.norm() <= tol::LINEAR);
-        assert!((hits[0].second.x - 1.).abs() <= tol::LINEAR);
+        for offset in [0., 4e-9] {
+            let points = side
+                .control_points()
+                .iter()
+                .map(|&p| p + Vec3::Y * offset)
+                .collect();
+            let edge = Curve::Nurbs(Box::new(
+                crate::geom::NurbsCurve::new(side.degree(), side.knots().to_vec(), points, None)
+                    .unwrap(),
+            ));
+            let on_edge = Part {
+                curve: Some((&edge, (-1.5, -0.5))),
+                at: &|uv| uv.x < 0. && uv.y.abs() <= tol::LINEAR,
+                ..part
+            };
+            let hits = along_edge(&s, &on_edge, &part).unwrap();
+            assert_eq!(hits.len(), 1);
+            assert!(hits[0].p.norm() <= tol::LINEAR);
+            assert!((hits[0].second.x - 1.).abs() <= tol::LINEAR);
+        }
     }
 
     // The plane folded flat on itself, (x, y) = (u², v): its two sheets lie one on the other, and

@@ -2832,7 +2832,7 @@ impl<'a> Work<'a> {
                 curve: None,
                 plane: None,
             };
-            let crossings = fold::crossings(n, &on_edge, &in_face, true, &|_, _| fold::Known::Open)
+            let crossings = fold::along_edge(n, &on_edge, &in_face)
                 .map_err(|u| undecided("an edge lying on a face's spline surface", u))?;
             for x in crossings {
                 let (_, t) = csi::curve_distance(curve, base.range, x.p);
