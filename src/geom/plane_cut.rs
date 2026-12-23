@@ -93,11 +93,25 @@ fn spline_parts(c: &Curve) -> Option<SplineParts<'_>> {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many control points' distances from a plane this thread has worked out.
+    static CONTROL_VALUES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// How many control points' distances from a plane this thread has worked out.
+#[cfg(test)]
+pub(crate) fn control_values() -> usize {
+    CONTROL_VALUES.with(std::cell::Cell::get)
+}
+
 /// The signed distances `wᵢ·n·(Pᵢ − o)` of a spline's weighted control points from the plane
 /// through `o` with unit normal `n`, and the least weight. With positive weights the spline's
 /// distance has the sign of the spline of these, and is at least as far from zero divided by the
 /// least weight, so a band of `tau` about the plane is one of `tau` times that about these.
 fn spline_values((_, _, ctrl, weights, _): SplineParts<'_>, o: Point3, n: Vec3) -> (Vec<f64>, f64) {
+    #[cfg(test)]
+    CONTROL_VALUES.with(|n| n.set(n.get() + ctrl.len()));
     let weight = |j: usize| weights.map_or(1.0, |w| w[j]);
     let g = (0..ctrl.len())
         .map(|j| weight(j) * n.dot(ctrl[j] - o))
@@ -875,6 +889,119 @@ mod tests {
         assert_eq!(zeros, vec![1.0]);
         let hits = spline_plane_hits(&c, (0.0, 1.0), plane, tol::LINEAR);
         assert_eq!(hits, (vec![1.0], false));
+    }
+
+    /// Over any range a long spline meets a plane, to the bit, where the short spline made of the
+    /// range's own spans does: rational or not, open or closed, for ranges inside a span, between
+    /// knots, across the seam, over the whole spline and past an open one's ends. Runs of the
+    /// control points lie in the plane z = 0 or within a few tolerances of it, so some stretches
+    /// keep to it and some to the band about it.
+    #[test]
+    fn a_range_of_a_spline_meets_a_plane_as_its_own_spans_do() {
+        use crate::geom::NurbsCurve;
+        // A fixed-seed linear congruential generator (Knuth's MMIX constants).
+        let seed = std::cell::Cell::new(0x936_u64);
+        let next = || {
+            seed.set(
+                seed.get()
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407),
+            );
+            (seed.get() >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let made = |p: usize, knots: &[f64], ctrl: &[Vec3], weights: Option<&[f64]>| match weights {
+            None => Curve::BSpline(BSpline::new(p, knots.to_vec(), ctrl.to_vec()).unwrap()),
+            Some(w) => Curve::Nurbs(Box::new(
+                NurbsCurve::new(p, knots.to_vec(), ctrl.to_vec(), Some(w.to_vec())).unwrap(),
+            )),
+        };
+        let bits = |ts: &[f64]| ts.iter().map(|t| t.to_bits()).collect::<Vec<_>>();
+        let mut met = 0;
+        for case in 0..40 {
+            let (p, closed, rational) = (2 + case % 2, case / 2 % 2 == 1, case / 4 % 2 == 1);
+            let n = 40;
+            let mut ctrl: Vec<Vec3> = (0..n)
+                .map(|j| {
+                    let z = [0.0, 4.0 * tol::LINEAR, 1.0][j / 7 % 3] * (next() - 0.5);
+                    Vec3::new(next() - 0.5, next() - 0.5, z)
+                })
+                .collect();
+            // Powers of two, so the band of the whole spline's least weight is exact in another's.
+            let weights: Option<Vec<f64>> =
+                rational.then(|| (0..n).map(|_| (4.0 * next()).floor().exp2()).collect());
+            // Whole knots a period of `n − p` apart, so moving them by a period is exact.
+            let spans = n - p;
+            let clamped = |k: usize| (k.clamp(p, n) - p) as f64;
+            // The spline, and the open one it is over two periods where it is closed.
+            let (spline, knots, ctrl, weights) = match (closed, weights) {
+                (false, w) => {
+                    let knots: Vec<f64> = (0..=n + p).map(clamped).collect();
+                    (made(p, &knots, &ctrl, w.as_deref()), knots, ctrl, w)
+                }
+                (true, None) => {
+                    ctrl.truncate(spans);
+                    let twice = |k: usize| k as f64 - p as f64;
+                    let ring: Vec<Vec3> = (0..spans + p).map(|j| ctrl[j % spans]).collect();
+                    let knots = (0..=spans + 2 * p).map(twice).collect();
+                    let spline = BSpline::periodic(p, knots, ring).unwrap();
+                    let knots: Vec<f64> = (0..=2 * spans + 2 * p).map(twice).collect();
+                    let ctrl = (0..2 * spans + p).map(|j| ctrl[j % spans]).collect();
+                    (Curve::BSpline(spline), knots, ctrl, None)
+                }
+                (true, Some(w)) => {
+                    ctrl[n - 1] = ctrl[0];
+                    let mut knots: Vec<f64> = (0..=n + p).map(clamped).collect();
+                    let spline = made(p, &knots, &ctrl, Some(&w));
+                    knots.extend((p + 1..=n + p).map(|k| clamped(k) + spans as f64));
+                    (spline, knots, ctrl.repeat(2), Some(w.repeat(2)))
+                }
+            };
+            assert_eq!(spline.period(), closed.then_some(spans as f64));
+            let count = ctrl.len();
+            let end = knots[count];
+            let mut ranges = vec![(0.0, spans as f64), (0.0, 1.0), (end - 1.0, end)];
+            if closed {
+                ranges.extend([(spans as f64 - 1.5, spans as f64 + 2.25), (0.0, end)]);
+            } else {
+                ranges.extend([(-1.0, 0.75), (end - 0.75, end + 1.0)]);
+            }
+            for _ in 0..40 {
+                // Ends at whole knots and at quarters between them.
+                let a = (4.0 * next() * (end - 1.0)).floor() / 4.0;
+                let len = [0.25, 0.5, 1.0, 3.75][(4.0 * next()) as usize % 4];
+                ranges.push((a, (a + len).min(end)));
+            }
+            for (t0, t1) in ranges {
+                let first = (p..count).rfind(|&i| knots[i] <= t0).unwrap_or(p);
+                let last = (p..count).rfind(|&i| knots[i] < t1).unwrap();
+                let own = first - p..=last;
+                let short = made(
+                    p,
+                    &knots[first - p..=last + p + 1],
+                    &ctrl[own.clone()],
+                    weights.as_ref().map(|w| &w[own.clone()]),
+                );
+                let least = |w: &[f64]| w.iter().copied().fold(f64::INFINITY, f64::min);
+                let lighter = weights
+                    .as_ref()
+                    .map_or(1.0, |w| least(w) / least(&w[own.clone()]));
+                let through = spline.eval(t0 + (t1 - t0) * next());
+                let normal = Vec3::new(next() - 0.5, next() - 0.5, next() - 0.5);
+                for plane in [(Point3::ZERO, Vec3::Z), (through, normal.unit().unwrap())] {
+                    for tau in [0.0, tol::LINEAR] {
+                        let got = plane_meets(&spline, (t0, t1), plane, tau);
+                        let want = plane_meets(&short, (t0, t1), plane, tau * lighter);
+                        assert_eq!(
+                            bits(&got),
+                            bits(&want),
+                            "case {case} over {t0} to {t1}, {plane:?}: {got:?}, alone {want:?}"
+                        );
+                        met += got.len();
+                    }
+                }
+            }
+        }
+        assert!(met > 5000, "{met}");
     }
 
     #[test]

@@ -2028,6 +2028,51 @@ mod tests {
         }
     }
 
+    /// Following the same turn of a thread's edge works out the distances of the same control
+    /// points, however many turns the edge goes on for.
+    #[test]
+    fn a_step_along_a_helix_costs_the_same_however_long_the_helix() {
+        use crate::geom::{BSpline, Cylinder};
+        use std::f64::consts::TAU;
+
+        let read = |turns: usize| {
+            let at = |a: f64| Point3::new(5.0 * a.cos(), 5.0 * a.sin(), a / TAU);
+            let angles: Vec<f64> = (0..=32 * turns).map(|k| TAU * k as f64 / 32.0).collect();
+            let points: Vec<Point3> = angles.iter().map(|&a| at(a)).collect();
+            let helix = BSpline::interpolate_at(&points, &angles).unwrap();
+            let mut b = Brep::new();
+            let ends = [points[0], points[32 * turns]].map(|p| b.add_vertex(p));
+            let range = (0.0, TAU * turns as f64);
+            let edge = b.add_edge(Curve::BSpline(helix), range, ends[0], ends[1]);
+            let cylinder = Surface::Cylinder(Cylinder {
+                frame: Frame::WORLD,
+                radius: 5.0,
+            });
+            let f = b.add_face(cylinder, false, []);
+            let pcurve = PCurve::Projected { seed: Vec2::ZERO };
+            let lp = b.add_loop(
+                f,
+                vec![CoedgeSpec {
+                    edge,
+                    reversed: false,
+                    pcurve,
+                }],
+            );
+            let ts: Vec<f64> = (0..=48).map(|k| TAU * k as f64 / 48.0).collect();
+            let before = crate::geom::control_values();
+            let uvs = b.coedge_uvs(b.lp(lp).coedges[0], &ts);
+            let read = crate::geom::control_values() - before;
+            for (&t, &uv) in ts.iter().zip(&uvs) {
+                let off = (uv - Vec2::new(t, t / TAU)).norm();
+                assert!(off <= 1e-5, "{turns} turns, at {t}: {uv:?}");
+            }
+            read
+        };
+        let (short, long) = (read(2), read(64));
+        assert!(short > 0);
+        assert_eq!(long, short);
+    }
+
     #[test]
     fn periodic_coedge_uv_workloads_match_closed_form_volumes_and_topology() {
         use crate::{

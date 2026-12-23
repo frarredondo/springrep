@@ -27,6 +27,8 @@ pub(crate) use nurbs::basis_derivatives;
 pub(crate) use nurbs::bezier_runs;
 pub(crate) use nurbs::piece as spline_piece;
 pub use nurbs::{IsoLine, NurbsCurve, NurbsSurface, Patch};
+#[cfg(test)]
+pub(crate) use plane_cut::control_values;
 pub(crate) use plane_cut::{
     azimuth_turns, plane_crossings, plane_meets, revolution_poles, side_leaving, spline_plane_hits,
 };
