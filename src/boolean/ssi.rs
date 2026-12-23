@@ -22,6 +22,7 @@ pub(crate) use kept::{Faces, Meetings};
 #[cfg(test)]
 pub(crate) use kept::{forget, kept};
 mod orbits;
+mod parallel_arc;
 mod sweep;
 mod tori;
 use crate::{
@@ -798,7 +799,11 @@ pub(crate) fn intersect_in(
     let seeds = seeds();
     ctx.poll()?;
     let (curves, points) = kept::traced(faces, a, b, region, &seeds, || {
-        march::trace(ctx, a, b, region, &seeds)
+        let mut remaining = std::borrow::Cow::Borrowed(seeds.as_slice());
+        let arcs = parallel_arc::take(a, b, &mut remaining);
+        let (mut curves, points) = march::trace(ctx, a, b, region, &remaining)?;
+        curves.extend(arcs);
+        Ok((curves, points))
     })?;
     Ok(Ssi::Curves { curves, points })
 }

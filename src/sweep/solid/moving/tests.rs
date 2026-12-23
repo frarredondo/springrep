@@ -8,6 +8,205 @@ use crate::{
     sweep::solid::Motion,
 };
 
+#[test]
+fn a_tumbled_circles_sweep_meets_the_cylinder_it_lies_on_halfway() {
+    use crate::geom::{Circle, Curve, Cylinder, Surface};
+    use crate::math::{Aabb, Point3, Vec2};
+    let axis = Frame::from_axis(Point3::new(2.4, 0.0, 2.0), Vec3::X).unwrap();
+    let (from, to) = (-40f64.to_radians(), 40f64.to_radians());
+    let motion = Motion::Then(
+        Box::new(Motion::Turn {
+            origin: Vec3::new(2.0, 0.0, 0.0),
+            axis: Vec3::Z,
+            from: 0.25 * from,
+            to: 0.25 * to,
+        }),
+        Box::new(Motion::Turn {
+            origin: Vec3::new(0.0, 0.5, 0.5),
+            axis: Vec3::X,
+            from: -from,
+            to: -to,
+        }),
+    );
+    let circle = Curve::Circle(Circle {
+        frame: axis,
+        radius: 0.6,
+    });
+    let map = |q: Vec2| motion.rate(q.x).0.point(circle.eval(q.y));
+    let (lo, hi) = (Vec2::new(0.0, 0.307), Vec2::new(0.634, 3.489));
+    let swept = super::fit::surface(&map, lo, hi, 1.4, &|_| true, &[], &[]).unwrap();
+    let side = Surface::Cylinder(Cylinder {
+        frame: axis,
+        radius: 0.6,
+    });
+    let mut bb = Aabb::EMPTY;
+    bb.add(Point3::new(2.4, -0.6, 1.4));
+    bb.add(Point3::new(3.6, 0.6, 2.6));
+    let mut seeds = || {
+        (1..32)
+            .map(|k| map(Vec2::new(0.5, 0.1 * f64::from(k))))
+            .collect()
+    };
+    for (a, b) in [(&swept, &side), (&side, &swept)] {
+        let result = crate::boolean::ssi::intersect(a, b, &bb, &mut seeds).unwrap();
+        let crate::boolean::ssi::Ssi::Curves { curves, points } = result else {
+            panic!("expected curves")
+        };
+        // Halfway, the center velocity in yz is proportional to
+        // (0.4/4 + 1.5, 0.5). At the crossing the radius is perpendicular
+        // to it. Only the lower of the two antipodes lies in the patch.
+        let crossing = axis.origin + Vec3::new(0., 0.5, -1.6).unit().unwrap() * 0.6;
+        assert_eq!(points.len(), 1);
+        assert!(points[0].dist(crossing) < 2e-6);
+        let mut arms = 0;
+        for c in &curves {
+            let (lo, hi) = c.range;
+            for u in [lo, hi] {
+                if c.curve.eval(u).dist(points[0]) < crate::tol::LINEAR {
+                    arms += 1;
+                }
+            }
+            for i in 0..=16 {
+                let p = c.curve.eval(lo + (hi - lo) * f64::from(i) / 16.);
+                assert!((p.y.hypot(p.z - 2.) - 0.6).abs() <= crate::tol::LINEAR);
+            }
+        }
+        assert_eq!(arms, 4);
+        for angle in [lo.y, 1., 2., 3., hi.y] {
+            let p = circle.eval(angle);
+            assert!(
+                curves.iter().any(|c| {
+                    let t = c.curve.project(p, c.range.0, c.range.1);
+                    c.curve.eval(t).dist(p) <= crate::tol::LINEAR
+                }),
+                "missing circle at {angle}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_wheeled_rings_wall_meets_the_ring_along_the_circle_they_share() {
+    use crate::geom::{BSpline, Surface, Torus};
+    use crate::math::{Aabb, Point3, Transform, Vec2};
+    let path = BSpline::new(
+        3,
+        vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+        [(0.0, 0.0), (9.0, 0.0), (17.0, 14.0), (26.0, 14.0)]
+            .map(|(x, y)| Vec3::new(x, y, 0.0))
+            .to_vec(),
+    )
+    .unwrap();
+    let (major, minor) = (1.4, 0.45);
+    let pose = |t: f64| {
+        let d = path.eval_ders(t, 1);
+        Transform::rotation(Vec3::ZERO, Vec3::Z, d[1].y.atan2(d[1].x))
+            .then(&Transform::translation(d[0]))
+    };
+    let map = |q: Vec2| {
+        let d = path.eval_ders(q.x, 2);
+        let speed = d[1].norm();
+        let turn = d[1].cross(d[2]).z / (speed * speed);
+        let b = speed.atan2(-turn * major);
+        let out = major + minor * b.cos();
+        pose(q.x).point(Point3::new(
+            out * q.y.cos(),
+            minor * b.sin(),
+            0.4 + out * q.y.sin(),
+        ))
+    };
+    let (lo, hi) = (Vec2::new(0.0, 1.574), Vec2::new(1.0, 4.709));
+    let wall = super::fit::surface(&map, lo, hi, 30.0, &|_| true, &[], &[]).unwrap();
+    for i in 1..100 {
+        let t = f64::from(i) / 100.;
+        let place = pose(t);
+        let center = place.point(Point3::new(0.0, 0.0, 0.4));
+        let frame = Frame::new(center, place.vector(Vec3::Y), place.vector(Vec3::X)).unwrap();
+        let ring = Surface::Torus(Torus {
+            frame,
+            major,
+            minor,
+        });
+        let mut near = Aabb::EMPTY;
+        let half = major + minor;
+        for (x, y, z) in [(-1., -1., -1.), (-1., 1., 1.), (1., -1., 1.), (1., 1., -1.)] {
+            near.add(place.point(Point3::new(half * x, minor * y, 0.4 + half * z)));
+        }
+        // The reported trace starts with 33 seeds. Also try the
+        // opposite surface order with only the ends of the arc.
+        for (a, b, count) in [(&wall, &ring, 32), (&ring, &wall, 1)] {
+            let mut seeds = || {
+                (0..=count)
+                    .map(|k| {
+                        map(Vec2::new(
+                            t,
+                            lo.y + (hi.y - lo.y) * f64::from(k) / f64::from(count),
+                        ))
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let result = crate::boolean::ssi::intersect(a, b, &near, &mut seeds).unwrap();
+            let crate::boolean::ssi::Ssi::Curves { curves, .. } = result else {
+                panic!("expected a tangent arc at {t}")
+            };
+            assert_eq!(curves.len(), 1, "{t}");
+            assert!(curves[0].tangent, "{t}");
+            let arc = &curves[0];
+            for j in 0..=8 {
+                let p = map(Vec2::new(t, lo.y + (hi.y - lo.y) * f64::from(j) / 8.));
+                let param = arc.curve.project(p, arc.range.0, arc.range.1);
+                assert!(
+                    arc.curve.eval(param).dist(p) <= crate::tol::LINEAR,
+                    "{t} {j}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_tangent_parallel_does_not_hide_a_second_crossing() {
+    use crate::geom::{Surface, Torus};
+    use crate::math::{Aabb, Vec2};
+    // On the wall ρ = 3 − z², the torus equation (ρ − 2)² + z² = 1
+    // reduces to z²(z² − 1) = 0. This patch touches at 0 and crosses at 1.
+    let at = |z: f64, v: f64| Vec3::new((3. - z * z) * v.cos(), (3. - z * z) * v.sin(), z);
+    let wall = super::fit::surface(
+        &|q| at(q.x, q.y),
+        Vec2::new(-0.4, -0.5),
+        Vec2::new(1.2, 0.5),
+        4.,
+        &|_| true,
+        &[],
+        &[],
+    )
+    .unwrap();
+    let ring = Surface::Torus(Torus {
+        frame: Frame::WORLD,
+        major: 2.,
+        minor: 1.,
+    });
+    let mut region = Aabb::EMPTY;
+    region.add(Vec3::new(1., -2., -0.5));
+    region.add(Vec3::new(4., 2., 1.5));
+    for (a, b) in [(&wall, &ring), (&ring, &wall)] {
+        let mut seeds = || vec![at(0., -0.5), at(1., 0.), at(0., 0.5)];
+        let result = crate::boolean::ssi::intersect(a, b, &region, &mut seeds).unwrap();
+        let crate::boolean::ssi::Ssi::Curves { curves, .. } = result else {
+            panic!("expected two arcs")
+        };
+        assert_eq!(curves.len(), 2);
+        for (z, tangent) in [(0., true), (1., false)] {
+            let arc = curves.iter().find(|c| c.tangent == tangent).unwrap();
+            for v in [-0.5, 0., 0.5] {
+                let p = at(z, v);
+                let t = arc.curve.project(p, arc.range.0, arc.range.1);
+                assert!(arc.curve.eval(t).dist(p) <= crate::tol::LINEAR, "{z} {v}");
+            }
+        }
+    }
+}
+
 // Two cones rolling on each other: turned by t about x and by t/2 about z, the body turns at t = 0
 // about the line along (2, 0, 1), and a box whose ends are square to that line holds them in their
 // own planes there. Each face's grazing curve at the end of the span stopping there is the limit

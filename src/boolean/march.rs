@@ -157,13 +157,13 @@ fn onto_crease(
     None
 }
 
-/// Whether the intersection leaves a bounded surface's parameter domain between two of its
+/// Whether a step reverses direction in the patch or leaves its domain between two of its
 /// points inside it, `(p, uv, t)` with `t` the unit direction there and `(r, ruv, sign)` with the
 /// sign the walk heads by. Where the curve grazes a domain edge it can pass out and back within
 /// one step, both ends and the step's midpoint inside, and the walk would carry on across where
 /// there is no surface. The distance to each edge along the step is the cubic Hermite through its
 /// values and its rates at the two ends, and a step is refused where that cubic falls below zero.
-fn leaves_domain(
+fn skips_in_patch(
     a: &Surface,
     b: &Surface,
     (p, uv, t): (Point3, UvPair, Vec3),
@@ -191,6 +191,14 @@ fn leaves_domain(
         let (Some(d0), Some(d1)) = (rates(s, at0, t), rates(s, at1, tr)) else {
             continue;
         };
+        // On a nearly folded patch two branches can point the same way in
+        // space yet run opposite ways in the patch. Halve the step before
+        // accepting such a turn. Compare rates in unit-square coordinates
+        // so the choice of knot units on either axis does not matter.
+        let rate = |d: (f64, f64)| Vec2::new(d.0 / (u1 - u0), d.1 / (v1 - v0));
+        if rate(d0).dot(rate(d1)) < 0.0 {
+            return true;
+        }
         let along = [
             (
                 s.u_period().is_none(),
@@ -301,7 +309,8 @@ fn curvature(a: &Surface, b: &Surface, (ua, ub): UvPair) -> Option<f64> {
 }
 
 fn inside(region: &Aabb, p: Point3) -> bool {
-    (0..3).all(|k| p[k] >= region.min[k] && p[k] <= region.max[k])
+    // A branch on the box wall can round to either side of it.
+    (0..3).all(|k| p[k] >= region.min[k] - tol::LINEAR && p[k] <= region.max[k] + tol::LINEAR)
 }
 
 fn segment_distance(p: Point3, a: Point3, b: Point3) -> f64 {
@@ -612,7 +621,7 @@ fn walk(
                     && turn_ok
                     && ahead
                     && linked(r)
-                    && !leaves_domain(a, b, (p, uv, t), (r, ruv, sign))
+                    && !skips_in_patch(a, b, (p, uv, t), (r, ruv, sign))
                 {
                     accepted = Some((r, ruv));
                     break;
@@ -1045,16 +1054,17 @@ fn walk_branches(
             };
             let sign = if t.dot(d) >= 0.0 { 1.0 } else { -1.0 };
             let (pts, _, end) = walk(a, b, region, (q, quv), sign, h_max, &seed_pts, kind, leave);
-            // A branch already traced through `c` passes near where this one is half a step out.
-            let probe = pts
+            // At a shallow crossing both branches can still be near the
+            // same chord half a step out. Check the refined branch too.
+            let (probe, uv) = pts
                 .iter()
-                .map(|x| x.0)
-                .find(|p| p.dist(c) >= 0.5 * h_max)
-                .unwrap_or(pts[pts.len() - 1].0);
+                .copied()
+                .find(|(p, _)| p.dist(c) >= 0.5 * h_max)
+                .unwrap_or(pts[pts.len() - 1]);
             if pts.len() < 2
                 || branches
                     .iter()
-                    .any(|br| near_polyline(probe, &br.points, 0.1 * h_max))
+                    .any(|br| on_branch(a, b, probe, uv, &br.points, 0.1 * h_max))
             {
                 continue;
             }

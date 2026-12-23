@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+Tracing the intersection of a swept spline and a cylinder now keeps
+nearby branches separate where they run together in space but in
+opposite directions on the spline. A ring torus grazing a spline
+along a parallel returns that tangent arc (#874).
+
 `sheet::from_piece` makes a sheet of one face from a `sew::Piece`, so a caller
 with a surface of its own, such as a B-spline fitted to measured points, can
 have a face of it. A loop more than the linear tolerance off the surface is
