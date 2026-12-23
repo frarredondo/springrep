@@ -3331,6 +3331,7 @@ fn a_wall_meeting_itself_along_a_short_edge_is_cut_away_from_it() {
     ] {
         let horn = horn(shear, k, foot);
         assert_eq!(crate::check::check(&horn), []);
+        crate::mesh::tessellate(&horn, &crate::mesh::MeshOptions::new(1e-3, 0.1)).unwrap();
         // Integrate 4/3 s y^(3/2) - 4/5 y^(5/2) with y = s up to
         // the foot, then y = k s + d where the ridge clips the section.
         let d = (1.0 - k) * foot;
