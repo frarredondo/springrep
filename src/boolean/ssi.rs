@@ -24,6 +24,7 @@ pub(crate) use kept::{Faces, Meetings};
 pub(crate) use kept::{forget, kept};
 mod orbits;
 mod parallel_arc;
+mod shared_iso;
 mod sweep;
 mod tori;
 use crate::{
@@ -801,9 +802,15 @@ pub(crate) fn intersect_in(
     ctx.poll()?;
     let (curves, points) = kept::traced(faces, a, b, region, &seeds, || {
         let mut remaining = std::borrow::Cow::Borrowed(seeds.as_slice());
-        let arcs = parallel_arc::take(a, b, &mut remaining);
+        let (arcs, swap) = match (a, b) {
+            (Surface::Nurbs(n), Surface::Nurbs(m)) => shared_iso::take(n, m, &mut remaining),
+            _ => (parallel_arc::take(a, b, &mut remaining), false),
+        };
         let sides = common_side::take(a, b, &mut remaining);
-        let (mut curves, points) = march::trace(ctx, a, b, region, &remaining)?;
+        // In the grazing band the walk follows the contour on the first
+        // patch. Use the one whose boundary supplies the contact curve.
+        let (first, second) = if swap { (b, a) } else { (a, b) };
+        let (mut curves, points) = march::trace(ctx, first, second, region, &remaining)?;
         curves.retain(|c| !sides.iter().any(|side| common_side::covers(side, c)));
         curves.extend(sides);
         curves.extend(arcs);

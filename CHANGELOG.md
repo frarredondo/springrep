@@ -55,6 +55,9 @@ known tangent vertex instead of missing it after the walk stalls (#967).
 Merging grazing meetings on an edge keeps the adjoining pieces joined,
 so a ring touching a splined bore retains its full seam and volume (#930).
 
+Two spline patches can meet tangentially along one patch's boundary
+and cross elsewhere even when their knot spans differ (#962).
+
 Tracing a shared line along a spline boundary keeps distinct crossings
 apart whichever surface is first (#983).
 
