@@ -20,6 +20,11 @@ have a face of it. A loop more than the linear tolerance off the surface is
 refused as invalid. `sew::sew` refuses a piece with no loop as invalid too,
 where it panicked (#666).
 
+`mesh::tessellate_faces` meshes some of a body's faces, for a viewer zoomed in
+on a few faces of a large body. It needs no sheet of them, so it also takes
+faces that meet at an edge more than two faces use, and each face has the
+triangles `mesh::tessellate` gives it (#937).
+
 Cutting a spline face keeps the two sides distinct beside a pinch,
 including where a short edge ends between different faces (#931).
 

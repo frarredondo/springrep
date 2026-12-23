@@ -220,6 +220,10 @@ fn a_mesh_canceled_at_any_poll_is_canceled_or_the_plain_mesh() {
     let (plate, bore) = plate_and_bore();
     let drilled = crate::boolean::difference(&plate, &bore).unwrap();
     canceled_anywhere("drilled", |ctx| mesh::tessellate(ctx, &drilled, &opt));
+    let some: Vec<FaceId> = drilled.face_ids().skip(4).collect();
+    canceled_anywhere("drilled, some faces", |ctx| {
+        mesh::tessellate_faces(ctx, &drilled, &some, &opt)
+    });
 }
 
 #[test]
@@ -231,6 +235,20 @@ fn a_mesh_reports_each_face() {
     crate::mesh::tessellate_on(&ctx, 4, &drilled, &opt).unwrap();
     let p = ctx.progress();
     let faces = drilled.face_count() as u32;
+    assert_eq!(
+        (p.stage, p.done, p.total),
+        (Stage::Meshing, faces, Some(faces))
+    );
+    // Of some faces, those alone: the last poll is after every face is meshed.
+    let some: Vec<FaceId> = drilled.face_ids().skip(4).collect();
+    let run = |ctx: &Ctx| mesh::tessellate_faces(ctx, &drilled, &some, &opt);
+    let counting = Ctx::canceling_at(u64::MAX);
+    run(&counting).unwrap();
+    assert!(done(&counting));
+    let ctx = Ctx::canceling_at(counting.polls());
+    assert!(matches!(run(&ctx), Err(Error::Canceled)));
+    let p = ctx.progress();
+    let faces = some.len() as u32;
     assert_eq!(
         (p.stage, p.done, p.total),
         (Stage::Meshing, faces, Some(faces))

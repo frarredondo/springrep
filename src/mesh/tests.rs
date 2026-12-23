@@ -1,12 +1,14 @@
 use std::f64::consts::{PI, TAU};
 
-use super::{Mesh, MeshOptions, report, tessellate};
+use super::{Mesh, MeshOptions, report, tessellate, tessellate_faces};
 use crate::{
-    boolean::difference,
+    Error,
+    boolean::{difference, union},
     math::{Frame, Vec2, Vec3},
+    primitive,
     profile::{NamedSegment, Profile, ProfileLoop, Segment},
     sweep::{extrude, revolve},
-    topo::Brep,
+    topo::{Brep, FaceId},
 };
 
 /// The largest distance from a triangle's centroid or edge middles to its face's surface.
@@ -386,10 +388,9 @@ fn a_coarse_chord_never_leaves_another_loop_on_its_wrong_side() {
     }
 }
 
-#[test]
-fn two_short_arcs_between_one_pair_of_vertices_draw_different_segments() {
-    // A slab with a hole along y, unioned with itself turned 17°: on each end face the two holes'
-    // circles cross 0.51 mm apart, and the arcs between those points belong to different faces.
+/// A slab with a hole along y, unioned with itself turned 17°: on each end face the two holes'
+/// circles cross 0.51 mm apart, and the arcs between those points belong to different faces.
+fn slabs_with_crossing_holes() -> Brep {
     let frame = Frame::new(Vec3::new(0.0, 0.0, -4.0), Vec3::Z, Vec3::X).unwrap();
     let slab = extrude(&Profile::rect(Vec2::ZERO, 40.0, 40.0), &frame, 8.0, "k").unwrap();
     let axis = Frame::from_axis(Vec3::new(0.0, -20.0, 0.0), Vec3::Y).unwrap();
@@ -401,9 +402,13 @@ fn two_short_arcs_between_one_pair_of_vertices_draw_different_segments() {
         Vec3::Z,
         17f64.to_radians(),
     ));
-    let u = crate::boolean::union(&a, &b).unwrap();
+    union(&a, &b).unwrap()
+}
+
+#[test]
+fn two_short_arcs_between_one_pair_of_vertices_draw_different_segments() {
     mesh_ok(
-        &u,
+        &slabs_with_crossing_holes(),
         &MeshOptions {
             linear: 0.2,
             angular: 0.5,
@@ -719,4 +724,157 @@ fn a_heavily_twisted_sweeps_side_faces_out_at_every_corner() {
             }
         }
     }
+}
+
+/// The triangles of the `k`-th face of `m`, as the bits of their corners.
+fn triangle_bits(m: &Mesh, k: usize) -> Vec<[[u64; 3]; 3]> {
+    let bits = |i: u32| {
+        let p = m.positions[i as usize];
+        [p.x, p.y, p.z].map(f64::to_bits)
+    };
+    let range = m.faces[k].1.clone();
+    m.triangles[range].iter().map(|t| t.map(bits)).collect()
+}
+
+/// Meshes the faces of `b` each in a call of its own, and all in one, last first: every face's
+/// triangles are the whole mesh's, to the bit. Returns the meshes of the faces alone.
+fn each_face_as_in_the_whole(name: &str, b: &Brep, opt: &MeshOptions) -> Vec<Mesh> {
+    let whole = tessellate(b, opt).unwrap();
+    let ids: Vec<FaceId> = b.face_ids().collect();
+    let as_whole = |listed: &[FaceId]| {
+        let m = tessellate_faces(b, listed, opt).unwrap();
+        assert_eq!(m.faces.len(), listed.len(), "{name}");
+        for (k, &f) in listed.iter().enumerate() {
+            assert_eq!(m.faces[k].0, f, "{name}");
+            let want = triangle_bits(&whole, f.index());
+            assert!(triangle_bits(&m, k) == want, "{name} {opt:?}, {f:?}");
+        }
+        let used: std::collections::BTreeSet<u32> = m.triangles.iter().flatten().copied().collect();
+        assert_eq!(used.len(), m.positions.len(), "{name}: points unused");
+        m
+    };
+    let back: Vec<FaceId> = ids.iter().rev().copied().collect();
+    as_whole(&back);
+    ids.iter().map(|&f| as_whole(&[f])).collect()
+}
+
+/// Whether every side of the triangles of `meshes` is met by one the other way, corner for corner
+/// to the bit: they leave no gap between them.
+fn closed(meshes: &[Mesh]) -> bool {
+    let mut sides: std::collections::BTreeMap<_, i32> = Default::default();
+    for t in meshes
+        .iter()
+        .flat_map(|m| (0..m.faces.len()).flat_map(|k| triangle_bits(m, k)))
+    {
+        for k in 0..3 {
+            let (a, c) = (t[k], t[(k + 1) % 3]);
+            *sides.entry((a.min(c), a.max(c))).or_default() += if a < c { 1 } else { -1 };
+        }
+    }
+    sides.values().all(|&n| n == 0)
+}
+
+#[test]
+fn a_face_meshed_alone_is_as_in_the_whole_mesh_and_meets_its_neighbours() {
+    let block = primitive::block(&Frame::WORLD, Vec3::new(10.0, 8.0, 5.0), "b").unwrap();
+    let up = Frame::from_axis(Vec3::new(4.0, 4.0, -1.0), Vec3::Z).unwrap();
+    let drilled = difference(&block, &primitive::cylinder(&up, 2.0, 9.0, "h").unwrap()).unwrap();
+    let across = Frame::from_axis(Vec3::new(-1.0, 4.5, 2.5), Vec3::X).unwrap();
+    let twice = primitive::cylinder(&across, 1.5, 20.0, "i").unwrap();
+    let twice = difference(&drilled, &twice).unwrap();
+    let ring = primitive::torus(&Frame::WORLD, 5.0, 1.5, "t").unwrap();
+    let held = include_bytes!("../../tests/fixtures/vertex-loop-on-seam.step");
+    let held = crate::step::read(held, "held").unwrap().brep;
+    for opt in [
+        MeshOptions::new(0.005, 0.1),
+        MeshOptions::within(0.1),
+        MeshOptions::new(1.0, 1.0),
+    ] {
+        for (name, b) in [
+            ("drilled", &drilled),
+            ("drilled twice", &twice),
+            ("ball", &ball(4.0)),
+            ("cone", &cone(2.6, 0.0, 7.6)),
+            ("ring", &ring),
+            ("held point", &held),
+        ] {
+            let alone = each_face_as_in_the_whole(name, b, &opt);
+            assert!(closed(&alone), "{name} {opt:?}");
+        }
+    }
+    // A sheet: the drilled block's hole and the face round one end of it.
+    let round = |b: &Brep| -> Vec<FaceId> {
+        let curved = |f: &FaceId| !matches!(b.face(*f).surface, crate::geom::Surface::Plane(_));
+        let hole = b.face_ids().find(curved).unwrap();
+        let top = b.face_ids().find(|&f| b.face(f).loops.len() == 2).unwrap();
+        vec![hole, top]
+    };
+    let sheet = crate::sheet::from_faces(&drilled, &round(&drilled)).unwrap();
+    each_face_as_in_the_whole("sheet", &sheet, &MeshOptions::within(0.01));
+}
+
+#[test]
+fn a_face_a_neighbour_changes_is_changed_alone_too() {
+    // A bore right across a ring, drawn so coarsely that chords cross on one face, which halves
+    // them on the next, and that two faces draw one side between two points of their boundaries.
+    let ring = primitive::torus(&Frame::WORLD, 15.0, 5.0, "t").unwrap();
+    let across = Frame::from_axis(Vec3::new(-45.0, 0.3, 0.4), Vec3::X).unwrap();
+    let bored = difference(
+        &ring,
+        &primitive::cylinder(&across, 3.0, 120.0, "h").unwrap(),
+    )
+    .unwrap();
+    let coarse = MeshOptions::new(20.0, 3.0);
+    let whole = tessellate(&bored, &coarse).unwrap();
+    let alone = each_face_as_in_the_whole("bored ring", &bored, &coarse);
+    assert!(closed(&alone));
+    assert!(report(&bored, &whole, bored.solid_ids().next().unwrap()).watertight());
+    // Two arcs between one pair of vertices, each drawn as one chord, on different faces.
+    let slabs = slabs_with_crossing_holes();
+    let opt = MeshOptions::new(0.2, 0.5);
+    assert!(closed(&each_face_as_in_the_whole("slabs", &slabs, &opt)));
+}
+
+#[test]
+fn the_faces_round_an_edge_four_faces_use_mesh_together_or_apart() {
+    // Two blocks that share one edge, which a sheet of the faces round it could not.
+    let size = Vec3::new(10.0, 10.0, 10.0);
+    let a = primitive::block(&Frame::WORLD, size, "a").unwrap();
+    let at = Frame::WORLD.translated(Vec3::new(10.0, 10.0, 0.0));
+    let both = union(&a, &primitive::block(&at, size, "b").unwrap()).unwrap();
+    let shared = both.radial_edges().next().unwrap();
+    let round: Vec<FaceId> = (both.edge_uses(shared).iter())
+        .map(|&c| both.coedge_face(c))
+        .collect();
+    assert_eq!(round.len(), 4);
+    let opt = MeshOptions::within(0.01);
+    each_face_as_in_the_whole("two blocks", &both, &opt);
+    // Four squares of two triangles each, on the edge's two points and two more for each.
+    let m = tessellate_faces(&both, &round, &opt).unwrap();
+    assert_eq!((m.triangles.len(), m.positions.len()), (8, 10));
+}
+
+#[test]
+fn a_list_of_faces_is_empty_or_names_each_of_the_bodys_once() {
+    let block = primitive::block(&Frame::WORLD, Vec3::new(1.0, 2.0, 3.0), "b").unwrap();
+    let opt = MeshOptions::within(0.01);
+    assert_eq!(
+        tessellate_faces(&block, &[], &opt).unwrap(),
+        Mesh::default()
+    );
+    let all: Vec<FaceId> = block.face_ids().collect();
+    assert_eq!(
+        tessellate_faces(&block, &all, &opt).unwrap(),
+        tessellate(&block, &opt).unwrap()
+    );
+    let refused = |faces: &[FaceId], opt: &MeshOptions| {
+        let r = tessellate_faces(&block, faces, opt);
+        assert!(matches!(r, Err(Error::InvalidInput(_))), "{r:?}");
+    };
+    refused(&[all[2], all[0], all[2]], &opt);
+    // A face past the last the block has.
+    let more = slabs_with_crossing_holes();
+    refused(&[all[0], more.face_ids().last().unwrap()], &opt);
+    refused(&all, &MeshOptions::within(0.0));
+    refused(&[], &MeshOptions::new(0.1, f64::NAN));
 }

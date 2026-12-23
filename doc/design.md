@@ -3276,6 +3276,14 @@ they cover nothing. A face whose refinement passes a cap on its points is an err
 Faces mesh in parallel. Afterwards an interior edge between two boundary points that some other
 triangle of the mesh also uses is split at its middle, so no mesh edge is used more than twice.
 
+`tessellate_faces` meshes some of a body's faces, each to the bit as the whole mesh has it, so
+neighbours meshed in separate calls meet along their edge. The edges of the faces round those listed
+are sampled too, since a chord halved because it crosses another on one face is halved on the next,
+and a face round them is meshed where it may draw a side of a listed face's triangles. Where chords
+there cross, which is rare at a fine deflection, the whole body's edges are sampled: halving one can
+make the next face cross in turn. What is not seen is a crossing that starts further out and works
+its way in from face to face, which only sampling the whole body on every call would find.
+
 ## Module map
 
 | Module        | Owns                                                                      |
