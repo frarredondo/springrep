@@ -2506,6 +2506,38 @@ mod tests {
     }
 
     #[test]
+    fn a_stroke_known_by_its_chords_passes_a_point_nearer_than_a_finer_tolerance() {
+        // Out along x to 5 and back to end beside x = 2.5. In a scene 800 km wide `near` is 0.8.
+        let ctrl = vec![
+            Point3::ZERO,
+            Point3::new(5.0, 0.0, 0.0),
+            Point3::new(2.5, 0.5, 0.0),
+        ];
+        let curve = BSpline::new(1, vec![0.0, 0.0, 1.0, 2.0, 2.0], ctrl).unwrap();
+        let block = primitive::block(&Frame::WORLD, Vec3::new(1.0, 1.0, 1.0), "block").unwrap();
+        let s = Stroke {
+            curve: StrokeCurve::Kernel(Curve::BSpline(curve)),
+            t0: 0.0,
+            t1: 2.0,
+            faces: Vec::new(),
+            source: Source::Edge(block.edge_ids().next().unwrap()),
+            kind: Kind::Sharp,
+            met: Vec::new(),
+        };
+        let flat = |p: Point3| Vec2::new(p.x, p.y);
+        let ts = [0.0, 1.0, 2.0];
+        let qs = ts.map(|t| flat(s.curve.eval(t)));
+        let (near, tolerance) = (0.8, 0.1);
+        let chords = (&ts[..], &qs[..]);
+        let parts = one_way_parts(&Ctx::NONE, &s, None, chords, (near, tolerance), &flat).unwrap();
+        for beside in [0.0, -0.5] {
+            let found = passes(&s, &parts, Vec2::new(2.5, beside), near, &flat);
+            let once = found.len() == 1 && (found[0] - 0.5).abs() <= 1e-9;
+            assert!(once, "{beside}: {found:?}");
+        }
+    }
+
+    #[test]
     fn an_axial_view_of_a_tilted_cylinder_draws_no_generators() {
         let frame = Frame::new(Vec3::ZERO, Vec3::new(1.0, 2.0, 3.0), Vec3::X).unwrap();
         let body = primitive::cylinder(&frame, 5.0, 2.0, "post").unwrap();
