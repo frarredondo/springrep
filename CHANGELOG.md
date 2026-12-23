@@ -37,6 +37,9 @@ along a parallel returns that tangent arc (#874).
 A stalled intersection trace no longer jumps to a spline boundary
 across a reversal of the intersection tangent (#874).
 
+A spline ending tangentially along a cylinder now keeps the shared
+boundary while tracing separate crossings of the same surfaces (#958).
+
 `check` reports an elliptical edge whose image jumps between sides of
 a circular extrusion without reaching its outline (#935).
 

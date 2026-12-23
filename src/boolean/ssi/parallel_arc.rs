@@ -1,4 +1,4 @@
-//! Tangent parallels shared by a ring torus and a polynomial spline patch.
+//! Tangent iso-curves shared by a polynomial spline patch and a torus or cylinder.
 
 use super::{Curve, Frame, Point3, SsiCurve, Surface, Vec3, tol};
 use crate::geom::{NurbsCurve, NurbsSurface, bernstein::Net, bezier_runs};
@@ -11,6 +11,9 @@ pub(super) fn take(
     seeds: &mut std::borrow::Cow<'_, [Point3]>,
 ) -> Vec<SsiCurve> {
     let (wall, patch, ring, torus) = match (a, b) {
+        (Surface::Nurbs(n), Surface::Cylinder(c)) | (Surface::Cylinder(c), Surface::Nurbs(n)) => {
+            return cylinder_edges(n, c, seeds);
+        }
         (Surface::Nurbs(n), Surface::Torus(t)) => (a, n, b, t),
         (Surface::Torus(t), Surface::Nurbs(n)) => (b, n, a, t),
         _ => return Vec::new(),
@@ -51,7 +54,7 @@ pub(super) fn take(
         for (along_v, fixed) in [(true, uv.x), (false, uv.y)] {
             let iso = patch.iso_curve(along_v, fixed);
             let (lo, hi) = iso.domain();
-            if !certified(patch, &iso, along_v, fixed, frame, radius, latitude) {
+            if !certified(patch, &iso, along_v, fixed, frame, radius, Some(latitude)) {
                 continue;
             }
             let curve = Curve::Nurbs(Box::new(iso));
@@ -73,6 +76,58 @@ pub(super) fn take(
     arcs
 }
 
+/// A spline can end tangentially along a cylinder at varying heights.
+/// The start only rules out work; every span has to pass both bounds.
+fn cylinder_edges(
+    patch: &NurbsSurface,
+    cylinder: &crate::geom::Cylinder,
+    seeds: &mut std::borrow::Cow<'_, [Point3]>,
+) -> Vec<SsiCurve> {
+    if seeds.is_empty() || patch.weights().is_some() {
+        return Vec::new();
+    }
+    let ((u0, u1), (v0, v1)) = patch.domain();
+    let mut arcs = Vec::new();
+    for (along_v, fixed) in [(true, u0), (true, u1), (false, v0), (false, v1)] {
+        if seeds.is_empty() {
+            break;
+        }
+        if (along_v && patch.u_period().is_some()) || (!along_v && patch.v_period().is_some()) {
+            continue;
+        }
+        let frame = cylinder.frame;
+        let r = cylinder.radius;
+        let start = if along_v {
+            patch.eval(fixed, v0)
+        } else {
+            patch.eval(u0, fixed)
+        };
+        let q = frame.to_local(start);
+        if (q.x.hypot(q.y) - r).abs() > tol::LINEAR {
+            continue;
+        }
+        let iso = patch.iso_curve(along_v, fixed);
+        let (lo, hi) = iso.domain();
+        if !certified(patch, &iso, along_v, fixed, frame, r, None) {
+            continue;
+        }
+        let curve = Curve::Nurbs(Box::new(iso));
+        let before = seeds.len();
+        seeds
+            .to_mut()
+            .retain(|&p| curve.eval(curve.project(p, lo, hi)).dist(p) > tol::LINEAR);
+        if seeds.len() < before {
+            arcs.push(SsiCurve {
+                closed: curve.eval(lo).dist(curve.eval(hi)) <= tol::LINEAR,
+                curve,
+                range: (lo, hi),
+                tangent: true,
+            });
+        }
+    }
+    arcs
+}
+
 /// Restrict the net and its transverse derivative to the proposed
 /// parameter. Both use the free direction's basis, so knot insertion
 /// gives their Bernstein coefficients over exactly the same spans.
@@ -83,7 +138,7 @@ fn certified(
     fixed: f64,
     frame: Frame,
     r: f64,
-    latitude: f64,
+    latitude: Option<f64>,
 ) -> bool {
     use crate::geom::{MAX_NURBS_DEGREE, basis_derivatives};
     let (nu, nv) = patch.counts();
@@ -94,9 +149,13 @@ fn certified(
     } else {
         (pv, kv, nv, nu)
     };
-    let Some(i) = k.partition_point(|&x| x <= fixed).checked_sub(1) else {
+    let Some(mut i) = k.partition_point(|&x| x <= fixed).checked_sub(1) else {
         return false;
     };
+    // At the upper end take the derivative from inside the patch.
+    if latitude.is_none() && fixed == k[n] {
+        i = n - 1;
+    }
     // At an interior knot of multiplicity p a one-sided derivative
     // says nothing about the other side of the crease.
     if i < p || i >= n || (fixed == k[i] && fixed > k[p] && k[i + 1 - p] == fixed) {
@@ -137,7 +196,31 @@ fn certified(
     points
         .iter()
         .zip(across.iter())
-        .all(|(a, b)| span(nets(a), nets(b), r, latitude))
+        .all(|(a, b)| match latitude {
+            Some(lat) => span(nets(a), nets(b), r, lat),
+            None => cylinder_span(nets(a), nets(b), r),
+        })
+}
+
+/// With R = (x,y,0) and N the patch normal, bound |R × N| by
+/// TANGENT times a positive lower bound on |R · N|. This also
+/// excludes a singular patch anywhere along the span.
+fn cylinder_span([x, y, z]: [Net; 3], [u, v, w]: [Net; 3], r: f64) -> bool {
+    let d = x.times(&x).plus(&y.times(&y));
+    if !d.c.iter().all(|a| (a - r * r).abs() <= tol::LINEAR * r) {
+        return false;
+    }
+    let [dx, dy, dz] = [&x, &y, &z].map(|n| n.derivative(false));
+    let nx = v.times(&dz).minus(&w.times(&dy));
+    let ny = w.times(&dx).minus(&u.times(&dz));
+    let nz = u.times(&dy).minus(&v.times(&dx));
+    let radial = x.times(&nx).plus(&y.times(&ny));
+    let (lo, hi) = radial.range();
+    let bound = lo.max(-hi);
+    let max = |n: Net| n.c.iter().map(|v| v.abs()).fold(0., f64::max);
+    bound > 0.
+        && max(x.times(&ny).minus(&y.times(&nx))).hypot((r + tol::LINEAR) * max(nz))
+            <= tol::TANGENT * bound
 }
 
 /// Bound the distance to the parallel and each partial's component
@@ -180,4 +263,90 @@ fn span([x, y, z]: [Net; 3], across: [Net; 3], r: f64, latitude: f64) -> bool {
             y.derivative(false),
             z.derivative(false),
         ])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::geom::Cylinder;
+
+    #[test]
+    fn touching_the_cylinder_at_both_ends_is_not_enough() {
+        let cylinder = Cylinder {
+            frame: Frame::WORLD,
+            radius: 1.0,
+        };
+        for (bulge, slope) in [(1e-4, 0.0), (0.0, 1e-3)] {
+            // At u=0 the boundary either bows away from x=1 between
+            // the ends, or lies on it but crosses the cylinder.
+            let net = [0.0, 1.0]
+                .into_iter()
+                .flat_map(|u| {
+                    [-1.0, 0.0, 1.0]
+                        .map(|z| Vec3::new(1.0 + slope * u + bulge * (1.0 - z * z), u, z))
+                })
+                .collect();
+            let patch = NurbsSurface::new(
+                (1, 2),
+                (
+                    vec![0.0, 0.0, 1.0, 1.0],
+                    vec![-1.0, -1.0, -1.0, 1.0, 1.0, 1.0],
+                ),
+                (2, 3),
+                net,
+                None,
+            )
+            .unwrap();
+            let mut seeds = std::borrow::Cow::Owned(vec![Vec3::X - Vec3::Z, Vec3::X + Vec3::Z]);
+            assert!(cylinder_edges(&patch, &cylinder, &mut seeds).is_empty());
+            assert_eq!(seeds.len(), 2);
+        }
+    }
+
+    #[test]
+    fn a_tangent_boundary_leaves_the_other_cylinder_crossing_to_trace() {
+        // (1-t²,t,z), t=2-u, meets the unit cylinder where t²(t²-1)=0:
+        // it touches along u=2 and crosses along u=1.
+        let net = [(-3.0, 2.0), (1.0, 1.0), (1.0, 0.0)]
+            .into_iter()
+            .flat_map(|(x, y)| [-1.0, 1.0].map(|z| Vec3::new(x, y, z)))
+            .collect();
+        let patch = Surface::Nurbs(Box::new(
+            NurbsSurface::new(
+                (2, 1),
+                (
+                    vec![0.0, 0.0, 0.0, 2.0, 2.0, 2.0],
+                    vec![-1.0, -1.0, 1.0, 1.0],
+                ),
+                (3, 2),
+                net,
+                None,
+            )
+            .unwrap(),
+        ));
+        let cylinder = Surface::Cylinder(Cylinder {
+            frame: Frame::WORLD,
+            radius: 1.0,
+        });
+        let region = crate::math::Aabb {
+            min: Vec3::new(-3.0, -1.0, -1.0),
+            max: Vec3::new(1.0, 2.0, 1.0),
+        };
+        for (a, b) in [(&patch, &cylinder), (&cylinder, &patch)] {
+            let super::super::Ssi::Curves { curves, .. } =
+                super::super::intersect(a, b, &region, &mut || vec![Vec3::X, Vec3::Y]).unwrap()
+            else {
+                panic!("expected two curves")
+            };
+            assert_eq!(curves.len(), 2);
+            for (p, tangent) in [(Vec3::X, true), (Vec3::Y, false)] {
+                let c = curves.iter().find(|c| c.tangent == tangent).unwrap();
+                for z in [-1.0, 0.0, 1.0] {
+                    let q = p + Vec3::Z * z;
+                    let t = c.curve.project(q, c.range.0, c.range.1);
+                    assert!(c.curve.eval(t).dist(q) <= tol::LINEAR);
+                }
+            }
+        }
+    }
 }
