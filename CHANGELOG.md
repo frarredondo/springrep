@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+Imprinting crosses the edges of each pair of contact faces, where one edge is a
+spline, and locates the pieces that may cut a face across where the face's
+surface is not analytic, ahead on several threads, from copies of the curves
+and frozen copies of the faces, with the same result as on one thread (#982).
+
 Checking a solid searches where its edges meet a surface of revolution, an
 extrusion or a ruled surface on several threads, as it searches spline faces,
 with the same result on any number of threads. The check that ends an imprint of
