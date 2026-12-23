@@ -25,6 +25,9 @@ nearby branches separate where they run together in space but in
 opposite directions on the spline. A ring torus grazing a spline
 along a parallel returns that tangent arc (#874).
 
+A stalled intersection trace no longer jumps to a spline boundary
+across a reversal of the intersection tangent (#874).
+
 `check` reports an elliptical edge whose image jumps between sides of
 a circular extrusion without reaching its outline (#935).
 

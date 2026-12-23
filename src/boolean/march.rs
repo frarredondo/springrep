@@ -139,7 +139,14 @@ fn onto_domain_edge(
                 && on_b
                 && q.dist(p) <= reach
                 && heading.is_none_or(|dir| (q - p).dot(dir) >= -tol::LINEAR)
-                && (q.dist(p) <= 10.0 * tol::LINEAR || joined(a, b, p, q, Some(uv)))
+                // Beyond a final rounding step, a point on both surfaces
+                // can be across a crossing: even the midpoint can lie on
+                // both, but the ordered normals give opposite tangents.
+                && (q.dist(p) <= 10.0 * tol::LINEAR
+                    || tangent(a, b, uv)
+                        .zip(tangent(a, b, (ua, ub)))
+                        .is_none_or(|(u, v)| u.dot(v) >= 0.0)
+                        && joined(a, b, p, q, Some(uv)))
             {
                 return Some((q, (ua, ub)));
             }
@@ -1358,6 +1365,40 @@ mod tests {
         math::{Frame, Vec2},
         profile::{PointsInterp, Profile},
     };
+
+    #[test]
+    fn a_stalled_walk_does_not_snap_past_a_crossing_to_the_patch_edge() {
+        // z = xy meets z = 0 on both axes. Heading up the y axis,
+        // the edge y = 0.002 is just ahead, but from below the origin
+        // the walk must first stop where the x axis crosses it.
+        let knots = vec![-1., -1., 1., 1.];
+        let top = 0.002;
+        let net = [-1., 1.]
+            .into_iter()
+            .flat_map(|x| [-1., top].map(|y| Vec3::new(x, y, x * y)))
+            .collect();
+        let patch = Surface::Nurbs(Box::new(
+            crate::geom::NurbsSurface::new(
+                (1, 1),
+                (knots, vec![-1., -1., top, top]),
+                (2, 2),
+                net,
+                None,
+            )
+            .unwrap(),
+        ));
+        let plane = Surface::Plane(Plane {
+            frame: Frame::WORLD,
+        });
+        for (a, b) in [(&patch, &plane), (&plane, &patch)] {
+            let snap = |y| {
+                let p = Vec3::Y * y;
+                onto_domain_edge(a, b, p, params(a, b, p), Some(Vec3::Y), 0.006, 0.)
+            };
+            assert!(snap(-0.003).is_none());
+            assert!(snap(0.001).unwrap().0.dist(Vec3::Y * top) < tol::LINEAR);
+        }
+    }
 
     #[test]
     fn walk_seeded_follows_same_surface_self_intersection_on_distinct_sheets() {
