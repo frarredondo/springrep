@@ -1363,3 +1363,51 @@ fn a_ball_whose_poles_lie_just_inside_a_rod_combines_with_it_whatever_the_rods_s
         }
     }
 }
+
+#[test]
+fn a_ring_touching_a_splined_bore_all_round_keeps_its_whole_seam() {
+    use springrep::{
+        boolean::intersection,
+        check::check,
+        math::{Frame, Vec2, Vec3},
+        measure,
+        primitive::torus,
+        profile::{PointsInterp, Profile},
+        sweep::extrude,
+    };
+    use std::f64::consts::{PI, TAU};
+    let (major, minor) = (1.4, 0.45);
+    // A round plug whose outline is a spline through 400 points of the ring's outer circle.
+    let points: Vec<Vec2> = (0..400)
+        .map(|k| {
+            let (s, c) = (TAU * f64::from(k) / 400.0).sin_cos();
+            Vec2::new((major + minor) * c, (major + minor) * s)
+        })
+        .collect();
+    let outline = Profile::points(&points, PointsInterp::PeriodicSpline, "side").unwrap();
+    let low = Frame::from_axis(Vec3::new(0.0, 0.0, -1.0), Vec3::Z).unwrap();
+    let plug = extrude(&outline, &low, 2.0, "plug").unwrap();
+    let angle = 0.05f64;
+    let (s, c) = angle.sin_cos();
+    let at = Frame::new(Vec3::ZERO, Vec3::Z, Vec3::new(c, s, 0.0)).unwrap();
+    let ring = torus(&at, major, minor, "ring").unwrap();
+
+    let common = intersection(&plug, &ring).unwrap();
+    let length: f64 = common
+        .edge_ids()
+        .map(|e| measure::edge_length(&common, e))
+        .sum();
+    assert!(
+        (length - TAU * (major + 2.0 * minor)).abs() <= 1e-7,
+        "{angle}: {length}"
+    );
+    assert_eq!(check(&common), []);
+    let (v, want) = (
+        measure::volume(&common),
+        2.0 * PI * PI * major * minor * minor,
+    );
+    assert!(
+        (v - want).abs() <= 1e-9,
+        "volume {v:.10}, the ring's {want:.10}"
+    );
+}

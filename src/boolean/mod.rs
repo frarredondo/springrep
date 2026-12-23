@@ -3076,7 +3076,7 @@ impl<'a> Work<'a> {
                 }
             }
         }
-        for ((bi, ts, vs), short) in plans.into_iter().zip(shorts) {
+        for ((bi, ts, vs), mut short) in plans.into_iter().zip(shorts) {
             let met = vs;
             let vs: Vec<usize> = met.iter().map(|&v| root(&mut parent, v)).collect();
             let mut ts = ts;
@@ -3095,14 +3095,41 @@ impl<'a> Work<'a> {
                     self.pool[a].dist(self.pool[b]) + tol::between(self.vtol[a], self.vtol[b]);
                 let (from, to) = (c.eval(ts[k]), c.eval(ts[k + 1]));
                 if from.dist(to) <= reach && from.dist(c.eval(0.5 * (ts[k] + ts[k + 1]))) <= reach {
-                    let at = self.pool[vs[k]];
-                    let t = if from.dist(at) <= to.dist(at) {
-                        ts[k]
-                    } else {
-                        ts[k + 1]
-                    };
-                    (ts[k], ts[k + 1]) = (t, t);
+                    short[k] = true;
                 }
+            }
+            // A discarded run must leave its neighbors at one parameter.
+            // At a graze the run can span much more than LINEAR. Keep the
+            // base's ends (including a closed curve's seam); inside, keep
+            // the split nearest the merged vertex.
+            let mut i = 0;
+            while i < short.len() {
+                if !short[i] {
+                    i += 1;
+                    continue;
+                }
+                let start = i;
+                while i < short.len() && short[i] {
+                    i += 1;
+                }
+                let mut t = ts[start];
+                if start != 0 {
+                    if i == short.len() {
+                        t = ts[i];
+                    } else {
+                        let c = self.bases[bi]
+                            .curve
+                            .as_ref()
+                            .expect("short piece has a curve");
+                        let at = self.pool[vs[start]];
+                        for &candidate in &ts[start + 1..=i] {
+                            if c.eval(candidate).dist(at) < c.eval(t).dist(at) {
+                                t = candidate;
+                            }
+                        }
+                    }
+                }
+                ts[start..=i].fill(t);
             }
             for k in 0..ts.len().saturating_sub(1) {
                 if vs[k] == vs[k + 1] && (short[k] || ts[k] == ts[k + 1]) {

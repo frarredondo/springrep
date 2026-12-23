@@ -2279,6 +2279,32 @@ fn an_empty_result_is_refused_only_where_the_solids_share_material() {
     assert!(!material_lost(&a, &crossing, Op::Union));
 }
 
+// A graze places several meetings along a tube's seam, then gives them
+// its reach. Dropping the pieces between them must not shorten the seam.
+#[test]
+fn grazing_splits_cover_the_whole_tube_seam() {
+    let ring = crate::primitive::torus(&Frame::WORLD, 1.4, 0.45, "ring").unwrap();
+    let mut w = Work::for_parts(&[&ring], &[0]);
+    let bi = w
+        .bases
+        .iter()
+        .position(
+            |base| matches!(base.curve.as_deref(), Some(Curve::Circle(c)) if c.radius == 0.45),
+        )
+        .unwrap();
+    let seam = w.bases[bi].curve.clone().unwrap();
+    let turn = 2.0 * PI;
+    let meetings = [1e-5, PI - 1e-5, PI, PI + 1e-5, turn - 1.9e-5].map(|t| w.vertex(seam.eval(t)));
+    for v in meetings {
+        w.vtol[v] = GRAZE_REACH;
+    }
+    w.split_curves();
+    let pieces = &w.base_pieces[bi];
+    assert_eq!(pieces.len(), 2);
+    let (a, b) = (w.pieces[pieces[0]].range, w.pieces[pieces[1]].range);
+    assert_eq!((a.0, a.1, b.1), (0.0, b.0, turn));
+}
+
 // A cube and a copy turned θ = 0.1 rad about its top back edge: the two tops cross along that
 // edge at angle θ. Each placed to within the tolerance, they place their crossing only to within
 // 2·tol/sin θ ≈ 2·10⁻⁶, so an intersection curve between the edge's ends that strays s = 10⁻⁶
