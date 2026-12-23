@@ -3104,3 +3104,167 @@ fn balls_revolved_from_conic_arcs_touching_pole_to_pole_meet_at_one_vertex() {
         assert_eq!(rays.side(pole + f.x * 1e-3), Side::Outside);
     }
 }
+
+/// The solid under the wall (t³ − s·t, t², s) for s from 0 to 1, whose section at height s is
+/// a teardrop that crosses itself at (0, s), planed off above y = foot + k·(s − foot). Its wall
+/// meets itself along the edge from the origin to (0, foot, foot).
+fn horn(c: f64, k: f64, foot: f64) -> Brep {
+    use crate::geom::{BSpline, NurbsSurface};
+    use crate::topo::{CoedgeSpec, FaceName, PCurve};
+    // The spline of degree 3 over [a, b] with this value and derivative.
+    let cubic = |f: &dyn Fn(f64) -> (Vec3, Vec3), a: f64, b: f64| {
+        let (h, (p, dp), (q, dq)) = ((b - a) / 3.0, f(a), f(b));
+        vec![p, p + dp * h, q - dq * h, q]
+    };
+    let curve = |f: &dyn Fn(f64) -> (Vec3, Vec3), a: f64, b: f64| {
+        Curve::BSpline(BSpline::new(3, vec![a, a, a, a, b, b, b, b], cubic(f, a, b)).unwrap())
+    };
+    // Parameters (t, q0 + q1·t + q2·t²) for t in [a, b], read at sign·t.
+    let param = |[q0, q1, q2]: [f64; 3], a: f64, b: f64, sign: f64| {
+        let at = |t: f64| Vec3::new(sign * t, q0 + q1 * t + q2 * t * t, 0.0);
+        let mid = Vec3::new(
+            sign * 0.5 * (a + b),
+            q0 + q1 * 0.5 * (a + b) + q2 * a * b,
+            0.0,
+        );
+        let uv = BSpline::new(2, vec![a, a, a, b, b, b], vec![at(a), mid, at(b)]).unwrap();
+        PCurve::Spline { uv }
+    };
+    // The wall over t and w = s − c·t.
+    let (a, b, p, q) = (-1.1, 1.1, -1.5, 2.5);
+    let [low, high] = [p, q].map(|w| {
+        let f = |t: f64| {
+            let s = w + c * t;
+            (
+                Vec3::new(t * t * t - s * t, t * t, s),
+                Vec3::new(3.0 * t * t - s - c * t, 2.0 * t, c),
+            )
+        };
+        cubic(&f, a, b)
+    });
+    let net = low
+        .into_iter()
+        .zip(high)
+        .flat_map(|(x, y)| [x, y])
+        .collect();
+    let knots = (vec![a, a, a, a, b, b, b, b], vec![p, p, q, q]);
+    let wall = NurbsSurface::new((3, 1), knots, (4, 2), net, None).unwrap();
+
+    let (root, top) = (foot.sqrt(), (foot + k * (1.0 - foot)).sqrt());
+    let crease = |t: f64| {
+        (
+            Vec3::new(0.0, t * t, t * t),
+            Vec3::new(0.0, 2.0 * t, 2.0 * t),
+        )
+    };
+    let side = |t: f64| {
+        let (s, ds) = (foot + (t * t - foot) / k, 2.0 * t / k);
+        (
+            Vec3::new(t * t * t - s * t, t * t, s),
+            Vec3::new(3.0 * t * t - s - ds * t, 2.0 * t, ds),
+        )
+    };
+    let end = |t: f64| {
+        (
+            Vec3::new(t * t * t - t, t * t, 1.0),
+            Vec3::new(3.0 * t * t - 1.0, 2.0 * t, 0.0),
+        )
+    };
+
+    let mut horn = Brep::new();
+    let [o, f, r, l] =
+        [Vec3::ZERO, crease(root).0, end(top).0, end(-top).0].map(|x| horn.add_vertex(x));
+    let ridge_line = Line::through(end(top).0, end(-top).0).unwrap();
+    let e_crease = horn.add_edge(curve(&crease, 0.0, root), (0.0, root), o, f);
+    let e_right = horn.add_edge(curve(&side, root, top), (root, top), f, r);
+    let e_left = horn.add_edge(curve(&side, -top, -root), (-top, -root), l, f);
+    let e_end = horn.add_edge(curve(&end, -top, top), (-top, top), l, r);
+    let e_ridge = horn.add_edge(Curve::Line(ridge_line.0), (0.0, ridge_line.1), r, l);
+
+    let name = |n: &str| [FaceName::new("horn", n)];
+    let wall = horn.add_face(Surface::Nurbs(Box::new(wall)), true, name("wall"));
+    let ridge_at = Frame::new(crease(root).0, Vec3::new(0.0, 1.0, -k), Vec3::X).unwrap();
+    let ridge = horn.add_face(
+        Surface::Plane(Plane { frame: ridge_at }),
+        false,
+        name("ridge"),
+    );
+    let end_at = Frame::new(Vec3::new(0.0, 0.0, 1.0), Vec3::Z, Vec3::X).unwrap();
+    let cap = horn.add_face(Surface::Plane(Plane { frame: end_at }), false, name("end"));
+    let use_of = |edge, reversed, pcurve| CoedgeSpec {
+        edge,
+        reversed,
+        pcurve,
+    };
+    let s_of = [foot - foot / k, -c, 1.0 / k];
+    horn.add_loop(
+        wall,
+        vec![
+            use_of(e_crease, false, param([0.0, c, 1.0], 0.0, root, -1.0)),
+            use_of(e_left, true, param(s_of, -top, -root, 1.0)),
+            use_of(e_end, false, param([1.0, -c, 0.0], -top, top, 1.0)),
+            use_of(e_right, true, param(s_of, root, top, 1.0)),
+            use_of(e_crease, true, param([0.0, -c, 1.0], 0.0, root, 1.0)),
+        ],
+    );
+    let flat = |frame: &Frame, p: Vec3| {
+        let d = p - frame.origin;
+        PCurve::Projected {
+            seed: Vec2::new(d.dot(frame.x), d.dot(frame.y)),
+        }
+    };
+    horn.add_loop(
+        ridge,
+        vec![
+            use_of(e_right, false, flat(&ridge_at, crease(root).0)),
+            use_of(e_ridge, false, flat(&ridge_at, end(top).0)),
+            use_of(e_left, false, flat(&ridge_at, end(-top).0)),
+        ],
+    );
+    horn.add_loop(
+        cap,
+        vec![
+            use_of(e_end, true, flat(&end_at, end(top).0)),
+            use_of(e_ridge, true, flat(&end_at, end(-top).0)),
+        ],
+    );
+    let shell = horn.add_shell(vec![wall, ridge, cap]);
+    horn.add_solid(vec![shell]);
+    horn
+}
+
+// A solid whose wall meets itself along one edge from a pinch point, cut in half far from it. The
+// section at height s is the teardrop's part below y = foot + k(s - foot).
+#[test]
+fn a_wall_meeting_itself_along_a_short_edge_is_cut_away_from_it() {
+    let k = 0.5f64;
+    for (shear, foot) in [
+        (0.0, 1e-5),
+        (1.0, 2e-5),
+        (1.0, 1e-5),
+        (1.0, 5e-6),
+        (1.0, 3e-6),
+    ] {
+        let horn = horn(shear, k, foot);
+        assert_eq!(crate::check::check(&horn), []);
+        // Integrate 4/3 s y^(3/2) - 4/5 y^(5/2) with y = s up to
+        // the foot, then y = k s + d where the ridge clips the section.
+        let d = (1.0 - k) * foot;
+        let primitive = |y: f64| {
+            (4.0 / (3.0 * k) - 0.8) * y.powf(3.5) / (3.5 * k)
+                - 4.0 * d * y.powf(2.5) / (7.5 * k * k)
+        };
+        let to = |s: f64| {
+            (4.0 / 3.0 - 0.8) * foot.powf(3.5) / 3.5 + primitive(k * s + d) - primitive(foot)
+        };
+        assert!((measure::volume(&horn) - to(1.0)).abs() <= 1e-9);
+        let upper = block([-2.0, -2.0, 0.5], [2.0, 2.0, 2.5]);
+        match difference(&horn, &upper) {
+            Ok(low) => {
+                assert_eq!(crate::check::check(&low), []);
+                assert!((measure::volume(&low) - to(0.5)).abs() <= 1e-9);
+            }
+            Err(e) => panic!("shear {shear}, foot {foot}: {e}"),
+        }
+    }
+}

@@ -5,7 +5,7 @@
 use std::f64::consts::TAU;
 
 use super::domain::{Domain, Sampler, Trim, UvMap, direction_angle, polygon_area, wrap_angle};
-use crate::hash::HashMap;
+use crate::hash::{HashMap, HashSet};
 use crate::{Error, Result, geom::Surface, math::Vec2};
 
 /// How far apart, in mm along the surface, two parameter-plane images of one vertex may be and
@@ -377,9 +377,13 @@ pub(crate) fn split_sampled(
         .map(|lp| without_spikes(lp, &g, held))
         .filter(|lp| !lp.is_empty())
         .collect();
+    let mut held_ends = HashSet::default();
     let mut hs: Vec<Trim> = Vec::new();
     let mut twin: Vec<Option<usize>> = Vec::new();
     for tr in boundary.into_iter().flatten() {
+        if held(tr.piece) {
+            held_ends.extend([tr.v0, tr.v1]);
+        }
         hs.push(tr);
         twin.push(None);
     }
@@ -397,7 +401,16 @@ pub(crate) fn split_sampled(
         hs.iter().flat_map(|h| [(h.v0, h.uv0), (h.v1, h.uv1)]),
         &|v, p, uv| {
             let gap = NODE_GAP.max(2.0 * vertex_tol(v));
-            g.metric(p, uv) <= gap || g.one_place(p, uv, gap)
+            // At the end of an edge the face uses on both sides, a
+            // short excursion between sheets can fit inside NODE_GAP.
+            // Join distant images there only if the path between them
+            // stays within the modeling tolerance of one point.
+            if g.metric(p, uv) <= gap {
+                return true;
+            }
+            g.one_place(p, uv, gap)
+                && (!held_ends.contains(&v)
+                    || matches!(surface, Surface::Nurbs(s) if super::fold::one_place(s, p, uv)))
         },
     );
     let start: Vec<usize> = ends.iter().step_by(2).copied().collect();
