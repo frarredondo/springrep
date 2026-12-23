@@ -109,15 +109,22 @@ pub(crate) fn control_values() -> usize {
 /// through `o` with unit normal `n`, and the least weight. With positive weights the spline's
 /// distance has the sign of the spline of these, and is at least as far from zero divided by the
 /// least weight, so a band of `tau` about the plane is one of `tau` times that about these.
-fn spline_values((_, _, ctrl, weights, _): SplineParts<'_>, o: Point3, n: Vec3) -> (Vec<f64>, f64) {
-    #[cfg(test)]
-    CONTROL_VALUES.with(|n| n.set(n.get() + ctrl.len()));
-    let weight = |j: usize| weights.map_or(1.0, |w| w[j]);
-    let g = (0..ctrl.len())
-        .map(|j| weight(j) * n.dot(ctrl[j] - o))
+fn spline_values(parts: SplineParts<'_>, o: Point3, n: Vec3) -> (Vec<f64>, f64) {
+    let g = (0..parts.2.len())
+        .map(|j| control_value(parts, j, o, n))
         .collect();
-    let least = weights.map_or(1.0, |w| w.iter().copied().fold(f64::INFINITY, f64::min));
-    (g, least)
+    (g, least_weight(parts))
+}
+
+/// The `j`th of [`spline_values`].
+fn control_value((_, _, ctrl, weights, _): SplineParts<'_>, j: usize, o: Point3, n: Vec3) -> f64 {
+    #[cfg(test)]
+    CONTROL_VALUES.with(|n| n.set(n.get() + 1));
+    weights.map_or(1.0, |w| w[j]) * n.dot(ctrl[j] - o)
+}
+
+fn least_weight((_, _, _, weights, _): SplineParts<'_>) -> f64 {
+    weights.map_or(1.0, |w| w.iter().copied().fold(f64::INFINITY, f64::min))
 }
 
 /// The knot spans a spline's parameters `(t0, t1)` run through, in order: each span's index, the
@@ -147,8 +154,9 @@ fn spline_spans(
     })
 }
 
-/// The Bernstein coefficients over `(a, z)`, within span `i`, of the spline with control values
-/// `g`: its blossom at `a` and `z` (de Boor's algorithm, a different parameter at each level).
+/// The Bernstein coefficients over `(a, z)`, within span `i`, of the spline whose control values
+/// `i − p` to `i` are `g`: its blossom at `a` and `z` (de Boor's algorithm, a different parameter
+/// at each level).
 fn span_bernstein(
     (p, knots, ..): SplineParts<'_>,
     g: &[f64],
@@ -158,7 +166,7 @@ fn span_bernstein(
     let mut d = vec![0.0; p + 1];
     (0..=p)
         .map(|ends| {
-            d.copy_from_slice(&g[i - p..=i]);
+            d.copy_from_slice(g);
             for r in 0..p {
                 let t = if r < ends { z } else { a };
                 for j in (r + 1..=p).rev() {
@@ -315,7 +323,7 @@ fn spline_crossings(
         if !meets(&span_box, near) {
             continue;
         }
-        let bern = span_bernstein(parts, &g, i, (a - shift, z - shift));
+        let bern = span_bernstein(parts, &g[i - p..=i], i, (a - shift, z - shift));
         let mut roots = Vec::new();
         bernstein_crossings(&bern, (0.0, 1.0), band, 0, &mut roots);
         out.extend(roots.into_iter().map(|s| a + (z - a) * s));
@@ -457,13 +465,22 @@ fn plane_zeros(
         _ => {
             let parts = spline_parts(c).expect("a spline");
             let p = parts.0;
-            let (g, least) = spline_values(parts, o, n);
-            let band = tau * least;
+            // Only the spans in the range are read, control values and weights alike: a walk along
+            // an edge asks for a short range at each step, with no tolerance.
+            let values = |i: usize| (i - p..=i).map(move |j| control_value(parts, j, o, n));
+            let band = if tau == 0.0 {
+                0.0
+            } else {
+                tau * least_weight(parts)
+            };
+            let mut g = Vec::with_capacity(p + 1);
             let on_plane = |t: f64| n.dot(c.eval(t) - o) == 0.0;
             // Each zero with its rank, its distance from the plane, and whether it counts.
             let mut found: Vec<(f64, u8, f64, bool)> = Vec::new();
             for (i, shift, a, z) in spline_spans(parts, (t0, t1)) {
-                let (l, m) = hull(&g[i - p..=i]);
+                g.clear();
+                g.extend(values(i));
+                let (l, m) = hull(&g);
                 if l > band || m < -band {
                     continue;
                 }
@@ -484,6 +501,7 @@ fn plane_zeros(
                 let joined = kept.last().is_some_and(|y| {
                     z.0 - y.0 <= gap
                         || spline_spans(parts, (y.0, z.0)).all(|(i, shift, a, b)| {
+                            let g: Vec<f64> = values(i).collect();
                             keeps_within(span_bernstein(parts, &g, i, (a - shift, b - shift)), band)
                         })
                 });
@@ -572,8 +590,8 @@ pub(crate) fn azimuth_turns(c: &Curve, (t0, t1): (f64, f64), o: Point3, z: Vec3)
                 b.windows(2).map(|w| p as f64 * (w[1] - w[0])).collect()
             };
             for (i, shift, a, e) in spline_spans(parts, (t0, t1)) {
-                let x = span_bernstein(parts, &xs, i, (a - shift, e - shift));
-                let y = span_bernstein(parts, &ys, i, (a - shift, e - shift));
+                let x = span_bernstein(parts, &xs[i - p..=i], i, (a - shift, e - shift));
+                let y = span_bernstein(parts, &ys[i - p..=i], i, (a - shift, e - shift));
                 let g = bernstein_product(&x, &rate(&y))
                     .iter()
                     .zip(bernstein_product(&y, &rate(&x)))
@@ -681,6 +699,7 @@ pub(crate) fn side_leaving(
         }
         _ => {
             let parts = spline_parts(c).expect("a spline");
+            let p = parts.0;
             let (g, least) = spline_values(parts, o, n);
             let band = tau * least;
             let mut spans: Vec<_> = spline_spans(parts, (t0, t1)).collect();
@@ -688,7 +707,7 @@ pub(crate) fn side_leaving(
                 spans.reverse();
             }
             for (i, shift, a, z) in spans {
-                let mut bern = span_bernstein(parts, &g, i, (a - shift, z - shift));
+                let mut bern = span_bernstein(parts, &g[i - p..=i], i, (a - shift, z - shift));
                 if from_end {
                     bern.reverse();
                 }

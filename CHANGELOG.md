@@ -95,6 +95,10 @@ leaving coincident end caps, even when the frame returns rotated (#915).
 Thickening a surface of revolution keeps its circular parallels exact,
 so the ruled rims can be written to STEP (#913).
 
+Meshing a long thread is faster. Each step along a spline edge on a cylinder,
+or another surface with an axis, read all of the edge's control points, so the
+time grew with the square of the number of turns (#936).
+
 ## 2.6.1
 
 A boolean can now cut a pin whose flat floor meets the crease on a lofted
