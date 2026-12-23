@@ -3425,3 +3425,43 @@ fn a_wall_meeting_itself_along_a_short_edge_is_cut_away_from_it() {
         }
     }
 }
+
+// A bar standing with one edge a hair into the ridge of a roof: they share 1e-20 mm³ or so, and
+// their union is both. The bar's edge leaves the roof on either side of the ridge, and the ridge
+// leaves the bar, all within 1e-6 mm.
+#[test]
+fn a_bar_with_its_edge_a_hair_into_a_ridge_joins_the_roof() {
+    let (left, right, deep) = (0.32, 0.05, 3.9e-8);
+    // The roof's section, its ridge at the origin, drawn from y = 1 to y = -1.
+    let section = crate::profile::Profile::polygon(
+        &[
+            (-1.0, -2.0),
+            (1.0, -2.0),
+            (1.0, -right),
+            (0.0, 0.0),
+            (-1.0, -left),
+        ]
+        .map(|(x, z)| Vec2::new(x, z)),
+        &["low side", "right side", "right", "left", "left side"],
+    );
+    let at = Frame::new(Vec3::Y, -Vec3::Y, Vec3::X).unwrap();
+    let roof = crate::sweep::extrude(&section, &at, 2.0, "roof").unwrap();
+    // The bar's edge runs along `along`, `deep` under the ridge where it passes it.
+    let (turn, tilt, roll) = (0.48, 0.008, 0.37);
+    let along = Vec3::new(f64::cos(turn), f64::sin(turn), tilt)
+        .unit()
+        .unwrap();
+    let side = along.cross(Vec3::Z).unit().unwrap();
+    let across = side * f64::cos(roll) + side.cross(along) * f64::sin(roll);
+    let end = Vec3::new(0.0, 0.0, -deep) + along * 2.0;
+    let bar = Frame::new(end, -along, across).unwrap();
+    let bar = crate::primitive::block(&bar, Vec3::new(0.7, 0.7, 4.0), "bar").unwrap();
+    assert_eq!(crate::check::check(&roof), []);
+    assert_eq!(crate::check::check(&bar), []);
+
+    let both = union(&roof, &bar).unwrap();
+    assert_eq!(crate::check::check(&both), []);
+    let want = 2.0 * (4.0 - 0.5 * (left + right)) + 0.7 * 0.7 * 4.0;
+    let got = measure::volume(&both);
+    assert!((got - want).abs() <= 1e-9, "{got} against {want}");
+}

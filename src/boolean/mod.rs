@@ -3116,7 +3116,7 @@ impl<'a> Work<'a> {
             }
             i
         }
-        let shorts: Vec<Vec<bool>> = plans
+        let mut shorts: Vec<Vec<bool>> = plans
             .iter()
             .map(|(bi, ts, vs)| {
                 (0..ts.len().saturating_sub(1))
@@ -3139,39 +3139,83 @@ impl<'a> Work<'a> {
                 }
             }
         }
-        // Each merged vertex at its members' centroid where that holds them all: two corners just
-        // over the tolerance apart are each within it of their middle.
-        let mut groups: HashMap<usize, Vec<usize>> = HashMap::default();
-        for v in 0..parent.len() {
-            let r = root(&mut parent, v);
-            if r != v {
-                groups.entry(r).or_insert_with(|| vec![r]).push(v);
+        // Widening a merged vertex can put another split of the same
+        // curve within its tolerance. Recompute each group's centre and
+        // reach from its original members, not from earlier centroids.
+        let mut original = HashMap::default();
+        loop {
+            // Each merged vertex at its members' centroid where that holds them all: two corners just
+            // over the tolerance apart are each within it of their middle.
+            let mut groups: HashMap<usize, Vec<usize>> = HashMap::default();
+            for v in 0..parent.len() {
+                let r = root(&mut parent, v);
+                if r != v {
+                    original.entry(r).or_insert((self.pool[r], self.vtol[r]));
+                    original.entry(v).or_insert((self.pool[v], self.vtol[v]));
+                    groups.entry(r).or_insert_with(|| vec![r]).push(v);
+                }
             }
-        }
-        for (r, members) in &groups {
-            let sum = members
-                .iter()
-                .fold(Vec3::ZERO, |acc, &m| acc + self.pool[m]);
-            let c = sum * (1.0 / members.len() as f64);
-            if members.iter().all(|&m| self.pool[m].dist(c) <= tol::LINEAR) {
-                self.pool[*r] = c;
+            if groups.is_empty() {
+                break;
             }
-        }
-        for v in 0..parent.len() {
-            let r = root(&mut parent, v);
-            if r != v {
-                let gap = self.pool[r].dist(self.pool[v]) + self.vtol[v];
-                if gap > self.vtol[r] {
-                    // A grazing meeting is known only to its reach, as where a curve passes one.
-                    let met = [r, v].map(|m| self.meetings.get(&m));
-                    let reach = met.into_iter().flatten().flatten().map(|m| m.2);
-                    let cap = self.cap.max(reach.fold(0.0, f64::max));
-                    self.vtol[r] = self.vtol[r].max(gap.min(cap));
-                    self.widest = self.widest.max(self.vtol[r]);
-                    if self.vtol[r] > tol::LINEAR && !self.tolerant.contains(&r) {
-                        self.tolerant.push(r);
+            for (&r, members) in &groups {
+                (self.pool[r], self.vtol[r]) = original[&r];
+                let sum = members
+                    .iter()
+                    .fold(Vec3::ZERO, |acc, m| acc + original[m].0);
+                let c = sum * (1.0 / members.len() as f64);
+                if members.iter().all(|m| original[m].0.dist(c) <= tol::LINEAR) {
+                    self.pool[r] = c;
+                }
+                for &v in &members[1..] {
+                    let (point, tolerance) = original[&v];
+                    let gap = self.pool[r].dist(point) + tolerance;
+                    if gap > self.vtol[r] {
+                        // A grazing meeting is known only to its reach, as where a curve passes one.
+                        let met = [r, v].map(|m| self.meetings.get(&m));
+                        let reach = met.into_iter().flatten().flatten().map(|m| m.2);
+                        let cap = self.cap.max(reach.fold(0.0, f64::max));
+                        self.vtol[r] = self.vtol[r].max(gap.min(cap));
+                        self.widest = self.widest.max(self.vtol[r]);
+                        if self.vtol[r] > tol::LINEAR && !self.tolerant.contains(&r) {
+                            self.tolerant.push(r);
+                        }
                     }
                 }
+            }
+            let mut more = Vec::new();
+            for ((bi, ts, vs), short) in plans.iter().zip(&mut shorts) {
+                let Some(curve) = &self.bases[*bi].curve else {
+                    continue;
+                };
+                for (k, discard) in short.iter_mut().enumerate() {
+                    if *discard {
+                        continue;
+                    }
+                    let (a, b) = (root(&mut parent, vs[k]), root(&mut parent, vs[k + 1]));
+                    if a == b || !(groups.contains_key(&a) || groups.contains_key(&b)) {
+                        continue;
+                    }
+                    let reach = tol::between(self.vtol[a], self.vtol[b]);
+                    if self.pool[a].dist(self.pool[b]) > reach {
+                        continue;
+                    }
+                    let (x, y) = (ts[k], ts[k + 1]);
+                    let from = curve.eval(x);
+                    if from.dist(curve.eval(y)) <= reach
+                        && from.dist(curve.eval(0.5 * (x + y))) <= reach
+                    {
+                        *discard = true;
+                        more.push((a, b));
+                    }
+                }
+            }
+            if more.is_empty() {
+                break;
+            }
+            for (a, b) in more {
+                let (a, b) = (root(&mut parent, a), root(&mut parent, b));
+                parent[a.max(b)] = a.min(b);
             }
         }
         for ((bi, ts, vs), mut short) in plans.into_iter().zip(shorts) {
