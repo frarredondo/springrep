@@ -1965,7 +1965,7 @@ impl Part<'_> {
                 tolerance,
             } => {
                 let on = (q - start).dot(self.along).clamp(0.0, length);
-                let near_chord = (start + self.along * on).dist(q) <= tolerance;
+                let near_chord = (start + self.along * on).dist(q) <= tolerance + near;
                 return near_chord.then(|| lo + (hi - lo) * (on / length));
             }
         };
