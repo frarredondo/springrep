@@ -2012,7 +2012,9 @@ fn one_way_parts<'a>(
         let axis = x * first.cos() + y * first.sin();
         let quarter = |t: f64| (t - first) / FRAC_PI_2;
         let ends = (quarter(range.0).floor() as i64 + 1..quarter(range.1).ceil() as i64)
-            .map(|k| first + k as f64 * FRAC_PI_2);
+            .map(|k| first + k as f64 * FRAC_PI_2)
+            // Rounding may put one on or past the range's ends.
+            .filter(|&t| t > range.0 && t < range.1);
         let cuts: Vec<f64> = [range.0].into_iter().chain(ends).chain([range.1]).collect();
         let part = |w: &[f64]| {
             let middle = w[0].midpoint(w[1]);
