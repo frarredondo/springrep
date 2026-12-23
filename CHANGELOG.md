@@ -23,6 +23,9 @@ where it panicked (#666).
 Cutting a spline face keeps the two sides distinct beside a pinch,
 including where a short edge ends between different faces (#931).
 
+Beside a spline fold, a cut can join two images within the vertex's
+own tolerance, including on a rational patch (#985).
+
 `edit::offset` can shrink a block with rounded edges and a shallow blind
 bore even when the round's slab cannot be built (#902).
 
