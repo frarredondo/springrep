@@ -1182,6 +1182,195 @@ fn a_lofted_spline_face_seen_obliquely_draws_where_it_grazes_the_view() {
     }
 }
 
+/// A smooth loft through circles of radius 4, 6 and 4 on z = 0, 5 and 10, each cut flat across to
+/// leave an arc of `sweeps` degrees about x. The arcs' side is one spline face, cut in two by a knot
+/// at y = 0, along which it runs smoothly at the sections and has a slight crease between them.
+fn creased_tube(sweeps: [f64; 3]) -> Brep {
+    let sections: Vec<Section> = [(4.0, 0.0), (6.0, 5.0), (4.0, 10.0)]
+        .into_iter()
+        .zip(sweeps)
+        .map(|((radius, z), sweep)| {
+            let half = 0.5 * sweep.to_radians();
+            let end = Vec2::new(radius * half.cos(), radius * half.sin());
+            let profile = Profile::outline(vec![
+                NamedSegment::arc(Vec2::ZERO, radius, -half, 2.0 * half, "round"),
+                NamedSegment::line(end, Vec2::new(end.x, -end.y), "flat"),
+            ]);
+            Section::new(profile, Frame::WORLD.translated(Vec3::Z * z))
+        })
+        .collect();
+    let body = loft(&sections, false, "tube").unwrap();
+    assert!(check(&body).is_empty());
+    body
+}
+
+#[test]
+fn a_spline_face_draws_its_outline_along_a_crease_in_its_plane_of_symmetry() {
+    // On y = 0 every section's control point weighs the same and the middle section lies halfway,
+    // so the crease runs along the parabola x = 4 + 0.8z − 0.08z².
+    let crease: Vec<Point3> = (0..=100)
+        .map(|k| 0.1 * f64::from(k))
+        .map(|z| Point3::new(4.0 + 0.8 * z - 0.08 * z * z, 0.0, z))
+        .collect();
+    // It points outwards on the first tube, where it is the whole outline.
+    let drawing = hidden_lines(&creased_tube([150.0, 120.0, 150.0]), Vec3::Y, CHORD).unwrap();
+    for &p in &crease {
+        assert!(distance(&drawing.visible, p) <= CHORD, "{p:?} is not drawn");
+    }
+    let lines = outline_lines(&creased_tube([150.0, 120.0, 150.0]), Vec3::Y);
+    let drawn: f64 = lines.iter().map(|line| polyline_length(line)).sum();
+    let length = (0.8 * 1.64_f64.sqrt() + 0.8_f64.asinh()) / 0.16;
+    assert!((drawn - length).abs() <= CHORD, "{drawn}, not {length}");
+    // It points inwards on the second, where the wall hides it between two folds that are seen.
+    let drawing = hidden_lines(&creased_tube([120.0, 150.0, 120.0]), Vec3::Y, CHORD).unwrap();
+    for &p in &crease {
+        assert!(distance(&drawing.hidden, p) <= CHORD, "{p:?} is not hidden");
+    }
+}
+
+#[test]
+fn a_lofted_linear_spline_draws_its_outline_along_its_corner() {
+    // The roof's ridge is straight between the ruled sections, at the corner of their top edge.
+    for slope in [0.1, 3.0, 4.9] {
+        let section = |z: f64| {
+            let top = [(5.0, 0.0), (0.0, slope), (-5.0, 0.0)].map(|(x, y)| Vec3::new(x, y, 0.0));
+            let top = BSpline::new(1, vec![0.0, 0.0, 0.5, 1.0, 1.0], top.into()).unwrap();
+            let corners = [(-5.0, 0.0), (-5.0, -3.0), (5.0, -3.0), (5.0, 0.0)];
+            let corners = corners.map(|(x, y)| Vec2::new(x, y));
+            let mut sides = vec![NamedSegment::new(
+                Segment::Spline {
+                    curve: top,
+                    reversed: false,
+                },
+                "roof",
+            )];
+            sides.extend(
+                corners
+                    .windows(2)
+                    .map(|w| NamedSegment::line(w[0], w[1], "wall")),
+            );
+            Section::new(
+                Profile::outline(sides),
+                Frame::WORLD.translated(Vec3::Z * z),
+            )
+        };
+        let roof = loft(&[section(0.0), section(10.0)], true, "roof").unwrap();
+        for tilt in [0.0, 1e-6, 0.01] {
+            let lines = outline_lines(&roof, Vec3::new(1.0, tilt, 0.0));
+            let drawn: f64 = lines.iter().map(|line| polyline_length(line)).sum();
+            assert!((drawn - 10.0).abs() <= 1e-6, "{slope}, {tilt}: {drawn}");
+            for z in [0.0, 5.0, 10.0] {
+                let gap = distance(&lines, Point3::new(0.0, slope, z));
+                assert!(gap <= 1e-6, "{slope}, {tilt}: {gap}");
+            }
+        }
+    }
+}
+
+#[test]
+fn an_outline_along_a_crease_stops_at_a_small_hole() {
+    // The crease passes the hole's middle at z = 2.5, where x = 5.5, and its edge 0.1 away.
+    let across = Frame::new(Point3::new(4.5, 0.0, 2.5), Vec3::X, Vec3::Y).unwrap();
+    let hole = cylinder(&across, 0.1, 2.0, "hole").unwrap();
+    let body = difference(&creased_tube([150.0, 120.0, 150.0]), &hole).unwrap();
+    let lines = outline_lines(&body, Vec3::Y);
+    for (z, drawn) in [(2.35, true), (2.5, false), (2.65, true)] {
+        let p = Point3::new(4.0 + 0.8 * z - 0.08 * z * z, 0.0, z);
+        assert_eq!(distance(&lines, p) <= CHORD, drawn, "{p:?}");
+    }
+}
+
+#[test]
+fn a_creased_spline_face_draws_its_whole_outline_from_views_beside_its_plane_of_symmetry() {
+    for sweeps in [[150.0, 120.0, 150.0], [120.0, 140.0, 160.0]] {
+        let body = creased_tube(sweeps);
+        let round = body.face_ids().find_map(|f| match &body.face(f).surface {
+            Surface::Nurbs(n) if n.span_counts() == (2, 1) => Some(n),
+            _ => None,
+        });
+        let round = round.unwrap();
+        let knot = 0.5 * (round.domain().0.0 + round.domain().0.1);
+        for tilt in [0.0, 1e-9, 1e-7, 1e-6, 1e-5, 1e-3, -3e-3, 1e-2, 0.1] {
+            let d = Vec3::new(tilt, 1.0, 0.0).unit().unwrap();
+            let lines = outline_lines(&body, d);
+            let facing = |u: f64, v: f64| {
+                let (_, su, sv) = round.d1(u, v);
+                su.cross(sv).dot(d) > 0.0
+            };
+            for k in 1..40 {
+                let v = f64::from(k) / 40.0;
+                // The wall faces the viewer on one side of its outline and away on the other.
+                let (mut from, mut to) = (knot - 0.3, knot + 0.3);
+                assert_ne!(facing(from, v), facing(to, v));
+                for _ in 0..60 {
+                    let middle = 0.5 * (from + to);
+                    if facing(middle, v) == facing(from, v) {
+                        from = middle;
+                    } else {
+                        to = middle;
+                    }
+                }
+                let p = round.eval(from, v);
+                assert!(
+                    distance(&lines, p) <= CHORD,
+                    "{sweeps:?} tilted {tilt}: {p:?} is not drawn"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_spline_sheet_draws_its_outline_across_its_patches_and_along_their_crease() {
+    // Two bilinear patches that meet at x = 0, over 0 ≤ y ≤ 10. With v = y / 10 the sheet's height
+    // is 3 + (1 − 2v)·x/5 to the left and 3 + (1/2 − 2v)·x/5 to the right, so its normal is square
+    // to (4, 1, 0) at v = 1/2 − x/40 and at v = 1/4 − x/40. Between y = 5 and y = 2.5 it leans one
+    // way on the left of the crease and the other way on the right.
+    let height = |x: f64, y: f64| 3.0 + (if x < 0.0 { 1.0 } else { 0.5 } - 0.2 * y) * x / 5.0;
+    let at = |x: f64, y: f64| Point3::new(x, y, height(x, y));
+    for scale in [0.1, 1.0, 100.0] {
+        let ctrl = [-5.0, 0.0, 5.0]
+            .into_iter()
+            .flat_map(|x| [0.0, 10.0].map(|y| at(x, y) * scale))
+            .collect();
+        let knots = (vec![0.0, 0.0, 0.3, 1.0, 1.0], vec![0.0, 0.0, 1.0, 1.0]);
+        let patch = NurbsSurface::new((1, 1), knots, (3, 2), ctrl, None).unwrap();
+        let sheet = sheet::from_piece(&SewPiece::whole(patch, "roof").unwrap(), "roof").unwrap();
+        let corners = [(-5.0, 6.25), (0.0, 5.0), (0.0, 2.5), (5.0, 1.25)];
+        // Along y the height bends as a parabola, so the outline is not quite its corners' chords.
+        let outline: Vec<Point3> = corners
+            .windows(2)
+            .flat_map(|w| {
+                (0..=200).map(|k| {
+                    let s = f64::from(k) / 200.0;
+                    let (x, y) = (
+                        w[0].0 + (w[1].0 - w[0].0) * s,
+                        w[0].1 + (w[1].1 - w[0].1) * s,
+                    );
+                    at(x, y) * scale
+                })
+            })
+            .collect();
+        let chord = CHORD * scale;
+        let lines: Vec<Vec<Point3>> = scene(&[&sheet], Vec3::new(4.0, 1.0, 0.0), chord, false)
+            .unwrap()
+            .into_iter()
+            .filter(|piece| matches!(piece.source, Source::Outline(_)))
+            .map(|piece| piece.points)
+            .collect();
+        for &p in &outline {
+            assert!(distance(&lines, p) <= chord, "{p:?} is not drawn");
+        }
+        let drawn: f64 = lines.iter().map(|line| polyline_length(line)).sum();
+        let length = polyline_length(&outline);
+        assert!((drawn - length).abs() <= chord, "{drawn}, not {length}");
+    }
+}
+
+fn polyline_length(line: &[Point3]) -> f64 {
+    line.windows(2).map(|w| w[0].dist(w[1])).sum()
+}
+
 /// The solid under a quadrilateral face, the face's four corners raised from the plane
 /// z = −1.
 fn under(face: SewPiece, corners: [Point3; 4], name: &str) -> Brep {
