@@ -3465,3 +3465,271 @@ fn a_bar_with_its_edge_a_hair_into_a_ridge_joins_the_roof() {
     let got = measure::volume(&both);
     assert!((got - want).abs() <= 1e-9, "{got} against {want}");
 }
+
+/// The solid over the sheet (t³ - s·t, e·t², s) for s from -1 to 1, below the plane that meets it
+/// along t = `wide` and beside the plane through its line t = -r and the y direction. The sheet pinches
+/// at the origin and crosses itself along (0, e·s, s) above it. It is two faces, left and right,
+/// which part along s = -t up to the pinch and from there on meet along the crossing line, an edge
+/// about r² long that ends where the second plane cuts it, at the tip (0, e·r², r²).
+fn spit(c: f64, e: f64, r: f64, wide: f64) -> Brep {
+    use crate::geom::{BSpline, NurbsSurface};
+    use crate::topo::{CoedgeSpec, EdgeId, FaceName, PCurve};
+    // The sheet over t at s = s0 + s1·t + s2·t², as a spline of degree 3 over [a, b].
+    let on_sheet = |[s0, s1, s2]: [f64; 3], a: f64, b: f64| {
+        let at = |t: f64| {
+            let (s, ds) = (s0 + (s1 + s2 * t) * t, s1 + 2.0 * s2 * t);
+            (
+                Vec3::new(t * t * t - s * t, e * t * t, s),
+                Vec3::new(3.0 * t * t - s - ds * t, 2.0 * e * t, ds),
+            )
+        };
+        let (h, (p, dp), (q, dq)) = ((b - a) / 3.0, at(a), at(b));
+        vec![p, p + dp * h, q - dq * h, q]
+    };
+    let place = |t: f64, s: f64| Vec3::new(t * t * t - s * t, e * t * t, s);
+    // The sheet's parameters are t and w = s - c·t.
+    let half = wide + 0.1;
+    let (lo, hi) = (-1.1 - c.abs() * half, 1.1 + c.abs() * half);
+    let [low, high] = [lo, hi].map(|w| on_sheet([w, c, 0.0], -half, half));
+    let net: Vec<Vec3> = low
+        .into_iter()
+        .zip(high)
+        .flat_map(|(x, y)| [x, y])
+        .collect();
+    let sheet = || {
+        let ends = [-half, half].map(|t| [t; 4]).concat();
+        let s = NurbsSurface::new(
+            (3, 1),
+            (ends, vec![lo, lo, hi, hi]),
+            (4, 2),
+            net.clone(),
+            None,
+        );
+        Surface::Nurbs(Box::new(s.unwrap()))
+    };
+
+    let mut b = Brep::new();
+    let (cross, part, side) = ([0.0, 0.0, 1.0], [0.0, -1.0, 0.0], [r * r, -r, 1.0]);
+    // Where the second plane leaves the sheet, at s = 1: t² - r·t + r² = 1.
+    let far = 0.5 * (r + (4.0 - 3.0 * r * r).sqrt());
+    let top = e * wide * wide;
+    let lid_x = |s: f64| r * s - r * r * r;
+    let points = [
+        Vec3::ZERO,
+        place(-r, r * r),
+        place(-r, -1.0),
+        place(1.0, -1.0),
+        place(wide, -1.0),
+        place(wide, 1.0),
+        place(far, 1.0),
+        Vec3::new(lid_x(-1.0), top, -1.0),
+        Vec3::new(lid_x(1.0), top, 1.0),
+    ];
+    let v = points.map(|p| b.add_vertex(p));
+    // An edge over t from a to b along the sheet, and its parameters on the sheet; `mirror` are
+    // those on the sheet's other side of the crossing line, where t has the other sign.
+    let uv = |[s0, s1, s2]: [f64; 3], a: f64, b: f64, sign: f64| {
+        let w1 = s1 - c * sign;
+        let at = |t: f64| Vec3::new(sign * t, s0 + (w1 + s2 * t) * t, 0.0);
+        let mid = Vec3::new(
+            sign * 0.5 * (a + b),
+            s0 + w1 * 0.5 * (a + b) + s2 * a * b,
+            0.0,
+        );
+        let uv = BSpline::new(2, vec![a, a, a, b, b, b], vec![at(a), mid, at(b)]).unwrap();
+        PCurve::Spline { uv }
+    };
+    let mut bent = |s: [f64; 3], (a, z): (f64, f64), i: usize, j: usize| {
+        let knots = [a, z].map(|t| [t; 4]).concat();
+        let curve = BSpline::new(3, knots, on_sheet(s, a, z)).unwrap();
+        b.add_edge(Curve::BSpline(curve), (a, z), v[i], v[j])
+    };
+    let (at_low, at_high) = ([-1.0, 0.0, 0.0], [1.0, 0.0, 0.0]);
+    let e_cross = bent(cross, (0.0, r), 0, 1);
+    let e_part = bent(part, (0.0, 1.0), 0, 3);
+    let e_side = bent(side, (r, far), 1, 6);
+    let e_low_left = bent(at_low, (-r, 1.0), 2, 3);
+    let e_low_right = bent(at_low, (1.0, wide), 3, 4);
+    let e_high = bent(at_high, (far, wide), 6, 5);
+    // The straight edges, from s = a to s = z along t, as splines of degree 1.
+    let ruled = |t: f64, a: f64, z: f64, q: &dyn Fn(f64, f64) -> Vec3| {
+        BSpline::new(1, vec![a, a, z, z], vec![q(t, a), q(t, z)]).unwrap()
+    };
+    let flat_uv = |t: f64, s: f64| Vec3::new(t, s - c * t, 0.0);
+    let line_uv = |t: f64, a: f64, z: f64| PCurve::Spline {
+        uv: ruled(t, a, z, &flat_uv),
+    };
+    let e_left = b.add_edge(
+        Curve::BSpline(ruled(-r, -1.0, r * r, &place)),
+        (-1.0, r * r),
+        v[2],
+        v[1],
+    );
+    let mut straight = |i: usize, j: usize| {
+        let (line, len) = Line::through(points[i], points[j]).unwrap();
+        b.add_edge(Curve::Line(line), (0.0, len), v[i], v[j])
+    };
+    let e_wide = straight(4, 5);
+    let [e_lid_low, e_lid_top, e_lid_high, e_top_low, e_top_high] =
+        [(2, 7), (7, 8), (8, 6), (4, 7), (8, 5)].map(|(i, j)| straight(i, j));
+
+    let use_of = |edge, reversed, pcurve| CoedgeSpec {
+        edge,
+        reversed,
+        pcurve,
+    };
+    let name = |n: &str| [FaceName::new("spit", n)];
+    let left = b.add_face(sheet(), false, name("left"));
+    b.add_loop(
+        left,
+        vec![
+            use_of(e_low_left, false, uv(at_low, -r, 1.0, 1.0)),
+            use_of(e_part, true, uv(part, 0.0, 1.0, 1.0)),
+            use_of(e_cross, false, uv(cross, 0.0, r, -1.0)),
+            use_of(e_left, true, line_uv(-r, -1.0, r * r)),
+        ],
+    );
+    let right = b.add_face(sheet(), false, name("right"));
+    b.add_loop(
+        right,
+        vec![
+            use_of(e_low_right, false, uv(at_low, 1.0, wide, 1.0)),
+            use_of(
+                e_wide,
+                false,
+                PCurve::Projected {
+                    seed: Vec2::new(wide, -1.0 - c * wide),
+                },
+            ),
+            use_of(e_high, true, uv(at_high, far, wide, 1.0)),
+            use_of(e_side, true, uv(side, r, far, 1.0)),
+            use_of(e_cross, true, uv(cross, 0.0, r, 1.0)),
+            use_of(e_part, false, uv(part, 0.0, 1.0, 1.0)),
+        ],
+    );
+    let mut faces = vec![left, right];
+    let mut plane = |n: &str, at: usize, z: Vec3, x: Vec3, edges: &[(EdgeId, bool, usize)]| {
+        let frame = Frame::new(points[at], z, x).unwrap();
+        let f = b.add_face(Surface::Plane(Plane { frame }), false, name(n));
+        let uses = edges.iter().map(|&(edge, reversed, i)| {
+            let d = points[i] - frame.origin;
+            let seed = Vec2::new(d.dot(frame.x), d.dot(frame.y));
+            use_of(edge, reversed, PCurve::Projected { seed })
+        });
+        b.add_loop(f, uses.collect());
+        faces.push(f);
+    };
+    plane(
+        "lid",
+        1,
+        Vec3::new(-1.0, 0.0, r),
+        Vec3::Y,
+        &[
+            (e_left, false, 2),
+            (e_side, false, 1),
+            (e_lid_high, true, 6),
+            (e_lid_top, true, 8),
+            (e_lid_low, true, 7),
+        ],
+    );
+    plane(
+        "top",
+        7,
+        Vec3::Y,
+        Vec3::X,
+        &[
+            (e_lid_top, false, 7),
+            (e_top_high, false, 8),
+            (e_wide, true, 5),
+            (e_top_low, false, 4),
+        ],
+    );
+    plane(
+        "low",
+        2,
+        -Vec3::Z,
+        Vec3::X,
+        &[
+            (e_lid_low, false, 2),
+            (e_top_low, true, 7),
+            (e_low_right, true, 4),
+            (e_low_left, true, 3),
+        ],
+    );
+    plane(
+        "high",
+        6,
+        Vec3::Z,
+        Vec3::X,
+        &[
+            (e_high, false, 6),
+            (e_top_high, true, 5),
+            (e_lid_high, false, 8),
+        ],
+    );
+    let shell = b.add_shell(faces);
+    b.add_solid(vec![shell]);
+    b
+}
+
+/// The volume of [`spit`] from s = a to s = z, but for its crossing line's own 1e-20 or so.
+fn spit_volume(e: f64, r: f64, wide: f64, a: f64, z: f64) -> f64 {
+    // Of a section: under the plane y = top from where the sheet starts, at t, less what is under the sheet.
+    let section = |s: f64, t: f64| {
+        let x = |t: f64| t * t * t - s * t;
+        let under = |t: f64| e * (0.6 * t.powi(5) - s * t.powi(3) / 3.0);
+        e * wide * wide * (x(wide) - x(t)) - (under(wide) - under(t))
+    };
+    // Gauss-Legendre, exact for these polynomials.
+    let over = |a: f64, z: f64, f: &dyn Fn(f64) -> f64| -> f64 {
+        let (m, h) = (0.5 * (a + z), 0.5 * (z - a));
+        crate::numeric::gauss(8)
+            .iter()
+            .map(|&(x, w)| w * h * f(m + h * x))
+            .sum()
+    };
+    let foot = r * r;
+    let mut v = 0.0;
+    if a < foot {
+        v += over(a, z.min(foot), &|s| section(s, -r));
+    }
+    if z > foot {
+        // Above the tip the sheet starts where s = t² - r·t + r².
+        let t = |s: f64| 0.5 * (r + (4.0 * s - 3.0 * r * r).sqrt());
+        v += over(t(a.max(foot)), t(z), &|t| {
+            section(t * t - r * t + r * r, t) * (2.0 * t - r)
+        });
+    }
+    v
+}
+
+// A solid whose face "left" ends in a tip about 1e-7 mm wide over its last r² mm, cut in half far
+// from the tip. The two edges must stay distinct whether the sheet's parameter directions
+// are square or nearly parallel beside the pinch.
+#[test]
+fn a_face_ending_in_a_tip_beside_a_pinch_is_cut_away_from_it() {
+    for (c, e, r) in [
+        (0.0, 0.0043, 0.0037),
+        (1.0, 0.02, 0.002),
+        (1.0, 0.0043, 0.0037),
+    ] {
+        let solid = spit(c, e, r, 2.0);
+        assert_eq!(crate::check::check(&solid), []);
+        let want = |a: f64, z: f64| spit_volume(e, r, 2.0, a, z);
+        assert!((measure::volume(&solid) - want(-1.0, 1.0)).abs() <= 1e-9);
+        let lower = block([-20.0, -9.0, -2.0], [20.0, 9.0, -0.5]);
+        for (name, got, want) in [
+            ("difference", difference(&solid, &lower), want(-0.5, 1.0)),
+            (
+                "intersection",
+                intersection(&solid, &lower),
+                want(-1.0, -0.5),
+            ),
+        ] {
+            let got = got.unwrap_or_else(|err| panic!("{name}, e {e}, r {r}: {err}"));
+            assert_eq!(crate::check::check(&got), []);
+            let v = measure::volume(&got);
+            assert!((v - want).abs() <= 1e-8, "{name}: {v} against {want}");
+        }
+    }
+}

@@ -2889,6 +2889,34 @@ impl<'a> Work<'a> {
         }
     }
 
+    /// A vertex beside an edge of its own input, away from the other boundary.
+    /// Splitting the edge there can turn the two sides of a thin tip into
+    /// one piece with four uses. Keep any possible contact with the other
+    /// input, including where its surface has no closed-form distance.
+    fn away_from_cut(&self, bi: usize, vi: usize) -> bool {
+        if self.breps.len() != 2 || vi >= self.inputs || self.meetings.contains_key(&vi) {
+            return false;
+        }
+        let Some(side) = self
+            .edge_base
+            .iter()
+            .position(|es| es.binary_search(&bi).is_ok())
+        else {
+            return false;
+        };
+        if !self.vmap[side].contains(&vi) || self.vmap[1 - side].contains(&vi) {
+            return false;
+        }
+        let p = self.pool[vi];
+        let pad = self.cap + self.widest + csi::GRAZE_GAP;
+        self.faces.iter().filter(|f| f.side != side).all(|f| {
+            let s = &f.dom.surface;
+            (0..3).any(|k| p[k] < f.bbox.min[k] - pad || p[k] > f.bbox.max[k] + pad)
+                || (csi::ray_surface_is_closed_form(s) || matches!(s, Surface::Torus(_)))
+                    && csi::signed_distance(s, p).abs() > pad
+        })
+    }
+
     /// The vertices that lie inside a base's range, as `(parameter, vertex, distance)` in order.
     /// The pool vertices within reach of base `bi`'s box: those `points` (a hierarchy over the
     /// first `indexed` of the pool) finds there, and every vertex added since.
@@ -2936,6 +2964,9 @@ impl<'a> Work<'a> {
             let (d, t) = csi::curve_distance(curve, base.range, p);
             let within = tol::between(base.tol, self.vtol[vi]).max(grazing(vi));
             if tol::within(d, within, p) || (d <= GRAZE_REACH && self.branch_point(cut, vi, d)) {
+                if cut.is_none() && self.away_from_cut(bi, vi) {
+                    continue;
+                }
                 out.push((t, vi, d));
                 // A curve that crosses itself, as where a plane cuts a swept sheet trimmed where
                 // it runs into itself, passes such a vertex twice, as does a loop at its corner.

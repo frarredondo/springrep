@@ -60,6 +60,9 @@ triangles `mesh::tessellate` gives it (#937).
 Cutting a spline face keeps the two sides distinct beside a pinch,
 including where a short edge ends between different faces (#931).
 
+A Boolean cut away from a thin tip keeps its two edges distinct
+instead of folding them into one edge with four uses (#951).
+
 Beside a spline fold, a cut can join two images within the vertex's
 own tolerance, including on a rational patch (#985).
 
