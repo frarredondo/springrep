@@ -26,6 +26,7 @@ use predicates::orient;
 use crate::{
     Error, Result,
     ctx::{Ctx, Stage},
+    error::invalid,
     geom::{Curve, Surface},
     math::{Point3, Vec2, Vec3},
     threads,
@@ -339,16 +340,47 @@ pub fn tessellate(b: &Brep, opt: &MeshOptions) -> Result<Mesh> {
     twins::tessellate(&Ctx::NONE, b, opt)
 }
 
+/// Tessellates only `faces` of `b` within `opt`, as a viewer zoomed in on a few faces of a large
+/// body needs: each gets the triangles [`tessellate`] gives it, to the bit, on points numbered
+/// anew. [`Mesh::faces`] lists them in the order of `faces`, and [`Mesh::positions`] holds only the
+/// points they use, one for all the faces that meet there. No faces make an empty mesh; a face
+/// listed twice, or one `b` does not have, is refused as invalid.
+///
+/// Two neighbours meshed in two calls take the same points along the edge between them, so their
+/// meshes meet. The edges of the faces round `faces` are sampled for that too, and those of the
+/// whole body where chords there cross and must be halved, since halving one can make the next face
+/// cross. A crossing that starts further out and works its way in from face to face is not seen:
+/// `faces` are then meshed within `opt` all the same, but [`tessellate`] would have halved more of
+/// their chords, and so might a call for the faces next to them.
+pub fn tessellate_faces(b: &Brep, faces: &[FaceId], opt: &MeshOptions) -> Result<Mesh> {
+    twins::tessellate_faces(&Ctx::NONE, b, faces, opt)
+}
+
 /// The functions of [`crate::ctx::mesh`]: tessellation, with a [`Ctx`] first.
 pub(crate) mod twins {
     use super::{Mesh, MeshOptions};
-    use crate::{Result, ctx::Ctx, topo::Brep};
+    use crate::{
+        Result,
+        ctx::Ctx,
+        topo::{Brep, FaceId},
+    };
 
     /// [`crate::mesh::tessellate`], under `ctx`. It reports
     /// [`Stage::Meshing`](crate::ctx::Stage::Meshing), counting faces; the edges are sampled
     /// before the first face is counted.
     pub fn tessellate(ctx: &Ctx, b: &Brep, opt: &MeshOptions) -> Result<Mesh> {
         ctx.finish(super::tessellate_in(ctx, b, opt))
+    }
+
+    /// [`crate::mesh::tessellate_faces`], under `ctx`. It reports
+    /// [`Stage::Meshing`](crate::ctx::Stage::Meshing) as [`tessellate`] does, counting `faces`.
+    pub fn tessellate_faces(
+        ctx: &Ctx,
+        b: &Brep,
+        faces: &[FaceId],
+        opt: &MeshOptions,
+    ) -> Result<Mesh> {
+        ctx.finish(super::tessellate_listed(ctx, b, faces, opt))
     }
 }
 
@@ -378,7 +410,71 @@ pub(crate) fn tessellate_placed(
     b: &Brep,
     opt: &MeshOptions,
 ) -> Result<(Mesh, Vec<[Vec2; 3]>)> {
-    ctx.enter(Stage::Meshing, Some(b.face_count()));
+    start(ctx, b.face_count(), opt)?;
+    let ids: Vec<FaceId> = b.face_ids().collect();
+    let edges: Vec<EdgeId> = b.edge_ids().collect();
+    let mut mesh = Mesh::default();
+    let (samples, _) = sample_edges(ctx, threads, b, opt, &ids, &edges, &mut mesh.positions)?;
+    let mut meshes = mesh_faces(ctx, threads, b, opt, &samples, &mesh.positions, &ids)?;
+    split_shared_chords(b, &ids, &mut meshes);
+    let placed = append(b, &ids, &meshes, &mut mesh);
+    Ok((mesh, placed))
+}
+
+/// [`tessellate_faces`] under `ctx`.
+fn tessellate_listed(ctx: &Ctx, b: &Brep, listed: &[FaceId], opt: &MeshOptions) -> Result<Mesh> {
+    start(ctx, listed.len(), opt)?;
+    let mut own = vec![false; b.face_count()];
+    for &f in listed {
+        match own.get_mut(f.index()) {
+            None => return invalid("a face to mesh that the body does not have"),
+            Some(true) => return invalid("a mesh takes each face once"),
+            Some(o) => *o = true,
+        }
+    }
+    let mut mesh = Mesh::default();
+    if listed.is_empty() {
+        return Ok(mesh);
+    }
+    let threads = if plain(b) { 1 } else { usize::MAX };
+    let mut near = faces_round(b, listed);
+    let mut edges: Vec<EdgeId> = near.iter().flat_map(|&f| edges_of(b, f)).collect();
+    edges.sort_unstable();
+    edges.dedup();
+    let (mut samples, halved) =
+        sample_edges(ctx, threads, b, opt, &near, &edges, &mut mesh.positions)?;
+    if halved && near.len() < b.face_count() {
+        near = b.face_ids().collect();
+        let edges: Vec<EdgeId> = b.edge_ids().collect();
+        mesh.positions.clear();
+        (samples, _) = sample_edges(ctx, threads, b, opt, &near, &edges, &mut mesh.positions)?;
+    }
+    let mut meshes = mesh_faces(ctx, threads, b, opt, &samples, &mesh.positions, listed)?;
+    // The faces round them that may draw a side of theirs too are meshed only to split it. One that
+    // cannot be meshed is no error of theirs.
+    near.retain(|f| !own[f.index()]);
+    let near = sharing_sides(b, &meshes, &samples, near);
+    let others = threads::map(threads, near.len(), |i| {
+        ctx.poll()?;
+        face::mesh_face(b, near[i], opt, &samples, &mesh.positions)
+    });
+    ctx.poll()?;
+    let mut ids = listed.to_vec();
+    for (f, other) in near.into_iter().zip(others) {
+        if let Ok(fm) = other {
+            ids.push(f);
+            meshes.push(fm);
+        }
+    }
+    split_shared_chords(b, &ids, &mut meshes);
+    append(b, listed, &meshes, &mut mesh);
+    drop_unused(&mut mesh);
+    Ok(mesh)
+}
+
+/// Enters [`Stage::Meshing`] with `count` faces to mesh, and refuses deflections that mesh none.
+fn start(ctx: &Ctx, count: usize, opt: &MeshOptions) -> Result<()> {
+    ctx.enter(Stage::Meshing, Some(count));
     ctx.poll()?;
     let positive = |x: f64| x > 0.0 && x.is_finite();
     if !positive(opt.linear) || !positive(opt.angular) {
@@ -387,24 +483,81 @@ pub(crate) fn tessellate_placed(
             opt.linear, opt.angular
         )));
     }
-    let mut mesh = Mesh::default();
+    Ok(())
+}
+
+/// The edges of `f`, once for each use.
+fn edges_of(b: &Brep, f: FaceId) -> impl Iterator<Item = EdgeId> + '_ {
+    let loops = b.face(f).loops.iter();
+    loops.flat_map(|&lp| b.lp(lp).coedges.iter().map(|&c| b.coedge(c).edge))
+}
+
+/// `listed` and every face that meets it at a vertex, in the arena's order: those that share an edge
+/// with it, and those that may draw a segment between two of its points ([`split_shared_chords`]).
+fn faces_round(b: &Brep, listed: &[FaceId]) -> Vec<FaceId> {
+    let ends =
+        |f: FaceId| edges_of(b, f).flat_map(|e| [b.edge(e).start.index(), b.edge(e).end.index()]);
+    let mut met = vec![false; b.vertex_ids().count()];
+    for v in listed.iter().flat_map(|&f| ends(f)) {
+        met[v] = true;
+    }
+    b.face_ids().filter(|&f| ends(f).any(|v| met[v])).collect()
+}
+
+/// Drops the points of `mesh` that no triangle uses, the rest keeping their order.
+fn drop_unused(mesh: &mut Mesh) {
+    let mut at = vec![u32::MAX; mesh.positions.len()];
+    for &i in mesh.triangles.iter().flatten() {
+        at[i as usize] = 0;
+    }
+    let mut kept = 0;
+    let mut k = 0;
+    mesh.positions.retain(|_| {
+        let used = at[k] == 0;
+        if used {
+            at[k] = kept;
+            kept += 1;
+        }
+        k += 1;
+        used
+    });
+    for i in mesh.triangles.iter_mut().flatten() {
+        *i = at[*i as usize];
+    }
+}
+
+/// An edge's samples, as (parameter, point), by the edge's index: none for an edge not sampled.
+type Samples = Vec<Vec<(f64, u32)>>;
+
+/// Samples `edges`, all the edges of `near` among them, adding the vertices and the samples between
+/// them to `positions`; and whether chords that crossed on a face of `near` were halved.
+fn sample_edges(
+    ctx: &Ctx,
+    threads: usize,
+    b: &Brep,
+    opt: &MeshOptions,
+    near: &[FaceId],
+    edges: &[EdgeId],
+    positions: &mut Vec<Point3>,
+) -> Result<(Samples, bool)> {
     let vgid: Vec<u32> = b
         .vertex_ids()
         .map(|v| {
-            mesh.positions.push(b.vertex(v).point);
-            (mesh.positions.len() - 1) as u32
+            positions.push(b.vertex(v).point);
+            (positions.len() - 1) as u32
         })
         .collect();
-    let mut uses: Vec<Vec<CoedgeId>> = vec![Vec::new(); b.edge_ids().count()];
-    for c in b.coedge_ids() {
-        uses[b.coedge(c).edge.index()].push(c);
-    }
-    let edges: Vec<EdgeId> = b.edge_ids().collect();
     let params = threads::map(threads, edges.len(), |i| {
         let edge = b.edge(edges[i]);
         let (t0, t1) = edge.range;
         match &edge.curve {
-            Some(c) => fit_faces(b, c, edge_params(c, t0, t1, opt), &uses[i], opt),
+            Some(c) => fit_faces(
+                b,
+                c,
+                edge_params(c, t0, t1, opt),
+                b.edge_uses(edges[i]),
+                opt,
+            ),
             None => {
                 let n = ((t1 - t0) / opt.angular).ceil().max(1.0) as usize;
                 (0..=n)
@@ -431,7 +584,7 @@ pub(crate) fn tessellate_placed(
             ts.insert(1, 0.5 * (ts[0] + ts[1]));
         }
     }
-    let mut samples: Vec<Vec<(f64, u32)>> = Vec::with_capacity(edges.len());
+    let mut samples: Samples = vec![Vec::new(); b.edge_ids().count()];
     for (&e, ts) in edges.iter().zip(params) {
         let edge = b.edge(e);
         let last = ts.len() - 1;
@@ -443,22 +596,21 @@ pub(crate) fn tessellate_placed(
                     _ if k == 0 => vgid[edge.start.index()],
                     _ if k == last => vgid[edge.end.index()],
                     Some(c) => {
-                        mesh.positions.push(c.eval(t));
-                        (mesh.positions.len() - 1) as u32
+                        positions.push(c.eval(t));
+                        (positions.len() - 1) as u32
                     }
                     None => vgid[edge.start.index()],
                 };
                 (t, gid)
             })
             .collect();
-        samples.push(s);
+        samples[e.index()] = s;
     }
-    held_points_on_edges(b, &mut samples);
-    uncross(threads, b, &edges, &mut samples, &mut mesh.positions);
-    drop_unresolved(b, &edges, &mut samples);
+    held_points_on_edges(b, near, &mut samples);
+    let halved = uncross(threads, b, near, &mut samples, positions);
+    drop_unresolved(b, edges, &mut samples);
     ctx.poll()?;
-    let placed = faces(ctx, threads, b, opt, &samples, &mut mesh)?;
-    Ok((mesh, placed))
+    Ok((samples, halved))
 }
 
 /// Makes each point a face holds (a vertex loop, where something touches the face) that lies on
@@ -468,8 +620,8 @@ pub(crate) fn tessellate_placed(
 /// both sides, and on the next face along any other edge, so the mesh stays watertight. A point
 /// within the tolerance of a sample already there, a vertex among them, is that sample: the loop
 /// takes its mesh point. The face then meshes the point once, as a sample of its boundary.
-fn held_points_on_edges(b: &Brep, samples: &mut [Vec<(f64, u32)>]) {
-    for f in b.face_ids() {
+fn held_points_on_edges(b: &Brep, faces: &[FaceId], samples: &mut [Vec<(f64, u32)>]) {
+    for &f in faces {
         let face = b.face(f);
         for &lp in face.loops.iter().filter(|&&lp| b.is_vertex_loop(lp)) {
             let held = b.coedge(b.lp(lp).coedges[0]).edge;
@@ -519,24 +671,25 @@ fn held_points_on_edges(b: &Brep, samples: &mut [Vec<(f64, u32)>]) {
 /// it ([`sag_bound`]) is the curve as far as the kernel can tell, and is not halved: so edges whose images overlap, which
 /// halving never parts, stop being halved once their chords lie on them, after a few rounds and
 /// none at all for a straight edge, and the work is bounded by the boundary's own sag. Segments
-/// that still cross after the rounds are left for the face to refuse.
+/// that still cross after the rounds are left for the face to refuse. Returns
+/// whether any was halved.
 fn uncross(
     threads: usize,
     b: &Brep,
-    edges: &[EdgeId],
+    faces: &[FaceId],
     samples: &mut [Vec<(f64, u32)>],
     positions: &mut Vec<Point3>,
-) {
-    let faces: Vec<FaceId> = b.face_ids().collect();
+) -> bool {
+    let edges: Vec<EdgeId> = b.edge_ids().collect();
     let count = |samples: &[Vec<(f64, u32)>]| samples.iter().map(Vec::len).sum::<usize>();
-    for _ in 0..32 {
+    for round in 0..32 {
         let before = count(samples);
         let found = threads::map(threads, faces.len(), |i| {
             crossing_segments(b, faces[i], samples)
         });
         let split: HashSet<(usize, usize)> = found.into_iter().flatten().collect();
         if split.is_empty() {
-            return;
+            return round > 0;
         }
         let mut by_edge: HashMap<usize, Vec<usize>> = HashMap::default();
         for (e, k) in split {
@@ -571,9 +724,10 @@ fn uncross(
         // Every crossing left is between chords that lie on their curves: the next round would
         // find the same.
         if count(samples) == before {
-            return;
+            return round > 0;
         }
     }
+    true
 }
 
 /// Drops the samples of an imported edge with a local tolerance that one of its faces sees at the
@@ -581,7 +735,8 @@ fn uncross(
 /// runs past a pole, a stretch of it projects to one point. Both faces drop the sample, so they
 /// still share every chord.
 fn drop_unresolved(b: &Brep, edges: &[EdgeId], samples: &mut [Vec<(f64, u32)>]) {
-    for (i, &e) in edges.iter().enumerate() {
+    for &e in edges {
+        let i = e.index();
         if b.edge_tolerance(e) <= crate::tol::LINEAR || samples[i].len() < 3 {
             continue;
         }
@@ -1004,19 +1159,17 @@ fn tips_over(surface: &Surface, mid: Vec2, c: &Curve, ta: f64, tb: f64, opt: &Me
     sag > face::MIN_ANGLE_SINE * step
 }
 
-/// Meshes every face, on as many threads as the machine offers and at most `threads`, and appends
-/// them to `mesh`. Each face polls `ctx` before it starts and counts as done when it is meshed.
-/// Each triangle's corners' parameters on its face, by triangle.
-fn faces(
+/// Meshes each of `ids`, on as many threads as the machine offers and at most `threads`. Each face
+/// polls `ctx` before it starts and counts as done when it is meshed.
+fn mesh_faces(
     ctx: &Ctx,
     threads: usize,
     b: &Brep,
     opt: &MeshOptions,
     samples: &[Vec<(f64, u32)>],
-    mesh: &mut Mesh,
-) -> Result<Vec<[Vec2; 3]>> {
-    let ids: Vec<FaceId> = b.face_ids().collect();
-    let positions = &mesh.positions;
+    positions: &[Point3],
+    ids: &[FaceId],
+) -> Result<Vec<face::FaceMesh>> {
     // Unwatched, the loop is the one it was before contexts: polls in it, even ones that can never
     // fire, lead the compiler to build the meshing about 0.3% slower in counted instructions.
     let results = if ctx.is_watched() {
@@ -1034,7 +1187,7 @@ fn faces(
     // A face that failed before a cancel landed elsewhere is not the answer: the run was canceled.
     ctx.poll()?;
     let mut meshes = Vec::with_capacity(ids.len());
-    for (r, &f) in results.into_iter().zip(&ids) {
+    for (r, &f) in results.into_iter().zip(ids) {
         let named = |m: String| {
             let names: Vec<String> = b.face(f).names.iter().map(ToString::to_string).collect();
             format!("{m} (face {} {})", f.index(), names.join(";"))
@@ -1045,9 +1198,14 @@ fn faces(
             other => other,
         })?);
     }
-    split_shared_chords(b, &ids, &mut meshes);
+    Ok(meshes)
+}
+
+/// Appends the meshes of `ids` to `mesh`. Each triangle's corners' parameters on its face, by
+/// triangle.
+fn append(b: &Brep, ids: &[FaceId], meshes: &[face::FaceMesh], mesh: &mut Mesh) -> Vec<[Vec2; 3]> {
     let mut placed = Vec::new();
-    for (fm, &f) in meshes.iter().zip(&ids) {
+    for (fm, &f) in meshes.iter().zip(ids) {
         let start = mesh.triangles.len();
         let local: Vec<u32> = fm
             .gid
@@ -1080,7 +1238,39 @@ fn faces(
         }
         mesh.faces.push((f, start..mesh.triangles.len()));
     }
-    Ok(placed)
+    placed
+}
+
+/// Those of `near` with both ends of a side inside one of `meshes` on their boundary, which may
+/// draw that side too, for [`split_shared_chords`].
+fn sharing_sides(
+    b: &Brep,
+    meshes: &[face::FaceMesh],
+    samples: &[Vec<(f64, u32)>],
+    mut near: Vec<FaceId>,
+) -> Vec<FaceId> {
+    let mut sides: HashMap<u32, Vec<u32>> = HashMap::default();
+    for fm in meshes {
+        for (t, tri) in fm.triangles() {
+            for k in 0..3 {
+                let (a, c) = (tri[k] as usize, tri[(k + 1) % 3] as usize);
+                if let (false, Some(a), Some(c)) =
+                    (fm.cdt.fixed[t as usize][k], fm.gid[a], fm.gid[c])
+                {
+                    sides.entry(a).or_default().push(c);
+                }
+            }
+        }
+    }
+    near.retain(|&f| {
+        let on: HashSet<u32> = edges_of(b, f)
+            .flat_map(|e| samples[e.index()].iter().map(|x| x.1))
+            .filter(|g| sides.contains_key(g))
+            .collect();
+        on.iter()
+            .any(|g| sides[g].iter().any(|c| c != g && on.contains(c)))
+    });
+    near
 }
 
 /// `tris` less every pair of triangles on the same three points facing opposite ways. Beside a pole,
