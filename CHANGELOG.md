@@ -20,6 +20,9 @@ a circular extrusion without reaching its outline (#935).
 Merging grazing meetings on an edge keeps the adjoining pieces joined,
 so a ring touching a splined bore retains its full seam and volume (#930).
 
+Tracing a shared line along a spline boundary keeps distinct crossings
+apart whichever surface is first (#983).
+
 `sheet::from_piece` makes a sheet of one face from a `sew::Piece`, so a caller
 with a surface of its own, such as a B-spline fitted to measured points, can
 have a face of it. A loop more than the linear tolerance off the surface is
