@@ -487,8 +487,7 @@ impl Search {
         cuts.dedup();
         let mut spans: Vec<(f64, f64)> = Vec::new();
         for w in cuts.windows(2) {
-            let middle = w[0].midpoint(w[1]);
-            let ends = [0.0, 1.0].map(|t| positive(middle, t));
+            let ends = [0.0, 1.0].map(|t| sign_between(w[0], w[1], |s| value(s, t)) > 0.0);
             for (above, positive) in [(true, ends[0]), (false, ends[1])] {
                 self.side(
                     (lo, hi),
@@ -648,6 +647,15 @@ impl Search {
         self.arcs.sort_by_key(|(piece, _)| *piece);
         self.arcs.into_iter().map(|(_, arc)| arc).collect()
     }
+}
+
+/// The value of `f` with the sign it has from `a` to `z`, between which it may touch zero but does not
+/// cross it: the largest of three.
+fn sign_between(a: f64, z: f64, f: impl Fn(f64) -> f64) -> f64 {
+    [0.25, 0.5, 0.75]
+        .map(|k| f(a + (z - a) * k))
+        .into_iter()
+        .fold(0.0, |m: f64, x| if x.abs() > m.abs() { x } else { m })
 }
 
 /// Whether `net` is zero, within `negligible`, all along its side where `u` (`along_v`) or `v` is
