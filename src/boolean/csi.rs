@@ -2064,6 +2064,47 @@ mod tests {
         math::Frame,
     };
 
+    /// An edge 5e-3 long that leaves a spline surface squarely, from a point where the surface's two
+    /// parameter directions run along one line, and from a point where they do not.
+    ///
+    /// The surface is `30·(g(u) + v·g′(u))`, `g(u) = (u, u², u³)`, `u` in [0, 1], `v` in [−1/2, 1/2]:
+    /// the tangent lines of a twisted cubic, which fold along the cubic itself, `v = 0`.
+    #[test]
+    fn an_edge_off_a_fold_line_of_a_spline_surface_meets_it_only_where_it_starts() {
+        use crate::geom::BSpline;
+        let mut net = Vec::new();
+        for i in 0..4 {
+            // The Bernstein coefficients of u, u² and u³ over [0, 1].
+            let (a, b, c) = [
+                (0.0, 0.0, 0.0),
+                (1.0 / 3.0, 0.0, 0.0),
+                (2.0 / 3.0, 1.0 / 3.0, 0.0),
+                (1.0, 1.0, 1.0),
+            ][i];
+            for v in [-0.5, 0.5] {
+                net.push((Vec3::new(a, b, c) + Vec3::new(1.0, 2.0 * a, 3.0 * b) * v) * 30.0);
+            }
+        }
+        let knots = (
+            vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+            vec![-0.5, -0.5, 0.5, 0.5],
+        );
+        let spline = NurbsSurface::new((3, 1), knots, (4, 2), net, None).unwrap();
+        let s = Surface::Nurbs(Box::new(spline));
+        // Square to the tangent (1, 2, 3) at u = 1.
+        let dir = Vec3::new(-10.97, -8.03, 9.01).unit().unwrap();
+        let len = 5e-3;
+        for v in [0.0, 0.25] {
+            let from = s.eval(1.0, v);
+            let ends = vec![from, from + dir * len];
+            let edge = Curve::BSpline(BSpline::new(1, vec![0.0, 0.0, len, len], ends).unwrap());
+            let hits = proved_curve_surface(&edge, (0.0, len), &s).expect("settled by bounds");
+            assert!(!hits.on_surface);
+            assert_eq!(hits.ts.len(), 1);
+            assert!(hits.ts[0].abs() <= tol::LINEAR);
+        }
+    }
+
     // A ball of radius 1 on the plane z = 0 touches it at the origin, where the plane x = 0
     // passes too: the three meet there alone, and their tangent planes run together there. From
     // near it, Newton's steps close on the origin while the planes they read come together.

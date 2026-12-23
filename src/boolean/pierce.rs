@@ -296,13 +296,27 @@ pub(crate) fn meetings_from_ends(c: &Curve, range: (f64, f64), s: &NurbsSurface)
     if a.is_nan() || b.is_nan() || b <= a {
         return Some(Whole::At(Vec::new()));
     }
-    arcs(c, (a, b))?;
+    let pieces = arcs(c, (a, b))?;
     // The surface's point at an end, where the curve is within the tolerance of it there.
     let on = |t: f64| {
         let uv = s.project(c.eval(t));
         (c.eval(t).dist(s.eval(uv.x, uv.y)) <= tol::LINEAR).then_some(uv)
     };
-    let (foot0, foot1) = (on(a), on(b));
+    let mut feet = [None; 2];
+    for (foot, (t, other)) in feet.iter_mut().zip([(a, b), (b, a)]) {
+        *foot = on(t);
+        if let Some(uv) = *foot
+            && let [Arc::Poly(pts, _)] = pieces.as_slice()
+            && leaves_fold(s, uv, c.eval(t), c.eval(other), pts)
+        {
+            return Some(Whole::At(vec![Pierce {
+                t,
+                uv,
+                through: false,
+            }]));
+        }
+    }
+    let [foot0, foot1] = feet;
     let x0 = foot0.map_or(a, |uv| lead(c, s, a, b, uv));
     if x0 >= b {
         return Some(Whole::Along);
@@ -334,6 +348,109 @@ pub(crate) fn meetings_from_ends(c: &Curve, range: (f64, f64), s: &NurbsSurface)
     }
     hits.sort_by(|p, q| p.t.total_cmp(&q.t));
     Some(Whole::At(hits))
+}
+
+/// Near a fold the Jacobian can stay singular through many subdivisions.
+/// Try a ball tangent at the endpoint instead. A radius much larger than
+/// the chord keeps the ball nearly flat over the edge, so the squared
+/// distance bounds need fewer subdivisions along the fold.
+fn leaves_fold(s: &NurbsSurface, uv: Vec2, start: Point3, end: Point3, pts: &[Point3]) -> bool {
+    let (p, u, v) = s.d1(uv.x, uv.y);
+    let eps = 0.01 * tol::LINEAR;
+    let chord = end - start;
+    if chord.norm() < 10.0 * tol::LINEAR
+        || p.dist(start) > eps
+        || u.cross(v).norm() > 1e-3 * u.norm() * v.norm()
+    {
+        return false;
+    }
+    // Orient the Bézier differences away from the endpoint. With t in
+    // [0,1] and M the speed bound, the component of C' along the chord
+    // is at least 0.99 M, so the perpendicular component is below 0.15 M.
+    let axis = chord.unit_or_zero();
+    let forward = if pts[0].dist(start) < pts.last().unwrap().dist(start) {
+        axis
+    } else {
+        -axis
+    };
+    let step = pts.windows(2).map(|w| w[0].dist(w[1])).fold(0.0, f64::max);
+    if step == 0.0
+        || pts
+            .windows(2)
+            .any(|w| (w[1] - w[0]).dot(forward) < 0.99 * step)
+    {
+        return false;
+    }
+    // For R = 100 chord lengths, M <= R/99. Expanding the squared
+    // distance to the centre gives |C(t)-centre| <= R - 0.98 M t.
+    // A surface outside radius R-eps can meet the edge only within
+    // eps/0.98 of its start. All tolerance contacts form one stretch:
+    // up to M t = 0.98 T the starting foot suffices (T = LINEAR).
+    // Beyond that, any foot within T has axial displacement from the
+    // start below 0.02 T by the ball bound (it is within 3 T of the
+    // start, R >= 1000 T). Distance to it is increasing there, since
+    // (C-foot)·C' >= ((0.99·0.98-0.02)·0.99-0.15) T M > 0.
+    let centre = start + chord * 100.0;
+    clear_ball(s, centre, start.dist(centre), eps)
+}
+
+/// Prove every candidate patch outside the open ball using the Bernstein
+/// coefficients of squared distance. Split large patches before forming
+/// products so rounding is small relative to the clearance sought.
+fn clear_ball(s: &NurbsSurface, centre: Point3, radius: f64, eps: f64) -> bool {
+    use crate::geom::bernstein::Net;
+    let r = Vec3::new(radius, radius, radius);
+    let mut near = Vec::new();
+    s.patch_tree().query(
+        &Aabb {
+            min: centre - r,
+            max: centre + r,
+        },
+        &mut near,
+    );
+    let mut budget = 16_384;
+    for k in near {
+        let mut patches = vec![(s.beziers()[k].clone(), true)];
+        while let Some((patch, axis)) = patches.pop() {
+            if budget == 0 {
+                return false;
+            }
+            budget -= 1;
+            let bb = patch.bbox();
+            if (0..3).any(|j| bb.min[j] > centre[j] + radius || bb.max[j] < centre[j] - radius) {
+                continue;
+            }
+            let (rows, cols, points) = partial(&patch, 0, 0);
+            let scale = points.iter().map(|p| p.dist(centre)).fold(radius, f64::max);
+            let noise = 256. * f64::EPSILON * scale * (scale + centre.norm());
+            if noise >= radius * eps {
+                patches.extend(patch.halves(axis).map(|h| (h, !axis)));
+                continue;
+            }
+            let [x, y, z] = [0, 1, 2].map(|j| Net {
+                rows,
+                cols,
+                c: points.iter().map(|p| p[j] - centre[j]).collect(),
+            });
+            let d2 = x.times(&x).plus(&y.times(&y)).plus(&z.times(&z));
+            let mut stack = vec![(d2, true)];
+            while let Some((net, across)) = stack.pop() {
+                if budget == 0 {
+                    return false;
+                }
+                budget -= 1;
+                let (lo, hi) = net.range();
+                if lo > (radius - eps).powi(2) + noise {
+                    continue;
+                }
+                if hi <= radius * radius {
+                    return false;
+                }
+                stack.extend(net.halves(across).map(|half| (half, !across)));
+            }
+        }
+    }
+    true
 }
 
 /// How far from `from` toward `to` the curve is proved to lie along the surface ([`along`]),
@@ -927,6 +1044,18 @@ mod tests {
             vec![0.0, 0.0, 1.0, 1.0],
         );
         NurbsSurface::new((3, 1), knots, (7, 2), ctrl, None).unwrap()
+    }
+
+    #[test]
+    fn a_clearance_ball_must_miss_the_other_sheet_too() {
+        let s = folded();
+        // Both sheets include x = 0, at z = 0 and z = 0.001.
+        assert!(!clear_ball(
+            &s,
+            Vec3::new(0., 0.5, 0.002),
+            0.002,
+            0.01 * tol::LINEAR
+        ));
     }
 
     #[test]
