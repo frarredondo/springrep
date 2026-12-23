@@ -152,14 +152,14 @@ fn search(
         .filter(|b| (first.patch)(b) || (second.patch)(b))
         .map(|b| Node::new(b.clone()))
         .collect();
-    let mut stack: Vec<(Rc<Node>, Rc<Node>, bool, usize)> = Vec::new();
+    let mut stack = Vec::new();
     for (i, p) in patches.iter().enumerate() {
         if pair(p, p) {
-            stack.push((p.clone(), p.clone(), true, 0));
+            stack.push((p.clone(), p.clone(), true, 0, false));
         }
         for q in &patches[i + 1..] {
             if pair(p, q) {
-                stack.push((p.clone(), q.clone(), false, 0));
+                stack.push((p.clone(), q.clone(), false, 0, false));
             }
         }
     }
@@ -172,7 +172,7 @@ fn search(
     let mut open: Option<Undecided> = None;
     let mut count = 0;
     let initial = stack.len();
-    while let Some((p, q, same, depth)) = stack.pop() {
+    while let Some((p, q, same, depth, mut missed)) = stack.pop() {
         // Asked for every crossing, a pair left unsettled makes the answer undecided whatever the
         // rest hold: nothing further can change it.
         if all && open.is_some() {
@@ -265,7 +265,18 @@ fn search(
                 Some(_) => along(&p, &q)
                     .into_iter()
                     .chain(along(&q, &p))
-                    .find(|x| matches!(x, Settled::Met(..)))
+                    // A local foot on the proposed edge patch can miss
+                    // the edge. Try the other order and let descendants
+                    // separate the sheets rather than count that foot.
+                    .find(|x| {
+                        if let Settled::Met(own, _, p) = x {
+                            if s.eval(own.x, own.y).dist(*p) <= tol::LINEAR {
+                                return true;
+                            }
+                            missed = true;
+                        }
+                        false
+                    })
                     .unwrap_or(Settled::Unsettled),
                 None => settle(s, &p.bez, &q.bez, periods),
             };
@@ -303,7 +314,7 @@ fn search(
                     Known::Traced => continue,
                     Known::Deeper if depth < NEAR_DEPTH => {}
                     // Near, or where Krawczyk's test names a way to split, the pair is split on.
-                    _ if (near || hint.is_some()) && depth < NEAR_DEPTH => {}
+                    _ if (near || missed || hint.is_some()) && depth < NEAR_DEPTH => {}
                     _ => {
                         open.get_or_insert(Undecided {
                             at: p.bbox.center(),
@@ -318,7 +329,7 @@ fn search(
             let [a, b] = p.bez.halves(steer(s, &p.bez, way)).map(Node::new);
             for (x, y, one) in [(&a, &a, true), (&b, &b, true), (&a, &b, false)] {
                 if pair(x, y) {
-                    stack.push((x.clone(), y.clone(), one, depth + 1));
+                    stack.push((x.clone(), y.clone(), one, depth + 1, missed));
                 }
             }
             continue;
@@ -349,7 +360,7 @@ fn search(
         };
         for half in big.bez.halves(in_u).map(Node::new) {
             if pair(&half, &small) {
-                stack.push((half, small.clone(), false, depth + 1));
+                stack.push((half, small.clone(), false, depth + 1, missed));
             }
         }
     }
@@ -1497,8 +1508,8 @@ fn settle_on(
     if x.dist(s.eval(b.x, b.y)) > reach {
         return Settled::Unsettled;
     }
-    // The curve's own place, a hair from its point on `o`, is the same place, not a crossing.
     let own = s.project_near(x, middle(e));
+    // The curve's own place, a hair from its point on `o`, is the same place, not a crossing.
     let size = (e.hi - e.lo).norm() + (o.hi - o.lo).norm();
     if apart(own.x, b.x, pu).hypot(apart(own.y, b.y, pv)) <= 0.5 * size {
         return Settled::Unsettled;
@@ -1559,6 +1570,42 @@ mod tests {
             .unwrap()
             .into_iter()
             .next()
+    }
+
+    #[test]
+    fn a_nearby_foot_off_the_edge_is_not_a_second_image() {
+        // At z = 1/2 the negative half of the nodal cubic meets the
+        // positive half only at t = -1, u = 1. The spatial search can
+        // nominate patches from either sheet as the edge's own.
+        let s = nodal(-2., 2.);
+        let c = Curve::BSpline(
+            crate::geom::BSpline::new(
+                3,
+                vec![-2., -2., -2., -2., 0., 0., 0., 0.],
+                vec![
+                    Vec3::new(3., -6., 0.5),
+                    Vec3::new(1. / 3., 4. / 3., 0.5),
+                    Vec3::new(-1., 2. / 3., 0.5),
+                    Vec3::new(-1., 0., 0.5),
+                ],
+            )
+            .unwrap(),
+        );
+        let face = Part {
+            patch: &|_| true,
+            at: &|_| true,
+            curve: None,
+            plane: None,
+        };
+        let edge = Part {
+            curve: Some((&c, (-1.5, -0.5))),
+            at: &|uv| (-1.5..=-0.5).contains(&uv.x) && (uv.y - 0.5).abs() <= tol::LINEAR,
+            ..face
+        };
+        let hits = crossings(&s, &edge, &face, true, &|_, _| Known::Open).unwrap();
+        assert_eq!(hits.len(), 1, "{hits:?}");
+        assert!(hits[0].p.dist(Vec3::Z * 0.5) <= tol::LINEAR);
+        assert!((hits[0].second.x - 1.).abs() <= tol::LINEAR);
     }
 
     #[test]

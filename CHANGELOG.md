@@ -75,6 +75,9 @@ instead of folding them into one edge with four uses (#951).
 Beside a spline fold, a cut can join two images within the vertex's
 own tolerance, including on a rational patch (#985).
 
+A nearby sheet whose projection misses an edge no longer counts as
+a second image of the edge at a fold (#968).
+
 An edge projected from a spline fold can leave the domain side into
 the face, keeping the area and volume of a solid read from STEP (#994).
 
