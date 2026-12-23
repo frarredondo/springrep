@@ -1,5 +1,71 @@
 use std::f64::consts::{PI, TAU};
 
+#[test]
+fn a_walk_from_a_cusp_of_a_folded_sheet_does_not_leap_the_next_cusp() {
+    use super::ssi::{Ssi, intersect};
+    use crate::geom::{NurbsSurface, Plane};
+    use crate::math::Aabb;
+
+    // S(t,w) = (0.3t⁴ - 0.012t², 4t³ - 0.24t, w + 0.3t). Both
+    // horizontal derivatives vanish at ±√0.02. Build the net from
+    // the polar forms of the powers of t on [-0.7, 0.7].
+    let half = 0.7;
+    let polar = |t: [f64; 4]| {
+        let pairs: f64 = (0..4).flat_map(|i| (0..i).map(move |j| t[i] * t[j])).sum();
+        let triples: f64 = (0..4)
+            .map(|i| (0..4).filter(|&j| j != i).map(|j| t[j]).product::<f64>())
+            .sum();
+        let one = t.iter().sum::<f64>() / 4.0;
+        let four: f64 = t.iter().product();
+        Vec3::new(
+            0.3 * four - 0.012 * (pairs / 6.0),
+            triples - 0.24 * one,
+            0.3 * one,
+        )
+    };
+    let net = (0..5)
+        .flat_map(|i| {
+            let p = polar(std::array::from_fn(|j| if j < i { half } else { -half }));
+            [p - Vec3::Z, p + Vec3::Z]
+        })
+        .collect();
+    let knots = ([[-half; 5], [half; 5]].concat(), vec![-1.0, -1.0, 1.0, 1.0]);
+    let sheet = NurbsSurface::new((4, 1), knots, (5, 2), net, None).unwrap();
+    let sheet = Surface::Nurbs(Box::new(sheet));
+    let plane = Surface::Plane(Plane {
+        frame: Frame::WORLD,
+    });
+    let region = Aabb {
+        min: Vec3::new(-1.0, -1.0, -1.0),
+        max: Vec3::new(1.0, 1.0, 1.0),
+    };
+    let fold = 0.02_f64.sqrt();
+    for off in [1e-12, 1e-10, 1e-9, 1e-8] {
+        let t = -fold * (1.0 + off);
+        let cusp = sheet.eval(t, -0.3 * t);
+        for (a, b) in [(&sheet, &plane), (&plane, &sheet)] {
+            let Ssi::Curves { curves, .. } = intersect(a, b, &region, &mut || vec![cusp]).unwrap()
+            else {
+                panic!("expected a plane section");
+            };
+            for t in [-0.25, -fold, 0.0, 0.1, fold] {
+                let q = Vec3::new(
+                    0.3 * t.powi(4) - 0.012 * t * t,
+                    4.0 * t.powi(3) - 0.24 * t,
+                    0.0,
+                );
+                assert!(
+                    curves
+                        .iter()
+                        .any(|c| super::csi::curve_distance(&c.curve, c.range, q).0
+                            <= crate::tol::LINEAR),
+                    "missed t={t} at offset {off}"
+                );
+            }
+        }
+    }
+}
+
 use super::{domain::continue_image, *};
 use crate::{
     geom::{Cylinder, Line, Plane},

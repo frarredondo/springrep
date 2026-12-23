@@ -13,6 +13,76 @@ use crate::{
     tol,
 };
 
+/// At a cusp the two arms leave in the same spatial direction. In the
+/// folded patch they leave in opposite directions along the level set
+/// of the signed distance to the other surface. Start each walk there.
+fn cusp_starts(
+    a: &Surface,
+    b: &Surface,
+    p: Point3,
+    uv: UvPair,
+    h_max: f64,
+) -> Option<[(Point3, UvPair, f64); 2]> {
+    for (s, at, other, ot, rev) in [(a, uv.0, b, uv.1, false), (b, uv.1, a, uv.0, true)] {
+        let Surface::Nurbs(n) = s else { continue };
+        if n.u_period().is_some() || n.v_period().is_some() {
+            continue;
+        }
+        let (_, du, dv) = s.d1(at.x, at.y);
+        if du.cross(dv).norm() > f64::EPSILON.sqrt() * du.norm() * dv.norm() {
+            continue;
+        }
+        let normal = other.normal(ot.x, ot.y);
+        let dir = Vec2::new(dv.dot(normal), -du.dot(normal));
+        let ((l, h), (i, j)) = n.domain();
+        let scale = (dir.x / (h - l)).hypot(dir.y / (j - i));
+        if scale == 0. {
+            continue;
+        }
+        let start = |side: f64| {
+            let mut step = 0.002;
+            for _ in 0..16 {
+                let d = dir * (side * step / scale);
+                step *= 0.5;
+                let q = at + d;
+                if !(l..=h).contains(&q.x) || !(i..=j).contains(&q.y) {
+                    continue;
+                }
+                let pt = s.eval(q.x, q.y);
+                let hint = if rev { (ot, q) } else { (q, ot) };
+                let Some((r, ruv)) = refine_onto_both_near(a, b, pt, Some(hint)) else {
+                    continue;
+                };
+                let x = if rev { ruv.1 } else { ruv.0 };
+                let error = x - q;
+                if (error.x / (h - l)).hypot(error.y / (j - i)) > step
+                    || r.dist(p) > h_max
+                    || r.dist(p) <= tol::LINEAR
+                {
+                    continue;
+                }
+                let Some(t) = tangent(a, b, ruv) else {
+                    continue;
+                };
+                if t.dot(r - p).abs() > MAX_TURN.cos() * r.dist(p) && joined(a, b, p, r, Some(ruv))
+                {
+                    return Some((r, ruv, t.dot(r - p).signum()));
+                }
+            }
+            None
+        };
+        let arms = [start(-1.)?, start(1.)?];
+        if (arms[0].0 - p)
+            .unit_or_zero()
+            .dot((arms[1].0 - p).unit_or_zero())
+            > MAX_TURN.cos()
+        {
+            return Some(arms);
+        }
+    }
+    None
+}
+
 /// The largest turn of the curve's tangent across one step, in radians.
 const MAX_TURN: f64 = 0.1;
 
@@ -188,6 +258,16 @@ fn skips_in_patch(
     for (s, at0, at1) in [(a, uv.0, ruv.0), (b, uv.1, ruv.1)] {
         let Surface::Nurbs(n) = s else { continue };
         let ((u0, u1), (v0, v1)) = n.domain();
+        if n.u_period().is_none() && n.v_period().is_none() && super::arrange::folded(s, at0) {
+            // A step over two folds can have matching tangents at both
+            // ends. Halve it if the intervening sheet runs backwards.
+            let mid = (at0 + at1) * 0.5;
+            let (_, du, dv) = s.d1(mid.x, mid.y);
+            let d = at1 - at0;
+            if (du * d.x + dv * d.y).dot(r - p) < 0.0 {
+                return true;
+            }
+        }
         let (Some(d0), Some(d1)) = (rates(s, at0, t), rates(s, at1, tr)) else {
             continue;
         };
@@ -1012,6 +1092,18 @@ fn walk_branches(
             }
         });
         if seen {
+            continue;
+        }
+        if kind == Walk::Traced
+            && let Some(arms) = cusp_starts(a, b, p, uv, h_max)
+        {
+            for (r, ruv, sign) in arms {
+                let (mut pts, _, end) =
+                    walk(a, b, region, (r, ruv), sign, h_max, &seed_pts, kind, leave);
+                crossings.extend(end);
+                pts.insert(0, (p, uv));
+                branches.push(Branch::new(pts, false, end.into_iter().collect()));
+            }
             continue;
         }
         let br = branch(

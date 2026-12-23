@@ -28,6 +28,9 @@ along a parallel returns that tangent arc (#874).
 `check` reports an elliptical edge whose image jumps between sides of
 a circular extrusion without reaching its outline (#935).
 
+Tracing from a cusp on a folded spline follows both arms without
+skipping a nearby second cusp (#976).
+
 Merging grazing meetings on an edge keeps the adjoining pieces joined,
 so a ring touching a splined bore retains its full seam and volume (#930).
 

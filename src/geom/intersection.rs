@@ -840,13 +840,17 @@ impl IntersectionCurve {
                 }
                 let (n0, n1) = (&nodes[i], &nodes[next_of(i)]);
                 let [m, d, _] = approx.eval_ders(0.5 * (params[i] + params[i + 1]), 1);
-                let (h0, h1) = (heading(n0), heading(n1));
+                // At a cusp the singular sheet gives no reliable heading.
+                // Project from the regular end to stay on this arm of the fold.
+                let endpoint = |n: &Node| regular(n.uv).then(|| heading(n));
+                let (h0, h1) = (endpoint(n0), endpoint(n1));
+                let near = if h0.is_none() { n1.uv } else { n0.uv };
                 // Where the surfaces are nearly tangent, two branches bound a thin lens between
                 // them, and a point off the curve by little is near both; the other branch runs
                 // the other way, so a point heading against its neighbours is on it.
                 let along = |n: &Node| {
                     let h = heading(n);
-                    [h0, h1].iter().all(|e| {
+                    [h0, h1].iter().flatten().all(|e| {
                         e.norm() <= tol::TANGENT || h.norm() <= tol::TANGENT || h.dot(*e) >= 0.0
                     })
                 };
@@ -857,7 +861,7 @@ impl IntersectionCurve {
                 ];
                 // From the neighbour's parameters first; from scratch where those settle on the
                 // other branch of a lens.
-                let q = [Some(n0.uv), None]
+                let q = [Some(near), None]
                     .into_iter()
                     .flat_map(|hint| tries.iter().map(move |&(x, dir)| (x, dir, hint)))
                     .filter_map(|(x, dir, hint)| {
@@ -872,7 +876,7 @@ impl IntersectionCurve {
                             .filter(|n| on_both(n.p, Some(n.uv)))
                             .find(along)
                     })
-                    .or_else(|| between(m, Some(n0.uv)))
+                    .or_else(|| between(m, Some(near)))
                     .ok_or_else(failed)?;
                 next.push(q);
             }
