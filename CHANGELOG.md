@@ -47,6 +47,10 @@ the rim turns back on a shallow bore. The floor's curve on the bore was not cut
 where it leaves the bore's face into the hole, and the cut failed with edges
 used by one face (#891).
 
+Projection onto a circular extrusion uses its elliptical outline along
+the rulings, keeping the two sides of a thin oblique slot end distinct
+when cutting a plate (#934, #935).
+
 `boolean::imprint` proves a face of a surface of revolution lies on a spline
 surface that writes the same turn as rational quadratic arcs at knots of its
 own, as revolved faces are often written in files, either way round. The turn

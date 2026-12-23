@@ -12,6 +12,27 @@ use crate::{
     tol,
 };
 
+/// Seen along the rulings a circle projects to an ellipse. The radius
+/// square to the rulings keeps its length, the other is foreshortened
+/// by the cosine with the circle axis. Solve in that view even when
+/// the two sides are closer than the linear tolerance.
+fn circular_shadow(e: &Extrusion, p: Point3) -> Option<Vec2> {
+    let Curve::Circle(c) = &e.curve else {
+        return None;
+    };
+    let f = c.frame;
+    let cos = f.z.dot(e.dir);
+    if cos.abs() <= tol::ANGULAR {
+        return None;
+    }
+    let x = f.z.cross(e.dir).unit()?;
+    let y = e.dir.cross(x) * cos.signum();
+    let d = p - f.origin;
+    let t = super::curve::ellipse_nearest(c.radius, c.radius * cos.abs(), d.dot(x), d.dot(y));
+    let u = t + x.dot(f.y).atan2(x.dot(f.x));
+    Some(Vec2::new(u, (p - e.curve.eval(u)).dot(e.dir)))
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Plane {
     pub frame: Frame,
@@ -742,6 +763,9 @@ impl Surface {
                 self.refine_projection(p, std::iter::once(Vec2::new(u, v)))
             }
             Surface::Extrusion(s) => {
+                if let Some(uv) = circular_shadow(s, p) {
+                    return uv;
+                }
                 if let Curve::Nurbs(c) = &s.curve
                     && let Some(seed) = nurbs_extrusion_seed(c, s.dir, p)
                 {
@@ -1018,6 +1042,11 @@ impl Surface {
     /// [`Surface::project_near_raw`], with `global` for the nearest point, [`Surface::project`]'s,
     /// where the walk from `hint` does not settle it.
     fn project_near_raw_by(&self, p: Point3, hint: Vec2, global: impl Fn(Point3) -> Vec2) -> Vec2 {
+        if let Surface::Extrusion(e) = self
+            && let Some(uv) = circular_shadow(e, p)
+        {
+            return uv;
+        }
         match self {
             // A point on the surface near the hint is found by Newton from the hint alone; the
             // global seed search is needed only when that lands off the surface.
