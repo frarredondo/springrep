@@ -1596,10 +1596,10 @@ fn behind_itself(
 /// parameters to have `c`'s; `None` where `range` runs past an open spline's ends, or past the two
 /// turns a closed one is unrolled over.
 fn projected_spline(c: &Curve, range: (f64, f64), view: &Frame) -> Option<(Spline, f64)> {
-    let to_view = view.to_transform().inverse();
+    let to_view = || view.to_transform().inverse();
     let mut spline = match c {
-        Curve::Nurbs(n) => Spline::nurbs(&n.transformed(&to_view), false),
-        _ => Spline::bspline(&c.spline()?.transformed(&to_view), false),
+        Curve::Nurbs(n) => Spline::nurbs(&n.transformed(&to_view()), false),
+        _ => Spline::bspline(&c.spline()?.transformed(&to_view()), false),
     };
     let (lo, hi) = (range.0.min(range.1), range.0.max(range.1));
     let (first, last) = c.domain();
