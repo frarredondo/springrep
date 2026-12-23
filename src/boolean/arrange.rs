@@ -5,7 +5,7 @@
 use std::f64::consts::TAU;
 
 use super::domain::{Domain, Sampler, Trim, UvMap, direction_angle, polygon_area, wrap_angle};
-use crate::hash::{HashMap, HashSet};
+use crate::hash::HashMap;
 use crate::{Error, Result, geom::Surface, math::Vec2};
 
 /// How far apart, in mm along the surface, two parameter-plane images of one vertex may be and
@@ -136,7 +136,17 @@ impl Graph<'_> {
         let at = |w: Vec2| self.surface.eval(w.x, w.y);
         let (x, y, m) = (at(a), at(b), at(a.lerp(b, 0.5)));
         let s = self.surface;
-        x.dist(y) <= gap && x.dist(m) <= gap && y.dist(m) <= gap && folded(s, a) && folded(s, b)
+        // Even beside a fold the two images can belong to distinct
+        // sheets. The edge ending here need not use this face twice.
+        x.dist(y) <= gap
+            && x.dist(m) <= gap
+            && y.dist(m) <= gap
+            && folded(s, a)
+            && folded(s, b)
+            && match s {
+                Surface::Nurbs(n) => super::fold::one_place(n, a, b),
+                _ => true,
+            }
     }
 }
 
@@ -377,13 +387,9 @@ pub(crate) fn split_sampled(
         .map(|lp| without_spikes(lp, &g, held))
         .filter(|lp| !lp.is_empty())
         .collect();
-    let mut held_ends = HashSet::default();
     let mut hs: Vec<Trim> = Vec::new();
     let mut twin: Vec<Option<usize>> = Vec::new();
     for tr in boundary.into_iter().flatten() {
-        if held(tr.piece) {
-            held_ends.extend([tr.v0, tr.v1]);
-        }
         hs.push(tr);
         twin.push(None);
     }
@@ -401,16 +407,7 @@ pub(crate) fn split_sampled(
         hs.iter().flat_map(|h| [(h.v0, h.uv0), (h.v1, h.uv1)]),
         &|v, p, uv| {
             let gap = NODE_GAP.max(2.0 * vertex_tol(v));
-            // At the end of an edge the face uses on both sides, a
-            // short excursion between sheets can fit inside NODE_GAP.
-            // Join distant images there only if the path between them
-            // stays within the modeling tolerance of one point.
-            if g.metric(p, uv) <= gap {
-                return true;
-            }
-            g.one_place(p, uv, gap)
-                && (!held_ends.contains(&v)
-                    || matches!(surface, Surface::Nurbs(s) if super::fold::one_place(s, p, uv)))
+            g.metric(p, uv) <= gap || g.one_place(p, uv, gap)
         },
     );
     let start: Vec<usize> = ends.iter().step_by(2).copied().collect();
@@ -639,6 +636,35 @@ mod tests {
     use std::f64::consts::PI;
 
     use super::*;
+
+    #[test]
+    fn a_short_excursion_between_sheets_is_not_one_node() {
+        use crate::{geom::NurbsSurface, math::Vec3};
+        // (u+v, u², 4e-5 u) at (±t, ∓t): the ends are 8e-5 t
+        // apart, while the path passes t² below both at its middle.
+        let net = [(-1., 1.), (0., -1.), (1., 1.)]
+            .into_iter()
+            .flat_map(|(u, y)| [-1., 1.].map(|v| Vec3::new(u + v, y, 4e-5 * u)))
+            .collect();
+        let surface = Surface::Nurbs(Box::new(
+            NurbsSurface::new(
+                (2, 1),
+                (vec![-1., -1., -1., 1., 1., 1.], vec![-1., -1., 1., 1.]),
+                (3, 2),
+                net,
+                None,
+            )
+            .unwrap(),
+        ));
+        let g = Graph {
+            surface: &surface,
+            sigma: 1.,
+            scale: Vec2::new(1., 1.),
+        };
+        let joined = |t: f64| g.one_place(Vec2::new(t, -t), Vec2::new(-t, t), NODE_GAP);
+        assert!(!joined(1e-3));
+        assert!(joined(1e-4));
+    }
 
     // Nodes found through each vertex's own list are those a search of every node in order finds:
     // random ends of a few vertices, near when within a random reach of each other.

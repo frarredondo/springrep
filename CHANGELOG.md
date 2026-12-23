@@ -20,8 +20,8 @@ have a face of it. A loop more than the linear tolerance off the surface is
 refused as invalid. `sew::sew` refuses a piece with no loop as invalid too,
 where it panicked (#666).
 
-Cutting a face away from a short edge it uses on both sides keeps the
-two sides distinct beside a pinch (#931).
+Cutting a spline face keeps the two sides distinct beside a pinch,
+including where a short edge ends between different faces (#931).
 
 `edit::offset` can shrink a block with rounded edges and a shallow blind
 bore even when the round's slab cannot be built (#902).

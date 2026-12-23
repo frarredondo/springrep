@@ -3135,6 +3135,14 @@ fn balls_revolved_from_conic_arcs_touching_pole_to_pole_meet_at_one_vertex() {
 /// a teardrop that crosses itself at (0, s), planed off above y = foot + k·(s − foot). Its wall
 /// meets itself along the edge from the origin to (0, foot, foot).
 fn horn(c: f64, k: f64, foot: f64) -> Brep {
+    horn_with_end(c, k, foot, None)
+}
+
+/// With a width scale, clip the horn at s = foot and cap it there.
+/// Instead of a crease used twice the wall now has a closed edge
+/// running from one image of the vertex to the other.
+fn horn_with_end(c: f64, k: f64, foot: f64, clip: Option<f64>) -> Brep {
+    let wide = clip.unwrap_or(1.0);
     use crate::geom::{BSpline, NurbsSurface};
     use crate::topo::{CoedgeSpec, FaceName, PCurve};
     // The spline of degree 3 over [a, b] with this value and derivative.
@@ -3162,8 +3170,8 @@ fn horn(c: f64, k: f64, foot: f64) -> Brep {
         let f = |t: f64| {
             let s = w + c * t;
             (
-                Vec3::new(t * t * t - s * t, t * t, s),
-                Vec3::new(3.0 * t * t - s - c * t, 2.0 * t, c),
+                Vec3::new(wide * (t * t * t - s * t), t * t, s),
+                Vec3::new(wide * (3.0 * t * t - s - c * t), 2.0 * t, c),
             )
         };
         cubic(&f, a, b)
@@ -3177,31 +3185,46 @@ fn horn(c: f64, k: f64, foot: f64) -> Brep {
     let wall = NurbsSurface::new((3, 1), knots, (4, 2), net, None).unwrap();
 
     let (root, top) = (foot.sqrt(), (foot + k * (1.0 - foot)).sqrt());
+    let side = |t: f64| {
+        let (s, ds) = (foot + (t * t - foot) / k, 2.0 * t / k);
+        (
+            Vec3::new(wide * (t * t * t - s * t), t * t, s),
+            Vec3::new(wide * (3.0 * t * t - s - ds * t), 2.0 * t, ds),
+        )
+    };
+    let end = |t: f64| {
+        (
+            Vec3::new(wide * (t * t * t - t), t * t, 1.0),
+            Vec3::new(wide * (3.0 * t * t - 1.0), 2.0 * t, 0.0),
+        )
+    };
+    let start = |t: f64| {
+        (
+            Vec3::new(wide * (t * t * t - foot * t), t * t, foot),
+            Vec3::new(wide * (3.0 * t * t - foot), 2.0 * t, 0.0),
+        )
+    };
+
     let crease = |t: f64| {
         (
             Vec3::new(0.0, t * t, t * t),
             Vec3::new(0.0, 2.0 * t, 2.0 * t),
         )
     };
-    let side = |t: f64| {
-        let (s, ds) = (foot + (t * t - foot) / k, 2.0 * t / k);
-        (
-            Vec3::new(t * t * t - s * t, t * t, s),
-            Vec3::new(3.0 * t * t - s - ds * t, 2.0 * t, ds),
-        )
-    };
-    let end = |t: f64| {
-        (
-            Vec3::new(t * t * t - t, t * t, 1.0),
-            Vec3::new(3.0 * t * t - 1.0, 2.0 * t, 0.0),
-        )
-    };
-
     let mut horn = Brep::new();
-    let [o, f, r, l] =
-        [Vec3::ZERO, crease(root).0, end(top).0, end(-top).0].map(|x| horn.add_vertex(x));
+    let origin = clip.is_none().then(|| horn.add_vertex(Vec3::ZERO));
+    let node = if clip.is_some() {
+        Vec3::new(0.0, foot, foot)
+    } else {
+        crease(root).0
+    };
+    let [f, r, l] = [node, end(top).0, end(-top).0].map(|x| horn.add_vertex(x));
     let ridge_line = Line::through(end(top).0, end(-top).0).unwrap();
-    let e_crease = horn.add_edge(curve(&crease, 0.0, root), (0.0, root), o, f);
+    let base = if let Some(o) = origin {
+        horn.add_edge(curve(&crease, 0.0, root), (0.0, root), o, f)
+    } else {
+        horn.add_edge(curve(&start, -root, root), (-root, root), f, f)
+    };
     let e_right = horn.add_edge(curve(&side, root, top), (root, top), f, r);
     let e_left = horn.add_edge(curve(&side, -top, -root), (-top, -root), l, f);
     let e_end = horn.add_edge(curve(&end, -top, top), (-top, top), l, r);
@@ -3209,7 +3232,7 @@ fn horn(c: f64, k: f64, foot: f64) -> Brep {
 
     let name = |n: &str| [FaceName::new("horn", n)];
     let wall = horn.add_face(Surface::Nurbs(Box::new(wall)), true, name("wall"));
-    let ridge_at = Frame::new(crease(root).0, Vec3::new(0.0, 1.0, -k), Vec3::X).unwrap();
+    let ridge_at = Frame::new(node, Vec3::new(0.0, 1.0, -k), Vec3::X).unwrap();
     let ridge = horn.add_face(
         Surface::Plane(Plane { frame: ridge_at }),
         false,
@@ -3223,16 +3246,21 @@ fn horn(c: f64, k: f64, foot: f64) -> Brep {
         pcurve,
     };
     let s_of = [foot - foot / k, -c, 1.0 / k];
-    horn.add_loop(
-        wall,
-        vec![
-            use_of(e_crease, false, param([0.0, c, 1.0], 0.0, root, -1.0)),
-            use_of(e_left, true, param(s_of, -top, -root, 1.0)),
-            use_of(e_end, false, param([1.0, -c, 0.0], -top, top, 1.0)),
-            use_of(e_right, true, param(s_of, root, top, 1.0)),
-            use_of(e_crease, true, param([0.0, -c, 1.0], 0.0, root, 1.0)),
-        ],
-    );
+    let mut outline = vec![
+        use_of(e_left, true, param(s_of, -top, -root, 1.0)),
+        use_of(e_end, false, param([1.0, -c, 0.0], -top, top, 1.0)),
+        use_of(e_right, true, param(s_of, root, top, 1.0)),
+    ];
+    if clip.is_some() {
+        outline.push(use_of(base, true, param([foot, -c, 0.0], -root, root, 1.0)));
+    } else {
+        outline.insert(
+            0,
+            use_of(base, false, param([0.0, c, 1.0], 0.0, root, -1.0)),
+        );
+        outline.push(use_of(base, true, param([0.0, -c, 1.0], 0.0, root, 1.0)));
+    }
+    horn.add_loop(wall, outline);
     let flat = |frame: &Frame, p: Vec3| {
         let d = p - frame.origin;
         PCurve::Projected {
@@ -3242,7 +3270,7 @@ fn horn(c: f64, k: f64, foot: f64) -> Brep {
     horn.add_loop(
         ridge,
         vec![
-            use_of(e_right, false, flat(&ridge_at, crease(root).0)),
+            use_of(e_right, false, flat(&ridge_at, node)),
             use_of(e_ridge, false, flat(&ridge_at, end(top).0)),
             use_of(e_left, false, flat(&ridge_at, end(-top).0)),
         ],
@@ -3254,9 +3282,39 @@ fn horn(c: f64, k: f64, foot: f64) -> Brep {
             use_of(e_ridge, true, flat(&end_at, end(-top).0)),
         ],
     );
-    let shell = horn.add_shell(vec![wall, ridge, cap]);
+    let mut faces = vec![wall, ridge, cap];
+    if clip.is_some() {
+        let start_at = Frame::new(node, -Vec3::Z, Vec3::X).unwrap();
+        let foot_cap = horn.add_face(
+            Surface::Plane(Plane { frame: start_at }),
+            false,
+            name("start"),
+        );
+        horn.add_loop(foot_cap, vec![use_of(base, false, flat(&start_at, node))]);
+        faces.push(foot_cap);
+    }
+    let shell = horn.add_shell(faces);
     horn.add_solid(vec![shell]);
     horn
+}
+
+#[test]
+fn a_wall_passing_a_vertex_twice_with_a_short_edge_between_is_cut_away_from_it() {
+    let (wide, k, foot) = (100.0, 0.5f64, 5e-6);
+    let horn = horn_with_end(1.0, k, foot, Some(wide));
+    assert_eq!(crate::check::check(&horn), []);
+    // A section's area is wide·(4/3 s·y^(3/2) - 4/5 y^(5/2)), y = k·s + d being the ridge there.
+    let d = (1.0 - k) * foot;
+    let primitive = |y: f64| {
+        (4.0 / (3.0 * k) - 0.8) * y.powf(3.5) / (3.5 * k) - 4.0 * d * y.powf(2.5) / (7.5 * k * k)
+    };
+    let to = |s: f64| wide * (primitive(k * s + d) - primitive(foot));
+    assert!((measure::volume(&horn) - to(1.0)).abs() <= 1e-9);
+    let upper = block([-200.0, -2.0, 0.5], [200.0, 2.0, 2.5]);
+    let low = difference(&horn, &upper).unwrap();
+    assert_eq!(crate::check::check(&low), []);
+    let (got, want) = (measure::volume(&low), to(0.5));
+    assert!((got - want).abs() <= 1e-7, "{got} against {want}");
 }
 
 // A solid whose wall meets itself along one edge from a pinch point, cut in half far from it. The
