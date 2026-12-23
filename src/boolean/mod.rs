@@ -30,12 +30,14 @@ mod same;
 pub(crate) mod sew;
 pub(crate) mod simplify;
 mod snap;
+mod split_faces;
 pub(crate) mod ssi;
 pub(crate) mod twins;
 mod unify;
 
 pub use imprint::{Contact, Glue, Imprinted, imprint};
 pub use plane::{half_space, split};
+pub use split_faces::{SplitFaces, split_faces};
 pub use ssi::same_domain;
 pub use unify::unify;
 pub(crate) use unify::unify_in;
@@ -3725,12 +3727,9 @@ impl<'a> Work<'a> {
         bases
     }
 
-    /// Step 3: every face split into pieces.
-    /// Also returns the pieces of poles that cuts end on, numbered after the other pieces, and
-    /// whether each face came through whole: no cut crosses it and none of its edges is split or
-    /// stands in for another, so its one piece has exactly the input face's geometry.
-    #[allow(clippy::type_complexity)]
-    fn split_faces(&self) -> Result<(Vec<Vec<Vec<Vec<Trim>>>>, Vec<PieceGeom>, Vec<bool>)> {
+    /// The canonical pieces that cut each face: the intersection curves and the other solid's edges
+    /// inside it.
+    fn face_cuts(&self) -> Vec<BTreeSet<usize>> {
         let mut cuts: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); self.faces.len()];
         for (pi, fs) in self.cut_faces.iter().enumerate() {
             for &f in fs {
@@ -3752,55 +3751,48 @@ impl<'a> Work<'a> {
                 }
             }
         }
+        cuts
+    }
+
+    /// The pieces each canonical piece stands for.
+    fn members(&self) -> HashMap<usize, Vec<usize>> {
         let mut members: HashMap<usize, Vec<usize>> = HashMap::default();
         for (pi, &c) in self.canon.iter().enumerate() {
             members.entry(c).or_default().push(pi);
         }
+        members
+    }
+
+    /// The canonical pieces of each edge face `fi` uses on both sides: its seams, and any contact
+    /// it holds.
+    fn held_pieces(&self, fi: usize) -> HashSet<usize> {
+        let face = &self.faces[fi];
+        let b = self.breps[face.side];
+        let mut uses: HashMap<EdgeId, usize> = HashMap::default();
+        for &lp in &b.face(face.id).loops {
+            for &c in &b.lp(lp).coedges {
+                *uses.entry(b.coedge(c).edge).or_default() += 1;
+            }
+        }
+        let twice = uses.into_iter().filter(|&(_, n)| n == 2);
+        twice
+            .flat_map(|(e, _)| &self.base_pieces[self.edge_base[face.side][e.index()]])
+            .map(|&pi| self.canon[pi])
+            .collect()
+    }
+
+    /// Step 3: every face split into pieces.
+    /// Also returns the pieces of poles that cuts end on, numbered after the other pieces, and
+    /// whether each face came through whole ([`Work::split_face`]).
+    #[allow(clippy::type_complexity)]
+    fn split_faces(&self) -> Result<(Vec<Vec<Vec<Vec<Trim>>>>, Vec<PieceGeom>, Vec<bool>)> {
+        let cuts = self.face_cuts();
+        let members = self.members();
         let mut out = Vec::with_capacity(self.faces.len());
         let mut poles: Vec<PieceGeom> = Vec::new();
         let mut intact = Vec::with_capacity(self.faces.len());
         for (fi, face_cuts) in self.ctx.counting(Stage::Cutting, cuts.iter().enumerate()) {
             self.ctx.poll()?;
-            let mut boundary = self.boundary_trims(fi);
-            let on_boundary: BTreeSet<usize> = boundary.iter().flatten().map(|t| t.piece).collect();
-            let trims: Vec<Trim> = face_cuts
-                .iter()
-                .filter(|ci| !on_boundary.contains(ci))
-                .map(|&ci| self.cut_trim(fi, ci))
-                .collect();
-            let next_id = self.pieces.len() + poles.len();
-            let made = split_poles(&mut boundary, &trims, next_id);
-            // Each of its edges whole and its own: where an edge lies along one of the other
-            // input, the piece both take is one of the two, and on the other's the face runs
-            // along another curve over another range, which its memo knows nothing of. A trim
-            // names the piece taken, so the edge's own is looked up. So is an edge whose one piece
-            // runs over another range than the edge's, as where its end is moved onto a vertex of
-            // the other input a hair from its own: the memo holds the edge's parameters.
-            let own = {
-                let face = &self.faces[fi];
-                let b = self.breps[face.side];
-                b.face(face.id).loops.iter().all(|&lp| {
-                    b.lp(lp).coedges.iter().all(|&c| {
-                        let e = b.coedge(c).edge;
-                        let bi = self.edge_base[face.side][e.index()];
-                        let ps = &self.base_pieces[bi];
-                        ps.len() == 1
-                            && self.canon[ps[0]] == ps[0]
-                            && self.pieces[ps[0]].range == b.edge(e).range
-                    })
-                })
-            };
-            let whole = trims.is_empty() && made.is_empty() && own;
-            let sequence = |loops: &[Vec<Trim>]| -> Vec<Vec<usize>> {
-                loops
-                    .iter()
-                    .map(|l| l.iter().map(|t| t.piece).collect())
-                    .collect()
-            };
-            let before = whole.then(|| sequence(&boundary));
-            poles.extend(made);
-            let face = &self.faces[fi];
-            let vertex_tol = |v: usize| self.vtol.get(v).copied().unwrap_or(tol::LINEAR);
             // A contact may end inside the face: a tangent curve, or an edge of the other solid
             // lying on it.
             let slit = |ci: usize| {
@@ -3812,39 +3804,82 @@ impl<'a> Work<'a> {
                     })
                 })
             };
-            // The pieces of each edge the face uses on both sides, as it does a contact it holds.
-            let held: HashSet<usize> = {
-                let b = self.breps[face.side];
-                let mut uses: HashMap<EdgeId, usize> = HashMap::default();
-                for &lp in &b.face(face.id).loops {
-                    for &c in &b.lp(lp).coedges {
-                        *uses.entry(b.coedge(c).edge).or_default() += 1;
-                    }
-                }
-                let twice = uses.into_iter().filter(|&(_, n)| n == 2);
-                twice
-                    .flat_map(|(e, _)| &self.base_pieces[self.edge_base[face.side][e.index()]])
-                    .map(|&pi| self.canon[pi])
-                    .collect()
-            };
-            let regions = arrange::split_sampled(
-                &face.dom.surface,
-                face.dom.reversed,
-                boundary,
-                trims,
-                &vertex_tol,
-                &slit,
-                &|pi| held.contains(&pi),
-                &self.sampler,
-            )
-            .map_err(|e| self.at_faces(e, &[fi]))?;
-            intact.push(match before {
-                Some(b) => regions.len() == 1 && sequence(&regions[0]) == b,
-                None => false,
-            });
+            let next_id = self.pieces.len() + poles.len();
+            let (regions, made, whole) = self.split_face(fi, face_cuts, next_id, &slit)?;
+            poles.extend(made);
+            intact.push(whole);
             out.push(regions);
         }
         Ok((out, poles, intact))
+    }
+
+    /// Face `fi` split by the canonical pieces `face_cuts`, of which those `slit` names may end
+    /// inside it. Also returns the pieces of poles the cuts end on, numbered from `next_id`, and
+    /// whether the face came through whole: no cut crosses it and none of its edges is split or
+    /// stands in for another, so its one piece has exactly the input face's geometry.
+    #[allow(clippy::type_complexity)]
+    fn split_face(
+        &self,
+        fi: usize,
+        face_cuts: &BTreeSet<usize>,
+        next_id: usize,
+        slit: &dyn Fn(usize) -> bool,
+    ) -> Result<(Vec<Vec<Vec<Trim>>>, Vec<PieceGeom>, bool)> {
+        let mut boundary = self.boundary_trims(fi);
+        let on_boundary: BTreeSet<usize> = boundary.iter().flatten().map(|t| t.piece).collect();
+        let trims: Vec<Trim> = face_cuts
+            .iter()
+            .filter(|ci| !on_boundary.contains(ci))
+            .map(|&ci| self.cut_trim(fi, ci))
+            .collect();
+        let made = split_poles(&mut boundary, &trims, next_id);
+        // Each of its edges whole and its own: where an edge lies along one of the other
+        // input, the piece both take is one of the two, and on the other's the face runs
+        // along another curve over another range, which its memo knows nothing of. A trim
+        // names the piece taken, so the edge's own is looked up. So is an edge whose one piece
+        // runs over another range than the edge's, as where its end is moved onto a vertex of
+        // the other input a hair from its own: the memo holds the edge's parameters.
+        let own = {
+            let face = &self.faces[fi];
+            let b = self.breps[face.side];
+            b.face(face.id).loops.iter().all(|&lp| {
+                b.lp(lp).coedges.iter().all(|&c| {
+                    let e = b.coedge(c).edge;
+                    let bi = self.edge_base[face.side][e.index()];
+                    let ps = &self.base_pieces[bi];
+                    ps.len() == 1
+                        && self.canon[ps[0]] == ps[0]
+                        && self.pieces[ps[0]].range == b.edge(e).range
+                })
+            })
+        };
+        let whole = trims.is_empty() && made.is_empty() && own;
+        let sequence = |loops: &[Vec<Trim>]| -> Vec<Vec<usize>> {
+            loops
+                .iter()
+                .map(|l| l.iter().map(|t| t.piece).collect())
+                .collect()
+        };
+        let before = whole.then(|| sequence(&boundary));
+        let face = &self.faces[fi];
+        let vertex_tol = |v: usize| self.vtol.get(v).copied().unwrap_or(tol::LINEAR);
+        let held = self.held_pieces(fi);
+        let regions = arrange::split_sampled(
+            &face.dom.surface,
+            face.dom.reversed,
+            boundary,
+            trims,
+            &vertex_tol,
+            slit,
+            &|pi| held.contains(&pi),
+            &self.sampler,
+        )
+        .map_err(|e| self.at_faces(e, &[fi]))?;
+        let intact = match before {
+            Some(b) => regions.len() == 1 && sequence(&regions[0]) == b,
+            None => false,
+        };
+        Ok((regions, made, intact))
     }
 
     /// Step 4: each piece of face classified and kept or dropped.

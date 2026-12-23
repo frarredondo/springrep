@@ -694,6 +694,23 @@ copy of each face, and the sewn parts are checked the same way, each answer in i
 imprint is the same on any number. Two analytic faces are compared in closed form, quicker than a
 thread starts, so an imprint with fewer than two pairs of other faces samples on the calling thread.
 
+### Splitting faces
+
+[`boolean::split_faces`](../src/boolean/split_faces.rs) cuts chosen faces of a solid along the
+curves where a tool meets them, and keeps every piece. It runs the boolean's steps 1 to 3 on the
+solid and the tool. The faces not chosen, and the edges around none of the chosen, are given empty
+boxes first, so they meet nothing. Nothing is classified: the solid is sewn back to its own shells,
+as an imprinted part is.
+
+The arrangement opens a closed face at its seams, so a cut across a seam gives regions that end
+there though the tool does not. Regions either side of a stretch of seam the tool does not run along
+are one piece, and are merged as a boolean merges faces on one surface. A cut with one piece on both
+sides divides nothing. It is left out, the edges are joined again where only such cuts split them,
+and the face is split by the rest. A chosen face with no cut left stays whole. Where that is every
+one of them, the tool is refused as `Error::InvalidInput`. `SplitFaces::sources` gives the input
+face of each face of the result, as `Imprinted::sources` does: the names can't, since all pieces of
+a face share them and other faces may too.
+
 ### Solids that are each other
 
 Before any of this, a solid of one input that is a solid of the other, every vertex, edge and face

@@ -235,7 +235,7 @@ fn period_shift(s: &Surface, uv: Vec2, to: Vec2) -> Vec2 {
 
 /// How far apart two parameter-plane points are, in mm along the surface where it has extent and
 /// in parameter units where it does not, so two places on a pole stay apart.
-fn uv_gap(s: &Surface, a: Vec2, b: Vec2) -> f64 {
+pub(super) fn uv_gap(s: &Surface, a: Vec2, b: Vec2) -> f64 {
     let (_, su, sv) = s.d1(a.x, a.y);
     (a.x - b.x).abs() * su.norm().max(1.0) + (a.y - b.y).abs() * sv.norm().max(1.0)
 }
@@ -337,7 +337,7 @@ pub(super) fn uv_affine(base: &Surface, m: &Surface) -> Option<UvAffine> {
 /// first's by more than the edge's tolerance: two surfaces within the tolerance of each other are
 /// one domain, but a member's edges lie on its own surface, and on the first's only to within the
 /// gap between the two, which alone can take up the whole tolerance.
-fn merge_group(
+pub(super) fn merge_group(
     faces: &[OutFace],
     group: &[usize],
     vtol: &[f64],
