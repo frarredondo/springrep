@@ -910,8 +910,8 @@ fn grazing_angles(view: Vec3, half_angle: f64) -> Option<[f64; 2]> {
 /// the face's loops cross them, the great circle of a ball, circles of a ring torus seen along or
 /// square to its axis within `tol::ANGULAR` and its two branches from any other view, parallels
 /// and meridians of a revolution seen along or square to its axis within `tol::ANGULAR` and its
-/// branches from any other view, the rulings and branches of a ruled face, and the branches and
-/// loops of a spline face. Spindle and horn tori and planes have none drawn.
+/// branches from any other view, the rulings and branches of a ruled face, and the branches, loops
+/// and creases of a spline face. Spindle and horn tori and planes have none drawn.
 fn outlines(
     ctx: &Ctx,
     b: &Brep,

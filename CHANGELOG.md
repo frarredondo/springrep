@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+`draw::scene` and `draw::hidden_lines` draw the outline of a spline face where
+it runs along a crease in the face, as on a lofted tube seen square to its plane
+of symmetry or a loft over a spline with a corner in it. It was left out (#974).
+
 Tracing the intersection of a swept spline and a cylinder now keeps
 nearby branches separate where they run together in space but in
 opposite directions on the spline. A ring torus grazing a spline
