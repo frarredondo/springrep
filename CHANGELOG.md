@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+Checking a solid searches where its edges meet a surface of revolution, an
+extrusion or a ruled surface on several threads, as it searches spline faces,
+with the same result on any number of threads. The check that ends an imprint of
+a torus cut into sectors from a spline profile no longer runs those searches one
+by one (#982).
+
 `face_area` and `volume` keep a trim loop closed when a short edge runs
 close to a side of a spline patch but ends off it in parameters (#978).
 
