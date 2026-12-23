@@ -34,6 +34,9 @@ across a reversal of the intersection tangent (#874).
 `check` reports an elliptical edge whose image jumps between sides of
 a circular extrusion without reaching its outline (#935).
 
+Two polynomial spline faces that cross along a common side with the
+same parameter can keep the full side through an isolated tangency (#977).
+
 Tracing from a cusp on a folded spline follows both arms without
 skipping a nearby second cusp (#976).
 
