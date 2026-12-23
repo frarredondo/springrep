@@ -51,6 +51,9 @@ including where a short edge ends between different faces (#931).
 Beside a spline fold, a cut can join two images within the vertex's
 own tolerance, including on a rational patch (#985).
 
+An edge projected from a spline fold can leave the domain side into
+the face, keeping the area and volume of a solid read from STEP (#994).
+
 `edit::offset` can shrink a block with rounded edges and a shallow blind
 bore even when the round's slab cannot be built (#902).
 

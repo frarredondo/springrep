@@ -4130,6 +4130,126 @@ fn assert_pcurves_follow(b: &Brep) {
     assert_eq!(text.matches("=PCURVE(").count(), 2 * edges);
 }
 
+// The top is (s + w², k·w⁴, s·w) for −1 ≤ s ≤ 0 and 0 ≤ w ≤ 1, with
+// s = u − v/4 and w = v. Both partials lie along x at the origin. The edge
+// s = 0 leaves there along y = k·x², beside the domain side v = 0. Its wall
+// stops short by up to 1e-4 mm, so the read replaces the edge's curve and
+// projects it. A projection along v = 0 misses part of the face.
+#[test]
+fn a_projected_edge_leaves_a_fold_into_the_patch() {
+    use crate::geom::{NurbsCurve, NurbsSurface};
+    use crate::sew::{Piece, Span, sew};
+    let k = 0.2;
+    let bezier = |d: usize| [vec![0.0; d + 1], vec![1.0; d + 1]].concat();
+    let row = |u: f64| {
+        // The blossom's values of v, v² and v⁴ at the four rows of a Bézier quartic.
+        let v = |j: usize| (j as f64 / 4.0, (j * j.saturating_sub(1)) as f64 / 12.0);
+        (0..5).map(move |j| {
+            let (e, q) = v(j);
+            Vec3::new(
+                u - 0.25 * e + q,
+                if j == 4 { k } else { 0.0 },
+                u * e - 0.25 * q,
+            )
+        })
+    };
+    let net = row(-1.0).chain(row(1.25)).collect();
+    let knots = (vec![-1.0, -1.0, 1.25, 1.25], bezier(4));
+    let top = NurbsSurface::new((1, 4), knots, (2, 5), net, None).unwrap();
+    // The outline: the side v = 0 to the fold, the parabola, the side v = 1, and back along s = −1.
+    let outline = [
+        vec![(-1.0, 0.0, 0.0), (0.0, 0.0, 0.0)],
+        vec![(0.0, 0.0, 0.0), (0.5, 0.0, 0.0), (1.0, k, 0.0)],
+        vec![(1.0, k, 0.0), (0.0, k, -1.0)],
+        vec![
+            (0.0, k, -1.0),
+            (-0.5, 0.0, -0.75),
+            (-5.0 / 6.0, 0.0, -0.5),
+            (-1.0, 0.0, -0.25),
+            (-1.0, 0.0, 0.0),
+        ],
+    ];
+    let side = |i: usize, foot: bool| -> Vec<Vec3> {
+        let at = |&(x, y, z): &(f64, f64, f64)| Vec3::new(x, if foot { -1.0 } else { y }, z);
+        outline[i].iter().map(at).collect()
+    };
+    let span = |i: usize, foot: bool| {
+        let c = NurbsCurve::new(
+            outline[i].len() - 1,
+            bezier(outline[i].len() - 1),
+            side(i, foot),
+            None,
+        );
+        Span::new(Curve::Nurbs(Box::new(c.unwrap())), 0.0, 1.0)
+    };
+    let wall = |i: usize, short: f64| {
+        let (n, mut head) = (outline[i].len(), side(i, false));
+        for p in &mut head[1..n - 1] {
+            p.y -= 2.0 * short;
+        }
+        let net = side(i, true)
+            .into_iter()
+            .zip(head)
+            .flat_map(|(p, q)| [p, q])
+            .collect();
+        NurbsSurface::new((n - 1, 1), (bezier(n - 1), bezier(1)), (n, 2), net, None).unwrap()
+    };
+    let mut pieces = vec![
+        Piece::bounded(
+            Surface::Nurbs(Box::new(top)),
+            vec![(0..4).map(|i| span(i, false)).collect()],
+            "top",
+        ),
+        Piece::planar(vec![(0..4).map(|i| span(i, true)).collect()], "low").unwrap(),
+    ];
+    pieces.extend((0..4).map(|i| Piece::whole(wall(i, 0.0), &format!("wall{i}")).unwrap()));
+    let mut b = sew(&pieces, crate::tol::LINEAR, "fold").unwrap();
+    // Integrate (1 + k·w⁴)(2w² − s) above the base y = −1. For area,
+    // integrate hypot(2w² − s, 4k·w³·sqrt(1 + w²)) in s analytically,
+    // then in w by Simpson's rule (256 and 512 panels agree to 1e-10).
+    let exact = 7.0 / 6.0 + k * (2.0 / 7.0 + 0.1);
+    let area = |b: &Brep| measure::face_area(b, b.face_ids().next().unwrap());
+    let sound = 1.20656297562;
+    assert!((area(&b) - sound).abs() < 1e-7);
+    assert!(check::check(&b).is_empty() && (measure::volume(&b) - exact).abs() < 1e-7);
+    let f = b.face_ids().nth(3).unwrap();
+    b.face_mut(f).surface = Surface::Nurbs(Box::new(wall(1, 1e-4)));
+    let imp = read(
+        with_uncertainty(&write(&b, "fold").unwrap(), 1e-6).as_bytes(),
+        "imp",
+    )
+    .unwrap();
+    assert!(imp.rejected.is_empty() && check::check(&imp.brep).is_empty());
+    assert!(!imp.healed.is_empty() && !imp.tolerant.is_empty());
+    let (vol, top) = (measure::volume(&imp.brep) - exact, area(&imp.brep) - sound);
+    // On the parabola x = w². The neighboring domain side has w = 0
+    // instead, even where its spatial gap still fits the edge tolerance.
+    let b = &imp.brep;
+    let top_face = b.face_ids().next().unwrap();
+    let c = b
+        .coedge_ids()
+        .find(|&c| {
+            b.coedge_face(c) == top_face && b.edge_tolerance(b.coedge(c).edge) > crate::tol::LINEAR
+        })
+        .unwrap();
+    let co = b.coedge(c);
+    let edge = b.edge(co.edge);
+    for n in [16, 64, 256, 1024] {
+        let ts = crate::check::coedge_params(b, c, n);
+        for (t, uv) in ts.iter().zip(b.coedge_uvs(c, &ts)) {
+            let p = edge.curve.as_ref().unwrap().eval(*t);
+            assert!(
+                (uv.y * uv.y - p.x).abs() < 1e-3,
+                "{n} steps, {p:?} at {uv:?}"
+            );
+        }
+    }
+    assert!(
+        vol.abs() < 1e-3 && top.abs() < 1e-3,
+        "volume off by {vol:e} mm³ of {exact}, top by {top:e} mm² of {sound}"
+    );
+}
+
 #[test]
 fn pcurves_follow_their_edges_on_every_surface() {
     // A frustum narrowing up its axis (written about the reversed axis) and one widening, each cut

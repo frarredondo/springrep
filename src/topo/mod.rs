@@ -1165,6 +1165,13 @@ impl Brep {
                     hint = uv;
                     out.push(uv);
                 }
+                if let (Some(curve), Surface::Nurbs(n)) = (&edge.curve, surface)
+                    && ts.len() >= 3
+                    && n.u_period().is_none()
+                    && n.v_period().is_none()
+                {
+                    pcurve::leave_fold(surface, curve, ts, &mut out, self.edge_tolerance(co.edge));
+                }
                 out
             }
         }
