@@ -63,6 +63,9 @@ own tolerance, including on a rational patch (#985).
 An edge projected from a spline fold can leave the domain side into
 the face, keeping the area and volume of a solid read from STEP (#994).
 
+When projection stalls beside a spline fold, the STEP reader also checks
+the file's image on the bounded patch before replacing an edge (#997).
+
 `edit::offset` can shrink a block with rounded edges and a shallow blind
 bore even when the round's slab cannot be built (#902).
 

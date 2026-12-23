@@ -1578,6 +1578,12 @@ fn file_range(raw: &Raw, e: usize) -> Option<(f64, f64)> {
 
 /// The largest distance from curve `c` over `r` to surface `s`, sampled densely.
 fn curve_gap(c: &Curve, r: (f64, f64), s: &Surface) -> f64 {
+    curve_gap_with(c, r, s, |_| f64::INFINITY)
+}
+
+/// A projection that stalls beside a fold may be farther away than the
+/// place the file gives the curve at the same parameter.
+fn curve_gap_with(c: &Curve, r: (f64, f64), s: &Surface, file: impl Fn(f64) -> f64) -> f64 {
     let mut ts = sample_params(c, r, 8);
     ts.extend((1..64).map(|k| r.0 + (r.1 - r.0) * k as f64 / 64.0));
     ts.sort_by(f64::total_cmp);
@@ -1601,7 +1607,12 @@ fn curve_gap(c: &Curve, r: (f64, f64), s: &Surface) -> f64 {
             // A projection that stalls short of the nearest point is tried again from scratch,
             // where that could change the largest: from scratch it can only come nearer.
             let d = if d > tol::LINEAR && d > worst {
-                d.min(surface_gap(s, p))
+                let gap = d.min(surface_gap(s, p));
+                if gap > tol::LINEAR {
+                    gap.min(file(t))
+                } else {
+                    gap
+                }
             } else {
                 d
             };
@@ -1609,6 +1620,46 @@ fn curve_gap(c: &Curve, r: (f64, f64), s: &Surface) -> f64 {
         }
     }
     worst
+}
+
+fn file_uv(pc: &PCurve, t: f64) -> Option<Vec2> {
+    match pc {
+        PCurve::Affine { origin, dir } => Some(*origin + *dir * t),
+        PCurve::Spline { uv } => Some(crate::topo::pcurve::spline_uv(uv, t)),
+        PCurve::Projected { .. } => None,
+    }
+}
+
+/// An upper bound on the distance to this face from a point of the file
+/// curve. An extrapolated image is not a point of the bounded patch.
+fn file_distance(raw: &Raw, e: usize, f: usize, t: f64) -> Option<f64> {
+    let face = &raw.faces[f];
+    let Surface::Nurbs(n) = &face.surface else {
+        return None;
+    };
+    let id = raw.surface_ids.get(&face.id)?;
+    let edge = &raw.edges[e];
+    let given = raw.pcurves.get(&edge.id)?;
+    let ((u0, u1), (v0, v1)) = n.domain();
+    let p = edge.curve.eval(t);
+    given
+        .iter()
+        .filter(|(key, _)| key == id)
+        .filter_map(|(_, pc)| file_uv(pc, t))
+        .map(|uv| {
+            let u = if n.u_period().is_some() {
+                uv.x
+            } else {
+                uv.x.clamp(u0, u1)
+            };
+            let v = if n.v_period().is_some() {
+                uv.y
+            } else {
+                uv.y.clamp(v0, v1)
+            };
+            n.eval(u, v).dist(p)
+        })
+        .min_by(f64::total_cmp)
 }
 
 /// How far the pcurves the file gives edge `e` on the spline surfaces of `faces` leave its curve
@@ -1637,15 +1688,10 @@ fn pcurve_gap(raw: &Raw, e: usize, faces: &[usize], r: (f64, f64), stated: f64) 
             continue;
         };
         for (_, pc) in given.iter().filter(|(id, _)| *id == on) {
-            let at = |t: f64| match pc {
-                PCurve::Affine { origin, dir } => Some(*origin + *dir * t),
-                PCurve::Spline { uv } => Some(crate::topo::pcurve::spline_uv(uv, t)),
-                PCurve::Projected { .. } => None,
-            };
             let gap = ts
                 .iter()
                 .map(|&t| {
-                    at(t).map_or(f64::INFINITY, |uv| {
+                    file_uv(pc, t).map_or(f64::INFINITY, |uv| {
                         face.surface.eval(uv.x, uv.y).dist(edge.curve.eval(t))
                     })
                 })
@@ -1895,17 +1941,21 @@ pub(super) fn tolerate(
         let mut faces = raw.edges[e].faces.clone();
         faces.sort_unstable();
         faces.dedup();
-        let gap_of = |c: &Curve, r: (f64, f64)| {
-            faces
-                .iter()
-                .map(|&f| curve_gap(c, r, &raw.faces[f].surface))
-                .fold(0.0, f64::max)
-        };
-        let mut gap = gap_of(&raw.edges[e].curve, r);
+        let mut gap = faces
+            .iter()
+            .map(|&f| {
+                curve_gap_with(&raw.edges[e].curve, r, &raw.faces[f].surface, |t| {
+                    file_distance(raw, e, f, t).unwrap_or(f64::INFINITY)
+                })
+            })
+            .fold(0.0, f64::max);
         if gap > stated.unwrap_or(tol::LINEAR)
             && let Some((c, rm)) = midway(ctx, raw, e, r, gap)
         {
-            let gm = gap_of(&c, rm);
+            let gm = faces
+                .iter()
+                .map(|&f| curve_gap(&c, rm, &raw.faces[f].surface))
+                .fold(0.0, f64::max);
             if gm < gap {
                 (r, gap) = (rm, gm);
                 raw.edges[e].curve = c;
@@ -2008,6 +2058,80 @@ mod tests {
         Surface::Plane(Plane {
             frame: Frame::from_axis(o, n).unwrap(),
         })
+    }
+
+    #[test]
+    fn the_file_image_places_a_ruling_beside_a_fold() {
+        use crate::geom::NurbsSurface;
+        use crate::step::topology::{RawEdge, RawFace};
+        // S(u,v) = (10000(u+v), 1e-4 v², 2e-4 v³). Its ruling at
+        // v = -0.1 is the line (t, 1e-6, -2e-7) at u = 0.1 + t/10000.
+        let third = 1.0 / 3.0;
+        let row = |u: f64| {
+            [
+                (-1., 1., -1.),
+                (-third, -third, 1.),
+                (third, -third, -1.),
+                (1., 1., 1.),
+            ]
+            .map(|(v, q, c)| Vec3::new(10000. * (u + v), 1e-4 * q, 2e-4 * c))
+        };
+        let knots = (vec![-1., -1., 1., 1.], [[-1.; 4], [1.; 4]].concat());
+        let net = [row(-1.), row(1.)].concat();
+        let n = NurbsSurface::new((1, 3), knots, (2, 4), net, None).unwrap();
+        let curve = Curve::Line(Line {
+            origin: Vec3::new(0., 1e-6, -2e-7),
+            dir: Vec3::X,
+        });
+        let mut raw = Raw {
+            points: vec![curve.eval(0.), curve.eval(0.02)],
+            vertex_ids: vec![1, 2],
+            ..Raw::default()
+        };
+        raw.edges.push(RawEdge {
+            id: 3,
+            curve,
+            start: 0,
+            end: 1,
+            faces: vec![0],
+            sources: vec![],
+        });
+        raw.faces.push(RawFace {
+            id: 4,
+            name: String::new(),
+            surface: Surface::Nurbs(Box::new(n)),
+            reversed: false,
+            bounds: vec![],
+            points: vec![],
+        });
+        raw.surface_ids.insert(4, 5);
+        let pc = PCurve::Affine {
+            origin: Vec2::new(0.1, -0.1),
+            dir: Vec2::new(1e-4, 0.),
+        };
+        raw.pcurves.insert(3, vec![(5, pc)]);
+        let t = tolerate(&Ctx::NONE, &mut raw, Some(tol::LINEAR)).unwrap();
+        assert_eq!(t.edges, [tol::LINEAR]);
+
+        // A line just outside the unit square is on the extrapolated
+        // plane, but the patch still ends 1e-5 mm short of the line.
+        let knots = vec![0., 0., 1., 1.];
+        let net = vec![Vec3::ZERO, Vec3::Y, Vec3::X, Vec3::X + Vec3::Y];
+        let square = NurbsSurface::new((1, 1), (knots.clone(), knots), (2, 2), net, None).unwrap();
+        raw.faces[0].surface = Surface::Nurbs(Box::new(square));
+        let y = 1.0 + 1e-5;
+        raw.edges[0].curve = Curve::Line(Line {
+            origin: Vec3::Y * y,
+            dir: Vec3::X,
+        });
+        raw.points = vec![Vec3::Y * y, Vec3::Y * y + Vec3::X];
+        let outside = PCurve::Affine {
+            origin: Vec2::new(0., y),
+            dir: Vec2::new(1., 0.),
+        };
+        raw.pcurves.insert(3, vec![(5, outside)]);
+        let t = tolerate(&Ctx::NONE, &mut raw, Some(tol::LINEAR)).unwrap();
+        assert!(t.edges[0] >= 1e-5);
     }
 
     // From any hint, near or across the torus, the walk's gap is the nearest point's where it is
