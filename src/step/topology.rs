@@ -1618,7 +1618,7 @@ struct Builder {
 }
 
 impl Builder {
-    fn new(raw: &Raw, ranges: &[(f64, f64)]) -> Builder {
+    fn new(raw: &Raw, ranges: &[(f64, f64)], replaced: &[usize]) -> Builder {
         let mut b = Brep::new();
         let vertices: Vec<VertexId> = raw.points.iter().map(|&p| b.add_vertex(p)).collect();
         let edges = raw
@@ -1627,11 +1627,14 @@ impl Builder {
             .zip(ranges)
             .map(|(e, &r)| b.add_edge(e.curve.clone(), r, vertices[e.start], vertices[e.end]))
             .collect();
-        let pcurves = raw
+        let mut pcurves: Vec<_> = raw
             .edges
             .iter()
             .map(|e| raw.pcurves.get(&e.id).cloned().unwrap_or_default())
             .collect();
+        for &e in replaced {
+            pcurves[e].clear();
+        }
         Builder {
             b,
             vertices,
@@ -2637,6 +2640,58 @@ fn split_read_edge(raw: &mut Raw, e: usize, t: f64) -> (usize, usize) {
     (v, half)
 }
 
+#[test]
+fn replacing_one_half_of_a_split_edge_keeps_the_other_halfs_pcurves() {
+    use crate::geom::{BSpline, Plane};
+
+    // The planes meet on the x axis. One quadratic span bows away by
+    // 1e-3 in z; the other lies exactly on the axis. Both come from #7.
+    for lifted in [0, 1] {
+        let mut net = (0..5)
+            .map(|k| Vec3::X * (0.5 * k as f64))
+            .collect::<Vec<_>>();
+        net[2 * lifted + 1].z = 2e-3;
+        let knots = vec![0., 0., 0., 1., 1., 2., 2., 2.];
+        let curve = Curve::BSpline(BSpline::new(2, knots, net).unwrap());
+        let mut raw = Raw {
+            points: vec![Vec3::ZERO, Vec3::X * 2.],
+            vertex_ids: vec![1, 2],
+            ..Raw::default()
+        };
+        for (id, axis) in [(3, Vec3::Z), (4, Vec3::Y)] {
+            raw.faces.push(RawFace {
+                id,
+                name: String::new(),
+                surface: Surface::Plane(Plane {
+                    frame: Frame::new(Vec3::ZERO, axis, Vec3::X).unwrap(),
+                }),
+                reversed: false,
+                bounds: vec![],
+                points: vec![],
+            });
+        }
+        raw.edges.push(RawEdge {
+            id: 7,
+            curve,
+            start: 0,
+            end: 1,
+            faces: vec![0, 1],
+            sources: vec![],
+        });
+        let pc = PCurve::Affine {
+            origin: Vec2::ZERO,
+            dir: Vec2::new(1., 0.),
+        };
+        let images = vec![(5, pc.clone()), (6, pc)];
+        raw.pcurves.insert(7, images.clone());
+        split_read_edge(&mut raw, 0, 1.);
+        let t = heal::tolerate(&Ctx::NONE, &mut raw, Some(tol::LINEAR)).unwrap();
+        let builder = Builder::new(&raw, &t.ranges, &t.replaced);
+        assert!(builder.pcurves[lifted].is_empty());
+        assert_eq!(builder.pcurves[1 - lifted], images);
+    }
+}
+
 /// Moves the cap seam of bound `k` of face `f`, just turned, to the other pole. A sphere face
 /// with one loop round its axis and no seam is read as the cap on the loop's left, given a
 /// meridian up to that cap's pole and back ([`Reader::capped`]); turned, the loop has the other
@@ -2998,7 +3053,7 @@ pub(super) fn faces_of(text: &[u8]) -> Result<Brep> {
     }
     let mut raw = own_nappes(without_split(rd.raw, &rd.splits))?;
     let (ranges, _) = heal::heal(&mut raw)?;
-    let mut bld = Builder::new(&raw, &ranges);
+    let mut bld = Builder::new(&raw, &ranges, &[]);
     for f in &raw.faces {
         bld.face(f)?;
     }
@@ -3249,7 +3304,7 @@ fn build_shells(
     ranges: &[(f64, f64)],
     tolerated: Option<&heal::Tolerated>,
 ) -> Result<(Brep, Vec<ShellId>)> {
-    let mut bld = Builder::new(raw, ranges);
+    let mut bld = Builder::new(raw, ranges, tolerated.map_or(&[], |t| &t.replaced));
     for (&v, &x) in &raw.held {
         bld.b.set_vertex_tolerance(bld.vertices[v], x);
     }

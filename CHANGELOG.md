@@ -16,6 +16,9 @@ by one (#982).
 `face_area` and `volume` keep a trim loop closed when a short edge runs
 close to a side of a spline patch but ends off it in parameters (#978).
 
+When a tolerant STEP read replaces an edge's curve between two faces,
+it no longer uses the old curve's pcurves with the new parameter (#993).
+
 `draw::scene` and `draw::hidden_lines` draw the outline of a spline face where
 it runs along a crease in the face, as on a lofted tube seen square to its plane
 of symmetry or a loft over a spline with a corner in it. It was left out (#974).

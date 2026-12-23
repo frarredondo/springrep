@@ -8747,3 +8747,80 @@ fn a_sheet_parts_colour_styles_its_surface_model() {
     let item = params(&file, styled[0], "STYLED_ITEM")[2].as_ref().unwrap();
     assert!(file.get(item).unwrap().has("SHELL_BASED_SURFACE_MODEL"));
 }
+
+// A 100 × 100 × 1 plate with a 1 mm round at one corner. The leaning wall stops
+// short of the top by up to 1e-3 mm along its rulings. The replacement curve's
+// parameter ends 4.2e-4 before the file's. Using it on the file's pcurve leaves
+// a gap in the top loop, magnified by the width of the plate in the area.
+#[test]
+fn an_edge_given_a_curve_between_its_faces_drops_the_old_pcurve() {
+    use crate::geom::{BSpline, NurbsSurface};
+    use crate::sew::{Piece, Span, sew};
+    let (w, n, a) = (100.0, 64, std::f64::consts::FRAC_PI_2);
+    let (lean, d) = (0.5, 1e-3);
+    // The round at height z by its angle, its middle `inside` within the circle.
+    let round = |z: f64, inside: f64| {
+        let ts: Vec<f64> = (0..=n).map(|i| a * i as f64 / n as f64).collect();
+        let at = |&t: &f64| {
+            let r = 1.0 - inside * 4.0 * t * (a - t) / (a * a);
+            Vec3::new(w - 1.0 + r * t.cos(), w - 1.0 + r * t.sin(), z)
+        };
+        BSpline::interpolate_at(&ts.iter().map(at).collect::<Vec<_>>(), &ts).unwrap()
+    };
+    let line = |p: Vec3, q: Vec3| Span::line(p, q).unwrap();
+    let ring = [(w, 0.0), (w, w - 1.0), (w - 1.0, w), (0.0, w), (0.0, 0.0)];
+    let at = |i: usize, z: f64| Vec3::new(ring[i % 5].0, ring[i % 5].1, z);
+    let level = |z: f64| -> Vec<Span> {
+        let side = |i: usize| match i {
+            1 => Span::new(Curve::BSpline(round(z, lean * (1.0 - z))), 0.0, a),
+            _ => line(at(i, z), at(i + 1, z)),
+        };
+        (0..5).map(side).collect()
+    };
+    let (foot, head) = (round(0.0, lean), round(1.0, 0.0));
+    let count = foot.control_points().len();
+    let wall = |short: f64| {
+        let pairs = foot.control_points().iter().zip(head.control_points());
+        let net = pairs.enumerate().flat_map(|(i, (&p, &q))| {
+            let s = i as f64 / (count - 1) as f64;
+            [p, q + (p - q) * (short * 4.0 * s * (1.0 - s))]
+        });
+        let knots = (foot.knots().to_vec(), vec![0.0, 0.0, 1.0, 1.0]);
+        NurbsSurface::new((3, 1), knots, (count, 2), net.collect(), None).unwrap()
+    };
+    let ends = vec![0.0, 0.0, w, w];
+    let net = [(0.0, 0.0), (w, 0.0), (0.0, w), (w, w)].map(|(x, y)| Vec3::new(x, y, 1.0));
+    let top = NurbsSurface::new((1, 1), (ends.clone(), ends), (2, 2), net.to_vec(), None).unwrap();
+    let mut pieces = vec![
+        Piece::bounded(Surface::Nurbs(Box::new(top)), vec![level(1.0)], "top"),
+        Piece::planar(vec![level(0.0)], "low").unwrap(),
+        Piece::whole(wall(0.0), "round").unwrap(),
+    ];
+    for i in [0, 2, 3, 4] {
+        let c = [at(i, 0.0), at(i + 1, 0.0), at(i + 1, 1.0), at(i, 1.0)];
+        let side = (0..4).map(|k| line(c[k], c[(k + 1) % 4])).collect();
+        pieces.push(Piece::planar(vec![side], &format!("side{i}")).unwrap());
+    }
+    let area = w * w - 1.0 + 0.5 * a;
+    // The sector's ½∫r² at each height, integrated over the height.
+    let solid = area + 0.5 * a * (lean * lean * 8.0 / 45.0 - lean * 2.0 / 3.0);
+    let of_top = |b: &Brep| {
+        let f = b.face_ids().next().unwrap();
+        measure::face_area(b, f) - area
+    };
+    let mut b = sew(&pieces, crate::tol::LINEAR, "plate").unwrap();
+    assert!(check::check(&b).is_empty());
+    assert!(of_top(&b).abs() < 1e-6 && (measure::volume(&b) - solid).abs() < 1e-5);
+    let f = b.face_ids().nth(2).unwrap();
+    b.face_mut(f).surface = Surface::Nurbs(Box::new(wall(d)));
+    let imp = read(
+        with_uncertainty(&write(&b, "plate").unwrap(), 1e-6).as_bytes(),
+        "imp",
+    )
+    .unwrap();
+    assert!(imp.rejected.is_empty() && check::check(&imp.brep).is_empty());
+    assert!(!imp.healed.is_empty() && !imp.tolerant.is_empty());
+    // The edge's own move changes the top by less than d times the round's length.
+    let off = of_top(&imp.brep);
+    assert!(off.abs() < a * d, "top off by {off:e} mm²");
+}
