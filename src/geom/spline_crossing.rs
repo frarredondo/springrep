@@ -82,6 +82,26 @@ impl Strip {
 }
 
 impl Stretch<'_> {
+    pub(crate) fn range(&self) -> (f64, f64) {
+        self.range
+    }
+
+    /// The direction from its start to its end, zero where they are one point.
+    pub(crate) fn chord(&self) -> Vec2 {
+        let (start, end) = self.ends();
+        (end - start) / start.dist(end).max(f64::MIN_POSITIVE)
+    }
+
+    /// Whether it may come within `reach` of `p`.
+    pub(crate) fn may_reach(&self, p: Vec2, reach: f64) -> bool {
+        let (lo, hi) = (self.bounds.min, self.bounds.max);
+        p.x >= lo.x - reach
+            && p.x <= hi.x + reach
+            && p.y >= lo.y - reach
+            && p.y <= hi.y + reach
+            && self.strip.as_ref().is_none_or(|s| s.side(p, reach) == 0)
+    }
+
     fn is_finite(&self) -> bool {
         self.points
             .iter()
@@ -194,6 +214,29 @@ fn cross_in_pair(
         cross_in_pair(ctx, x, &c, joined, near)?;
     }
     Ok(())
+}
+
+/// `spline` cut, in order, into stretches that each keep within 60° of the way from their start to
+/// their end, as their control steps do, and so pass any point at most once. Where it turns back
+/// or stops, a stretch is instead cut down until its control points lie within `smallest`.
+pub(crate) fn one_way<'a>(
+    ctx: &Ctx,
+    spline: &'a Spline,
+    smallest: f64,
+) -> Result<Vec<Stretch<'a>>> {
+    let mut out = Vec::new();
+    let mut left = vec![spline.whole()];
+    while let Some(x) = left.pop() {
+        ctx.poll()?;
+        let along = x.chord();
+        let keeps_on = steps(&x.points).all(|step| step.dot(along) >= 0.5 * step.norm());
+        let done = keeps_on || !x.is_finite() || x.bounds.diagonal() <= smallest;
+        match (!done).then(|| x.split_at_knot()).flatten() {
+            Some((a, b)) => left.extend([b, a]),
+            None => out.push(x),
+        }
+    }
+    Ok(out)
 }
 
 /// Whether two stretches of one polynomial piece each are proven not to cross, by the gap between

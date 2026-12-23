@@ -2721,3 +2721,135 @@ fn an_edge_that_turns_back_on_its_way_is_still_cut_where_it_crosses_itself() {
         assert_eq!(last.visible, visible, "y = {aside}");
     }
 }
+
+/// The pieces, seen from above, of the front rim at y = 5 of a hole through a wall 20 wide and 5
+/// thick, as (visible, first point, last point, length). A disc of `radius` about z lies on top and
+/// overhangs the front, so the rim, seen edge on, is hidden just where x < √(radius² − 25).
+fn rim_under_a_disc(hole: &Brep, radius: f64) -> Vec<(bool, Point3, Point3, f64)> {
+    let wall = block(&Frame::WORLD, Vec3::new(20.0, 5.0, 20.0), "wall").unwrap();
+    let top = Frame::WORLD.translated(Vec3::new(0.0, 0.0, 16.0));
+    let disc = cylinder(&top, radius, 4.0, "disc").unwrap();
+    let body = difference(&union(&wall, &disc).unwrap(), hole).unwrap();
+    let mut pieces = scene(&[&body], -Vec3::Z, 1e-4, false).unwrap();
+    pieces.retain(|p| {
+        let straight = matches!(p.curve, Some((Curve::Line(_), ..)));
+        !straight && p.points.iter().all(|q| (q.y - 5.0).abs() <= tol::LINEAR)
+    });
+    let ends = |p: &Piece| {
+        let length = p.points.windows(2).map(|w| w[0].dist(w[1])).sum();
+        (p.visible, p.points[0], p.points[p.points.len() - 1], length)
+    };
+    pieces.iter().map(ends).collect()
+}
+
+/// A hole's profile in the wall's plane, x and z, cut right through along y.
+fn hole_through(profile: &Profile) -> Brep {
+    let sketch = Frame::new(Vec3::new(0.0, 15.0, 0.0), -Vec3::Y, Vec3::X).unwrap();
+    extrude(profile, &sketch, 20.0, "hole").unwrap()
+}
+
+#[test]
+fn a_round_holes_rim_seen_edge_on_is_hidden_alike_on_both_halves() {
+    // The rim is x = 10 + 4 cos t, hidden for |t − π| < acos((10 − x) / 4) at the disc's edge x.
+    let across = Frame::new(Vec3::new(10.0, -5.0, 10.0), Vec3::Y, Vec3::X).unwrap();
+    let hole = cylinder(&across, 4.0, 20.0, "hole").unwrap();
+    for radius in [10.0, 10.5, 11.5] {
+        let x = f64::sqrt(radius * radius - 25.0);
+        let covered = 8.0 * ((10.0 - x) / 4.0).acos();
+        let up = f64::sqrt(16.0 - (10.0 - x) * (10.0 - x));
+        let rim = rim_under_a_disc(&hole, radius);
+        let hidden: Vec<_> = rim.iter().filter(|p| !p.0).collect();
+        let [&(_, a, b, length)] = hidden[..] else {
+            panic!("{radius}: {rim:?}");
+        };
+        assert!((length - covered).abs() <= 1e-3, "{radius}: {length}");
+        for end in [-up, up].map(|up| Point3::new(x, 5.0, 10.0 + up)) {
+            assert!(a.dist(end).min(b.dist(end)) <= 1e-6, "{radius}: {rim:?}");
+        }
+        let seen: f64 = rim.iter().filter(|p| p.0).map(|p| p.3).sum();
+        assert!(
+            (seen + covered - 8.0 * PI).abs() <= 1e-3,
+            "{radius}: {seen}"
+        );
+    }
+}
+
+#[test]
+fn a_rim_that_folds_over_itself_is_seen_just_past_the_disc_that_covers_it() {
+    // A quadratic from (6, 5) to (8, 15) has x = 6 + 24u − 22u² and z = 5 + 10u, and turns at
+    // u = 6/11. An ellipse on an axis turned by `turn` has x = 10 + 5 cos `turn` cos t − 2 sin
+    // `turn` sin t = 10 + `reach` cos(t − `first`).
+    let bow = |u: f64| Point3::new(6.0 + 24.0 * u - 22.0 * u * u, 5.0, 5.0 + 10.0 * u);
+    let ctrl = [(6.0, 5.0), (18.0, 10.0), (8.0, 15.0)].map(|(x, z)| Vec2::new(x, z));
+    let bowed = Profile::outline(vec![
+        NamedSegment::new(
+            Segment::Bezier {
+                ctrl: ctrl.to_vec(),
+                weights: vec![1.0; 3],
+            },
+            "bow",
+        ),
+        NamedSegment::line(ctrl[2], ctrl[0], "back"),
+    ]);
+    let turn = 0.4_f64;
+    let oval = |t: f64| {
+        let (a, b) = (5.0 * t.cos(), 2.0 * t.sin());
+        let x = 10.0 + a * turn.cos() - b * turn.sin();
+        Point3::new(x, 5.0, 10.0 + a * turn.sin() + b * turn.cos())
+    };
+    let first = -(2.0 * turn.sin()).atan2(5.0 * turn.cos());
+    let reach = (5.0 * turn.cos()).hypot(2.0 * turn.sin());
+    let halves = [2.0, 2.0 + PI].map(|start| {
+        let half = Segment::Ellipse {
+            center: Vec2::new(10.0, 10.0),
+            rotation: turn,
+            major: 5.0,
+            minor: 2.0,
+            start,
+            sweep: PI,
+        };
+        NamedSegment::new(half, "oval")
+    });
+    let oval_hole = hole_through(&Profile::outline(halves.into()));
+    let bowed_hole = hole_through(&bowed);
+    for radius in [10.0, 11.0, 12.0, 13.0] {
+        let x = f64::sqrt(radius * radius - 25.0);
+        let root = f64::sqrt(576.0 - 88.0 * (x - 6.0));
+        let on_bow = [(24.0 - root) / 44.0, (24.0 + root) / 44.0].map(bow);
+        let half = ((x - 10.0) / reach).acos();
+        let on_oval = [first - half, first + half].map(oval);
+        for (name, hole, ends) in [("bow", &bowed_hole, on_bow), ("oval", &oval_hole, on_oval)] {
+            let rim = rim_under_a_disc(hole, radius);
+            let changes: Vec<Point3> = rim
+                .iter()
+                .filter(|p| p.0)
+                .flat_map(|p| [p.1, p.2])
+                .filter(|q| (q.x - x).abs() <= 1e-6)
+                .collect();
+            assert_eq!(changes.len(), 2, "{name}, {radius}: {rim:?}");
+            for end in ends {
+                let off = changes.iter().map(|q| q.dist(end)).fold(1.0, f64::min);
+                assert!(off <= 1e-6, "{name}, {radius}: {rim:?}, not {end:?}");
+            }
+            for &(visible, a, b, _) in &rim {
+                let farthest = if visible { a.x.min(b.x) } else { a.x.max(b.x) };
+                let past = if visible { farthest - x } else { x - farthest };
+                assert!(past >= -1e-6, "{name}, {radius}: {rim:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_disc_that_ends_where_an_edge_on_rim_turns_back_leaves_it_whole() {
+    // The seam at a turning point, and away from both.
+    for seam in [Vec3::X, Vec3::new(3.0, 0.0, 4.0)] {
+        let across = Frame::new(Vec3::new(10.0, -5.0, 10.0), Vec3::Y, seam).unwrap();
+        let hole = cylinder(&across, 4.0, 20.0, "hole").unwrap();
+        for (x, visible) in [(6.0, true), (14.0, false)] {
+            let rim = rim_under_a_disc(&hole, f64::sqrt(x * x + 25.0));
+            assert_eq!(rim.len(), 1, "{x}: {rim:?}");
+            assert_eq!(rim[0].0, visible, "{x}: {rim:?}");
+        }
+    }
+}
