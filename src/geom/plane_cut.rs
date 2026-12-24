@@ -156,33 +156,54 @@ fn spline_spans(
 
 /// A bound on how far spline `c` runs from parameter `lo` to `hi`, read off the control points of
 /// the knot spans between them alone. `None` for a line or a conic, past the ends of an open spline,
-/// across the seam of a closed one, whose ends may meet only to a tolerance, and across a knot the
-/// spline may jump at.
+/// over more than half the period of a closed one or across its seam, where its ends may meet only to
+/// a tolerance, across a knot the spline may jump at, for weights so small or large that their
+/// products with the points may lose their digits, and where `lo` to `hi` is no range of numbers.
 ///
 /// With `A = Σ Nⱼwⱼ(Pⱼ − C)` over the span, `C` the point at `t`, the spline's rate there is `A′/w`,
 /// and `A′` is a mean, by the functions of degree `p − 1`, of `p/(tⱼ₊ₚ − tⱼ)` times the differences
 /// `wⱼ(Pⱼ − C) − wⱼ₋₁(Pⱼ₋₁ − C) = wⱼ(Pⱼ − Pⱼ₋₁) + (wⱼ − wⱼ₋₁)(Pⱼ₋₁ − C)` (Piegl and Tiller, *The
 /// NURBS Book*, 2nd ed., 1997, §3.3 and §4.3). `C` lies in the hull of the span's points, so it is
 /// no farther from any of them than their polygon is long, and `w` is at least their least weight.
-/// The length of the polygon also bounds how far the points lie from the curve, so a share of it
-/// covers the rounding of the spline's evaluation.
+///
+/// A share of the polygon's length covers the rounding of the spline's evaluation about its points.
+/// The rounding of the points' own coordinates, which counts for a small spline far from the origin,
+/// is left to the caller.
 pub(crate) fn spline_travel(c: &Curve, (lo, hi): (f64, f64)) -> Option<f64> {
-    let parts @ (p, knots, ctrl, weights, period) = spline_parts(c)?;
+    let (p, knots, ctrl, weights, period) = spline_parts(c)?;
     let (start, end) = (knots[p], knots[ctrl.len()]);
-    let whole = match period {
-        Some(per) => ((lo - start) / per).floor() == ((hi - start) / per).floor(),
+    let within = match period {
+        Some(per) => (hi - start) - (lo - start) <= 0.5 * per,
         None => lo >= start && hi <= end,
     };
-    if !whole {
+    if !(lo <= hi && within) {
+        return None;
+    }
+    // The parameters the spline is evaluated at, to the bit: a knot moved by many periods to meet
+    // `lo` and `hi` instead would round, and a narrow span be lost.
+    let wrap = |t: f64| match period.map(|per| start + (t - start).rem_euclid(per)) {
+        Some(w) if w >= end => start,
+        Some(w) => w,
+        None => t,
+    };
+    let (lo, hi) = (wrap(lo), wrap(hi));
+    if hi < lo {
         return None;
     }
     let weight = |j: usize| weights.map_or(1.0, |w| w[j]);
     let mut travel = 0.0;
     let mut last = None;
-    for (i, _, a, z) in spline_spans(parts, (lo, hi)) {
+    let first = knots.partition_point(|&k| k <= lo).max(p + 1) - 1;
+    // The span that starts at `hi` counts too: the spline is evaluated on it there.
+    for i in (first..ctrl.len()).take_while(|&i| knots[i] <= hi) {
+        if knots[i] == knots[i + 1] {
+            continue;
+        }
         #[cfg(test)]
         CONTROL_VALUES.with(|n| n.set(n.get() + p + 1));
-        if last.replace(i).is_some_and(|k| i > k + p) {
+        if last.replace(i).is_some_and(|k| i > k + p)
+            || (i - p..=i).any(|j| !(1e-250..=1e250).contains(&weight(j)))
+        {
             return None;
         }
         let (mut least, mut polygon) = (weight(i - p), 0.0);
@@ -195,7 +216,8 @@ pub(crate) fn spline_travel(c: &Curve, (lo, hi): (f64, f64)) -> Option<f64> {
             least = least.min(weight(j));
             polygon += run;
         }
-        travel += (speed + swing * polygon) / least * (z - a) + 1e-10 * polygon;
+        let length = knots[i + 1].min(hi) - knots[i].max(lo);
+        travel += (speed + swing * polygon) / least * length + 1e-10 * polygon;
     }
     Some(travel)
 }

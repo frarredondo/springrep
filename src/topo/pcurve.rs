@@ -496,7 +496,7 @@ fn short_step_stays(
         && (z.norm2() - 1.0).abs() <= 1e-9
         && let Some(l) = analytic_speed_bound(c)
             .map(|speed| speed * (to - tm).abs())
-            .or_else(|| crate::geom::spline_travel(c, (tm.min(to), tm.max(to))))
+            .or_else(|| crate::geom::spline_travel(c, if to < tm { (to, tm) } else { (tm, to) }))
     {
         let d = c.eval(tm) - o;
         let r = (d - z * d.dot(z)).norm();
