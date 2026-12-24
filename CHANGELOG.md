@@ -358,6 +358,15 @@ turned a whole turn that closes on itself or has both ends on the axis, when the
 file bounds it by a vertex loop alone. It gives the face the seams the kernel
 makes for it. Such a face was refused as one without bounds before (#800).
 
+`sweep::solid` carves a sweep it cannot build from the faces the body's own
+faces and edges sweep: cells say which of them form the wall where, and the
+faces are built on their exact sheets and held against every cell. A body that
+is not convex, such as a slotted rod or a block with a hole through it, moved
+by two turns at once, gives a solid in some seconds; such a sweep was refused
+before, or ran for minutes. Such a body is carved first where parts of its
+sweep would have to be united, so the faces of a sweep that was built before
+may be split at other places. A refusal says why neither way gave a solid.
+
 `sweep::solid` measures a body once where it asks, face by face and instant by
 instant, whether the motion keeps a face in its own surface. It boxed the
 whole body anew for each face at each instant, which on a body of a thousand
