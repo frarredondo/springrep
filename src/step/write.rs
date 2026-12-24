@@ -344,7 +344,9 @@ pub(super) enum Rebased {
 /// has ends in that the kernel's does not, the whole periods by which each coedge is moved so that
 /// the face lies in that domain and each loop meets end to end, a pole's coedge among them, its
 /// coedges' pcurves so moved, and the surface itself where it is written from the face's own
-/// start. A face on any other surface keeps its pcurves as [`pcurve`] finds them.
+/// start. A face on any other surface keeps its pcurves as [`pcurve`] finds them. Those on an open
+/// NURBS surface say where its net and its edges are cut as well, so they are found once, and kept
+/// in `pcurves` with those not found.
 ///
 /// A face that fits no one turn of its surface, as a loop that runs round a closed direction and
 /// on across its own seam does, has no such form: it is `kept` on its surface as the kernel has
@@ -356,7 +358,7 @@ pub(super) enum Rebased {
 pub(super) struct FaceForm {
     pub(super) ended: Ends,
     pub(super) shift: HashMap<CoedgeId, Vec2>,
-    pcurves: HashMap<CoedgeId, Curve2>,
+    pcurves: HashMap<CoedgeId, Option<Curve2>>,
     pub(super) surface: Option<Rebased>,
     pub(super) kept: bool,
     pub(super) half: Option<Half>,
@@ -366,7 +368,7 @@ impl FaceForm {
     /// Coedge `c`'s pcurve as it is written on this face.
     pub(super) fn pcurve(&self, b: &Brep, c: CoedgeId) -> Option<Curve2> {
         match self.pcurves.get(&c) {
-            Some(c2) => Some(c2.clone()),
+            Some(c2) => c2.clone(),
             None if self.ended == (None, None) && self.half.is_none() => pcurve(b, c),
             None => None,
         }
@@ -486,7 +488,7 @@ pub(super) fn face_form(b: &Brep, f: FaceId) -> FaceForm {
         for &lp in &face.loops {
             for &c in &b.lp(lp).coedges {
                 if let Some(c2) = half.pcurve(b, c, &turned) {
-                    form.pcurves.insert(c, c2);
+                    form.pcurves.insert(c, Some(c2));
                 }
             }
         }
@@ -501,7 +503,10 @@ pub(super) fn face_form(b: &Brep, f: FaceId) -> FaceForm {
     let dom = [domains.0, domains.1];
     if dom == [None, None] {
         if let Surface::Nurbs(n) = s {
-            form.surface = net_over_face(b, f, n);
+            for &c in face.loops.iter().flat_map(|&lp| &b.lp(lp).coedges) {
+                form.pcurves.insert(c, pcurve(b, c));
+            }
+            form.surface = net_over_face(b, f, n, &form);
         }
         return form;
     }
@@ -620,7 +625,7 @@ pub(super) fn face_form(b: &Brep, f: FaceId) -> FaceForm {
             let own = Vec2::new(shift[c][0] + by[0], shift[c][1] + by[1]);
             form.shift.insert(*c, own);
             if let Some(c2) = fitted.remove(c) {
-                form.pcurves.insert(*c, c2.shifted(own));
+                form.pcurves.insert(*c, Some(c2.shifted(own)));
             }
         }
     }
@@ -767,7 +772,12 @@ impl Half {
 /// itself, ran on past the fold and back under the face, and an edge of the face starts on the
 /// fold: an independent reader found the edge on the sheet past the fold, and read the face 5.5%
 /// short of its area.
-fn net_over_face(b: &Brep, f: FaceId, n: &crate::geom::NurbsSurface) -> Option<Rebased> {
+fn net_over_face(
+    b: &Brep,
+    f: FaceId,
+    n: &crate::geom::NurbsSurface,
+    form: &FaceForm,
+) -> Option<Rebased> {
     let (mut lo, mut hi) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
     for &lp in &b.face(f).loops {
         for &c in &b.lp(lp).coedges {
@@ -776,7 +786,7 @@ fn net_over_face(b: &Brep, f: FaceId, n: &crate::geom::NurbsSurface) -> Option<R
             let pts = if b.edge(co.edge).is_degenerate() {
                 b.coedge_uvs(c, &[t0, t1])
             } else {
-                let c2 = pcurve(b, c)?;
+                let c2 = form.pcurve(b, c)?;
                 if !matches!(c2, Curve2::Line { .. } | Curve2::Spline { .. }) {
                     return None;
                 }
@@ -854,7 +864,8 @@ fn net_over_face(b: &Brep, f: FaceId, n: &crate::geom::NurbsSurface) -> Option<R
 /// on an open NURBS surface and an end of the coedge lies on a fold of it, where the surface's two
 /// rates run together (their angle's squared sine under [`crate::measure::FOLD`]): from each such
 /// end, where the coedge's pcurve first crosses a knot line of the surface, one the end does not
-/// lie on. Nothing for any other coedge, or where the pcurve crosses no knot line.
+/// lie on. Nothing for any other coedge, or where the pcurve crosses no knot line. `form` is how
+/// the coedge's face is written.
 ///
 /// A reader may find an edge on a face by inverting its points onto the face's surface by Newton's
 /// method, each from the last, and from a fold, where the surface's derivative loses its rank, the
@@ -865,7 +876,7 @@ fn net_over_face(b: &Brep, f: FaceId, n: &crate::geom::NurbsSurface) -> Option<R
 /// the solid, ten times larger, 0.7% short of its volume. Cut at the first knot line, the stretch
 /// from the fold lies on one span of the surface, and the rest of the edge has an end the reader
 /// inverts afresh where the surface is regular; the edge's curve, and the face, are as they were.
-fn fold_cuts(b: &Brep, c: CoedgeId) -> Vec<f64> {
+fn fold_cuts(b: &Brep, c: CoedgeId, form: &FaceForm) -> Vec<f64> {
     let face = b.face(b.coedge_face(c));
     let Surface::Nurbs(n) = &face.surface else {
         return Vec::new();
@@ -873,7 +884,7 @@ fn fold_cuts(b: &Brep, c: CoedgeId) -> Vec<f64> {
     if ended(&face.surface) != (None, None) || b.edge(b.coedge(c).edge).is_degenerate() {
         return Vec::new();
     }
-    let Some(c2 @ (Curve2::Line { .. } | Curve2::Spline { .. })) = pcurve(b, c) else {
+    let Some(c2 @ (Curve2::Line { .. } | Curve2::Spline { .. })) = form.pcurve(b, c) else {
         return Vec::new();
     };
     let (t0, t1) = b.edge(b.coedge(c).edge).range;
@@ -1521,7 +1532,9 @@ impl Writer {
             )),
         };
         let (t0, t1) = edge.range;
-        let mut cuts: Vec<f64> = uses.iter().flat_map(|&c| fold_cuts(b, c)).collect();
+        let mut cuts: Vec<f64> = (uses.iter())
+            .flat_map(|&c| fold_cuts(b, c, &self.form(b, b.coedge_face(c))))
+            .collect();
         cuts.sort_by(f64::total_cmp);
         cuts.dedup_by(|x, y| (*x - *y).abs() <= 1e-9 * (t1 - t0));
         let mut ends = vec![s];
