@@ -8,6 +8,11 @@ patch in either operand order (#1022).
 Fitting a cylinder cut can follow the curved branch when the first
 point lies just beyond a saddle on a spline patch (#1026).
 
+`overlap` and `meeting` find a solid whole inside another wherever it lies. A
+ray out through an edge or a corner of the outer one's mesh was counted twice, so
+some were called apart, and some in a void were called held. For the same reason
+`swept_contact` could pass over a wall when its ray touched an edge (#1024).
+
 Imprinting crosses the edges of each pair of contact faces, where one edge is a
 spline, and locates the pieces that may cut a face across where the face's
 surface is not analytic, ahead on several threads, from copies of the curves

@@ -15,7 +15,7 @@ use crate::{
     measure,
     mesh::{
         Mesh, MeshOptions,
-        bvh::{Bvh, moved_box, on_triangle, ray_triangle, triangles},
+        bvh::{Bvh, line_crossing, moved_box, on_triangle, triangles},
         tessellate,
     },
     rays::{Rays, Region, Side},
@@ -188,31 +188,19 @@ impl Body {
         [0, 1, 2].map(|k| self.mesh.positions[t[k] as usize])
     }
 
-    /// Whether `p`, in this body's frame, lies inside its mesh: the parity of a ray's crossings,
-    /// taken along three directions and decided by two. `p` must lie well clear of the mesh.
+    /// Whether `p`, in this body's frame, lies inside its mesh: whether the ray from it along `x`
+    /// crosses the mesh an odd number of times. `p` must lie well clear of the mesh.
     fn holds(&self, p: Point3) -> bool {
-        const RAYS: [Vec3; 3] = [
-            Vec3::new(0.5773502691896258, 0.5773502691896258, 0.5773502691896258),
-            Vec3::new(-0.2672612419124244, 0.5345224838248488, 0.8017837257372732),
-            Vec3::new(0.8164965809277261, -0.4082482904638631, 0.4082482904638631),
-        ];
-        let reach = 2.0 * (self.bbox.max - self.bbox.min).norm() + 1.0;
-        let mut out = Vec::new();
-        let votes = RAYS
-            .iter()
-            .filter(|&&d| {
-                self.bvh.along(p, d, (0.0, reach), 0.0, &mut out);
-                let hits = out
-                    .iter()
-                    .filter(|&&i| {
-                        let [a, b, c] = self.triangle(i);
-                        ray_triangle(p, d, a, b, c).is_some_and(|s| s > 0.0)
-                    })
-                    .count();
-                hits % 2 == 1
-            })
-            .count();
-        votes >= 2
+        let mut near = Vec::new();
+        // The boxes are widened past any rounding in where the ray crosses a triangle, so that
+        // both triangles on a side it passes through are asked.
+        let ahead = (0.0, f64::INFINITY);
+        self.bvh.along(p, Vec3::X, ahead, tol::LINEAR, &mut near);
+        let crossed = near.iter().filter(|&&i| {
+            let seen = self.triangle(i).map(|q| q - p);
+            line_crossing(seen.map(|q| Vec3::new(q.y, q.z, q.x))).is_some_and(|x| x > 0.0)
+        });
+        crossed.count() % 2 == 1
     }
 }
 
@@ -781,17 +769,10 @@ impl Seen {
 
     /// Where the line across the plane at `(x, y)`, along the move, crosses the triangle.
     fn crossing(&self, x: f64, y: f64) -> Option<f64> {
-        let [p, q, r] = self.uv;
-        let (e1, e2) = ([q[0] - p[0], q[1] - p[1]], [r[0] - p[0], r[1] - p[1]]);
-        let det = e1[0] * e2[1] - e1[1] * e2[0];
-        if det.abs() <= 1e-300 {
-            return None;
-        }
-        let (dx, dy) = (x - p[0], y - p[1]);
-        let s = (dx * e2[1] - dy * e2[0]) / det;
-        let t = (e1[0] * dy - e1[1] * dx) / det;
-        (s >= 0.0 && t >= 0.0 && s + t <= 1.0)
-            .then(|| self.w[0] + s * (self.w[1] - self.w[0]) + t * (self.w[2] - self.w[0]))
+        line_crossing([0, 1, 2].map(|k| {
+            let [u, v] = self.uv[k];
+            Vec3::new(u - x, v - y, self.w[k])
+        }))
     }
 }
 
@@ -1052,7 +1033,7 @@ fn first_contact(
 /// Where the line across the plane at `(x, y)` runs inside the body the triangles `tris` of `s`
 /// bound: inside each solid between its crossings in pairs, and inside the body where inside any.
 /// A host's exit and its insert's entry fall at one place, which one list would cancel. `None`
-/// where a solid is crossed an odd number of times, through an edge or a corner.
+/// where a solid is crossed an odd number of times, which a closed mesh never is.
 fn stretches(s: &[Seen], tris: &[u32], x: f64, y: f64) -> Option<Vec<(f64, f64)>> {
     let mut ws: Vec<(u32, f64)> = tris
         .iter()
@@ -1062,7 +1043,6 @@ fn stretches(s: &[Seen], tris: &[u32], x: f64, y: f64) -> Option<Vec<(f64, f64)>
         })
         .collect();
     ws.sort_by(|p, q| p.0.cmp(&q.0).then(p.1.total_cmp(&q.1)));
-    ws.dedup_by(|p, q| p.0 == q.0 && p.1 - q.1 <= 1e-9);
     let mut out: Vec<(f64, f64)> = Vec::new();
     for run in ws.chunk_by(|p, q| p.0 == q.0) {
         if !run.len().is_multiple_of(2) {
