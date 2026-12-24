@@ -2147,7 +2147,8 @@ pub(super) fn pcurve(b: &Brep, c: CoedgeId) -> Option<Curve2> {
 /// parameters that `off`, how far the surface at a point of it lies from the edge's curve at its
 /// parameter, stays within [`PCURVE_FIT`]. `None` past [`MAX_PCURVE_SAMPLES`]. A finer fit keeps the
 /// points of the one before it and takes its new ones from `between`, which gives the point at a
-/// parameter between two others from theirs; where that gives none, it samples them all.
+/// parameter between two others from theirs. Once that gives none, every
+/// finer fit is sampled whole.
 fn fitted(
     (t0, t1): (f64, f64),
     sampled: impl Fn(&[f64]) -> Vec<Vec2>,
@@ -2155,9 +2156,9 @@ fn fitted(
     off: impl Fn(f64, Vec2) -> f64,
 ) -> Option<BSpline> {
     let mut ts: Vec<f64> = (0..=8).map(|i| t0 + (t1 - t0) * i as f64 / 8.0).collect();
-    let mut kept = None;
-    while ts.len() <= MAX_PCURVE_SAMPLES {
-        let uvs = kept.unwrap_or_else(|| sampled(&ts));
+    let mut uvs = sampled(&ts);
+    let mut keep = true;
+    loop {
         let pts: Vec<Vec3> = uvs.iter().map(|uv| Vec3::new(uv.x, uv.y, 0.0)).collect();
         let fit = BSpline::interpolate_at(&pts, &ts).ok()?;
         let off = |t: f64| {
@@ -2168,26 +2169,36 @@ fn fitted(
         // curve needs there. Each span is read at seven points against 0.45 of the tolerance, so a
         // stray peaking between them still stays within half: read at three against half, one
         // reached 5.2e-8 on a lofted helical gear.
-        let mut next = Vec::with_capacity(2 * ts.len());
-        let mut points = Vec::with_capacity(2 * ts.len());
-        for (w, uv) in ts.windows(2).zip(uvs.windows(2)) {
+        let strays: Vec<bool> = (ts.windows(2))
+            .map(|w| (1..8).any(|i| off(w[0] + (w[1] - w[0]) * i as f64 / 8.0) > PCURVE_FIT))
+            .collect();
+        let more = strays.iter().filter(|&&stray| stray).count();
+        if more == 0 {
+            return Some(fit);
+        }
+        if ts.len() + more > MAX_PCURVE_SAMPLES {
+            return None;
+        }
+        let mut next = Vec::with_capacity(ts.len() + more);
+        let mut points = Vec::with_capacity(ts.len() + more);
+        for ((w, uv), stray) in ts.windows(2).zip(uvs.windows(2)).zip(strays) {
             next.push(w[0]);
-            points.push(Some(uv[0]));
-            if (1..8).any(|i| off(w[0] + (w[1] - w[0]) * i as f64 / 8.0) > PCURVE_FIT) {
+            points.push(uv[0]);
+            if stray {
                 let mid = 0.5 * (w[0] + w[1]);
                 next.push(mid);
-                points.push(between([(w[0], uv[0]), (w[1], uv[1])], mid));
+                let ends = [(w[0], uv[0]), (w[1], uv[1])];
+                match keep.then(|| between(ends, mid)).flatten() {
+                    Some(uv) => points.push(uv),
+                    None => keep = false,
+                }
             }
         }
         next.push(t1);
-        if next.len() == ts.len() {
-            return Some(fit);
-        }
-        points.push(uvs.last().copied());
-        kept = points.into_iter().collect();
+        points.extend(uvs.last());
         ts = next;
+        uvs = if keep { points } else { sampled(&ts) };
     }
-    None
 }
 
 /// The two rails of a ruled surface as B-splines with one knot vector and one set of weights, on
