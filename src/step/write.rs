@@ -35,11 +35,14 @@ fn real(x: f64) -> String {
     out
 }
 
-/// `items` in brackets with commas between, each appended by `write`.
-fn list<T>(items: impl IntoIterator<Item = T>, write: impl Fn(&mut String, T)) -> String {
+/// `items` in brackets with commas between, each appended by `write` and mostly under `width` long.
+fn list<T>(
+    items: impl IntoIterator<Item = T>,
+    width: usize,
+    write: impl Fn(&mut String, T),
+) -> String {
     let items = items.into_iter();
-    // Room for a real of every digit a double has.
-    let mut out = String::with_capacity(2 + 24 * items.size_hint().0);
+    let mut out = String::with_capacity(2 + width * items.size_hint().0);
     out.push('(');
     for (i, x) in items.enumerate() {
         if i > 0 {
@@ -52,11 +55,12 @@ fn list<T>(items: impl IntoIterator<Item = T>, write: impl Fn(&mut String, T)) -
 }
 
 fn reals(xs: impl IntoIterator<Item = f64>) -> String {
-    list(xs, write_real)
+    // Room for every digit a double has.
+    list(xs, 24, write_real)
 }
 
 fn refs(ids: &[usize]) -> String {
-    list(ids, |out, i| {
+    list(ids, 8, |out, i| {
         let _ = write!(out, "#{i}");
     })
 }
@@ -76,7 +80,7 @@ fn knot_mults(knots: &[f64]) -> (Vec<f64>, Vec<f64>) {
 }
 
 fn ints(xs: &[f64]) -> String {
-    list(xs, |out, x| {
+    list(xs, 4, |out, x| {
         let _ = write!(out, "{}", *x as i64);
     })
 }
@@ -528,7 +532,9 @@ pub(super) fn face_form(b: &Brep, f: FaceId) -> FaceForm {
     if dom == [None, None] {
         if let Surface::Nurbs(n) = s {
             for &c in face.loops.iter().flat_map(|&lp| &b.lp(lp).coedges) {
-                form.pcurves.insert(c, pcurve(b, c));
+                if !b.edge(b.coedge(c).edge).is_degenerate() {
+                    form.pcurves.insert(c, pcurve(b, c));
+                }
             }
             form.surface = net_over_face(b, f, n, &form);
         }
