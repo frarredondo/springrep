@@ -6,6 +6,8 @@ mod partial;
 mod rim;
 mod seam;
 
+pub(super) use coincide::gap as spline_gap;
+
 use super::{
     Face, Work, classify,
     domain::{Cells, Domain, DomainOf, Frozen, Run, Where},

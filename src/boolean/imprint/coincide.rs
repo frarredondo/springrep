@@ -903,11 +903,11 @@ fn raised(mut net: Vec<H>, shape: [usize; 2], other: [usize; 2]) -> (Vec<H>, usi
     (net, steps)
 }
 
-/// A bound on how far apart two Bézier patches of the same degrees lie at equal parameters, from
+/// A bound on how far apart two spline nets with the same basis lie at equal parameters, from
 /// their homogeneous control points, each made from exact ones by at most `steps` rounded convex
 /// combinations; infinite where they differ in shape or a weight is not positive. See
 /// [`same_spline`].
-fn gap(a: &[H], b: &[H], steps: usize) -> f64 {
+pub(in crate::boolean) fn gap(a: &[H], b: &[H], steps: usize) -> f64 {
     if a.len() != b.len() {
         return f64::INFINITY;
     }

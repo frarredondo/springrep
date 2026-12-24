@@ -52,6 +52,9 @@ At a tangent end shared by a cylinder and a spline patch, fitting
 the intersection keeps closely spaced points on the curved arm
 instead of swinging onto the other arm (#1016).
 
+An intersection walk stops at the slit of a spline wall that nearly
+closes, even when the slit is narrower than a step (#1017).
+
 Tracing the intersection of a swept spline and a cylinder now keeps
 nearby branches separate where they run together in space but in
 opposite directions on the spline. A ring torus grazing a spline

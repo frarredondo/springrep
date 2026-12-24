@@ -255,6 +255,41 @@ fn onto_crease(
     None
 }
 
+/// A short step across a slit runs almost the whole parameter interval
+/// backwards, against the direction at both ends. Opposite sides can
+/// also be a seam, even on a nonperiodic patch. They have the same
+/// basis, so their homogeneous controls bound the gap over the whole
+/// seam, including when one side's weights are scaled.
+fn crosses_slit(s: &Surface, from: Vec2, to: Vec2, t: Vec3, tr: Vec3) -> bool {
+    let Surface::Nurbs(n) = s else { return false };
+    let (u, v) = n.domain();
+    for (along, delta, (lo, hi), period) in [
+        (true, to.x - from.x, u, n.u_period()),
+        (false, to.y - from.y, v, n.v_period()),
+    ] {
+        if period.is_some() || delta.abs() <= 0.5 * (hi - lo) {
+            continue;
+        }
+        let backward = |at: Vec2, dir: Vec3| {
+            let (_, du, dv) = s.d1(at.x, at.y);
+            let normal = du.cross(dv);
+            let across = if along {
+                dv.cross(normal)
+            } else {
+                normal.cross(du)
+            };
+            across.dot(dir) * delta < 0.
+        };
+        if backward(from, t) && backward(to, tr) {
+            let [a, b] = [lo, hi].map(|x| n.iso_curve(along, x));
+            if super::imprint::spline_gap(&a.homogeneous(), &b.homogeneous(), 0) > tol::LINEAR {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Whether a step reverses direction in the patch or leaves its domain between two of its
 /// points inside it, `(p, uv, t)` with `t` the unit direction there and `(r, ruv, sign)` with the
 /// sign the walk heads by. Where the curve grazes a domain edge it can pass out and back within
@@ -286,6 +321,9 @@ fn skips_in_patch(
     for (s, at0, at1) in [(a, uv.0, ruv.0), (b, uv.1, ruv.1)] {
         let Surface::Nurbs(n) = s else { continue };
         let ((u0, u1), (v0, v1)) = n.domain();
+        if crosses_slit(s, at0, at1, t, tr) {
+            return true;
+        }
         if n.u_period().is_none() && n.v_period().is_none() && super::arrange::folded(s, at0) {
             // A step over two folds can have matching tangents at both
             // ends. Halve it if the intervening sheet runs backwards.
@@ -819,7 +857,11 @@ fn walk(
             } else {
                 hint(a, b, ruv)
             };
-            if gap <= 2.0 * first && joined(a, b, r, p0, close_hint) {
+            if gap <= 2.0 * first
+                && joined(a, b, r, p0, close_hint)
+                && !crosses_slit(a, uv.0, uv0.0, t, t0)
+                && !crosses_slit(b, uv.1, uv0.1, t, t0)
+            {
                 if gap > tol::LINEAR {
                     pts.push((r, ruv));
                 }
@@ -1449,6 +1491,70 @@ mod tests {
         math::{Frame, Vec2},
         profile::{PointsInterp, Profile},
     };
+
+    #[test]
+    fn a_walk_stops_at_a_slit_but_passes_a_seam() {
+        // Four rational quadratics on the unit circle, swept along z.
+        // The plane cuts the wall on the circle from angle h to 2π−h.
+        for slit in [0.01, 4e-6, 0.] {
+            let h = slit * 0.5;
+            let step = (std::f64::consts::TAU - slit) / 8.;
+            let mut net = Vec::new();
+            let mut weights = Vec::new();
+            for i in 0..=8 {
+                let angle = h + f64::from(i) * step;
+                let weight = if i % 2 == 0 { 1. } else { step.cos() };
+                // Scaling the last arc's weights by 1, 2, 4 changes
+                // its parameterization but leaves the circle exact.
+                let scale = if slit == 0. && i > 6 {
+                    2_f64.powi(i - 6)
+                } else {
+                    1.
+                };
+                for z in [-1., 1.] {
+                    net.push(Vec3::new(angle.cos() / weight, angle.sin() / weight, z));
+                    weights.push(weight * scale);
+                }
+            }
+            let wall = Surface::Nurbs(Box::new(
+                crate::geom::NurbsSurface::new(
+                    (2, 1),
+                    (
+                        vec![0., 0., 0., 1., 1., 2., 2., 3., 3., 4., 4., 4.],
+                        vec![-1., -1., 1., 1.],
+                    ),
+                    (9, 2),
+                    net,
+                    Some(weights),
+                )
+                .unwrap(),
+            ));
+            let flat = Surface::Plane(Plane {
+                frame: Frame::WORLD,
+            });
+            let region = Aabb {
+                min: Vec3::new(-2., -2., -1.),
+                max: Vec3::new(2., 2., 1.),
+            };
+            for (a, b) in [(&wall, &flat), (&flat, &wall)] {
+                // A seed near the slit can also close the walk across it.
+                for angle in [std::f64::consts::PI, 0.025] {
+                    let seed = Vec3::new(angle.cos(), angle.sin(), 0.);
+                    let (curves, points) = trace(&Ctx::NONE, a, b, &region, &[seed]).unwrap();
+                    assert!(points.is_empty() && curves.len() == 1);
+                    let c = &curves[0];
+                    assert_eq!(c.closed, slit == 0.);
+                    if !c.closed {
+                        let mut ends = [c.range.0, c.range.1].map(|t| c.curve.eval(t));
+                        ends.sort_by(|p, q| p.y.total_cmp(&q.y));
+                        for (end, y) in ends.into_iter().zip([-h.sin(), h.sin()]) {
+                            assert!(end.dist(Vec3::new(h.cos(), y, 0.)) <= tol::LINEAR);
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn four_arms_meet_at_a_known_shallow_saddle() {
