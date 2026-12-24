@@ -87,6 +87,9 @@ the two face fans at its other end can settle the pairing (#964).
 Fitting a shallow plane cut across parallel spline rulings follows
 the plane's intersection with the rulings (#1001).
 
+A face that returns along a radial edge can keep a spline image
+instead of projecting both uses onto one sheet (#1010).
+
 When merging nearby splits on a curve widens a vertex, the Boolean
 now checks whether it covers another neighbouring split (#952).
 

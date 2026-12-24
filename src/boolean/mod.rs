@@ -3394,6 +3394,16 @@ impl<'a> Work<'a> {
     /// that trim's edge where clamping would move it off the curve.
     fn keep_images(&mut self, kept: &[OutFace]) -> bool {
         let mut replace = HashMap::default();
+        // A face can go out on one sheet of a fold and come back on
+        // another along the same radial edge. Projecting both uses
+        // can collapse them onto the same sheet. Prefer an original
+        // spline image where the return would otherwise lose both.
+        let mut uses = HashMap::default();
+        for trim in kept.iter().flat_map(|f| f.loops.iter().flatten()) {
+            *uses.entry(trim.piece).or_insert(0usize) += 1;
+        }
+        let mut live = vec![0usize; self.pieces.len()];
+        let mut returns = Vec::new();
         for f in &self.faces {
             let Surface::Nurbs(s) = &f.dom.surface else {
                 continue;
@@ -3409,6 +3419,25 @@ impl<'a> Work<'a> {
                     let bi = self.edge_base[f.side][co.edge.index()];
                     for &i in &self.base_pieces[bi] {
                         let ci = self.canon[i];
+                        if uses.get(&ci) == Some(&4)
+                            && let Some(face) = kept.iter().find(|face| {
+                                face.side == Some(f.side)
+                                    && face.loops.iter().flatten().any(|t| t.piece == ci)
+                                    && face.surface == f.dom.surface
+                            })
+                        {
+                            live[i] += 1;
+                            if face
+                                .loops
+                                .iter()
+                                .flatten()
+                                .filter(|t| t.piece == ci && matches!(t.map, UvMap::Projected))
+                                .count()
+                                == 2
+                            {
+                                returns.push(i);
+                            }
+                        }
                         if ci == i || self.pieces[ci].rank != self.pieces[i].rank {
                             continue;
                         }
@@ -3442,6 +3471,14 @@ impl<'a> Work<'a> {
                         }
                     }
                 }
+            }
+        }
+        // Only switch to an edge that keeps both of its original
+        // images. One of the two neighbouring faces may have gone.
+        for i in returns {
+            let ci = self.canon[i];
+            if live[i] == 2 && live[ci] < 2 && self.pieces[i].rank == self.pieces[ci].rank {
+                replace.entry(ci).or_insert(i);
             }
         }
         if replace.is_empty() {

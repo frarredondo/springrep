@@ -265,6 +265,87 @@ fn a_shared_edge_keeps_its_image_past_the_last_knot() {
     }
 }
 
+#[test]
+fn a_return_prefers_the_edge_with_two_surviving_images() {
+    use crate::geom::{BSpline, NurbsSurface};
+    use crate::topo::PCurve;
+
+    // Two unit cubes meet along (1,t,1). Give the second cube's
+    // adjoining faces the exact maps (u,v,1) and (1,v,u).
+    let a = block([1., 0., 1.], [2., 1., 2.]);
+    let mut b = block([0.; 3], [1.; 3]);
+    let edge = b
+        .edge_ids()
+        .find(|&e| {
+            let e = b.edge(e);
+            [e.start, e.end].into_iter().all(|v| {
+                let p = b.vertex(v).point;
+                p.x == 1. && p.z == 1.
+            })
+        })
+        .unwrap();
+    for c in b.edge_uses(edge).to_vec() {
+        let f = b.coedge_face(c);
+        let top = b.face(f).surface.normal(0., 0.).z.abs() > 0.99;
+        let net = [0., 1.]
+            .into_iter()
+            .flat_map(|u| {
+                [0., 1.].map(move |v| {
+                    if top {
+                        Vec3::new(u, v, 1.)
+                    } else {
+                        Vec3::new(1., v, u)
+                    }
+                })
+            })
+            .collect();
+        let knots = vec![0., 0., 1., 1.];
+        let face = b.face_mut(f);
+        face.surface = Surface::Nurbs(Box::new(
+            NurbsSurface::new((1, 1), (knots.clone(), knots), (2, 2), net, None).unwrap(),
+        ));
+        face.reversed = !top;
+        for id in b.lp(b.face(f).loops[0]).coedges.clone() {
+            let e = b.edge(b.coedge(id).edge);
+            let (l, h) = e.range;
+            let ctrl = [e.start, e.end].map(|v| {
+                let p = b.vertex(v).point;
+                Vec3::new(if top { p.x } else { p.z }, p.y, 0.)
+            });
+            let uv = BSpline::new(1, vec![l, l, h, h], ctrl.to_vec()).unwrap();
+            b.set_pcurve(id, PCurve::Spline { uv });
+        }
+    }
+    let mut w = Work::new([&a, &b]);
+    w.meet().unwrap();
+    w.split_curves();
+    w.dedup();
+    let (frags, _, intact) = w.split_faces().unwrap();
+    let mut kept = w.select(frags, &intact, Op::Union).unwrap();
+    let i = w.base_pieces[w.edge_base[1][edge.index()]][0];
+    let ci = w.canon[i];
+    assert_ne!(ci, i);
+    // An ordinary four-use edge has no return. Model the local
+    // incidence after one face is cut away and another doubles back.
+    assert!(!w.keep_images(&kept));
+    let uses = |f: &OutFace| f.loops.iter().flatten().any(|t| t.piece == ci);
+    let gone = kept
+        .iter()
+        .position(|f| f.side == Some(0) && uses(f))
+        .unwrap();
+    kept.remove(gone);
+    let back = kept
+        .iter_mut()
+        .find(|f| f.side == Some(1) && uses(f))
+        .unwrap();
+    let t = back.loops.iter().flatten().find(|t| t.piece == ci).unwrap();
+    let other = t.reversed();
+    back.loops.push(vec![other]);
+    assert!(w.keep_images(&kept));
+    assert_eq!(w.canon[ci], i);
+    assert_eq!(w.canon[i], i);
+}
+
 fn assert_valid_parts(parts: &[(Brep, Vec<FaceId>)], volumes: &[f64]) {
     assert_eq!(parts.len(), volumes.len());
     for ((part, _), &want) in parts.iter().zip(volumes) {
