@@ -312,6 +312,100 @@ struct Node {
     uv: UvPair,
 }
 
+/// Near a tangency, distance to either sheet can be much smaller than
+/// distance to the intersection. Work in coordinates about the tangent
+/// end: subtracting the squared radius from a squared length in world
+/// coordinates loses the small change across a cluster of nearby nodes.
+struct CylinderCut<'a> {
+    cylinder: &'a super::Cylinder,
+    local: super::NurbsSurface,
+    origin: Point3,
+    radial: Vec3,
+    first: bool,
+}
+
+impl<'a> CylinderCut<'a> {
+    fn new(a: &'a Surface, b: &'a Surface, points: &[Point3]) -> Option<Self> {
+        let (cylinder, patch, first) = match (a, b) {
+            (Surface::Cylinder(c), Surface::Nurbs(n)) => (c, n, false),
+            (Surface::Nurbs(n), Surface::Cylinder(c)) => (c, n, true),
+            _ => return None,
+        };
+        if patch.u_period().is_some() || patch.v_period().is_some() {
+            return None;
+        }
+        let axis = cylinder.frame.z;
+        let (origin, radial) = [*points.first()?, *points.last()?]
+            .into_iter()
+            .find_map(|p| {
+                let d = p - cylinder.frame.origin;
+                let r = d - axis * d.dot(axis);
+                // With a nonzero gap at a near contact the actual contour
+                // can turn away from the given end. Do not pull a fit
+                // through that end onto a different branch.
+                let round = 4. * f64::EPSILON * (p.norm() + cylinder.radius);
+                if (r.norm() - cylinder.radius).abs() > round {
+                    return None;
+                }
+                let uv = patch.project(p);
+                let (q, u, v) = patch.d1(uv.x, uv.y);
+                let normal = u.cross(v).unit()?;
+                (p.dist(q) <= round && r.cross(normal).norm() <= tol::ANGULAR * cylinder.radius)
+                    .then_some((p, r))
+            })?;
+        let local = patch
+            .with_control_points(patch.control_points().iter().map(|&p| p - origin).collect())
+            .ok()?;
+        Some(Self {
+            cylinder,
+            local,
+            origin,
+            radial,
+            first,
+        })
+    }
+
+    /// Newton along the parameter line more transverse to the cylinder.
+    /// Keep only an improving solve within the patch, to rounding.
+    fn point(&self, (a, b): UvPair) -> Option<Point3> {
+        let mut w = if self.first { a } else { b };
+        let ((u0, u1), (v0, v1)) = self.local.domain();
+        let axis = self.cylinder.frame.z;
+        let radius = self.cylinder.radius;
+        let offset = 0.5 * (self.radial.norm2() - radius * radius);
+        let mut last = f64::INFINITY;
+        let mut best = None;
+        for _ in 0..12 {
+            if !(u0..=u1).contains(&w.x) || !(v0..=v1).contains(&w.y) {
+                break;
+            }
+            let (q, du, dv) = self.local.d1(w.x, w.y);
+            let d = q - axis * q.dot(axis);
+            let gap = self.radial.dot(d) + 0.5 * d.norm2() + offset;
+            if gap.abs() >= last {
+                break;
+            }
+            last = gap.abs();
+            let r = self.radial + d;
+            let (i, j) = (r.dot(du), r.dot(dv));
+            let (u, v) = (du.norm(), dv.norm());
+            if u == 0. || v == 0. || (i.abs() / u).max(j.abs() / v) <= tol::TANGENT * radius {
+                break;
+            }
+            let p = self.origin + q;
+            if gap.abs() <= 4. * f64::EPSILON * radius * (p.norm() + radius) {
+                best = Some(p);
+            }
+            if i.abs() * v >= j.abs() * u {
+                w.x -= gap / i;
+            } else {
+                w.y -= gap / j;
+            }
+        }
+        best
+    }
+}
+
 /// The values of u and of v along whose lines spline surface `s` is C¹ at most, inside its
 /// parameters, each with whether it is C⁰ there: knots of a parameter that is not periodic,
 /// repeated at least as often as its degree less one, and C⁰ where as often as the degree. A curve
@@ -557,7 +651,13 @@ impl IntersectionCurve {
                 .map(|_| (p, s, s.degrees().0 == 1 && s.counts().0 == 2)),
             _ => None,
         };
+        let cylinder = (!closed)
+            .then(|| CylinderCut::new(&a, &b, points))
+            .flatten();
         let cut = |(ua, ub): UvPair| {
+            if let Some(c) = &cylinder {
+                return c.point((ua, ub));
+            }
             let (p, s, along_u) = section?;
             let uv = if matches!(a, Surface::Nurbs(_)) {
                 ua
@@ -644,7 +744,7 @@ impl IntersectionCurve {
         // offsets in the long spans next to them. Put interior points
         // on the section itself. For a correction larger than the
         // tolerance, require a forward turn between the neighbours.
-        if section.is_some() {
+        if section.is_some() || cylinder.is_some() {
             for (i, n) in nodes.iter_mut().enumerate() {
                 if (closed || (i != 0 && i != last))
                     && let Some(p) = cut(n.uv)
@@ -951,6 +1051,13 @@ impl IntersectionCurve {
                             .min_by(|x, y| gap(x.p, x.uv).total_cmp(&gap(y.p, y.uv)))
                     })
                     .ok_or_else(failed)?;
+                let q = cylinder
+                    .as_ref()
+                    .and_then(|c| c.point(q.uv))
+                    .map(|p| node(p, Some(q.uv)))
+                    .filter(|n| (n.p - n0.p).dot(n1.p - n.p) > 0.)
+                    .filter(along)
+                    .unwrap_or(q);
                 next.push(q);
             }
             if !closed {
@@ -1315,6 +1422,87 @@ mod tests {
         geom::{Cylinder, Extrusion, Plane, Surface},
         math::{Frame, Vec3},
     };
+
+    #[test]
+    fn clustered_points_follow_the_curved_arm_of_a_cylinder_saddle() {
+        use crate::geom::{NurbsSurface, bernstein::Net, bezier_runs};
+
+        // Relative to p, y²+(z+10)²=100 meets z=axy on the straight
+        // arm y=0 and the curved arm y=−20ax/(1+a²x²).
+        let p = Vec3::new(2., 26., 9.4);
+        let a = 0.0035;
+        let point = |x, y| p + Vec3::new(x, y, a * x * y);
+        let cylinder = Surface::Cylinder(Cylinder {
+            frame: Frame {
+                origin: p - Vec3::Z * 10.,
+                x: Vec3::Y,
+                y: Vec3::Z,
+                z: Vec3::X,
+            },
+            radius: 10.,
+        });
+        let net = [-1., 1.]
+            .into_iter()
+            .flat_map(|x| [-2., 2.].map(move |y| point(x, y)))
+            .collect();
+        let patch = Surface::Nurbs(Box::new(
+            NurbsSurface::new(
+                (1, 1),
+                (vec![-1., -1., 1., 1.], vec![-2., -2., 2., 2.]),
+                (2, 2),
+                net,
+                None,
+            )
+            .unwrap(),
+        ));
+        let (h, d, e) = (0.000374015, 3e-7, -4e-8);
+        let points = [
+            (0., 0.),
+            (h, e),
+            (h + d, -e),
+            (h + 2. * d, e),
+            (0.1, 0.),
+            (0.3, 0.),
+            (0.5, 0.),
+            (0.7, 0.),
+            (0.9, 0.),
+        ]
+        .map(|(x, dy)| point(x, -20. * a * x / (1. + a * a * x * x) + dy));
+        for (s, t) in [(&patch, &cylinder), (&cylinder, &patch)] {
+            let c = IntersectionCurve::fit(&points, s.clone(), t.clone(), false)
+                .unwrap()
+                .approx;
+            let mut cuts = c.knots().to_vec();
+            cuts.dedup();
+            let ctrl: Vec<_> = c
+                .control_points()
+                .iter()
+                .map(|&q| {
+                    let v = q - p;
+                    [v.x, v.y, v.z, 1.]
+                })
+                .collect();
+            let (runs, _) = bezier_runs(c.degree(), c.knots(), &ctrl, &cuts).unwrap();
+            // Multiply both residuals by 1+a²x² ≥ 1. Each control
+            // vector then bounds its share of the error at the same x.
+            for run in runs {
+                let [x, y, z, one] = [0, 1, 2, 3].map(|i| Net {
+                    rows: 1,
+                    cols: run.len(),
+                    c: run.iter().map(|v| v[i]).collect(),
+                });
+                let xx = x.times(&x);
+                let den = one.times(&one).plus(&xx.scaled(a * a));
+                let dy = y
+                    .times(&den)
+                    .plus(&x.times(&one).times(&one).scaled(20. * a));
+                let dz = z.times(&den).plus(&xx.times(&one).scaled(20. * a * a));
+                for (y, z) in dy.halves(false).into_iter().zip(dz.halves(false)) {
+                    assert!(y.c.iter().zip(z.c).all(|(u, v)| u.hypot(v) <= tol::LINEAR));
+                }
+            }
+        }
+    }
 
     #[test]
     fn a_shallow_plane_cut_follows_the_parabola() {
