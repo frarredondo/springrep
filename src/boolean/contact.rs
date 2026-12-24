@@ -300,12 +300,62 @@ pub(crate) fn dip(a: &Surface, b: &Surface, q: Point3, dir: Vec3) -> Option<f64>
 /// is definite (they touch at `p` alone), nearly singular (they touch along a curve), or bends
 /// apart by less than [`CROSSING_BEND`] (they lie along each other over a patch).
 pub(crate) fn crossing_reach(a: &Surface, b: &Surface, p: Point3) -> Option<f64> {
-    let ((l1, l2), _, _) = gap_form(a, b, p)?;
+    let (values, _, _) = gap_form(a, b, p)?;
+    saddle_reach(values)
+}
+
+fn saddle_reach((l1, l2): (f64, f64)) -> Option<f64> {
     let (least, most) = (l1.abs().min(l2.abs()), l1.abs().max(l2.abs()));
     // A form whose one eigenvalue is this small a share of the other is read off differences of
     // normals that only nearly agree along a curve of contact, not off two branches crossing.
     (l1 * l2 < 0.0 && least > 1e-3 * most && most >= CROSSING_BEND)
         .then(|| (2.0 * tol::LINEAR / most).sqrt())
+}
+
+/// At a patch boundary a saddle of the extended surfaces need not
+/// have an arm along the side. Test the side's direction against both
+/// zero lines of the quadratic gap before starting arms there.
+pub(super) fn crossing_on_patch(a: &Surface, b: &Surface, p: Point3, uv: (Vec2, Vec2)) -> bool {
+    let Some(([xx, xy, yy], e, _, _)) = gap_matrix(a, b, p) else {
+        return false;
+    };
+    let (lo, hi) = eigenvalues([xx, xy, yy]);
+    if saddle_reach((lo, hi)).is_none() {
+        return false;
+    }
+    let arm = |d: Vec3| {
+        if d.norm() == 0.0 {
+            return false;
+        }
+        // Measured from the eigenvector of the larger eigenvalue,
+        // the two lines have slopes ±√(hi / −lo).
+        let axis = 0.5 * (2. * xy).atan2(xx - yy);
+        let theta = hi.sqrt().atan2((-lo).sqrt());
+        let angle = d.dot(e[1]).atan2(d.dot(e[0])) - axis;
+        (angle - theta).sin().abs().min((angle + theta).sin().abs()) <= tol::TANGENT
+    };
+    for (s, w) in [(a, uv.0), (b, uv.1)] {
+        let Surface::Nurbs(n) = s else { continue };
+        let ((u0, u1), (v0, v1)) = n.domain();
+        let (_, du, dv) = s.d1(w.x, w.y);
+        if n.u_period().is_none()
+            && [u0, u1]
+                .iter()
+                .any(|&u| n.eval(u, w.y).dist(p) <= tol::LINEAR)
+            && !arm(dv)
+        {
+            return false;
+        }
+        if n.v_period().is_none()
+            && [v0, v1]
+                .iter()
+                .any(|&v| n.eval(w.x, v).dist(p) <= tol::LINEAR)
+            && !arm(du)
+        {
+            return false;
+        }
+    }
+    true
 }
 
 /// The widest [`crossing_reach`] any point gives: that of the flattest gap taken to cross.

@@ -75,6 +75,9 @@ boundary where a chord leaves the patches (#960).
 Moving a face keeps an unchanged spline edge's image on a neighbouring
 nonperiodic face when the rest of its loop is rebuilt (#1011).
 
+Where a cylinder and a spline patch meet at a known saddle, a trace
+can end on the crossing instead of changing branches in one step (#1007).
+
 Merging grazing meetings on an edge keeps the adjoining pieces joined,
 so a ring touching a splined bore retains its full seam and volume (#930).
 
