@@ -395,6 +395,14 @@ cut into stretches and the ball is swept over each with its axis along the way
 the center moves there. Such a sweep was refused before, naming a sphere whose
 grazing circle runs over a pole.
 
+`sweep::solid` reads each grazing curve of a spline face on its own where the
+face has several that run the same way, as a thread's flank that winds more
+than once round the motion's axis has. They were read as one curve that jumped
+from one to the other, and the sweep failed with a swept surface's fit not
+reaching its tolerance. A curve is also carried on smoothly past where its face
+holds it, where the surface fitted to its sweep reaches past the face, and a
+grazing curve that crosses a sharp corner of a face is traced across it.
+
 `step::read` reads a ball with a hole in its side, such as a flat cut or a bite
 taken out by another ball, when the file marks a pole with a vertex loop. It is
 the whole sphere less its holes. It was read as a cap closing on that pole
