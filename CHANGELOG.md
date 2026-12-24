@@ -5,6 +5,9 @@
 Intersections of a cylinder and a spline patch start their walks on the
 patch in either operand order (#1022).
 
+Fitting a cylinder cut can follow the curved branch when the first
+point lies just beyond a saddle on a spline patch (#1026).
+
 Imprinting crosses the edges of each pair of contact faces, where one edge is a
 spline, and locates the pieces that may cut a face across where the face's
 surface is not analytic, ahead on several threads, from copies of the curves

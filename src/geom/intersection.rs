@@ -313,7 +313,7 @@ struct Node {
 }
 
 /// Near a tangency, distance to either sheet can be much smaller than
-/// distance to the intersection. Work in coordinates about the tangent
+/// distance to the intersection. Work in coordinates about the shallower
 /// end: subtracting the squared radius from a squared length in world
 /// coordinates loses the small change across a cluster of nearby nodes.
 struct CylinderCut<'a> {
@@ -335,24 +335,38 @@ impl<'a> CylinderCut<'a> {
             return None;
         }
         let axis = cylinder.frame.z;
-        let (origin, radial) = [*points.first()?, *points.last()?]
-            .into_iter()
-            .find_map(|p| {
-                let d = p - cylinder.frame.origin;
-                let r = d - axis * d.dot(axis);
-                // With a nonzero gap at a near contact the actual contour
-                // can turn away from the given end. Do not pull a fit
-                // through that end onto a different branch.
-                let round = 4. * f64::EPSILON * (p.norm() + cylinder.radius);
-                if (r.norm() - cylinder.radius).abs() > round {
-                    return None;
+        let anchor = |p: Point3| {
+            let d = p - cylinder.frame.origin;
+            let r = d - axis * d.dot(axis);
+            // With a nonzero gap at a near contact the actual contour
+            // can turn away from the given end. Do not pull a fit
+            // through that end onto a different branch.
+            let round = 4. * f64::EPSILON * (p.norm() + cylinder.radius);
+            if (r.norm() - cylinder.radius).abs() > round {
+                return None;
+            }
+            let uv = patch.project(p);
+            let (q, u, v) = patch.d1(uv.x, uv.y);
+            let normal = u.cross(v).unit()?;
+            (p.dist(q) <= round).then_some((p, r, r.cross(normal).norm()))
+        };
+        // Just past a saddle neither end need be tangent. Use the
+        // shallower end if both ends lie on the contour to rounding.
+        // Otherwise retain only the exact tangent anchor.
+        let ends = [*points.first()?, *points.last()?].map(anchor);
+        let (origin, radial, _) = match ends {
+            [Some(l), Some(r)] => {
+                if l.2 <= r.2 {
+                    l
+                } else {
+                    r
                 }
-                let uv = patch.project(p);
-                let (q, u, v) = patch.d1(uv.x, uv.y);
-                let normal = u.cross(v).unit()?;
-                (p.dist(q) <= round && r.cross(normal).norm() <= tol::ANGULAR * cylinder.radius)
-                    .then_some((p, r))
-            })?;
+            }
+            _ => ends
+                .into_iter()
+                .flatten()
+                .find(|x| x.2 <= tol::ANGULAR * cylinder.radius)?,
+        };
         let local = patch
             .with_control_points(patch.control_points().iter().map(|&p| p - origin).collect())
             .ok()?;
@@ -1456,49 +1470,54 @@ mod tests {
             .unwrap(),
         ));
         let (h, d, e) = (0.000374015, 3e-7, -4e-8);
-        let points = [
-            (0., 0.),
-            (h, e),
-            (h + d, -e),
-            (h + 2. * d, e),
-            (0.1, 0.),
-            (0.3, 0.),
-            (0.5, 0.),
-            (0.7, 0.),
-            (0.9, 0.),
-        ]
-        .map(|(x, dy)| point(x, -20. * a * x / (1. + a * a * x * x) + dy));
-        for (s, t) in [(&patch, &cylinder), (&cylinder, &patch)] {
-            let c = IntersectionCurve::fit(&points, s.clone(), t.clone(), false)
-                .unwrap()
-                .approx;
-            let mut cuts = c.knots().to_vec();
-            cuts.dedup();
-            let ctrl: Vec<_> = c
-                .control_points()
-                .iter()
-                .map(|&q| {
-                    let v = q - p;
-                    [v.x, v.y, v.z, 1.]
-                })
-                .collect();
-            let (runs, _) = bezier_runs(c.degree(), c.knots(), &ctrl, &cuts).unwrap();
-            // Multiply both residuals by 1+a²x² ≥ 1. Each control
-            // vector then bounds its share of the error at the same x.
-            for run in runs {
-                let [x, y, z, one] = [0, 1, 2, 3].map(|i| Net {
-                    rows: 1,
-                    cols: run.len(),
-                    c: run.iter().map(|v| v[i]).collect(),
-                });
-                let xx = x.times(&x);
-                let den = one.times(&one).plus(&xx.scaled(a * a));
-                let dy = y
-                    .times(&den)
-                    .plus(&x.times(&one).times(&one).scaled(20. * a));
-                let dz = z.times(&den).plus(&xx.times(&one).scaled(20. * a * a));
-                for (y, z) in dy.halves(false).into_iter().zip(dz.halves(false)) {
-                    assert!(y.c.iter().zip(z.c).all(|(u, v)| u.hypot(v) <= tol::LINEAR));
+        for start in [0., 1e-6] {
+            let mut points = [
+                (start, 0.),
+                (h, e),
+                (h + d, -e),
+                (h + 2. * d, e),
+                (0.1, 0.),
+                (0.3, 0.),
+                (0.5, 0.),
+                (0.7, 0.),
+                (0.9, 0.),
+            ]
+            .map(|(x, dy)| point(x, -20. * a * x / (1. + a * a * x * x) + dy));
+            for _ in 0..2 {
+                points.reverse();
+                for (s, t) in [(&patch, &cylinder), (&cylinder, &patch)] {
+                    let c = IntersectionCurve::fit(&points, s.clone(), t.clone(), false)
+                        .unwrap()
+                        .approx;
+                    let mut cuts = c.knots().to_vec();
+                    cuts.dedup();
+                    let ctrl: Vec<_> = c
+                        .control_points()
+                        .iter()
+                        .map(|&q| {
+                            let v = q - p;
+                            [v.x, v.y, v.z, 1.]
+                        })
+                        .collect();
+                    let (runs, _) = bezier_runs(c.degree(), c.knots(), &ctrl, &cuts).unwrap();
+                    // Multiply both residuals by 1+a²x² ≥ 1. Each control
+                    // vector then bounds its share of the error at the same x.
+                    for run in runs {
+                        let [x, y, z, one] = [0, 1, 2, 3].map(|i| Net {
+                            rows: 1,
+                            cols: run.len(),
+                            c: run.iter().map(|v| v[i]).collect(),
+                        });
+                        let xx = x.times(&x);
+                        let den = one.times(&one).plus(&xx.scaled(a * a));
+                        let dy = y
+                            .times(&den)
+                            .plus(&x.times(&one).times(&one).scaled(20. * a));
+                        let dz = z.times(&den).plus(&xx.times(&one).scaled(20. * a * a));
+                        for (y, z) in dy.halves(false).into_iter().zip(dz.halves(false)) {
+                            assert!(y.c.iter().zip(z.c).all(|(u, v)| u.hypot(v) <= tol::LINEAR));
+                        }
+                    }
                 }
             }
         }
