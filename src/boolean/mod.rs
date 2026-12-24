@@ -4411,6 +4411,17 @@ fn seeds_for<'p>(
         })
         .collect();
     let reach = 0.25 * region.diagonal();
+    // A walk from one grid can cover a seed of the other. Keep the
+    // known vertices first, then start on the bounded patch used for
+    // the contour walk, whichever solid supplied it.
+    let (a, b) = if matches!(
+        (&a.surface, &b.surface),
+        (Surface::Cylinder(_), Surface::Nurbs(_))
+    ) {
+        (b, a)
+    } else {
+        (a, b)
+    };
     for (from, to) in [(a, b), (b, a)] {
         // A spline surface lies in its control points' box: a point farther than `reach` from
         // that box has no projection near enough to seed, so it is not projected at all.

@@ -1,4 +1,66 @@
 use std::f64::consts::{PI, TAU};
+
+#[test]
+fn a_cylinder_cut_starts_on_the_bounded_patch_in_either_order() {
+    use crate::geom::NurbsSurface;
+
+    // x²+y²=1, z=xy/4. Restrict x to the positive side and y
+    // to [-3/5,3/5], so the single arc ends at x=4/5.
+    let mut cylinder = Domain::new(
+        Surface::Cylinder(Cylinder {
+            frame: Frame::WORLD,
+            radius: 1.,
+        }),
+        false,
+        vec![],
+    );
+    cylinder.lo = Vec2::new(-1., -0.5);
+    cylinder.hi = Vec2::new(1., 0.5);
+    let net = [0.5, 1.5]
+        .into_iter()
+        .flat_map(|x| [-0.6, 0.6].map(move |y| Vec3::new(x, y, x * y / 4.)))
+        .collect();
+    let sheet = NurbsSurface::new(
+        (1, 1),
+        (vec![0.5, 0.5, 1.5, 1.5], vec![-0.6, -0.6, 0.6, 0.6]),
+        (2, 2),
+        net,
+        None,
+    )
+    .unwrap();
+    let mut patch = Domain::new(Surface::Nurbs(Box::new(sheet)), false, vec![]);
+    patch.lo = Vec2::new(0.5, -0.6);
+    patch.hi = Vec2::new(1.5, 0.6);
+    let region = Aabb {
+        min: Vec3::new(0., -1., -1.),
+        max: Vec3::new(2., 1., 1.),
+    };
+    let ends = [-0.6, 0.6].map(|y| Vec3::new(0.8, y, y / 5.));
+    let seeds = seeds_for(ends.iter(), &patch, &cylinder, &region);
+    assert_eq!(&seeds[..2], &ends);
+    assert!(seeds.len() > 2);
+    for (a, b) in [(&patch, &cylinder), (&cylinder, &patch)] {
+        let grid = seeds_for(ends.iter(), a, b, &region);
+        assert_eq!(grid, seeds);
+        let ssi::Ssi::Curves { curves, .. } =
+            ssi::intersect(&a.surface, &b.surface, &region, &mut || grid.clone()).unwrap()
+        else {
+            panic!("expected a cut")
+        };
+        assert_eq!(curves.len(), 1);
+        let c = &curves[0];
+        assert!(!c.closed);
+        let (l, h) = c.range;
+        let p = c.curve.eval(l);
+        let q = c.curve.eval(h);
+        assert!(
+            ends.iter()
+                .all(|e| p.dist(*e).min(q.dist(*e)) <= tol::LINEAR)
+        );
+        assert!(csi::curve_distance(&c.curve, c.range, Vec3::X).0 <= tol::LINEAR);
+    }
+}
+
 #[test]
 fn a_shared_side_continues_past_an_isolated_tangency() {
     use super::ssi::{Ssi, intersect};
