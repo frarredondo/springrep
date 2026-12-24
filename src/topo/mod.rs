@@ -1625,7 +1625,7 @@ mod tests {
     // edge that starts on the fold, or on a surface with a period.
     #[test]
     fn a_point_put_into_a_walk_is_the_walks_or_none() {
-        use crate::geom::{Line, NurbsSurface};
+        use crate::geom::{Line, NurbsCurve, NurbsSurface};
         let net = [1.0, -3.0, 9.0]
             .into_iter()
             .flat_map(|x| [0.0, 1.0].map(|y| Vec3::new(x, y, 0.0)))
@@ -1676,6 +1676,16 @@ mod tests {
         // A line 1e-5 off the sheet.
         let up = Vec3::Z * 1e-5;
         let (b, c) = edge(&sheet, from + up, to + up, Vec2::new(0.2, 0.1));
+        let ends = b.coedge_uvs(c, &[0.0, 1.0]);
+        let ends = [(0.0, ends[0]), (1.0, ends[1])];
+        assert_eq!(b.uv_between(c).unwrap()(ends, 0.5), None);
+        // On the sheet up to its middle and off it from there to its end, where a walk that comes
+        // from a point on the sheet looks for its track.
+        let (mut b, c) = edge(&sheet, from, to, Vec2::new(0.2, 0.1));
+        let knots = vec![0.0, 0.0, 0.5, 1.0, 1.0];
+        let bent =
+            NurbsCurve::new(1, knots, vec![from, from.lerp(to, 0.5), to + up], None).unwrap();
+        b.edges[0].curve = Some(Curve::Nurbs(Box::new(bent)));
         let ends = b.coedge_uvs(c, &[0.0, 1.0]);
         let ends = [(0.0, ends[0]), (1.0, ends[1])];
         assert_eq!(b.uv_between(c).unwrap()(ends, 0.5), None);

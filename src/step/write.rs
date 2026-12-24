@@ -2701,6 +2701,38 @@ pub(super) fn step_cone(c: &Cone) -> Result<(Cone, bool)> {
 mod tests {
     use super::*;
 
+    // A finer fit is sampled whole once a point is refused it, so no other is asked for.
+    #[test]
+    fn a_fit_refused_a_point_asks_for_no_more() {
+        let on = |t: f64| Vec2::new(t, (6.0 * t).sin());
+        let (sampled, asked) = (std::cell::Cell::new(0), std::cell::Cell::new(0));
+        let whole = |ts: &[f64]| {
+            sampled.set(sampled.get() + 1);
+            ts.iter().map(|&t| on(t)).collect()
+        };
+        let refuse = |_, _| {
+            asked.set(asked.get() + 1);
+            None
+        };
+        fitted((0.0, 1.0), whole, refuse, |t, uv| uv.dist(on(t))).unwrap();
+        assert!(sampled.get() > 2, "{sampled:?}");
+        assert_eq!(asked.get(), 1);
+    }
+
+    // A fit that never comes near enough takes no points for the round past the most it may have.
+    #[test]
+    fn a_fit_given_up_takes_no_points_it_does_not_use() {
+        let asked = std::cell::Cell::new(9);
+        let on = |t: f64| Vec2::new(t, t);
+        let put = |_, t| {
+            asked.set(asked.get() + 1);
+            Some(on(t))
+        };
+        let whole = |ts: &[f64]| ts.iter().map(|&t| on(t)).collect();
+        assert!(fitted((0.0, 1.0), whole, put, |_, _| 1.0).is_none());
+        assert!(asked.get() <= MAX_PCURVE_SAMPLES, "{asked:?}");
+    }
+
     #[test]
     fn reals_are_step_reals() {
         assert_eq!(real(25.0), "25.0");
