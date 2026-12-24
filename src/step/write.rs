@@ -1956,6 +1956,18 @@ pub(super) fn steady_rate(
     (!crosses).then_some(Vec2::new(0.0, rate))
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many pcurves this thread has looked for with [`pcurve`].
+    static PCURVES_SOUGHT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// How many pcurves this thread has looked for with [`pcurve`].
+#[cfg(test)]
+pub(super) fn pcurves_sought() -> usize {
+    PCURVES_SOUGHT.with(std::cell::Cell::get)
+}
+
 /// Coedge `c`'s pcurve in its face's STEP surface parameters. An affine pcurve is a line and a
 /// spline one its spline; on a plane a line or a spline is mapped exactly onto it, and a circle or
 /// an ellipse turning the plane's way is that conic. A curve that is a parameter line of its
@@ -1968,6 +1980,8 @@ pub(super) fn pcurve(b: &Brep, c: CoedgeId) -> Option<Curve2> {
     let co = b.coedge(c);
     let edge = b.edge(co.edge);
     let curve = edge.curve.as_ref()?;
+    #[cfg(test)]
+    PCURVES_SOUGHT.with(|n| n.set(n.get() + 1));
     let s = &b.face(b.coedge_face(c)).surface;
     let (k, h) = step_affine(s)?;
     let scaled = |p: Vec2| Vec2::new(p.x * k.x, p.y * k.y);
@@ -2643,6 +2657,13 @@ mod tests {
             let s = real(x);
             assert_eq!(s.parse::<f64>().unwrap(), x);
         }
+        assert_eq!(
+            reals([-0.0, 2.0, 1e16, -1.25e-7]),
+            "(-0.0,2.0,1.E16,-1.25E-7)"
+        );
+        assert_eq!(reals([]), "()");
+        assert_eq!(refs(&[1, 20]), "(#1,#20)");
+        assert_eq!(ints(&[4.0, 1.0]), "(4,1)");
     }
 
     #[test]

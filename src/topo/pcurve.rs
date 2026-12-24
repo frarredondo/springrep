@@ -379,6 +379,18 @@ pub(super) fn leave_fold(s: &Surface, curve: &Curve, ts: &[f64], out: &mut [Vec2
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many times this thread entered [`follow`].
+    static FOLLOWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// How many times this thread has entered [`follow`].
+#[cfg(test)]
+pub(crate) fn follows() -> usize {
+    FOLLOWS.with(std::cell::Cell::get)
+}
+
 /// [`project_past`] of `curve(t1)`, continued from `hint` at `curve(t0)`. A periodic parameter
 /// continues to the image nearest the last one, which is the curve's own only while each step turns
 /// it by well under half a period; beside a pole a short step can turn it by nearly half, either
@@ -400,6 +412,8 @@ pub(crate) fn follow(
     hint: Vec2,
     side: &dyn Fn(Vec2) -> f64,
 ) -> Vec2 {
+    #[cfg(test)]
+    FOLLOWS.with(|n| n.set(n.get() + 1));
     let p1 = curve.eval(t1);
     let uv = project_past(s, p1, hint);
     let jumps = |per: Option<f64>, d: f64| per.is_some_and(|p| d.abs() > 0.25 * p);
