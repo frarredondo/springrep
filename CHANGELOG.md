@@ -256,6 +256,11 @@ Meshing a long thread is faster. Each step along a spline edge on a cylinder,
 or another surface with an axis, read all of the edge's control points, so the
 time grew with the square of the number of turns (#936).
 
+Writing a STEP file works out each pcurve on an open spline face once, not up to
+three times, and a finer fit of one keeps the points it has. A threaded rod takes
+about a third of the work. The last digits of a fitted pcurve, and of a spline
+face's net, which is cut to its pcurves, can change (#1020).
+
 ## 2.6.1
 
 A boolean can now cut a pin whose flat floor meets the crease on a lofted
