@@ -17,25 +17,48 @@ use crate::{
     topo::{Brep, CoedgeId, EdgeId, FaceId, PCurve, ShellId, SolidId, VertexId},
 };
 
-/// A STEP real: always with a decimal point, exponent in upper case.
-fn real(x: f64) -> String {
-    let s = format!("{x:?}");
-    match s.split_once('e') {
-        Some((m, e)) if m.contains('.') => format!("{m}E{e}"),
-        Some((m, e)) => format!("{m}.E{e}"),
-        None if s.contains('.') => s,
-        None => format!("{s}."),
+/// Appends `x` to `out` as a STEP real: always with a decimal point, exponent in upper case.
+fn write_real(out: &mut String, x: f64) {
+    let start = out.len();
+    let _ = write!(out, "{x:?}");
+    let pointed = out[start..].contains('.');
+    match out[start..].find('e') {
+        Some(e) => out.replace_range(start + e..=start + e, if pointed { "E" } else { ".E" }),
+        None if pointed => {}
+        None => out.push('.'),
     }
 }
 
+fn real(x: f64) -> String {
+    let mut out = String::new();
+    write_real(&mut out, x);
+    out
+}
+
+/// `items` in brackets with commas between, each appended by `write`.
+fn list<T>(items: impl IntoIterator<Item = T>, write: impl Fn(&mut String, T)) -> String {
+    let items = items.into_iter();
+    // Room for a real of every digit a double has.
+    let mut out = String::with_capacity(2 + 24 * items.size_hint().0);
+    out.push('(');
+    for (i, x) in items.enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        write(&mut out, x);
+    }
+    out.push(')');
+    out
+}
+
 fn reals(xs: impl IntoIterator<Item = f64>) -> String {
-    let v: Vec<String> = xs.into_iter().map(real).collect();
-    format!("({})", v.join(","))
+    list(xs, write_real)
 }
 
 fn refs(ids: &[usize]) -> String {
-    let v: Vec<String> = ids.iter().map(|i| format!("#{i}")).collect();
-    format!("({})", v.join(","))
+    list(ids, |out, i| {
+        let _ = write!(out, "#{i}");
+    })
 }
 
 /// Distinct knots and their multiplicities.
@@ -53,8 +76,9 @@ fn knot_mults(knots: &[f64]) -> (Vec<f64>, Vec<f64>) {
 }
 
 fn ints(xs: &[f64]) -> String {
-    let v: Vec<String> = xs.iter().map(|x| format!("{}", *x as i64)).collect();
-    format!("({})", v.join(","))
+    list(xs, |out, x| {
+        let _ = write!(out, "{}", *x as i64);
+    })
 }
 
 /// A curve as a B-spline: degree, knots, control points and weights (`None` when polynomial).
@@ -1095,10 +1119,10 @@ impl Writer {
         std::rc::Rc::clone(form)
     }
 
-    fn add(&mut self, body: impl AsRef<str>) -> usize {
+    fn add(&mut self, body: impl std::fmt::Display) -> usize {
         let id = self.next;
         self.next += 1;
-        let _ = writeln!(self.out, "#{id}={};", body.as_ref());
+        let _ = writeln!(self.out, "#{id}={body};");
         id
     }
 
@@ -1109,7 +1133,10 @@ impl Writer {
         if let Some(&id) = self.points.get(&key(p)) {
             return Ok(id);
         }
-        let id = self.add(format!("CARTESIAN_POINT('',{})", reals([p.x, p.y, p.z])));
+        let id = self.add(format_args!(
+            "CARTESIAN_POINT('',{})",
+            reals([p.x, p.y, p.z])
+        ));
         self.points.insert(key(p), id);
         Ok(id)
     }
@@ -1318,7 +1345,7 @@ impl Writer {
                 "STEP: a pcurve point is not finite".into(),
             ));
         }
-        Ok(self.add(format!("CARTESIAN_POINT('',{})", reals([p.x, p.y]))))
+        Ok(self.add(format_args!("CARTESIAN_POINT('',{})", reals([p.x, p.y]))))
     }
 
     fn curve_2d(&mut self, c: &Curve2) -> Result<usize> {
