@@ -124,6 +124,9 @@ bounds separate even where their parameter boxes are no longer neighbours.
 The validity check can prove that a short edge leaves a spline fold
 at its endpoint without thousands of nearest-point searches (#950).
 
+Checking for a crossing under a fitted intersection or a polynomial
+spline side uses its spans to rule out separated patches near a fold (#965).
+
 `boolean::imprint` proves two copies of one spline profile lie on each other
 when the profile has many knots and lies far from the origin, as neighbouring
 layers revolved from one profile write it. The rounding allowed for their
