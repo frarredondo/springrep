@@ -261,8 +261,33 @@ fn refine(
     a: &Surface,
     b: &Surface,
     p: Point3,
+    hints: Option<UvPair>,
+    across: Option<Vec3>,
+) -> Option<(Point3, UvPair)> {
+    refine_to(a, b, p, hints, across, false)
+}
+
+// The two tangent planes at the feet give the correction across the
+// intersection. Along the projection of nb into the first plane, a
+// displacement changes the second signed gap by sin(angle) times its
+// length. Do not amplify rounding or assign a direction at tangency.
+fn lateral(p: Point3, (qa, na): (Point3, Vec3), (qb, nb): (Point3, Vec3)) -> Option<f64> {
+    let sine = na.cross(nb).norm();
+    if sine <= tol::TANGENT {
+        return None;
+    }
+    let residual = nb.dot(qb - p) - na.dot(qa - p) * na.dot(nb);
+    let round = 16. * f64::EPSILON * (1. + p.norm());
+    (round <= 0.125 * tol::LINEAR * sine).then(|| (residual.abs() - round).max(0.) / sine)
+}
+
+fn refine_to(
+    a: &Surface,
+    b: &Surface,
+    p: Point3,
     mut hints: Option<UvPair>,
     across: Option<Vec3>,
+    fit_splines: bool,
 ) -> Option<(Point3, UvPair)> {
     let mut x = p;
     for _ in 0..100 {
@@ -276,7 +301,11 @@ fn refine(
         let (ua, qa, na) = at(a, hints.map(|h| h.0));
         let (ub, qb, nb) = at(b, hints.map(|h| h.1));
         hints = Some((ua, ub));
-        if qa.dist(x) <= 1e-3 * tol::LINEAR && qb.dist(x) <= 1e-3 * tol::LINEAR {
+        if qa.dist(x) <= 1e-3 * tol::LINEAR
+            && qb.dist(x) <= 1e-3 * tol::LINEAR
+            && (!fit_splines
+                || lateral(x, (qa, na), (qb, nb)).is_none_or(|d| d <= 0.01 * tol::LINEAR))
+        {
             return Some((x, (ua, ub)));
         }
         let (ra, rb) = (na.dot(qa - x), nb.dot(qb - x));
@@ -689,11 +718,54 @@ impl IntersectionCurve {
             (h * k <= 0. && (h - k).abs() > tol::TANGENT * start.dist(end))
                 .then(|| start.lerp(end, h / (h - k)))
         };
-        let gap = |m: Point3, near: UvPair| {
-            let (ua, ub) = node(m, Some(near)).uv;
+        // At a tangent patch boundary or along a stretch of contact
+        // the trace is held by the boundary or by the walk. Moving the
+        // fit toward the intersection of the extended tangent planes
+        // can pull it off the patch or across the contact band.
+        let splines = if let (Surface::Nurbs(x), Surface::Nurbs(y)) = (&a, &b) {
+            let at_side = |s: &super::NurbsSurface, uv: Vec2, p: Point3| {
+                let ((u0, u1), (v0, v1)) = s.domain();
+                (s.u_period().is_none()
+                    && [u0, u1]
+                        .iter()
+                        .any(|&a| s.eval(a, uv.y).dist(p) <= tol::LINEAR))
+                    || (s.v_period().is_none()
+                        && [v0, v1]
+                            .iter()
+                            .any(|&b| s.eval(uv.x, b).dist(p) <= tol::LINEAR))
+            };
+            let at = |i: usize| node(points[i], uvs.map(|x| x[i])).uv;
+            let tangent = |(u, v): UvPair| {
+                a.normal(u.x, u.y).cross(b.normal(v.x, v.y)).norm() <= tol::TANGENT
+            };
+            // A few very short steps can be tangent even at an
+            // isolated crossing. Look for a run on the scale where
+            // a turn of radius RESOLVED departs from its tangent by
+            // a linear tolerance (squared length / radius).
+            let mut start = None;
+            !(0..points.len()).any(|i| {
+                let (u, v) = at(i);
+                if !tangent((u, v)) {
+                    start = None;
+                    return false;
+                }
+                let p = points[i];
+                let end = !closed && (i == 0 || i + 1 == points.len());
+                (end && (at_side(x, u, p) || at_side(y, v, p)))
+                    || p.dist(*start.get_or_insert(p)).powi(2) >= tol::LINEAR * tol::RESOLVED
+            })
+        } else {
+            false
+        };
+        let across = |n: &Node| {
+            let foot = |s: &Surface, w: Vec2| (s.eval(w.x, w.y), s.normal(w.x, w.y));
+            lateral(n.p, foot(&a, n.uv.0), foot(&b, n.uv.1))
+        };
+        let gap_at = |m: Point3, (ua, ub): UvPair| {
             let off = a.eval(ua.x, ua.y).dist(m).max(b.eval(ub.x, ub.y).dist(m));
             cut((ua, ub)).map_or(off, |q| off.max(m.dist(q)))
         };
+        let gap = |m: Point3, near: UvPair| gap_at(m, node(m, Some(near)).uv);
         // The direction the branch runs at a point.
         let heading = |n: &Node| {
             let (ua, ub) = n.uv;
@@ -746,7 +818,10 @@ impl IntersectionCurve {
                 if !closed && (i == 0 || i == last) && exact(p) {
                     return Ok(node(p, hint));
                 }
-                refine_near(&a, &b, p, hint, None)
+                splines
+                    .then(|| refine_to(&a, &b, p, hint, None, true))
+                    .flatten()
+                    .or_else(|| refine_near(&a, &b, p, hint, None))
                     .map(|(p, uv)| Node { p, uv })
                     .or_else(|| on_both(p, hint).then(|| node(p, hint)))
                     .or_else(|| between(p, hint))
@@ -991,7 +1066,22 @@ impl IntersectionCurve {
                             } else {
                                 &nodes[next_of(i)]
                             };
-                            gap(approx.eval(lo + (hi - lo) * f), near.uv)
+                            let n = node(approx.eval(lo + (hi - lo) * f), Some(near.uv));
+                            let off = gap_at(n.p, n.uv);
+                            // A cut held to a boundary can lie between
+                            // the patches. Only refine across a span
+                            // whose ends resolve the intersection.
+                            if splines
+                                && let Some(d) = across(&n)
+                                && d > off
+                                && [&nodes[i], &nodes[next_of(i)]].into_iter().all(|end| {
+                                    across(end).is_some_and(|e| e <= 0.125 * tol::LINEAR)
+                                })
+                            {
+                                d
+                            } else {
+                                off
+                            }
                         })
                         .fold(0.0, f64::max)
                 })
@@ -1072,7 +1162,7 @@ impl IntersectionCurve {
                     .into_iter()
                     .flat_map(|hint| tries.iter().map(move |&(x, dir)| (x, dir, hint)))
                     .filter_map(|(x, dir, hint)| {
-                        refine(&a, &b, x, hint, dir.map(|d| d.unit_or_zero()))
+                        refine_to(&a, &b, x, hint, dir.map(|d| d.unit_or_zero()), splines)
                     })
                     .map(|(p, uv)| Node { p, uv })
                     .find(along)
@@ -1662,6 +1752,73 @@ mod tests {
                     assert!(half.c.iter().all(|e| e.abs() <= 0.9 * tol::LINEAR));
                 }
                 assert!(z.c.iter().all(|e| e.abs() <= 0.1 * tol::LINEAR));
+            }
+        }
+    }
+
+    #[test]
+    fn a_shallow_crossing_of_two_spline_patches_follows_the_quartic() {
+        use crate::geom::{NurbsSurface, bernstein::Net, bezier_runs};
+        // One patch is flat. The other has z = (y - x⁴)/2000:
+        // only the last Bernstein coefficient of x⁴ is nonzero.
+        let patch = |slope: f64| {
+            let net = (0..=4)
+                .flat_map(|i| {
+                    let x = f64::from(i) / 4.;
+                    let fourth = if i == 4 { 1. } else { 0. };
+                    [-1., 2.].map(move |y| Vec3::new(x, y, slope * (y - fourth)))
+                })
+                .collect();
+            Surface::Nurbs(Box::new(
+                NurbsSurface::new(
+                    (4, 1),
+                    (
+                        vec![0., 0., 0., 0., 0., 1., 1., 1., 1., 1.],
+                        vec![-1., -1., 2., 2.],
+                    ),
+                    (5, 2),
+                    net,
+                    None,
+                )
+                .unwrap(),
+            ))
+        };
+        let (flat, tilted) = (patch(0.), patch(0.0005));
+        let points: Vec<_> = (0..=8)
+            .map(|i| {
+                let x = f64::from(i) / 8.;
+                Vec3::new(x, x.powi(4), 0.)
+            })
+            .collect();
+        for (a, b) in [(&flat, &tilted), (&tilted, &flat)] {
+            let c = IntersectionCurve::fit(&points, a.clone(), b.clone(), false)
+                .unwrap()
+                .approx;
+            let mut cuts = c.knots().to_vec();
+            cuts.dedup();
+            let ctrl: Vec<_> = c
+                .control_points()
+                .iter()
+                .map(|p| [p.x, p.y, p.z, 1.])
+                .collect();
+            let (runs, _) = bezier_runs(c.degree(), c.knots(), &ctrl, &cuts).unwrap();
+            assert_eq!(runs.len(), cuts.len() - 1);
+            assert!(c.eval(cuts[0]).dist(Vec3::ZERO) <= tol::LINEAR);
+            assert!(c.eval(*cuts.last().unwrap()).dist(Vec3::new(1., 1., 0.)) <= tol::LINEAR);
+            // Bound y − x⁴ on the entire span at the fitted x.
+            for run in runs {
+                assert!(run.windows(2).all(|w| w[0][0] <= w[1][0]));
+                let [x, y, z, one] = [0, 1, 2, 3].map(|i| Net {
+                    rows: 1,
+                    cols: run.len(),
+                    c: run.iter().map(|p| p[i]).collect(),
+                });
+                let xx = x.times(&x);
+                let err = y.times(&one).times(&one).times(&one).minus(&xx.times(&xx));
+                for half in err.halves(false) {
+                    assert!(half.c.iter().all(|d| d.abs() <= 0.9 * tol::LINEAR));
+                }
+                assert!(z.c.iter().all(|d| d.abs() <= 0.1 * tol::LINEAR));
             }
         }
     }
