@@ -932,7 +932,9 @@ mod tests {
                     0.0
                 };
                 let from = end * next();
-                let to = from + (end - from) * next() * [1.0, 0.1, 1e-3][k % 3];
+                // A closed spline's stretch may be half its period, where a longer one has no bound.
+                let most = (end - from).min(if closed { 0.5 * end } else { end });
+                let to = from + most * next() * [1.0, 0.1, 1e-3][k % 3];
                 let (lo, hi) = (turn + from, turn + to);
                 let points: Vec<Point3> = (0..=64)
                     .map(|j| spline.eval(lo + (hi - lo) * j as f64 / 64.0))
@@ -961,8 +963,64 @@ mod tests {
         let knots = vec![0.0, 0.0, 1.0, 1.0, 2.0, 2.0];
         let gap = Curve::BSpline(BSpline::new(1, knots, ctrl).unwrap());
         assert_eq!(spline_travel(&gap, (0.9, 1.1)), None);
-        let beside = spline_travel(&gap, (1.1, 1.6)).unwrap();
+        // At 1 the spline is already past the gap.
+        assert_eq!(spline_travel(&gap, (0.9, 1.0)), None);
+        let beside = spline_travel(&gap, (1.0, 1.5)).unwrap();
         assert!((beside - 0.5).abs() <= 1e-9, "{beside}");
+    }
+
+    /// The bound of [`spline_travel`] holds for the points the spline is evaluated at, however
+    /// their parameters and weights round, or there is none.
+    #[test]
+    fn a_spline_s_travel_holds_where_its_parameters_and_weights_round() {
+        use crate::geom::NurbsCurve;
+        let holds = |c: &Curve, (lo, hi): (f64, f64)| {
+            let chord = c.eval(lo).dist(c.eval(hi));
+            let travel = spline_travel(c, (lo, hi));
+            assert!(travel.is_none_or(|l| chord <= l), "{chord} over {travel:?}");
+            chord
+        };
+        // Half a turn between knots nearer each other than parameters a hundred million periods on.
+        let (a, b) = (0.5 + 3.5e-9, 0.5 + 7e-9);
+        let knots = vec![b - 1.0, 0.0, 0.5, a, b, 1.0, 1.5];
+        let points = [(1.0, 0.0), (1.0, 0.0), (0.0, 1.0), (-1.0, 0.1), (1.0, 0.0)];
+        let ctrl = points.map(|(x, y)| Vec3::new(x, y, 0.0)).to_vec();
+        let ring = Curve::BSpline(BSpline::periodic(1, knots, ctrl).unwrap());
+        let far = 1e8 + 0.5;
+        assert!(holds(&ring, (far, far.next_up())) > 2.0);
+        // Almost a whole period round, so far on that the ends round to one point.
+        let far = (52.0f64).exp2();
+        assert_eq!(spline_travel(&ring, (far, far + 1.0)), None);
+        for (lo, hi) in [
+            (f64::INFINITY, f64::INFINITY),
+            (f64::NEG_INFINITY, f64::NEG_INFINITY),
+            (0.1, f64::NAN),
+            (f64::NAN, 0.1),
+            (0.3, 0.2),
+            (1.1, 0.9),
+        ] {
+            assert_eq!(spline_travel(&ring, (lo, hi)), None, "{lo} to {hi}");
+        }
+
+        let cubic = |(a, b): (f64, f64), points: [(f64, f64); 4], weights| {
+            let ctrl = points.map(|(x, y)| Vec3::new(x, y, 0.0)).to_vec();
+            let knots = [[a; 4], [b; 4]].concat();
+            Curve::Nurbs(Box::new(NurbsCurve::new(3, knots, ctrl, weights).unwrap()))
+        };
+        // Weights so small that a point times its weight keeps no digits.
+        let points = [(10.0, 0.0), (10.0, 1e-3), (10.001, 1e-3), (10.001, 0.0)];
+        let weights = vec![5e-324, 1e-323, 2e-323, 5e-324];
+        let light = cubic((0.0, 1.0), points, Some(weights));
+        assert!(holds(&light, (0.5, 0.5 + 1e-14)) > 0.1);
+        // Ends a hair apart, and a parameter that rounds across them.
+        let points = [
+            (0.0, 0.0),
+            (0.0, 1.0),
+            (1.0, 1.0),
+            (0.99 * tol::LINEAR, 0.0),
+        ];
+        let nearly = cubic((0.1, 0.4), points, None);
+        assert!(holds(&nearly, (0.09999999999999992, 0.09999999999999994)) > 0.9 * tol::LINEAR);
     }
 
     /// A circle of radius 2 about (5, 0, 0) in the plane z = 0 turns about the z axis where the

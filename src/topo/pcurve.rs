@@ -1266,6 +1266,18 @@ mod tests {
         );
         assert!(azimuth_lifts() - before >= 2);
 
+        // A step to no number is not a short one, along a spline as along a line.
+        let spline = Curve::BSpline(BSpline::interpolate(&[Vec3::X, Vec3::X + Vec3::Z]).unwrap());
+        for c in [&spline, &far_line] {
+            let cyl = Surface::Cylinder(Cylinder {
+                frame: Frame::WORLD,
+                radius: 1.0,
+            });
+            let before = azimuth_lifts();
+            lift_onto_or_keep(&cyl, c, (0.0, Vec2::ZERO), f64::NAN, Vec2::ZERO);
+            assert_eq!(azimuth_lifts() - before, 1);
+        }
+
         // `lift_onto` itself still returns `None` when `uv` lies on another sheet, while
         // `lift_onto_or_keep` returns `uv` unchanged.
         let cyl = Surface::Cylinder(Cylinder {
