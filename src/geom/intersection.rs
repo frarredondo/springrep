@@ -546,10 +546,39 @@ impl IntersectionCurve {
             };
             Node { p, uv }
         };
-        let gap = |m: Point3, near: (Vec2, Vec2)| {
-            let n = node(m, Some(near));
-            let (ua, ub) = n.uv;
-            a.eval(ua.x, ua.y).dist(m).max(b.eval(ub.x, ub.y).dist(m))
+        // A shallow plane cut can be far from the point even when both
+        // surfaces are close. With parallel rulings the plane cuts
+        // across them all at the same angle. With varying rulings a
+        // nearby one may lie in the plane and give no unique section.
+        let section = match (&a, &b) {
+            (Surface::Plane(p), Surface::Nurbs(s)) | (Surface::Nurbs(s), Surface::Plane(p)) => s
+                .ruled_along()
+                .filter(|dir| dir.dot(p.frame.z).abs() > tol::TANGENT)
+                .map(|_| (p, s, s.degrees().0 == 1 && s.counts().0 == 2)),
+            _ => None,
+        };
+        let cut = |(ua, ub): UvPair| {
+            let (p, s, along_u) = section?;
+            let uv = if matches!(a, Surface::Nurbs(_)) {
+                ua
+            } else {
+                ub
+            };
+            let ((u, x), (v, y)) = s.domain();
+            let (start, end) = if along_u {
+                (s.eval(u, uv.y), s.eval(x, uv.y))
+            } else {
+                (s.eval(uv.x, v), s.eval(uv.x, y))
+            };
+            let height = |q: Point3| (q - p.frame.origin).dot(p.frame.z);
+            let (h, k) = (height(start), height(end));
+            (h * k <= 0. && (h - k).abs() > tol::TANGENT * start.dist(end))
+                .then(|| start.lerp(end, h / (h - k)))
+        };
+        let gap = |m: Point3, near: UvPair| {
+            let (ua, ub) = node(m, Some(near)).uv;
+            let off = a.eval(ua.x, ua.y).dist(m).max(b.eval(ub.x, ub.y).dist(m));
+            cut((ua, ub)).map_or(off, |q| off.max(m.dist(q)))
         };
         // The direction the branch runs at a point.
         let heading = |n: &Node| {
@@ -610,6 +639,24 @@ impl IntersectionCurve {
                     .ok_or_else(failed)
             })
             .collect::<Result<_>>()?;
+        // Closely spaced points can be within tolerance of the cut on
+        // alternating sides. Interpolating through them magnifies their
+        // offsets in the long spans next to them. Put interior points
+        // on the section itself. For a correction larger than the
+        // tolerance, require a forward turn between the neighbours.
+        if section.is_some() {
+            for (i, n) in nodes.iter_mut().enumerate() {
+                if (closed || (i != 0 && i != last))
+                    && let Some(p) = cut(n.uv)
+                    && (p.dist(n.p) <= tol::LINEAR
+                        || (p - points[(i + last) % points.len()])
+                            .dot(points[(i + 1) % points.len()] - p)
+                            > 0.)
+                {
+                    *n = node(p, Some(n.uv));
+                }
+            }
+        }
         // Where an open branch crosses a line along which either surface is C¹ at most, the
         // curve's curvature turns there too: a node is put where it crosses, found by halving
         // along the chord between the nodes either side, and the curve is joined only C¹ there,
@@ -1268,6 +1315,99 @@ mod tests {
         geom::{Cylinder, Extrusion, Plane, Surface},
         math::{Frame, Vec3},
     };
+
+    #[test]
+    fn a_shallow_plane_cut_follows_the_parabola() {
+        use crate::geom::{NurbsSurface, bernstein::Net, bezier_runs};
+
+        // S(u,v) = (u,v,0.001(v-u²)). The plane cuts it at y=x².
+        let net = [(-1., 1.), (0., -1.), (1., 1.)]
+            .into_iter()
+            .flat_map(|(x, xx)| [-1., 2.].map(move |y| Vec3::new(x, y, 0.001 * (y - xx))))
+            .collect();
+        let patch = Surface::Nurbs(Box::new(
+            NurbsSurface::new(
+                (2, 1),
+                (vec![-1., -1., -1., 1., 1., 1.], vec![-1., -1., 2., 2.]),
+                (3, 2),
+                net,
+                None,
+            )
+            .unwrap(),
+        ));
+        let plane = Surface::Plane(Plane {
+            frame: Frame::WORLD,
+        });
+        let points = [-1., 0., 1.].map(|x| Vec3::new(x, x * x, 0.));
+        for (a, b) in [(&patch, &plane), (&plane, &patch)] {
+            let c = IntersectionCurve::fit(&points, a.clone(), b.clone(), false)
+                .unwrap()
+                .approx;
+            let mut cuts = c.knots().to_vec();
+            cuts.dedup();
+            let ctrl: Vec<_> = c
+                .control_points()
+                .iter()
+                .map(|p| [p.x, p.y, p.z, 1.])
+                .collect();
+            let (runs, _) = bezier_runs(c.degree(), c.knots(), &ctrl, &cuts).unwrap();
+            // Bound y-x² and z on each whole span, elevating y by
+            // multiplying it by the constant polynomial one.
+            for run in runs {
+                let [x, y, z, one] = [0, 1, 2, 3].map(|i| Net {
+                    rows: 1,
+                    cols: run.len(),
+                    c: run.iter().map(|p| p[i]).collect(),
+                });
+                let err = y.times(&one).minus(&x.times(&x));
+                for half in err.halves(false) {
+                    assert!(half.c.iter().all(|e| e.abs() <= 0.9 * tol::LINEAR));
+                }
+                assert!(z.c.iter().all(|e| e.abs() <= 0.1 * tol::LINEAR));
+            }
+        }
+    }
+
+    #[test]
+    fn unevenly_spaced_points_follow_the_line_of_a_shallow_plane_cut() {
+        // z = x/2000 meets z = 0 along x = 0. The three closely
+        // spaced points straddle the line. In the second case the
+        // middle one is more than LINEAR from the line but only
+        // 8e-11 from the sheet.
+        let net = [-1., 1.]
+            .into_iter()
+            .flat_map(|x| [-1., 1.].map(move |y| Vec3::new(x, y, x / 2000.)))
+            .collect();
+        let knots = vec![-1., -1., 1., 1.];
+        let patch = Surface::Nurbs(Box::new(
+            crate::geom::NurbsSurface::new((1, 1), (knots.clone(), knots), (2, 2), net, None)
+                .unwrap(),
+        ));
+        let plane = Surface::Plane(Plane {
+            frame: Frame::WORLD,
+        });
+        for offset in [2e-8, 8e-8] {
+            let points = [
+                (0., 0.),
+                (-offset, 0.001),
+                (2. * offset, 0.0010004),
+                (-offset, 0.0010008),
+                (0., 0.002),
+                (0., 0.003),
+            ]
+            .map(|(x, y)| Vec3::new(x, y, 0.));
+            for (a, b) in [(&plane, &patch), (&patch, &plane)] {
+                let c = IntersectionCurve::fit(&points, a.clone(), b.clone(), false)
+                    .unwrap()
+                    .approx;
+                let ctrl = c.control_points();
+                assert!(ctrl.iter().all(|p| p.x.hypot(p.z) <= tol::LINEAR));
+                assert!(ctrl.windows(2).all(|w| w[0].y <= w[1].y));
+                assert!(c.eval(c.domain().0).dist(points[0]) <= tol::LINEAR);
+                assert!(c.eval(c.domain().1).dist(points[5]) <= tol::LINEAR);
+            }
+        }
+    }
 
     /// [`span_distance`] as it was before it took its first evaluation from the caller.
     fn span_distance_alone(c: &BSpline, p: Point3, (lo, hi): (f64, f64), f: f64) -> f64 {

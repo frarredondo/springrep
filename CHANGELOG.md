@@ -70,6 +70,9 @@ apart whichever surface is first (#983).
 When the faces around a contact edge cannot be ordered at a thin tip,
 the two face fans at its other end can settle the pairing (#964).
 
+Fitting a shallow plane cut across parallel spline rulings follows
+the plane's intersection with the rulings (#1001).
+
 When merging nearby splits on a curve widens a vertex, the Boolean
 now checks whether it covers another neighbouring split (#952).
 
