@@ -8,6 +8,10 @@ rim of the inner wall separate where they nearly touch (#1041).
 Intersecting a torus with a swept spline wall can find their tangent
 parallel even when the starting points lie on other branches (#1034).
 
+Short steps along a spline edge on a cylinder, or another surface with an axis,
+skip the exact angle test, as those along a line or a conic do. Drilling 36
+cross holes in a rod takes about 60% of the work (#1033).
+
 Two spline surfaces meeting along separate curves near a saddle no
 longer join those curves where the gap is smallest (#1029).
 

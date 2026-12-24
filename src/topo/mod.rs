@@ -2151,8 +2151,39 @@ mod tests {
         }
     }
 
-    /// Following the same turn of a thread's edge works out the distances of the same control
-    /// points, however many turns the edge goes on for.
+    /// The rim of a hole across a rod is a spline on both cylinders, in two edges as the hole's seam
+    /// cuts it. Short steps along them take no exact angle test, but for one that may close the
+    /// spline, and every image is on the rim.
+    #[test]
+    fn short_steps_along_the_rim_of_a_cross_hole_take_no_angle_test() {
+        let rod = primitive::cylinder(&Frame::WORLD, 20.0, 40.0, "rod").unwrap();
+        let across = Frame::new(Point3::new(15.0, 0.0, 20.0), Vec3::X, Vec3::Z).unwrap();
+        let hole = primitive::cylinder(&across, 1.5, 10.0, "hole").unwrap();
+        let drilled = crate::boolean::difference(&rod, &hole).unwrap();
+        let mut rims = 0;
+        for c in drilled.coedge_ids() {
+            let edge = drilled.edge(drilled.coedge(c).edge);
+            let Some(curve @ (Curve::BSpline(_) | Curve::Intersection(_))) = &edge.curve else {
+                continue;
+            };
+            let (t0, t1) = edge.range;
+            let ts: Vec<f64> = (0..=64).map(|k| t0 + (t1 - t0) * k as f64 / 64.0).collect();
+            let before = pcurve::azimuth_lifts();
+            let uvs = drilled.coedge_uvs_at(c, &ts);
+            let tests = pcurve::azimuth_lifts() - before;
+            assert!(tests <= 1, "{tests} exact angle tests in 64 steps");
+            let surface = &drilled.face(drilled.coedge_face(c)).surface;
+            for (&t, uv) in ts.iter().zip(&uvs) {
+                assert!(surface.eval(uv.x, uv.y).dist(curve.eval(t)) <= tol::LINEAR);
+            }
+            assert!(uvs.windows(2).all(|w| (w[1].x - w[0].x).abs() <= 0.2));
+            rims += 1;
+        }
+        assert_eq!(rims, 4);
+    }
+
+    /// Following the same turn of a thread's edge reads the same control points, however many turns
+    /// the edge goes on for.
     #[test]
     fn a_step_along_a_helix_costs_the_same_however_long_the_helix() {
         use crate::geom::{BSpline, Cylinder};
