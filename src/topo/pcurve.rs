@@ -333,14 +333,22 @@ pub(crate) fn project_past(s: &Surface, p: Point3, hint: Vec2) -> Vec2 {
     }
 }
 
+/// An edge parameter and the parameter-plane point of a coedge there.
+pub(crate) type UvAt = (f64, Vec2);
+
+/// Whether the two rates of `s` at `uv` stand apart, which along a fold of a spline they do not.
+pub(super) fn off_fold(s: &Surface, uv: Vec2) -> bool {
+    let (_, u, v) = s.d1(uv.x, uv.y);
+    u.cross(v).norm2() > crate::measure::FOLD * u.norm2() * v.norm2()
+}
+
 /// A walk from a fold can run along a domain side within the edge's tolerance,
 /// then leap into the patch. Where the middle of a step strays by more than
 /// a quarter chord beyond the tolerance, try walking back from the far foot.
 /// Keep both ends fixed and change the intervening feet only if they all lie
 /// on the edge to its tolerance and no step strays as far as the original.
 pub(super) fn leave_fold(s: &Surface, curve: &Curve, ts: &[f64], out: &mut [Vec2], held: f64) {
-    let (_, u, v) = s.d1(out[0].x, out[0].y);
-    if u.cross(v).norm2() > crate::measure::FOLD * u.norm2() * v.norm2() {
+    if off_fold(s, out[0]) {
         return;
     }
     let error = |k: usize, l: Vec2, r: Vec2| {
