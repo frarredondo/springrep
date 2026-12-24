@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+Intersecting a torus with a swept spline wall can find their tangent
+parallel even when the starting points lie on other branches (#1034).
+
 Two spline surfaces meeting along separate curves near a saddle no
 longer join those curves where the gap is smallest (#1029).
 

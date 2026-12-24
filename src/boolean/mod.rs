@@ -4286,7 +4286,41 @@ impl<'a> Work<'a> {
         let inside = self
             .local_class(fi, dom)
             .or_else(|| classify::touching(&dom.surface, other, p))
-            .or_else(|| classify::contains(other, p));
+            .or_else(|| classify::contains(other, p))
+            .or_else(|| {
+                // A sliver beside a certified parallel may be entirely
+                // in the contact band. Read the bending at the contact
+                // itself, where the normals agree, and check that the
+                // patch stays outside the tube up to fitting error.
+                let [(ring, _)] = other else { return None };
+                let (Surface::Nurbs(n), Surface::Torus(t)) = (&dom.surface, &ring.surface) else {
+                    return None;
+                };
+                let contact = dom.trims().any(|tr| {
+                    let Some(piece) = self.pieces.get(tr.piece) else {
+                        return false;
+                    };
+                    let base = &self.bases[piece.base];
+                    let BaseKind::Cut {
+                        fa,
+                        fb,
+                        tangent: true,
+                    } = base.kind
+                    else {
+                        return false;
+                    };
+                    if fi != fa && fi != fb
+                        || !matches!(base.curve.as_deref(), Some(Curve::Nurbs(_)))
+                    {
+                        return false;
+                    }
+                    let Some(c) = &tr.curve else { return false };
+                    let q = c.eval(0.5 * (tr.t0 + tr.t1));
+                    matches!(ring.locate(q), Where::Inside(_))
+                        && classify::touching(&dom.surface, other, q) == Some(false)
+                });
+                (contact && !ring.reversed && classify::outside_tube(n, t)).then_some(false)
+            });
         match inside {
             Some(true) => Ok(Class::In),
             Some(false) => Ok(Class::Out),

@@ -21,6 +21,91 @@ use crate::{
 /// tolerance.
 const CLEAR: f64 = tol::LINEAR * 1e-3;
 
+/// Certify that the patch misses the interior of a ring torus
+/// shrunk by a tenth of a tolerance. The quartic is the product
+/// of the squared meridian distances to the two tube centres less
+/// r². The factor for the far centre is strictly positive.
+pub(super) fn outside_tube(n: &crate::geom::NurbsSurface, t: &crate::geom::Torus) -> bool {
+    use crate::geom::{bernstein::Net, nets};
+    let r = t.minor - 0.1 * tol::LINEAR;
+    if n.weights().is_some() || t.major <= t.minor || r <= 0. {
+        return false;
+    }
+    fn positive(f: &Net, guard: f64, left: usize) -> bool {
+        let (lo, hi) = f.range();
+        if lo > guard {
+            return true;
+        }
+        if left == 0 || hi <= guard {
+            return false;
+        }
+        let change = |u| {
+            let (a, b) = f.derivative_range(u);
+            a.abs().max(b.abs())
+        };
+        f.halves(change(true) > change(false))
+            .iter()
+            .all(|g| positive(g, guard, left - 1))
+    }
+    n.beziers().iter().all(|b| {
+        let bb = b.bbox();
+        if t.frame.origin.dist(bb.min) > bb.diagonal() + t.major + t.minor {
+            return true;
+        }
+        let (rows, cols, points) = nets::partial(b, 0, 0);
+        let [x, y, z] = [0, 1, 2].map(|k| Net {
+            rows,
+            cols,
+            c: points.iter().map(|&p| t.frame.to_local(p)[k]).collect(),
+        });
+        let radial = x.times(&x).plus(&y.times(&y));
+        let mut sum = radial.plus(&z.times(&z));
+        for v in &mut sum.c {
+            *v += t.major * t.major - r * r
+        }
+        let ones = Net {
+            rows: sum.rows,
+            cols: sum.cols,
+            c: vec![1.; sum.c.len()],
+        };
+        let f = sum
+            .times(&sum)
+            .minus(&radial.times(&ones).scaled(4. * t.major * t.major));
+        let scale = t.major + t.minor + bb.diagonal();
+        let guard = 1024. * f64::EPSILON * scale.powi(3) * (scale + t.frame.origin.norm());
+        positive(&f, guard, 24)
+    })
+}
+
+#[test]
+fn a_wall_clear_at_its_ends_and_middle_can_still_enter_the_tube() {
+    use crate::geom::{NurbsSurface, Torus};
+    use crate::math::Frame;
+    let ring = Torus {
+        frame: Frame::WORLD,
+        major: 2.,
+        minor: 1.,
+    };
+    // x = 3 + (u − 1/4)² − depth, y = u − 1/4, z = v − 1/2.
+    // At u = 1/4, v = 1/2 the wall touches or enters the tube.
+    let wall = |depth: f64| {
+        let points = [(1., -0.25), (-3., 0.25), (9., 0.75)]
+            .into_iter()
+            .flat_map(|(x, y)| [-0.5, 0.5].map(|z| Vec3::new(3. + x / 16. - depth, y, z)))
+            .collect();
+        NurbsSurface::new(
+            (2, 1),
+            (vec![0., 0., 0., 1., 1., 1.], vec![0., 0., 1., 1.]),
+            (3, 2),
+            points,
+            None,
+        )
+        .unwrap()
+    };
+    assert!(outside_tube(&wall(0.), &ring));
+    assert!(!outside_tube(&wall(2. * tol::LINEAR), &ring));
+}
+
 /// Directions with no simple relation to the axes or each other; each is normalised before use.
 pub(crate) const DIRECTIONS: [[f64; 3]; 9] = [
     [0.5773, 0.6129, 0.5395],

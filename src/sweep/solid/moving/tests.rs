@@ -207,6 +207,56 @@ fn a_tangent_parallel_does_not_hide_a_second_crossing() {
     }
 }
 
+#[test]
+fn a_tangent_parallel_between_two_seeded_crossings_keeps_both() {
+    use crate::boolean::ssi::{Ssi, intersect};
+    use crate::geom::{Surface, Torus};
+    use crate::math::{Aabb, Vec2};
+
+    // The meridian equation is z²(z² − 1) = 0. The seeds are
+    // on the two transverse arcs; neither is on the double root.
+    let at = |z: f64, v: f64| Vec3::new((3. - z * z) * v.cos(), (3. - z * z) * v.sin(), z);
+    let wall = super::fit::surface(
+        &|q| at(q.x, q.y),
+        Vec2::new(-1.2, -0.5),
+        Vec2::new(1.2, 0.5),
+        4.,
+        &|_| true,
+        &[],
+        &[],
+    )
+    .unwrap();
+    let ring = Surface::Torus(Torus {
+        frame: Frame::WORLD,
+        major: 2.,
+        minor: 1.,
+    });
+    let region = Aabb {
+        min: Vec3::new(1., -2., -1.5),
+        max: Vec3::new(4., 2., 1.5),
+    };
+    for (a, b) in [(&wall, &ring), (&ring, &wall)] {
+        let mut seeds = || vec![at(-1., 0.), at(1., 0.)];
+        let Ssi::Curves { curves, .. } = intersect(a, b, &region, &mut seeds).unwrap() else {
+            panic!("expected three arcs")
+        };
+        assert_eq!(curves.len(), 3);
+        for z in [-1., 0., 1.] {
+            let arc = curves
+                .iter()
+                .find(|c| (c.curve.eval(c.range.0).z - z).abs() <= crate::tol::LINEAR)
+                .unwrap();
+            assert_eq!(arc.tangent, z == 0.);
+            let (l, h) = arc.range;
+            let start = arc.curve.eval(l);
+            let end = arc.curve.eval(h);
+            let sign = if start.y < 0. { 1. } else { -1. };
+            assert!(start.dist(at(z, -0.5 * sign)) <= crate::tol::LINEAR);
+            assert!(end.dist(at(z, 0.5 * sign)) <= crate::tol::LINEAR);
+        }
+    }
+}
+
 // Two cones rolling on each other: turned by t about x and by t/2 about z, the body turns at t = 0
 // about the line along (2, 0, 1), and a box whose ends are square to that line holds them in their
 // own planes there. Each face's grazing curve at the end of the span stopping there is the limit

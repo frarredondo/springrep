@@ -301,6 +301,7 @@ fn skips_in_patch(
     b: &Surface,
     (p, uv, t): (Point3, UvPair, Vec3),
     (r, ruv, sign): (Point3, UvPair, f64),
+    guard_fold: bool,
 ) -> bool {
     let Some(tr) = tangent(a, b, ruv) else {
         return false;
@@ -321,6 +322,24 @@ fn skips_in_patch(
     for (s, at0, at1) in [(a, uv.0, ruv.0), (b, uv.1, ruv.1)] {
         let Surface::Nurbs(n) = s else { continue };
         let ((u0, u1), (v0, v1)) = n.domain();
+        // At a fold the two partials can line up. The intersection
+        // tangent may then agree with a distant arm even as the patch
+        // normal turns square to it. Shorten the step before fitting
+        // across that turn. A reversal of the normal alone is harmless.
+        if guard_fold && len > tol::LINEAR {
+            let area = |at: Vec2| {
+                let (_, u, v) = s.d1(at.x, at.y);
+                (u.cross(v), u.norm() * v.norm())
+            };
+            let (n0, scale0) = area(at0);
+            let (n1, scale1) = area(at1);
+            if (n0.norm() <= f64::EPSILON.sqrt() * scale0
+                || n1.norm() <= f64::EPSILON.sqrt() * scale1)
+                && n0.dot(n1).abs() < MAX_TURN.cos() * n0.norm() * n1.norm()
+            {
+                return true;
+            }
+        }
         if crosses_slit(s, at0, at1, t, tr) {
             return true;
         }
@@ -631,8 +650,15 @@ fn crossing_directions(a: &Surface, b: &Surface, c: Point3) -> Vec<Vec3> {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Walk {
     Traced,
+    RetryAtFold,
     Seeded,
     Sheets,
+}
+
+impl Walk {
+    fn traced(self) -> bool {
+        matches!(self, Self::Traced | Self::RetryAtFold)
+    }
 }
 
 /// Where a walk may stop early: whether a point of both surfaces, with its parameters on each, is
@@ -761,7 +787,7 @@ fn walk(
         // quadratic. Solving for it after stalling loses the position
         // of an already known meeting. Keep that meeting when the
         // branch leads to it and it lies on the bounded edge itself.
-        if kind == Walk::Traced
+        if kind.traced()
             && let Some(q) = ahead_known
             && let Some((ua, ub)) = on_both(q)
             && a.normal(ua.x, ua.y).cross(b.normal(ub.x, ub.y)).norm() <= tol::TANGENT
@@ -777,7 +803,7 @@ fn walk(
         // just short of the crossing. Solve from there, then check
         // that the nearest known point is itself a saddle and leads
         // to the same stationary point.
-        if kind == Walk::Traced
+        if kind.traced()
             && matches!(
                 (a, b),
                 (Surface::Cylinder(_), Surface::Nurbs(_))
@@ -804,7 +830,7 @@ fn walk(
             pts.push((k, kuv));
             return (pts, false, Some(k));
         }
-        if let Some(k) = ahead_known.filter(|_| kind != Walk::Traced) {
+        if let Some(k) = ahead_known.filter(|_| !kind.traced()) {
             h = h.min((k - p).dot(t));
             if let Some(kuv) = on_both(k)
                 && tangent(a, b, kuv).is_none_or(|tr| (tr * sign).dot(t) > MAX_TURN.cos())
@@ -816,7 +842,7 @@ fn walk(
         // The region can be much wider than the turn at the tip of
         // a hyperbola. Scale the step to the radius there so a walk
         // can obey MAX_TURN without stalling at a false crossing.
-        let h_min = if kind == Walk::Traced
+        let h_min = if kind.traced()
             && matches!((a, b), (Surface::Nurbs(_), Surface::Nurbs(_)))
             && kappa * h_min > 0.25 * MAX_TURN
             && kappa.is_finite()
@@ -843,7 +869,7 @@ fn walk(
                     && turn_ok
                     && ahead
                     && linked(r)
-                    && !skips_in_patch(a, b, (p, uv, t), (r, ruv, sign))
+                    && !skips_in_patch(a, b, (p, uv, t), (r, ruv, sign), kind == Walk::RetryAtFold)
                 {
                     accepted = Some((r, ruv));
                     break;
@@ -933,7 +959,7 @@ fn walk(
     // point ends both as a crossing does: their vertex, up to which each is fitted smooth. The
     // steps that shrank toward the line say no more of the curve than those toward an edge.
     let crease = heading
-        .filter(|_| kind == Walk::Traced && stalled && end.is_none() && onto.is_none())
+        .filter(|_| kind.traced() && stalled && end.is_none() && onto.is_none())
         .and_then(|t| onto_crease(a, b, (p, uv), t, edge_reach));
     if let Some(q) = crease {
         without_approach(&mut pts, q);
@@ -1091,6 +1117,10 @@ pub(crate) fn trace(
     let seeded: Vec<(Point3, Option<UvPair>)> = seeds.iter().map(|&p| (p, None)).collect();
     let (mut branches, mut crossings) =
         walk_branches(ctx, a, b, region, &seeded, seeds, Walk::Traced, None)?;
+    let mut retry = matches!(
+        (a, b),
+        (Surface::Nurbs(_), Surface::Torus(_)) | (Surface::Torus(_), Surface::Nurbs(_))
+    );
     // A crossing found where the walk stalls in a band the surfaces share within the tolerance can
     // lie off the curve the walk was on, so no curve fits through both; the branch then ends where
     // the walk stopped, as it would have without the crossing.
@@ -1113,6 +1143,24 @@ pub(crate) fn trace(
                     continue;
                 }
                 if bad.is_empty() {
+                    // The limiting normal at a fold is ill-conditioned.
+                    // Guard its turn only if the ordinary walk failed
+                    // to fit. Revisit all seeds, including those that
+                    // the failed walk appeared to cover.
+                    if retry && matches!(&e, Error::Numerical(_)) {
+                        retry = false;
+                        (branches, crossings) = walk_branches(
+                            ctx,
+                            a,
+                            b,
+                            region,
+                            &seeded,
+                            seeds,
+                            Walk::RetryAtFold,
+                            None,
+                        )?;
+                        continue;
+                    }
                     return Err(e);
                 }
                 let is_bad = |p: Point3| bad.iter().any(|q| q.dist(p) <= tol::LINEAR);
@@ -1240,7 +1288,7 @@ fn walk_branches(
         if seen {
             continue;
         }
-        if kind == Walk::Traced
+        if kind.traced()
             && let Some(arms) = cusp_starts(a, b, p, uv, h_max)
         {
             for (r, ruv, sign) in arms {

@@ -811,7 +811,9 @@ pub(crate) fn intersect_in(
         // patch. Use the one whose boundary supplies the contact curve.
         // For a cylinder and a spline only the spline has patch sides
         // at which the contour must stop. Start there in both orders.
-        let (first, second) = if swap || matches!((a, b), (Surface::Cylinder(_), Surface::Nurbs(_)))
+        let (first, second) = if swap
+            || matches!((a, b), (Surface::Cylinder(_), Surface::Nurbs(_)))
+            || (!arcs.is_empty() && matches!((a, b), (Surface::Torus(_), Surface::Nurbs(_))))
         {
             (b, a)
         } else {
