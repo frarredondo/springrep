@@ -1741,6 +1741,31 @@ impl NurbsSurface {
         })
     }
 
+    /// Signed height over the plane through `p` with unit normal `dir`.
+    /// Subtract before weighting: a tiny gap between patches can be lost
+    /// to rounding if both points are first summed in world coordinates.
+    pub(crate) fn height_from(&self, u: f64, v: f64, p: Point3, dir: Vec3) -> f64 {
+        let u = self.bu.wrap(u, self.u_period);
+        let v = self.bv.wrap(v, self.v_period);
+        let (iu, iv) = (self.bu.span(u), self.bv.span(v));
+        self.bu.ders_then(iu, u, 0, |nu| {
+            self.bv.ders_then(iv, v, 0, |nv| {
+                let mut sum = 0.;
+                let mut total = 0.;
+                for (i, fu) in nu[0].iter().enumerate().take(self.bu.degree + 1) {
+                    let row = (iu - self.bu.degree + i) * self.bv.n + iv - self.bv.degree;
+                    for (j, fv) in nv[0].iter().enumerate().take(self.bv.degree + 1) {
+                        let k = row + j;
+                        let w = self.weights().map_or(1., |ws| ws[k]) * fu * fv;
+                        sum += w * (self.ctrl[k] - p).dot(dir);
+                        total += w;
+                    }
+                }
+                sum / total
+            })
+        })
+    }
+
     /// The point over spans `iu` and `iv` from the basis values there, summed as
     /// [`NurbsSurface::d1`] sums its point.
     #[allow(clippy::needless_range_loop)]

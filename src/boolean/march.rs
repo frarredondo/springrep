@@ -813,6 +813,19 @@ fn walk(
                 accepted = Some((k, kuv));
             }
         }
+        // The region can be much wider than the turn at the tip of
+        // a hyperbola. Scale the step to the radius there so a walk
+        // can obey MAX_TURN without stalling at a false crossing.
+        let h_min = if kind == Walk::Traced
+            && matches!((a, b), (Surface::Nurbs(_), Surface::Nurbs(_)))
+            && kappa * h_min > 0.25 * MAX_TURN
+            && kappa.is_finite()
+        {
+            h = h.min(0.75 * MAX_TURN / kappa);
+            0.25 * MAX_TURN / kappa
+        } else {
+            h_min
+        };
         while accepted.is_none() && h >= h_min {
             if let Some((r, ruv)) = next(h) {
                 if same_surface && uv_sep(a, ruv.0, ruv.1) <= min_sep {
@@ -1621,6 +1634,72 @@ mod tests {
                         }),
                         "{end:?}"
                     );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_small_gap_at_a_saddle_keeps_the_two_hyperbola_branches_apart() {
+        // z = 0 and z = a x² − b y² + gap meet at y = ±√((a x² + gap)/b).
+        // With no gap the two lines meet at the origin and give four
+        // arms. A long step in the second case lands close to the turn
+        // with the two tips only about half a nanometer apart.
+        for (a, b, center, width, offset) in [
+            (3.54_f64, 0.28_f64, Vec3::new(4., 1., -3.), 3., 3.33e-13),
+            (0.4023, 0.256, Vec3::new(2., 0., 2.), 1.1, 1.7e-14),
+        ] {
+            let patch = |scale: f64, gap: f64| {
+                let square = |v: f64| if v == 0. { -1. } else { 1. };
+                let net = [-1., 0., 1.]
+                    .into_iter()
+                    .flat_map(|x| {
+                        [-1., 0., 1.].map(move |y| {
+                            center + Vec3::new(x, y, scale * (a * square(x) - b * square(y) + gap))
+                        })
+                    })
+                    .collect();
+                let k = vec![-1., -1., -1., 1., 1., 1.];
+                Surface::Nurbs(Box::new(
+                    crate::geom::NurbsSurface::new((2, 2), (k.clone(), k), (3, 3), net, None)
+                        .unwrap(),
+                ))
+            };
+            let d = Vec3::new(width, width, width);
+            let region = Aabb {
+                min: center - d,
+                max: center + d,
+            };
+            let flat = patch(0., 0.);
+            for gap in [0., offset] {
+                let saddle = patch(1., gap);
+                let y = 0.75;
+                let x = ((b * y * y - gap) / a).sqrt();
+                let seeds =
+                    [(x, y), (-x, y), (x, -y), (-x, -y)].map(|(x, y)| center + Vec3::new(x, y, 0.));
+                for (l, r) in [(&flat, &saddle), (&saddle, &flat)] {
+                    let (cs, ps) = trace(&Ctx::NONE, l, r, &region, &seeds).unwrap();
+                    if gap == 0. {
+                        assert_eq!(cs.len(), 4);
+                        assert_eq!(ps.len(), 1);
+                        assert!(ps[0].dist(center) <= tol::LINEAR);
+                        continue;
+                    }
+                    assert!(ps.is_empty());
+                    assert_eq!(cs.len(), 2);
+                    for sign in [-1., 1.] {
+                        let tip = center + Vec3::Y * (sign * (gap / b).sqrt());
+                        assert!(cs.iter().any(|c| {
+                            let (lo, hi) = c.range;
+                            let p = c.curve.eval(lo) - center;
+                            let q = c.curve.eval(hi) - center;
+                            let t = c.curve.spline().unwrap().nearest(tip, None, lo, hi);
+                            p.x * q.x < 0.
+                                && sign * p.y > 0.
+                                && sign * q.y > 0.
+                                && c.curve.eval(t).dist(tip) <= tol::LINEAR
+                        }));
+                    }
                 }
             }
         }

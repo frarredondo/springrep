@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+Two spline surfaces meeting along separate curves near a saddle no
+longer join those curves where the gap is smallest (#1029).
+
 Intersections of a cylinder and a spline patch start their walks on the
 patch in either operand order (#1022).
 
