@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+A short edge of a carved sweep that runs from a swallowtail's tip to a
+corner standing within the tolerance off its sheet is drawn on its face
+no nearer the sheet than its ends are, so the face's border no longer
+turns back across itself there, and a seam round a near miss is taken
+where it runs as one edge with no crease.
+
 A shallow cylinder cut can be fitted where both parameter lines of
 a spline patch run nearly along the cut (#1043).
 

@@ -64,9 +64,8 @@
 //! the picture is gone. It says how much of the grazing set is drawn by which chart, and no place of it
 //! is put elsewhere by it, but where a chart is asked too much its surface does not come to its
 //! tolerance and the sweep is refused. The ring grazing for an instant is the same solid with 0.35 to
-//! 0.95 in place of the half, and is refused at 0.25; with its second line nearer it is from 0.45 on,
-//! and refused at 0.4. At 0.55 on the one ring and 0.65 on the other the end of a seam at a crease's
-//! tip curls over itself by less than the tolerance.
+//! 0.75 in place of the half, and is refused at 0.25; with its second line nearer it is from 0.45 to
+//! 0.75, and refused at 0.4. At 0.95 either has the same volume in one face more.
 
 use std::cell::Cell;
 use std::f64::consts::{PI, TAU};

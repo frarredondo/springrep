@@ -1783,8 +1783,10 @@ impl Net<'_> {
     }
 
     /// Parts region `k` in two as [`Net::part_round`] says; whether it did. Of the seams the one is taken
-    /// whose two parts go the least far round a room, by the greater of the two. A hole about a room is
-    /// opened to the outer ring first.
+    /// whose two parts go the least far round a room, by the greater of the two; all that go no more than
+    /// half way are as good, and of those the one is taken with the fewest ends that run as one edge with a
+    /// curve that leaves the tip they do ([`Net::as_one`]), each of which would leave a short edge there,
+    /// and then the shortest. A hole about a room is opened to the outer ring first.
     fn less_round(
         &mut self,
         k: usize,
@@ -1827,7 +1829,8 @@ impl Net<'_> {
         let chords = sides(s, halves);
         let fans = self.fans(&ring, halves);
         let n = ring.len();
-        let mut best: Option<(f64, usize, usize)> = None;
+        type Key = (f64, usize, f64);
+        let mut best: Option<(Key, usize, usize)> = None;
         for i in 0..n {
             // Two halves at least on either side of the seam.
             for j in (i + 2..n).filter(|j| j - i <= n - 2) {
@@ -1839,13 +1842,22 @@ impl Net<'_> {
                     line
                 });
                 let far = lines.iter().map(|l| round(l)).fold(0.0, f64::max);
-                if far < best.map_or(whole, |b| b.0)
+                // All that go half way or less are as good.
+                let far = far.max(PI);
+                if far < whole
+                    && best.is_none_or(|b| far <= b.0.0)
                     && into(&fans[i], q - p)
                     && into(&fans[j], p - q)
                     && lines.iter().all(|l| self.lean(s, l).is_some())
                     && self.crosses_none(s, &chords, p, q)
                 {
-                    best = Some((far, i, j));
+                    let Some(long) = self.long(s, p, q) else {
+                        continue;
+                    };
+                    let key = (far, self.ones(s, &ring, (i, j), halves, pieces), long);
+                    if best.is_none_or(|b| key < b.0) {
+                        best = Some((key, i, j));
+                    }
                 }
             }
         }

@@ -100,6 +100,9 @@ pub(crate) fn fit_spline(
 /// curve's foot on `s`. A point the spline is held to may miss the curve by as much along it: a corner,
 /// which other surfaces place too, or one where the map drops in rank. Beside such a point the spline
 /// misses by what it does and [`SPLINE_FIT`] more, however short the span.
+///
+/// Where the place given of an end misses the curve's there by more than [`SPLINE_FIT`], the places between
+/// are held to no more than that either ([`Near`]).
 pub(crate) fn fit_spline_beside(
     s: &Surface,
     curve: &Curve,
@@ -188,6 +191,17 @@ fn fit_spline_in(
     let mut ts = vec![lo];
     let mut uvs = vec![pts[0]];
     let spacing = (hi - lo) * 1e-9;
+    let miss = |q: Vec2, t: f64| s.eval(q.x, q.y).dist(curve.eval(t));
+    let ends = miss(pts[0], lo).max(miss(pts[pts.len() - 1], hi));
+    let near = Near {
+        held,
+        aside,
+        ends: if ends > SPLINE_FIT {
+            ends.min(aside)
+        } else {
+            0.0
+        },
+    };
     for (k, q) in dense.iter().enumerate().take(dense.len() - 1).skip(1) {
         let prev = *ts.last().expect("starts at lo");
         let guess = lo + (hi - lo) * along[k] / total;
@@ -196,8 +210,10 @@ fn fit_spline_in(
             continue;
         }
         let p = curve.eval(t);
-        let own = settle(s, p, *q, held, aside);
-        if let Some(q) = own.and_then(|q| held_in(s, p, q, aside, within)) {
+        if let Some(q) = near
+            .place(s, p, *q, near.ends)
+            .and_then(|q| held_in(s, p, q, aside, within))
+        {
             ts.push(t);
             uvs.push(q);
         }
@@ -205,11 +221,46 @@ fn fit_spline_in(
     ts.push(hi);
     uvs.push(pts[pts.len() - 1]);
     let points = (ts.clone(), uvs.clone());
-    let made = fit_halving(s, curve, points, (held, within), aside, false);
+    let made = fit_halving(s, curve, points, (near, within), false);
     if made.is_some() || aside <= 0.0 || held.is_some() {
         return made;
     }
-    fit_halving(s, curve, (ts, uvs), (held, within), aside, true)
+    fit_halving(s, curve, (ts, uvs), (near, within), true)
+}
+
+/// How a place on a surface is found for a point of a curve drawn there.
+///
+/// It is the point's foot, but where the curve is drawn from or to a place that is not one. A corner that
+/// two curves come to, each brought there from its own way, may stand off the surface, and its place is
+/// then one near where both came, no farther from it than an edge may stand off a face. Where the surface
+/// all but drops in rank the foot of the same corner is far from there, or there is none: across the way
+/// its two slopes run, a place moves by the miss over the sine of their angle to make the miss good. Drawn
+/// through the feet of the points between, the curve would run away from its own end's place and come back
+/// to it over the last step, across itself where a side of the surface or a fold keeps the feet from going
+/// on. So the points between are asked for no more than the ends give: a place that misses by no more
+/// stays, and another is brought there the steepest way, which keeps to the way the slopes run. Of a point
+/// put in between two others no more is asked than those give, by the mean of what the two miss by: the
+/// spline it is looked for from may stray, and is not to be left where it does.
+#[derive(Clone, Copy)]
+struct Near {
+    /// As [`settle`] has it.
+    held: Option<bool>,
+    /// How far the curve may stand off the surface.
+    aside: f64,
+    /// What the ends' places miss by, where that is more than the fit leaves; else nothing.
+    ends: f64,
+}
+
+impl Near {
+    /// The place for `p` looked for from `q`, which is to miss by no more than `most` where the ends' miss.
+    fn place(&self, s: &Surface, p: Point3, q: Vec2, most: f64) -> Option<Vec2> {
+        let brought = || match self.held {
+            None => down_to(s, p, q, most),
+            Some(_) => (s.eval(q.x, q.y).dist(p) <= most).then_some(q),
+        };
+        let near = (self.ends > 0.0).then(brought).flatten();
+        near.or_else(|| settle(s, p, q, self.held, self.aside))
+    }
 }
 
 /// The foot `q` of `p` on `s`, or where it is past `within` the place at their side the nearest the
@@ -233,16 +284,16 @@ fn held_in(s: &Surface, p: Point3, q: Vec2, aside: f64, within: Option<Extent>) 
 /// the curve's foot. An end may be the place of a corner across a fold from the curve's foot there: the
 /// surface keeps to the corner all the way between the two along a line that bends, and leaves it along
 /// a straight one, and the feet all lie at one end of that. With `across`, a point put in where they do is
-/// the first place come to from the spline that misses by no more than `aside`. `held` as [`settle`] has
-/// it, and what [`fit_spline_within`] keeps to.
+/// the first place come to from the spline that misses by no more than `aside`. `near` tells how a place is
+/// found, and `within` what [`fit_spline_within`] keeps to.
 fn fit_halving(
     s: &Surface,
     curve: &Curve,
     (mut ts, mut uvs): (Vec<f64>, Vec<Vec2>),
-    (held, within): (Option<bool>, Option<Extent>),
-    aside: f64,
+    (near, within): (Near, Option<Extent>),
     across: bool,
 ) -> Option<BSpline> {
+    let Near { held, aside, .. } = near;
     let spacing = (ts[ts.len() - 1] - ts[0]) * 1e-9;
     // Each round halves the spans that miss, none below `spacing`, a thousand-millionth of the
     // range: thirty halvings reach it. A curve leaving a line where the surface folds has an
@@ -295,14 +346,14 @@ fn fit_halving(
                     let guess = spline_uv(&spline, mid);
                     next_t.push(mid);
                     let on = curve.eval(mid);
-                    let own = settle(s, on, guess, held, aside);
+                    let own = near.place(s, on, guess, 0.5 * (off(i) + off(i + 1)));
                     // Nearer an end of the span than what it was looked for from: the feet jump.
                     let jumps = own.is_none_or(|q| {
                         let to = |x: Vec2| (q - x).norm();
                         to(uvs[i]).min(to(uvs[i + 1])) < to(guess)
                     });
-                    let near = (across && jumps).then(|| down_to(s, on, guess, aside));
-                    let found = near.flatten().or(own).or_else(|| {
+                    let first = (across && jumps).then(|| down_to(s, on, guess, aside));
+                    let found = first.flatten().or(own).or_else(|| {
                         let free = aside > 0.0 && held.is_none();
                         free.then(|| settle_beside_fold(s, on, guess, aside))?
                     });
@@ -2160,5 +2211,58 @@ mod beside_tests {
             damped.is_none_or(|q| q.dist(Vec2::new(u, v)) > 1e-7),
             "{damped:?}"
         );
+    }
+
+    // A seam that leaves the tip of a crease at the least of `v`'s side `v = 0`, where the sheet's two
+    // slopes run one way, and is one with the crease for the first `LONG`: its other corner stands half the
+    // tolerance off the sheet, midway to the crease. The slopes and how fast they part are those of a ring
+    // that a meridian all but grazes. Moving a place across the way they run brings it no nearer the
+    // corner for far less than the seam is long there, so the feet of the seam's points run on past the
+    // tip and back: drawn through them it crosses itself.
+    #[test]
+    fn a_short_curve_from_a_tip_to_a_corner_off_the_sheet_does_not_turn_back() {
+        const LONG: f64 = 1.5e-4;
+        let (su, sv, part) = (0.668, -0.331, 0.49);
+        let at = |q: Vec2| Point3::new(su * q.x + sv * q.y, part * q.x * q.y, 0.0);
+        let (lo, hi) = (Vec2::new(-0.5, -0.3), Vec2::new(0.1, 0.0));
+        let ctrl: Vec<Point3> = [lo.x, hi.x]
+            .into_iter()
+            .flat_map(|x| [lo.y, hi.y].map(|y| at(Vec2::new(x, y))))
+            .collect();
+        let knots = |a: f64, b: f64| vec![a, a, b, b];
+        let knots = (knots(lo.x, hi.x), knots(lo.y, hi.y));
+        let sheet = NurbsSurface::new((1, 1), knots, (2, 2), ctrl, None).unwrap();
+        let s = Surface::Nurbs(Box::new(sheet));
+        let way = Vec2::new(-0.038, 1.0) * (LONG / (sv - 0.038 * su));
+        for off in [-0.5 * tol::LINEAR, 0.5 * tol::LINEAR] {
+            let share = |k: usize| k as f64 / LEAST as f64;
+            let pts: Vec<Vec2> = (0..=LEAST).map(|k| way * share(k)).collect();
+            // Level at both its ends, as an end is eased to its corner.
+            let ease = |x: f64| x * x * (3.0 - 2.0 * x);
+            let on: Vec<Point3> = (0..=LEAST)
+                .map(|k| at(pts[k]) + Vec3::Y * (off * ease(share(k))))
+                .collect();
+            // Its parameter is the length of its chords so far.
+            let mut far = 0.0;
+            let ts: Vec<f64> = (0..=LEAST)
+                .map(|k| {
+                    far += if k == 0 { 0.0 } else { on[k].dist(on[k - 1]) };
+                    far
+                })
+                .collect();
+            let curve = Curve::BSpline(BSpline::interpolate_at(&on, &ts).unwrap());
+            let long = ts[LEAST];
+            let aside = tol::LINEAR - SPLINE_FIT;
+            let drawn = fit_spline_within(&s, &curve, (0.0, long), &pts, aside, (lo, hi)).unwrap();
+            let mut last = f64::NEG_INFINITY;
+            for k in 0..=1000 {
+                let t = long * f64::from(k) / 1000.0;
+                let q = spline_uv(&drawn, t);
+                assert!(s.eval(q.x, q.y).dist(curve.eval(t)) <= tol::LINEAR);
+                let along = q.dot(way);
+                assert!(along > last, "{off:e}: back at {t:e}, {q:?}");
+                last = along;
+            }
+        }
     }
 }

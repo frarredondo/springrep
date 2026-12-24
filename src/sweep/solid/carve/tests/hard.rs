@@ -1098,10 +1098,17 @@ mod carved_hard_cases {
         domain::has_none(&b);
         assert_eq!(b.face_ids().count(), faces);
         if name.starts_with("ring grazing for an instant") || name == "thread tumbling" {
-            // What parts the charts about its poles cuts no short piece off a crease, or off anything.
+            // What parts the charts about its poles cuts no short piece off a crease, or off anything. A
+            // seam of a ring that ran from a tip as one edge with the crease there would leave one of
+            // about 2e-4; the shortest of its own creases is 7.7e-3 long.
+            let least = if name == "thread tumbling" {
+                1e-4
+            } else {
+                1e-3
+            };
             for e in b.edge_ids().filter(|&e| b.edge(e).curve.is_some()) {
                 let long = measure::edge_length(&b, e);
-                assert!(long >= 1e-4, "{e:?} is {long:.3e} long");
+                assert!(long >= least, "{e:?} is {long:.3e} long");
             }
         }
         let v = measure::volume(&b);
