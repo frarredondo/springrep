@@ -1180,22 +1180,22 @@ impl Brep {
     /// Puts a point into a walk of [`Brep::coedge_uvs`] along coedge `c`: from two points next to
     /// each other in it, in the coedge's own direction, and an edge parameter between theirs, the
     /// point a walk through all three gives there. It gives none where that walk would leave the
-    /// edge by more than its tolerance, where it looks for the track it lost, or would not come to
-    /// the second point as the first walk did. `None` where a walk is more than its steps: on a
-    /// surface with a period, where a step may skip a turn, and from a fold, which it goes back to.
+    /// edge by more than its tolerance, where it looks for the track it lost, or would not come
+    /// to the second point as the first walk did. `None` where a walk is more than its steps: on a
+    /// surface with a period, where a step may skip a turn, and where its first point, `start`,
+    /// lies on a fold, which it goes back to.
     pub(crate) fn uv_between(
         &self,
         c: CoedgeId,
+        start: Vec2,
     ) -> Option<impl Fn([pcurve::UvAt; 2], f64) -> Option<Vec2> + '_> {
         let co = self.coedge(c);
         let surface = &self.face(self.coedge_face(c)).surface;
         let curve = self.edge(co.edge).curve.as_ref()?;
-        let PCurve::Projected { seed } = co.pcurve else {
-            return None;
-        };
-        if surface.u_period().is_some()
+        if !matches!(co.pcurve, PCurve::Projected { .. })
+            || surface.u_period().is_some()
             || surface.v_period().is_some()
-            || !pcurve::off_fold(surface, seed)
+            || !pcurve::off_fold(surface, start)
         {
             return None;
         }
@@ -1666,7 +1666,7 @@ mod tests {
             let ts = [0.0, 0.25, 0.375, 0.5, 1.0];
             let walk = b.coedge_uvs(c, &ts);
             assert!(walk.iter().all(|p| p.x * u > 0.0), "{walk:?}");
-            let between = b.uv_between(c).unwrap();
+            let between = b.uv_between(c, walk[0]).unwrap();
             for k in 1..4 {
                 let ends = [k - 1, k + 1].map(|i| (ts[i], walk[i]));
                 let p = between(ends, ts[k]).unwrap();
@@ -1681,7 +1681,7 @@ mod tests {
         let (b, c) = edge(&sheet, from + up, to + up, Vec2::new(0.2, 0.1));
         let ends = b.coedge_uvs(c, &[0.0, 1.0]);
         let ends = [(0.0, ends[0]), (1.0, ends[1])];
-        assert_eq!(b.uv_between(c).unwrap()(ends, 0.5), None);
+        assert_eq!(b.uv_between(c, ends[0].1).unwrap()(ends, 0.5), None);
         // On the sheet up to its middle and off it from there to its end, where a walk that comes
         // from a point on the sheet looks for its track.
         let (mut b, c) = edge(&sheet, from, to, Vec2::new(0.2, 0.1));
@@ -1691,16 +1691,17 @@ mod tests {
         b.edges[0].curve = Some(Curve::Nurbs(Box::new(bent)));
         let ends = b.coedge_uvs(c, &[0.0, 1.0]);
         let ends = [(0.0, ends[0]), (1.0, ends[1])];
-        assert_eq!(b.uv_between(c).unwrap()(ends, 0.5), None);
+        assert_eq!(b.uv_between(c, ends[0].1).unwrap()(ends, 0.5), None);
 
-        let (b, c) = edge(&sheet, Vec3::ZERO, to, Vec2::ZERO);
-        assert!(b.uv_between(c).is_none());
+        // On the fold is where the walk starts, wherever its seed lies.
+        let (b, c) = edge(&sheet, Vec3::ZERO, to, Vec2::new(0.2, 0.0));
+        assert!(b.uv_between(c, Vec2::ZERO).is_none());
         let rod = Surface::Cylinder(crate::geom::Cylinder {
             frame: Frame::WORLD,
             radius: 1.0,
         });
         let (b, c) = edge(&rod, Vec3::X, Vec3::X + Vec3::Z, Vec2::ZERO);
-        assert!(b.uv_between(c).is_none());
+        assert!(b.uv_between(c, Vec2::ZERO).is_none());
     }
 
     #[test]

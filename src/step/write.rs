@@ -14,7 +14,7 @@ use crate::{
     math::{Frame, Point3, Transform, Vec2, Vec3},
     numeric::solve_dense,
     tol,
-    topo::{Brep, CoedgeId, EdgeId, FaceId, PCurve, ShellId, SolidId, VertexId},
+    topo::{Brep, CoedgeId, EdgeId, FaceId, PCurve, ShellId, SolidId, VertexId, pcurve::UvAt},
 };
 
 /// Appends `x` to `out` as a STEP real: always with a decimal point, exponent in upper case.
@@ -771,7 +771,7 @@ impl Half {
                 .collect()
         };
         let off = |t: f64, us: Vec2| surface.eval(us.x, self.to_v(us.y)).dist(curve.eval(t));
-        let fit = fitted(edge.range, sampled, |_, _| None, off)?;
+        let fit = fitted(edge.range, sampled, |_| None::<NoPoint>, off)?;
         Some(Curve2::Spline {
             degree: fit.degree(),
             knots: fit.knots().to_vec(),
@@ -2125,10 +2125,10 @@ pub(super) fn pcurve(b: &Brep, c: CoedgeId) -> Option<Curve2> {
         }
     }
     let off = |t: f64, uv: Vec2| s.eval(uv.x, uv.y).dist(curve.eval(t));
-    let walk = b.uv_between(c);
-    let between = |[a, z]: [(f64, Vec2); 2], t| {
-        let ends = if co.reversed { [z, a] } else { [a, z] };
-        walk.as_ref()?(ends, t)
+    let between = |uvs: &[Vec2]| {
+        let start = if co.reversed { uvs.last() } else { uvs.first() };
+        let put = b.uv_between(c, *start?)?;
+        Some(move |[a, z]: [UvAt; 2], t| put(if co.reversed { [z, a] } else { [a, z] }, t))
     };
     let fit = fitted((t0, t1), sampled, between, off)?;
     Some(Curve2::Spline {
@@ -2143,21 +2143,24 @@ pub(super) fn pcurve(b: &Brep, c: CoedgeId) -> Option<Curve2> {
     })
 }
 
+/// What puts no point between two others.
+type NoPoint = fn([UvAt; 2], f64) -> Option<Vec2>;
+
 /// A cubic over `(t0, t1)` through the parameter-plane points `sampled` gives at enough edge
 /// parameters that `off`, how far the surface at a point of it lies from the edge's curve at its
 /// parameter, stays within [`PCURVE_FIT`]. `None` past [`MAX_PCURVE_SAMPLES`]. A finer fit keeps the
-/// points of the one before it and takes its new ones from `between`, which gives the point at a
-/// parameter between two others from theirs. Once that gives none, every
-/// finer fit is sampled whole.
-fn fitted(
+/// points of the one before it and takes its new ones from what `between` gives for the first
+/// points sampled: the point at a parameter between two others, from theirs. Once there is none,
+/// every finer fit is sampled whole.
+fn fitted<P: Fn([UvAt; 2], f64) -> Option<Vec2>>(
     (t0, t1): (f64, f64),
     sampled: impl Fn(&[f64]) -> Vec<Vec2>,
-    between: impl Fn([(f64, Vec2); 2], f64) -> Option<Vec2>,
+    between: impl Fn(&[Vec2]) -> Option<P>,
     off: impl Fn(f64, Vec2) -> f64,
 ) -> Option<BSpline> {
     let mut ts: Vec<f64> = (0..=8).map(|i| t0 + (t1 - t0) * i as f64 / 8.0).collect();
     let mut uvs = sampled(&ts);
-    let mut keep = true;
+    let mut put = between(&uvs);
     loop {
         let pts: Vec<Vec3> = uvs.iter().map(|uv| Vec3::new(uv.x, uv.y, 0.0)).collect();
         let fit = BSpline::interpolate_at(&pts, &ts).ok()?;
@@ -2188,16 +2191,16 @@ fn fitted(
                 let mid = 0.5 * (w[0] + w[1]);
                 next.push(mid);
                 let ends = [(w[0], uv[0]), (w[1], uv[1])];
-                match keep.then(|| between(ends, mid)).flatten() {
+                match put.as_ref().and_then(|put| put(ends, mid)) {
                     Some(uv) => points.push(uv),
-                    None => keep = false,
+                    None => put = None,
                 }
             }
         }
         next.push(t1);
         points.extend(uvs.last());
         ts = next;
-        uvs = if keep { points } else { sampled(&ts) };
+        uvs = if put.is_some() { points } else { sampled(&ts) };
     }
 }
 
@@ -2721,9 +2724,11 @@ mod tests {
             sampled.set(sampled.get() + 1);
             ts.iter().map(|&t| on(t)).collect()
         };
-        let refuse = |_, _| {
-            asked.set(asked.get() + 1);
-            None
+        let refuse = |_: &[Vec2]| {
+            Some(|_, _| {
+                asked.set(asked.get() + 1);
+                None
+            })
         };
         fitted((0.0, 1.0), whole, refuse, |t, uv| uv.dist(on(t))).unwrap();
         assert!(sampled.get() > 2, "{sampled:?}");
@@ -2735,9 +2740,11 @@ mod tests {
     fn a_fit_given_up_takes_no_points_it_does_not_use() {
         let asked = std::cell::Cell::new(9);
         let on = |t: f64| Vec2::new(t, t);
-        let put = |_, t| {
-            asked.set(asked.get() + 1);
-            Some(on(t))
+        let put = |_: &[Vec2]| {
+            Some(|_, t| {
+                asked.set(asked.get() + 1);
+                Some(on(t))
+            })
         };
         let whole = |ts: &[f64]| ts.iter().map(|&t| on(t)).collect();
         assert!(fitted((0.0, 1.0), whole, put, |_, _| 1.0).is_none());
