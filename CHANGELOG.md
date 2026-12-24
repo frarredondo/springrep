@@ -10,6 +10,9 @@ from different angles, whose parameters follow each other by a Möbius
 map, and no longer widens the guard of a projected trim past its ends
 where the trim's parameter runs unevenly across the face (#1039).
 
+Rounding a leaning rod's foot across a wall and a cylindrical deck
+keeps the round's contact with the deck as the radius varies (#1045).
+
 Uniting a thin pushed ring with a stepped shaft keeps the seam and
 rim of the inner wall separate where they nearly touch (#1041).
 
