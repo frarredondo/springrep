@@ -855,7 +855,7 @@ impl IntersectionCurve {
                 if s > 0.0 && s.is_finite() { s } else { 1.0 }
             };
             let n_pts = pts.len();
-            let joined: Vec<(usize, Vec3, Vec3)> = (1..nodes.len().saturating_sub(1))
+            let mut joined: Vec<(usize, Vec3, Vec3)> = (1..nodes.len().saturating_sub(1))
                 .filter_map(|j| {
                     let &(_, side, k, x, c0) = joins.iter().find(|q| q.0 == nodes[j].p)?;
                     let way = nodes[j + 1].p - nodes[j - 1].p;
@@ -925,11 +925,57 @@ impl IntersectionCurve {
             let approx = if closed {
                 BSpline::interpolate_periodic(&pts)
             } else {
-                let ends = [
+                let mut ends = [
                     end(0, pts[1] - pts[0]),
                     end(last, pts[last] - pts[last - 1]),
                 ];
-                BSpline::interpolate_held(&pts, &params, ends, &joined)
+                let fit =
+                    BSpline::interpolate_held(&pts, &params, ends, &joined).map_err(numerical)?;
+                // At a tangent patch end the normals give no heading.
+                // A tight cluster beside the first span can swing its
+                // midpoint so far out that `forward` drops every split.
+                // Hold the chord at both ends of that span, joining C¹
+                // to the next. The same gap checks below still apply.
+                let mut changed = false;
+                for (side, i, j) in [(0, 0, 1), (1, last, last - 1)] {
+                    let (patch, uv) = match (&a, &b) {
+                        (Surface::Nurbs(n), Surface::Cylinder(_)) => (n, nodes[i].uv.0),
+                        (Surface::Cylinder(_), Surface::Nurbs(n)) => (n, nodes[i].uv.1),
+                        _ => break,
+                    };
+                    if n_pts < 4
+                        || heading(&nodes[i]).norm() > tol::TANGENT
+                        || heading(&nodes[j]).norm() > tol::TANGENT
+                        || joined.iter().any(|k| k.0 == j)
+                    {
+                        continue;
+                    }
+                    let m = fit.eval(0.5 * (params[i] + params[j]));
+                    if (m - pts[i]).dot(pts[j] - m) >= 0. {
+                        continue;
+                    }
+                    let ((u0, u1), (v0, v1)) = patch.domain();
+                    let edge = (patch.u_period().is_none()
+                        && [u0, u1]
+                            .iter()
+                            .any(|&x| patch.eval(x, uv.y).dist(pts[i]) <= tol::LINEAR))
+                        || (patch.v_period().is_none()
+                            && [v0, v1]
+                                .iter()
+                                .any(|&y| patch.eval(uv.x, y).dist(pts[i]) <= tol::LINEAR));
+                    if edge {
+                        let d = (pts[j] - pts[i]) / (params[j] - params[i]);
+                        ends[side] = Some(d);
+                        joined.push((j, d, d));
+                        changed = true;
+                    }
+                }
+                if changed {
+                    joined.sort_by_key(|k| k.0);
+                    BSpline::interpolate_held(&pts, &params, ends, &joined)
+                } else {
+                    Ok(fit)
+                }
             }
             .map_err(numerical)?;
             let n_seg = if closed { pts.len() } else { pts.len() - 1 };
@@ -1436,6 +1482,51 @@ mod tests {
         geom::{Cylinder, Extrusion, Plane, Surface},
         math::{Frame, Vec3},
     };
+
+    #[test]
+    fn a_cluster_beside_a_tangent_end_keeps_the_cylinder_ruling() {
+        use crate::geom::NurbsSurface;
+        // y²+(z+10)²=100 touches the patch z=0 along the x axis.
+        let cylinder = Surface::Cylinder(Cylinder {
+            frame: Frame {
+                origin: -Vec3::Z * 10.,
+                x: Vec3::Y,
+                y: Vec3::Z,
+                z: Vec3::X,
+            },
+            radius: 10.,
+        });
+        let net = [0., 1.]
+            .into_iter()
+            .flat_map(|x| [-1., 1.].map(move |y| Vec3::new(x, y, 0.)))
+            .collect();
+        let patch = Surface::Nurbs(Box::new(
+            NurbsSurface::new(
+                (1, 1),
+                (vec![0., 0., 1., 1.], vec![-1., -1., 1., 1.]),
+                (2, 2),
+                net,
+                None,
+            )
+            .unwrap(),
+        ));
+        let (h, d, e) = (0.000375, 1.2e-7, 2e-8);
+        let mut pts = vec![Vec3::ZERO, Vec3::new(h, e, 0.), Vec3::new(h + d, -e, 0.)];
+        pts.extend((2..18).map(|k| Vec3::X * (h + d * f64::from(k))));
+        for sign in [1., -1.] {
+            for (a, b) in [(&cylinder, &patch), (&patch, &cylinder)] {
+                let c = IntersectionCurve::fit(&pts, a.clone(), b.clone(), false)
+                    .unwrap()
+                    .approx;
+                let ctrl = c.control_points();
+                assert!(ctrl[0].dist(pts[0]) <= tol::LINEAR);
+                assert!(ctrl.last().unwrap().dist(*pts.last().unwrap()) <= tol::LINEAR);
+                assert!(ctrl.windows(2).all(|p| sign * (p[1].x - p[0].x) >= 0.));
+                assert!(ctrl.iter().all(|p| p.y.hypot(p.z) <= tol::LINEAR));
+            }
+            pts.reverse();
+        }
+    }
 
     #[test]
     fn clustered_points_follow_the_curved_arm_of_a_cylinder_saddle() {

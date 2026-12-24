@@ -13,6 +13,9 @@ spline, and locates the pieces that may cut a face across where the face's
 surface is not analytic, ahead on several threads, from copies of the curves
 and frozen copies of the faces, with the same result as on one thread (#982).
 
+Where a cylinder touches the end of a spline patch, a tight cluster of
+points no longer makes a cut turn back and lose its end (#1008).
+
 Checking a solid searches where its edges meet a surface of revolution, an
 extrusion or a ruled surface on several threads, as it searches spline faces,
 with the same result on any number of threads. The check that ends an imprint of
