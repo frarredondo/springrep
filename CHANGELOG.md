@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+Uniting a thin pushed ring with a stepped shaft keeps the seam and
+rim of the inner wall separate where they nearly touch (#1041).
+
 Intersecting a torus with a swept spline wall can find their tangent
 parallel even when the starting points lie on other branches (#1034).
 
