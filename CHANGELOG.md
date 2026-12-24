@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+Imprinting again pairs two rational spline faces of one cylinder written
+from different angles, whose parameters follow each other by a Möbius
+map, and no longer widens the guard of a projected trim past its ends
+where the trim's parameter runs unevenly across the face (#1039).
+
 Uniting a thin pushed ring with a stepped shaft keeps the seam and
 rim of the inner wall separate where they nearly touch (#1041).
 
