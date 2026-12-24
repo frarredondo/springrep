@@ -2066,8 +2066,8 @@ mod tests {
         assert_eq!(rims, 4);
     }
 
-    /// Following the same turn of a thread's edge works out the distances of the same control
-    /// points, however many turns the edge goes on for.
+    /// Following the same turn of a thread's edge reads the same control points, however many turns
+    /// the edge goes on for.
     #[test]
     fn a_step_along_a_helix_costs_the_same_however_long_the_helix() {
         use crate::geom::{BSpline, Cylinder};

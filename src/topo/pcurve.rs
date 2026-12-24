@@ -459,7 +459,7 @@ pub(crate) fn lift_onto(
 /// `uv` moved by whole periods of `u` onto the exact lift from `(tm, mid)` as [`lift_onto`] does,
 /// or `uv` unchanged where the lift does not apply or cannot move it by a whole turn.
 ///
-/// For an analytic curve whose arc-length upper bound `l` stays below `0.9·r` from a unit axis
+/// For a curve whose arc-length upper bound `l` stays below `0.9·r` from a unit axis
 /// (with `r` well clear of the axis and of coordinate rounding), the curve stays in the half-plane
 /// of `c(tm)` (so `turns = 0`) and its azimuth changes by strictly less than
 /// `arcsin(0.9) < 0.18·TAU`. Together with `|uv.x − mid.x| < 0.25·TAU`, `|want − uv.x| < 0.5·TAU`,
@@ -494,12 +494,13 @@ fn short_step_stays(
     if uv.x.to_bits() != (-0.0_f64).to_bits()
         && (uv.x - mid.x).abs() < 0.25 * TAU
         && (z.norm2() - 1.0).abs() <= 1e-9
-        && let Some(speed) = analytic_speed_bound(c)
+        && let Some(l) = analytic_speed_bound(c)
+            .map(|speed| speed * (to - tm).abs())
+            .or_else(|| crate::geom::spline_travel(c, (tm.min(to), tm.max(to))))
     {
         let d = c.eval(tm) - o;
         let r = (d - z * d.dot(z)).norm();
         let scale = d.x.abs() + d.y.abs() + d.z.abs() + o.x.abs() + o.y.abs() + o.z.abs();
-        let l = speed * (to - tm).abs();
         r.is_finite() && r > 10.0 * tol::LINEAR + 1e-10 * scale && l < 0.9 * r
     } else {
         false
