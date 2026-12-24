@@ -161,6 +161,93 @@ pub(super) fn pair_uses(faces: &[OutFace], pieces: &[PieceGeom]) -> Result<HashM
     Ok(around_uses(faces, pieces)?.0)
 }
 
+/// At the tip of a thin face the loop turns straight back along a
+/// four-use edge. Where stepping into the faces cannot order them, look
+/// at the other end. Each of its two fans must lead back to this edge
+/// through ordinary two-use edges, giving two disjoint pairs.
+fn tip_pairs(
+    faces: &[OutFace],
+    all: &HashMap<usize, Vec<Use>>,
+    us: &[Use],
+) -> Option<(radial::Pairs, radial::Pairs)> {
+    if us.len() != 4 {
+        return None;
+    }
+    let trim = |(f, l, t): Use| &faces[f].loops[l][t];
+    let next = |(f, l, t): Use| (f, l, (t + 1) % faces[f].loops[l].len());
+    let across = |start: usize| {
+        let mut at = us[start];
+        for _ in 0..=all.len() {
+            let leaving = next(at);
+            if let Some(i) = us.iter().position(|&u| u == leaving) {
+                return (trim(us[start]).forward != trim(leaving).forward).then_some(i);
+            }
+            let &[a, b] = all.get(&trim(leaving).piece)?.as_slice() else {
+                return None;
+            };
+            if trim(a).forward == trim(b).forward {
+                return None;
+            }
+            at = if a == leaving { b } else { a };
+        }
+        None
+    };
+    let mut options = (0..4).filter_map(|i| {
+        let j = us.iter().position(|&u| u == next(us[i]))?;
+        let tip = trim(us[i]);
+        if tip.v0 == tip.v1 || tip.forward == trim(us[j]).forward {
+            return None;
+        }
+        let p = across(j)?;
+        if p == i {
+            return None;
+        }
+        let q = (0..4).find(|&k| k != i && k != j && k != p)?;
+        if across(q)? != i {
+            return None;
+        }
+        Some((vec![(j, p), (q, i)], vec![(i, j), (p, q)]))
+    });
+    let pairs = options.next()?;
+    options.next().is_none().then_some(pairs)
+}
+
+#[test]
+fn the_two_fans_at_the_base_of_a_tip_pair_the_cap_with_each_wall() {
+    use super::{Op, Work};
+    use crate::{math::Frame, profile::Profile, sweep::extrude};
+    // The block touches only the bottom edge of the triangular prism.
+    // At the start of the contact the tip is 5e-8 across, so both
+    // sides of the cap use the same piece back to the sharp corner.
+    let profile = Profile::polygon(
+        &[Vec2::ZERO, Vec2::new(1., 0.), Vec2::new(1., 0.0005)],
+        &["low", "end", "high"],
+    );
+    let body = extrude(&profile, &Frame::WORLD, 1., "w").unwrap();
+    let block = Profile::rect(Vec2::new(1.00005, -0.5), 1.9999, 1.);
+    let tool = extrude(&block, &Frame::WORLD.translated(-Vec3::Z), 1., "b").unwrap();
+    let mut w = Work::new([&body, &tool]);
+    w.meet().unwrap();
+    w.split_curves();
+    w.dedup();
+    let (frags, _, intact) = w.split_faces().unwrap();
+    let faces = w.select(frags, &intact, Op::Difference).unwrap();
+    let all = uses(&faces);
+    let us = all.values().find(|u| u.len() == 4).unwrap();
+    let (pairs, beside) = tip_pairs(&faces, &all, us).unwrap();
+    let cap = |i: usize| faces[us[i].0].surface.normal(0., 0.).z.abs() > 0.99;
+    for (i, j) in pairs {
+        assert_ne!(cap(i), cap(j));
+    }
+    for (i, j) in beside {
+        assert_eq!(cap(i), cap(j));
+    }
+    // Without ordinary pairs to follow, the turn alone is not enough.
+    let mut interrupted = all.clone();
+    interrupted.retain(|_, uses| uses.len() != 2);
+    assert!(tip_pairs(&faces, &interrupted, us).is_none());
+}
+
 /// [`pair_uses`], and each use's neighbour across the empty wedge beside it.
 fn around_uses(
     faces: &[OutFace],
@@ -168,12 +255,14 @@ fn around_uses(
 ) -> Result<(HashMap<Use, Use>, HashMap<Use, Use>)> {
     let mut out = HashMap::default();
     let mut beside = HashMap::default();
-    let mut shared: Vec<(usize, Vec<Use>)> = uses(faces)
-        .into_iter()
-        .filter(|(p, us)| us.len() > 2 && pieces[*p].curve.is_some())
+    let all = uses(faces);
+    let mut shared: Vec<usize> = all
+        .iter()
+        .filter_map(|(&p, us)| (us.len() > 2 && pieces[p].curve.is_some()).then_some(p))
         .collect();
-    shared.sort_by_key(|x| x.0);
-    for (piece, us) in shared {
+    shared.sort_unstable();
+    for piece in shared {
+        let us = &all[&piece];
         let pg = &pieces[piece];
         let c = pg.curve.as_ref().expect("filtered");
         let (m, d) = c.d1(0.5 * (pg.range.0 + pg.range.1));
@@ -200,7 +289,9 @@ fn around_uses(
                 }
             })
             .collect();
-        let (pairs, besides) = radial::round(m, t, len, &sides).ok_or_else(refused)?;
+        let (pairs, besides) = radial::round(m, t, len, &sides)
+            .or_else(|| tip_pairs(faces, &all, us))
+            .ok_or_else(refused)?;
         for (i, j) in pairs {
             out.insert(us[i], us[j]);
             out.insert(us[j], us[i]);
