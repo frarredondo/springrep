@@ -1203,8 +1203,11 @@ impl Brep {
         let follow = |ts, uv| pcurve::follow(surface, curve, ts, uv, &|_| 0.0);
         Some(move |[(t0, from), (t1, to)]: [pcurve::UvAt; 2], t: f64| {
             let uv = follow((t0, t), from);
-            let on = surface.eval(uv.x, uv.y).dist(curve.eval(t)) <= held;
-            (on && follow((t, t1), uv).dist(to) <= 1e-9 * (1.0 + to.norm())).then_some(uv)
+            let on = |t, uv: Vec2| surface.eval(uv.x, uv.y).dist(curve.eval(t)) <= held;
+            // Two walks settle on one point of the surface, but where its rates nearly run together
+            // their parameters there differ by up to about 1e-10.
+            let met = |foot: Vec2| foot.dist(to) <= 1e-9 * (1.0 + to.norm());
+            (on(t, uv) && on(t1, to) && met(follow((t, t1), uv))).then_some(uv)
         })
     }
 
