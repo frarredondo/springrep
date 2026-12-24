@@ -29,6 +29,9 @@ part of a face. Each piece keeps its face's names, and faces not listed are not
 cut. It returns `SplitFaces`: the solid, and the input face each of its faces
 comes from (#665).
 
+Face integrals account for a short stretch held to a spline side even
+when the end of the trim's parameter table rounds just inside it (#979).
+
 Tracing the intersection of a swept spline and a cylinder now keeps
 nearby branches separate where they run together in space but in
 opposite directions on the spline. A ring torus grazing a spline

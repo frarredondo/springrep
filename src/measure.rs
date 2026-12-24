@@ -1050,7 +1050,7 @@ fn face_side_holds(b: &Brep, f: FaceId) -> &[Vec<Option<Vec<f64>>>] {
 /// bisection; the pieces between them are smooth.
 ///
 /// `None` where they are not looked for: a coedge that is not projected onto a spline, ends on a
-/// pole, runs along a side, or has no entry of its table on one.
+/// pole, runs along a side, or has neither a table entry on a side nor an end held to one.
 fn side_holds(b: &Brep, co: CoedgeId, table: &[Vec2]) -> Option<Vec<f64>> {
     let coedge = b.coedge(co);
     let edge = b.edge(coedge.edge);
@@ -1064,8 +1064,8 @@ fn side_holds(b: &Brep, co: CoedgeId, table: &[Vec2]) -> Option<Vec<f64>> {
             (n.u_period().is_none() && (p.x <= u0 || p.x >= u1))
                 || (n.v_period().is_none() && (p.y <= v0 || p.y >= v1))
         };
-        if !ends_on_pole(&coedge.pcurve, surface, table)
-            && table.iter().any(side)
+        if !table.is_empty()
+            && !ends_on_pole(&coedge.pcurve, surface, table)
             && iso_line(surface, table).is_none()
         {
             let curve = edge.curve.as_ref().expect("projected pcurves have curves");
@@ -1075,9 +1075,21 @@ fn side_holds(b: &Brep, co: CoedgeId, table: &[Vec2]) -> Option<Vec<f64>> {
                 let (q, su, sv) = n.d1(uv.x, uv.y);
                 held_sides(n, uv, su.dot(q - p), sv.dot(q - p))
             };
-            let at = |k: usize| t0 + (t1 - t0) * k as f64 / SIDE_STEPS as f64;
-            let mut cuts = Vec::new();
+            // A table end can round just inside the patch. A hold shorter
+            // than the first table step then leaves no entry on the side,
+            // and even the first point of the quadrature can miss it.
             let mut last = hold(t0);
+            if !table.iter().any(side) && last == (false, false) && hold(t1) == (false, false) {
+                return None;
+            }
+            let at = |k: usize| {
+                if k == SIDE_STEPS {
+                    t1
+                } else {
+                    t0 + (t1 - t0) * k as f64 / SIDE_STEPS as f64
+                }
+            };
+            let mut cuts = Vec::new();
             for k in 1..=SIDE_STEPS {
                 let now = hold(at(k));
                 if now != last {
@@ -1230,6 +1242,59 @@ fn chords<const K: usize>(
         }
     }
     last
+}
+
+/// Integrate G dx on a projected trim leaving a side near a fold, where
+/// x is v or −u. A small error in the integrated rate can be large beside
+/// the area of a thin face. On each half span take the linear interpolants
+/// L of G and X of x out of the rule:
+///
+/// ∫ G dx = mean(L) Δx + ∫ (G−L) dx − ∫ (x−X) dL.
+///
+/// The last term follows by parts since x−X vanishes at both ends.
+/// Only the residual G−L multiplies the ill-conditioned rate.
+fn held_integral<const K: usize>(
+    uv_and_rate: &dyn Fn(f64) -> (Vec2, Vec2),
+    g: &dyn Fn(Vec2) -> [f64; K],
+    inner_v: bool,
+    cuts: &[f64],
+    tol: [f64; K],
+    rel: f64,
+    halted: &dyn Fn() -> bool,
+) -> [f64; K] {
+    let x = |p: Vec2| if inner_v { -p.x } else { p.y };
+    let mut sum = [0.; K];
+    let mut a = cuts[0];
+    let mut start = uv_and_rate(a).0;
+    let mut left = g(start);
+    for &end in &cuts[1..] {
+        for b in [0.5 * (a + end), end] {
+            if halted() {
+                return sum;
+            }
+            if b == a {
+                continue;
+            }
+            let finish = uv_and_rate(b).0;
+            let right = g(finish);
+            let residual = |t| {
+                let (p, rate) = uv_and_rate(t);
+                let value = g(p);
+                let f = (t - a) / (b - a);
+                let bow = x(p - start.lerp(finish, f));
+                std::array::from_fn(|i| {
+                    let d = right[i] - left[i];
+                    (value[i] - left[i] - d * f) * x(rate) - d * bow / (b - a)
+                })
+            };
+            let part = integrate_pieces(&residual, &[a, b], tol, rel, halted);
+            for i in 0..K {
+                sum[i] += part[i] + 0.5 * (left[i] + right[i]) * x(finish - start);
+            }
+            (a, start, left) = (b, finish, right);
+        }
+    }
+    sum
 }
 
 /// `∮ G dv` (or `−∮ H du`) along one coedge, in its direction, each value to its own tolerance.
@@ -1476,7 +1541,12 @@ fn coedge_integral<const K: usize>(
                     let mut pieces = vec![lo];
                     pieces.extend(cuts.into_iter().filter(|&c| c > lo && c < hi));
                     pieces.push(hi);
-                    let rest = integrate_pieces(&f, &pieces, tol, rel, halted);
+                    let rest = if holds.is_some_and(|h| !h.is_empty()) && (folded(lo) || folded(hi))
+                    {
+                        held_integral(&uv_and_rate, &g, inner_v, &pieces, tol, rel, halted)
+                    } else {
+                        integrate_pieces(&f, &pieces, tol, rel, halted)
+                    };
                     for i in 0..K {
                         sum[i] += rest[i];
                     }
@@ -3991,6 +4061,83 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn a_hold_near_a_fold_keeps_the_projected_ends() {
+        // u=t², v=t³. Integrating 1+u against dv gives 1+3/5;
+        // integrating 1+v against −du gives −1−2/5.
+        let uv = |t: f64| (Vec2::new(t * t, t * t * t), Vec2::new(2. * t, 3. * t * t));
+        for (inner_v, expected) in [(false, 1.6), (true, -1.4)] {
+            let g = |p: Vec2| [1. + if inner_v { p.y } else { p.x }];
+            let [got] = held_integral(
+                &uv,
+                &g,
+                inner_v,
+                &[0., 0.3, 0.3, 1.],
+                [1e-12],
+                EXACT,
+                &|| false,
+            );
+            assert!((got - expected).abs() < 1e-12);
+        }
+    }
+
+    #[test]
+    fn a_foot_held_for_a_short_stretch_is_found_despite_a_rounded_table_end() {
+        use crate::geom::{Line, NurbsSurface};
+        use crate::topo::CoedgeSpec;
+
+        // S(u,v) = (u,v,0). The foot of (80+t,1-d+t,0) stays on v=1
+        // until t=d. Its contribution to ∮ u dv is ∫[d,1] (80+t) dt.
+        let d = 3e-8;
+        let knots = (vec![0.0, 0.0, 100.0, 100.0], vec![1.0, 1.0, 2.0, 2.0]);
+        let net = [0.0, 100.0]
+            .into_iter()
+            .flat_map(|x| [1.0, 2.0].map(|y| Vec3::new(x, y, 0.0)))
+            .collect();
+        let patch = NurbsSurface::new((1, 1), knots, (2, 2), net, None).unwrap();
+        let mut b = Brep::new();
+        let face = b.add_face(Surface::Nurbs(Box::new(patch)), false, []);
+        let origin = Vec3::new(80.0, 1.0 - d, 0.0);
+        let dir = Vec3::new(1.0, 1.0, 0.0);
+        let start = b.add_vertex(origin);
+        let end = b.add_vertex(origin + dir);
+        let edge = b.add_edge(Curve::Line(Line { origin, dir }), (0.0, 1.0), start, end);
+        for reversed in [false, true] {
+            let seed = if reversed {
+                Vec2::new(81.0, 2.0 - d)
+            } else {
+                Vec2::new(80.0, 1.0)
+            };
+            let lp = b.add_loop(
+                face,
+                vec![CoedgeSpec {
+                    edge,
+                    reversed,
+                    pcurve: PCurve::Projected { seed },
+                }],
+            );
+            let co = b.lp(lp).coedges[0];
+            let mut table = pcurve_table(&b, co);
+            table[if reversed { TABLE } else { 0 }].y = 1.0 + f64::EPSILON;
+            let held = side_holds(&b, co, &table);
+            let got = coedge_integral(
+                &b,
+                co,
+                &table,
+                &|_, u| [u],
+                false,
+                None,
+                [1e-12],
+                EXACT,
+                held.as_deref(),
+                &|| false,
+            );
+            let want = 80.0 * (1.0 - d) + 0.5 * (1.0 - d * d);
+            let signed = if reversed { -want } else { want };
+            assert!((got[0] - signed).abs() < 1e-10, "{got:?}");
         }
     }
 
