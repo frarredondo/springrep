@@ -1046,9 +1046,9 @@ mod tests {
     }
 
     #[test]
-    fn short_analytic_steps_match_lift_onto_to_the_bit() {
+    fn short_steps_match_lift_onto_to_the_bit() {
         use crate::geom::{
-            Circle, Cone, Cylinder, Ellipse, Line, Plane, Revolution, Sphere, Torus,
+            Circle, Cone, Cylinder, Ellipse, Line, NurbsCurve, Plane, Revolution, Sphere, Torus,
         };
         // A fixed-seed linear congruential generator (Knuth's MMIX constants).
         let seed = std::cell::Cell::new(0x5b0a_7f43_u64);
@@ -1067,7 +1067,7 @@ mod tests {
                 scale * (2.0 * next() - 1.0),
             )
         };
-        let (mut skipped, mut lifted) = (0, 0);
+        let (mut skipped, mut lifted, mut spline_skips) = (0, 0, 0);
         let check_one = |s: &Surface,
                          c: &Curve,
                          tm: f64,
@@ -1132,6 +1132,13 @@ mod tests {
             let pts: Vec<Vec3> = (0..6)
                 .map(|k| on(0.7 * k as f64, 0.2 * k as f64) + vec(0.1 * r.max(1e-3)))
                 .collect();
+            // Of degree 4 with uneven knots and weights.
+            let rational = |ctrl: Vec<Vec3>| {
+                let inner = (5..ctrl.len()).map(|k| (k as f64 - 4.0 - 0.8 * next()) / 2.0);
+                let knots = [vec![0.0; 5], inner.collect(), vec![1.0; 5]].concat();
+                let weights = ctrl.iter().map(|_| 0.2 + 3.0 * next()).collect();
+                NurbsCurve::new(4, knots, ctrl, Some(weights)).unwrap()
+            };
             let mut cframe = Frame::new(frame.origin + vec(0.5 * r), vec(1.0), vec(1.0)).unwrap();
             if case % 7 == 6 {
                 cframe = Frame {
@@ -1159,10 +1166,20 @@ mod tests {
                     minor: 0.6 * r,
                 }),
                 Curve::BSpline(BSpline::interpolate(&pts).unwrap()),
+                Curve::BSpline(BSpline::interpolate_periodic(&pts).unwrap()),
+                Curve::Nurbs(Box::new(rational(pts.clone()))),
+                Curve::Nurbs(Box::new(rational([&pts[..], &pts[..1]].concat()))),
             ];
             for c in &curves {
+                // On a spline, from beside one end of it to beside the other.
+                let spline = c.spline().map(BSpline::domain);
+                let spline = spline.or(matches!(c, Curve::Nurbs(_)).then_some((0.0, 1.0)));
+                let (first, unit) =
+                    spline.map_or((0.0, 1.0), |(a, b)| (0.5 * (a + b), (b - a) / 3.5));
+                let before = skipped;
                 for span in [0.0, 0.05, 0.4, 1.5, 8.0] {
-                    let tm = 4.0 * next() - 2.0;
+                    let span = span * unit;
+                    let tm = first + (4.0 * next() - 2.0) * unit;
                     let to = tm + if next() < 0.5 { span } else { -span };
                     let hint = Vec2::new(TAU * (3.0 * next() - 1.5), 2.0 * next() - 1.0);
                     let mid = s.project_near(c.eval(tm), hint);
@@ -1171,6 +1188,9 @@ mod tests {
                     let shifted =
                         Vec2::new(near.x + if next() < 0.5 { 0.1 * TAU } else { TAU }, near.y);
                     check_one(&s, c, tm, mid, to, shifted, &mut skipped, &mut lifted);
+                }
+                if spline.is_some() {
+                    spline_skips += skipped - before;
                 }
             }
         }
@@ -1263,8 +1283,8 @@ mod tests {
             off_sheet
         );
         assert!(
-            skipped > 1000 && lifted > 500,
-            "{skipped} skipped, {lifted} lifted"
+            skipped > 1000 && lifted > 500 && spline_skips > 500,
+            "{skipped} skipped, {spline_skips} of them on splines, {lifted} lifted"
         );
     }
 
