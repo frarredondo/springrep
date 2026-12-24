@@ -2607,7 +2607,21 @@ fn move_faces_carried(
                             pcurve,
                         };
                     }
-                    let pcurve = if changed || rebuilt[co.edge.index()] {
+                    // Rebuilding a neighbour need not discard a known
+                    // image on an unchanged sheet. Projection can pick
+                    // the other side of a fold. On a periodic face the
+                    // whole loop still needs a consistent lift.
+                    let pcurve = if changed
+                        && !rebuilt[co.edge.index()]
+                        && !moved.contains_key(&f)
+                        && surface.u_period().is_none()
+                        && surface.v_period().is_none()
+                        && let PCurve::Spline { uv } = &co.pcurve
+                    {
+                        let end = uv.eval(if reversed { x.range.0 } else { x.range.1 });
+                        last = Some(Vec2::new(end.x, end.y));
+                        co.pcurve.clone()
+                    } else if changed || rebuilt[co.edge.index()] {
                         let from = if reversed { x.end } else { x.start };
                         let mut seed = near_uv(&surface, out.vertex(from).point, last);
                         if let Some(cv) = &x.curve {

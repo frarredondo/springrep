@@ -82,6 +82,43 @@ fn raising_the_top_stretches_the_sides() {
     assert_eq!(out.face_count(), 6);
 }
 
+#[test]
+fn raising_the_top_keeps_the_spline_image_at_the_foot_of_a_wall() {
+    let mut b = cube();
+    let wall = face(&b, "u_max");
+    let foot = |b: &Brep| {
+        let f = face(b, "u_max");
+        b.lp(b.face(f).loops[0])
+            .coedges
+            .iter()
+            .copied()
+            .find(|&c| {
+                let e = b.edge(b.coedge(c).edge);
+                [e.start, e.end].iter().all(|&v| b.vertex(v).point.z == 0.)
+            })
+            .unwrap()
+    };
+    let c = foot(&b);
+    let e = b.edge(b.coedge(c).edge);
+    let (a, z) = e.range;
+    let ctrl = [a, z].map(|t| {
+        let p = e.curve.as_ref().unwrap().eval(t);
+        let q = frame(&b, wall).to_local(p);
+        Vec3::new(q.x, q.y, 0.)
+    });
+    let image = PCurve::Spline {
+        uv: crate::geom::BSpline::new(1, vec![a, a, z, z], ctrl.to_vec()).unwrap(),
+    };
+    b.set_pcurve(c, image.clone());
+    let top = face(&b, "end");
+    let plane = Surface::Plane(crate::geom::Plane {
+        frame: frame(&b, top).translated(Vec3::Z * 5.),
+    });
+    let out = move_faces(&b, &HashMap::from([(top, plane)])).unwrap();
+    assert_eq!(out.coedge(foot(&out)).pcurve, image);
+    assert!((measure::volume(&out) - 1500.).abs() < 1e-9);
+}
+
 // One side tilted about its bottom edge until its top edge is 2 mm in: a wedge of 10 · 2 · 10 / 2
 // comes off.
 #[test]
