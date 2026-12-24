@@ -32,6 +32,9 @@ comes from (#665).
 Face integrals account for a short stretch held to a spline side even
 when the end of the trim's parameter table rounds just inside it (#979).
 
+A shallow cut along the edge of a spline patch can continue from
+the other patch when the predicted step leaves the first (#1005).
+
 Tracing the intersection of a swept spline and a cylinder now keeps
 nearby branches separate where they run together in space but in
 opposite directions on the spline. A ring torus grazing a spline

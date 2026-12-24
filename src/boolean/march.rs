@@ -668,14 +668,27 @@ fn walk(
         };
         // Where the surfaces nearly coincide the step follows the gap's zero contour on `a`
         // instead, so it never settles across a thin lens.
+        // Along a spline side the prediction can leave the first patch
+        // even when the intersection stays on it. The other patch can
+        // carry the step in its interior. Use the same refinement for
+        // the chord check and keep both parameter pairs in input order.
+        let contour = |step| {
+            refine_on_contour(a, b, uv, step).or_else(|| {
+                if !matches!((a, b), (Surface::Nurbs(_), Surface::Nurbs(_))) {
+                    return None;
+                }
+                refine_on_contour(b, a, (uv.1, uv.0), step).map(|(q, (v, u))| (q, (u, v)))
+            })
+        };
         let next = |h: f64| match from {
             Some(_) => refine_onto_both_near(a, b, p + t * h, from),
-            None => refine_on_contour(a, b, uv, t * h),
+            None => contour(t * h),
         };
         let linked = |r: Point3| match from {
             Some(_) => joined(a, b, p, r, from),
-            None => refine_on_contour(a, b, uv, (r - p) * 0.5)
-                .is_some_and(|m| m.0.dist(p.lerp(r, 0.5)) < 0.1 * p.dist(r)),
+            None => {
+                contour((r - p) * 0.5).is_some_and(|m| m.0.dist(p.lerp(r, 0.5)) < 0.1 * p.dist(r))
+            }
         };
         // The tangents compared at a step's two ends say nothing where the curve turns a whole
         // wiggle and back between them, as a section of a closely twisted sheet does: the step
@@ -1480,6 +1493,51 @@ mod tests {
                 );
                 assert!(!closed);
                 assert!(pts.last().unwrap().0.norm() <= tol::LINEAR);
+            }
+        }
+    }
+
+    #[test]
+    fn a_shallow_cut_follows_a_spline_side_in_both_orders() {
+        // S(u,v) = (u + kv, v, 0), u >= 0. The second patch has
+        // z = (x - ky)/50, so the whole side u = 0 is the cut.
+        // Rounding a step along it can predict a negative u.
+        let region = Aabb {
+            min: Vec3::new(-1., -1., -1.),
+            max: Vec3::new(3., 2., 1.),
+        };
+        for k in [0.3, 0.4, 0.6, 1.1] {
+            let patch = |lo: f64, hi: f64, shift: f64, slope: f64| {
+                let net = [lo, hi]
+                    .into_iter()
+                    .flat_map(|u| {
+                        [0., 1.].map(move |v| {
+                            let x = u + shift * v;
+                            Vec3::new(x, v, slope * (x - k * v))
+                        })
+                    })
+                    .collect();
+                Surface::Nurbs(Box::new(
+                    crate::geom::NurbsSurface::new(
+                        (1, 1),
+                        (vec![lo, lo, hi, hi], vec![0., 0., 1., 1.]),
+                        (2, 2),
+                        net,
+                        None,
+                    )
+                    .unwrap(),
+                ))
+            };
+            let side = patch(0., 1., k, 0.);
+            let other = patch(-1., 3., 0., 0.02);
+            for (a, b) in [(&side, &other), (&other, &side)] {
+                let (curves, _) = trace(&Ctx::NONE, a, b, &region, &[Vec3::ZERO]).unwrap();
+                assert_eq!(curves.len(), 1);
+                let c = &curves[0];
+                let ends = [c.range.0, c.range.1].map(|t| c.curve.eval(t));
+                for p in [Vec3::ZERO, Vec3::new(k, 1., 0.)] {
+                    assert!(ends.iter().any(|q| q.dist(p) <= tol::LINEAR), "{ends:?}");
+                }
             }
         }
     }
