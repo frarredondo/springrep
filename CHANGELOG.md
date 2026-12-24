@@ -93,6 +93,9 @@ own tolerance, including on a rational patch (#985).
 A nearby sheet whose projection misses an edge no longer counts as
 a second image of the edge at a fold (#968).
 
+The fold search can separate long spline strips lying side by side
+even when their bounding boxes overlap (#1002).
+
 An edge projected from a spline fold can leave the domain side into
 the face, keeping the area and volume of a solid read from STEP (#994).
 

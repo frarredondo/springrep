@@ -556,9 +556,8 @@ fn level(patches: &[&Bezier]) -> bool {
     spread.1 - spread.0 <= tol::LINEAR
 }
 
-/// Whether two patches' control nets lie apart across a plane: along the normal of either, or
-/// along the cross of the two, the nets' extents part by more than the tolerance. Each patch lies
-/// in its net's hull, so then the patches share no point.
+/// Whether a plane separates the two control nets by more than the tolerance.
+/// The corner chords only propose axes; the whole hull must lie on its side.
 fn separated(p: &Bezier, q: &Bezier) -> bool {
     let pts = |b: &Bezier| -> Vec<Vec3> {
         b.points()
@@ -567,14 +566,22 @@ fn separated(p: &Bezier, q: &Bezier) -> bool {
             .collect()
     };
     let (a, b) = (pts(p), pts(q));
-    let normal = |x: &[Vec3], b: &Bezier| {
+    let frame = |x: &[Vec3], b: &Bezier| {
         let (rows, cols) = b.shape();
-        let (c00, c10, c01) = (x[0], x[(rows - 1) * cols], x[cols - 1]);
-        (c10 - c00).cross(c01 - c00).unit()
+        let u = x[(rows - 1) * cols] - x[0];
+        let v = x[cols - 1] - x[0];
+        (u.cross(v).unit(), [u, v])
     };
-    let (na, nb) = (normal(&a, p), normal(&b, q));
+    let ((na, sa), (nb, sb)) = (frame(&a, p), frame(&b, q));
     let axes = [na, nb, na.zip(nb).and_then(|(x, y)| x.cross(y).unit())];
-    axes.into_iter().flatten().any(|d| {
+    // Long strips can lie side by side in nearly the same plane.
+    // Look across their sides when the normals do not separate them.
+    let lateral = [(na, sa), (nb, sb)].into_iter().flat_map(|(n, sides)| {
+        sides
+            .into_iter()
+            .map(move |s| n.and_then(|d| d.cross(s).unit()))
+    });
+    axes.into_iter().chain(lateral).flatten().any(|d| {
         let span = |x: &[Vec3]| {
             x.iter()
                 .map(|v| v.dot(d))
@@ -1734,6 +1741,25 @@ mod tests {
             assert!(hits[0].p.norm() <= tol::LINEAR);
             assert!((hits[0].second.x - 1.).abs() <= tol::LINEAR);
         }
+    }
+
+    #[test]
+    fn parallel_strips_can_be_separated_across_their_sides() {
+        // The strip runs along (1,1,0), with y-x in [offset, offset+1].
+        // Tilting the second strip about its middle gives a true crossing.
+        let strip = |offset: f64, tilt: f64| {
+            let net = [0., 10.]
+                .into_iter()
+                .flat_map(|x| [0., 1.].map(move |v| [x, x + offset + v, tilt * (v - 0.5), 1.]))
+                .collect();
+            Bezier::from_net(Vec2::new(0., 0.), Vec2::new(1., 1.), 2, 2, net)
+        };
+        let a = strip(0., 0.);
+        let b = strip(2., 0.);
+        assert!(overlap(&a.bbox(), &b.bbox()));
+        assert!(separated(&a, &b) && separated(&b, &a));
+        assert!(!separated(&a, &strip(1. + tol::LINEAR, 0.)));
+        assert!(!separated(&a, &strip(0., 1.)));
     }
 
     // The plane folded flat on itself, (x, y) = (u², v): its two sheets lie one on the other, and
