@@ -1176,6 +1176,59 @@ fn held_sides(n: &NurbsSurface, uv: Vec2, gu: f64, gv: f64) -> (bool, bool) {
     )
 }
 
+/// Near a fold, a short step to the vertex can be long in parameters.
+/// Check the entire step, one polynomial span at a time. The deviation
+/// from the chord is at most one eighth the largest second derivative
+/// with respect to the fraction of the step.
+fn short_step(n: &NurbsSurface, a: Vec2, b: Vec2, vertex: Point3) -> bool {
+    if n.weights().is_some() {
+        return false;
+    }
+    let mut cuts = vec![0., 1.];
+    for (x, y, knots) in [
+        (a.x, b.x, n.u_breakpoints(a.x.min(b.x), a.x.max(b.x))),
+        (a.y, b.y, n.v_breakpoints(a.y.min(b.y), a.y.max(b.y))),
+    ] {
+        cuts.extend(knots.into_iter().map(|t| (t - x) / (y - x)));
+    }
+    cuts.sort_by(f64::total_cmp);
+    let point = |t| a + (b - a) * t;
+    cuts.windows(2)
+        .all(|w| short_span(n, point(w[0]), point(w[1]), vertex))
+}
+
+fn short_span(n: &NurbsSurface, a: Vec2, b: Vec2, vertex: Point3) -> bool {
+    use crate::geom::bernstein::Net;
+    let Some(patch) = n.beziers().iter().find(|p| {
+        [a, b]
+            .into_iter()
+            .all(|q| (p.lo.x..=p.hi.x).contains(&q.x) && (p.lo.y..=p.hi.y).contains(&q.y))
+    }) else {
+        return false;
+    };
+    let (rows, cols) = patch.shape();
+    let u = (b.x - a.x) / (patch.hi.x - patch.lo.x);
+    let v = (b.y - a.y) / (patch.hi.y - patch.lo.y);
+    let bound = |i: usize| {
+        let net = Net {
+            rows,
+            cols,
+            c: patch.points().iter().map(|p| p[i]).collect(),
+        };
+        let max = |(l, h): (f64, f64)| l.abs().max(h.abs());
+        let du = net.derivative(true);
+        u * u * max(du.derivative_range(true))
+            + 2. * (u * v).abs() * max(du.derivative_range(false))
+            + v * v * max(net.derivative(false).derivative_range(false))
+    };
+    let bend = Vec3::new(bound(0), bound(1), bound(2)).norm();
+    n.eval(a.x, a.y)
+        .dist(vertex)
+        .max(n.eval(b.x, b.y).dist(vertex))
+        + bend / 8.
+        <= tol::LINEAR
+}
+
 /// The steps a side-held foot is looked for at along a projected pcurve on a spline, where its
 /// table has an entry on a side of the domain.
 const SIDE_STEPS: usize = 1024;
@@ -1608,7 +1661,15 @@ fn coedge_integral<const K: usize>(
             let foot = surface.project_near(q, at);
             let near = 1e-6 * (1.0 + at.x.abs().max(at.y.abs()));
             let d = foot - at;
-            (d.x.abs() <= near && d.y.abs() <= near).then_some((at, foot))
+            if d.x.abs() <= near && d.y.abs() <= near {
+                return Some((at, foot));
+            }
+            if let (Surface::Nurbs(n), PCurve::Spline { .. }) = (surface, &coedge.pcurve)
+                && short_step(n, at, foot, q)
+            {
+                return Some((at, foot));
+            }
+            None
         };
         let into = gap(t0, edge.start).map(|(at, foot)| step(foot, at));
         let out_of = gap(t1, edge.end).map(|(at, foot)| step(at, foot));
@@ -4082,6 +4143,76 @@ mod tests {
             );
             assert!((got - expected).abs() < 1e-12);
         }
+    }
+
+    #[test]
+    fn a_spline_trim_near_a_fold_reaches_its_vertex_in_the_integral() {
+        use crate::{geom::BSpline, topo::CoedgeSpec};
+
+        // S(u,v)=(u+v,u²,0), u>=0. The edge starts at (a,a²,0)
+        // but its vertex is (a,b²,0), whose unique foot is (b,a-b).
+        // The edge ends at (1,1,0), so ∫dv from vertex to vertex is b-a.
+        let (a, b) = (4e-5, 7e-5);
+        // Insert a knot between the two ends of the step.
+        let k = 5e-5;
+        let net = [(0., 0.), (k / 2., 0.), ((1. + k) / 2., k), (1., 1.)]
+            .into_iter()
+            .flat_map(|(u, y)| [-1., 1.].map(move |v| Vec3::new(u + v, y, 0.)))
+            .collect();
+        let knots = (vec![0., 0., 0., k, 1., 1., 1.], vec![-1., -1., 1., 1.]);
+        let patch = NurbsSurface::new((2, 1), knots, (4, 2), net, None).unwrap();
+        let mut body = Brep::new();
+        let face = body.add_face(Surface::Nurbs(Box::new(patch)), false, []);
+        let start = body.add_vertex(Vec3::new(a, b * b, 0.));
+        let end = body.add_vertex(Vec3::new(1., 1., 0.));
+        let curve = BSpline::new(
+            2,
+            vec![0., 0., 0., 1., 1., 1.],
+            vec![Vec3::ZERO, Vec3::X * 0.5, Vec3::X + Vec3::Y],
+        )
+        .unwrap();
+        let edge = body.add_edge(Curve::BSpline(curve), (a, 1.), start, end);
+        for reversed in [false, true] {
+            let uv = BSpline::new(1, vec![0., 0., 1., 1.], vec![Vec3::ZERO, Vec3::X]).unwrap();
+            let lp = body.add_loop(
+                face,
+                vec![CoedgeSpec {
+                    edge,
+                    reversed,
+                    pcurve: PCurve::Spline { uv },
+                }],
+            );
+            let co = body.lp(lp).coedges[0];
+            let table = pcurve_table(&body, co);
+            let [got] = coedge_integral(
+                &body,
+                co,
+                &table,
+                &|_, _| [1.],
+                false,
+                None,
+                [1e-12],
+                EXACT,
+                None,
+                &|| false,
+            );
+            let want = if reversed { a - b } else { b - a };
+            assert!((got - want).abs() < 1e-10, "{got} vs {want}");
+        }
+    }
+
+    #[test]
+    fn a_step_between_two_images_of_a_vertex_can_leave_it() {
+        // S(u,v)=(u+v,u²,0). Both ends map to (0,1,0), but
+        // the straight step between them passes through the origin.
+        let net = [(-1., 1.), (0., -1.), (1., 1.)]
+            .into_iter()
+            .flat_map(|(u, y)| [-1., 1.].map(move |v| Vec3::new(u + v, y, 0.)))
+            .collect();
+        let knots = (vec![-1., -1., -1., 1., 1., 1.], vec![-1., -1., 1., 1.]);
+        let patch = NurbsSurface::new((2, 1), knots, (3, 2), net, None).unwrap();
+        let a = Vec2::new(-1., 1.);
+        assert!(!short_step(&patch, a, -a, Vec3::Y));
     }
 
     #[test]

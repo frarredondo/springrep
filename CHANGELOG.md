@@ -16,6 +16,10 @@ by one (#982).
 `face_area` and `volume` keep a trim loop closed when a short edge runs
 close to a side of a spline patch but ends off it in parameters (#978).
 
+`face_area` and `volume` close the gap from a spline trim to its vertex
+near a fold when the whole step stays within the linear tolerance, even
+where it crosses a knot of the surface (#1014).
+
 When a tolerant STEP read replaces an edge's curve between two faces,
 it no longer uses the old curve's pcurves with the new parameter (#993).
 
