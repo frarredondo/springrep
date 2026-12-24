@@ -49,6 +49,7 @@ use std::sync::Arc;
 use super::bend::{self, Bend};
 use super::shared::Crew;
 use super::slid;
+use super::turn;
 use super::{Carve, Fine, Kind, Leaves, Outcome, WallPoint, beside};
 
 use crate::{
@@ -215,11 +216,20 @@ pub(super) enum Side {
         r: f64,
         m: (f64, f64),
     },
+    /// Through any other curve: at each of its points the line along the faces' common normal
+    /// there, read off this one of the two ([`Net::over_side`]); with the corners the curve turns
+    /// ([`turn::corners`]).
+    Normals {
+        face: usize,
+        corners: Vec<(f64, Vec3)>,
+    },
 }
 
 impl Side {
-    /// The side of `curve` along the faces' common normal `n` at its point `t`.
-    fn of(curve: &Curve, t: f64, n: Vec3) -> Option<Side> {
+    /// The side of the edge `curve` over `range`, `closed` or not, along the faces' common normal `n`
+    /// at its middle, which `face` has all along it.
+    fn of(curve: &Curve, range: (f64, f64), closed: bool, n: Vec3, face: usize) -> Option<Side> {
+        let t = 0.5 * (range.0 + range.1);
         let at = curve.d1(t);
         let (c, m) = (at.0, n.cross(at.1).unit()?);
         Some(match curve {
@@ -233,19 +243,53 @@ impl Side {
                 }
             }
             Curve::Line(_) => Side::Flat { o: c, m },
-            _ => return None,
+            _ => Side::Normals {
+                face,
+                corners: turn::corners(curve, range, closed)?,
+            },
         })
     }
+}
 
-    fn height(&self, b: Jet3) -> Jet {
+impl Net<'_> {
+    /// The height of the body point `b` over the side of the smooth edge `e`, to the first order.
+    ///
+    /// Over a side by normals it is how far `b` stands from the point `c(t)` of the edge nearest it,
+    /// along `m = n × c′/|n × c′|`, `n` the face's normal at `c(t)`: the way across the edge in the plane
+    /// both faces touch there. `t` moves with `b` as `(b − c)·c′ = 0` has it, by
+    /// `c′·db/(|c′|² − (b − c)·c″)`, and not at all past an end of the edge.
+    fn over_side(&self, e: usize, side: &Side, b: Jet3) -> Jet {
         let k = Jet3::constant;
-        match *self {
+        match *side {
             Side::Flat { o, m } => (b - k(o)).dot(k(m)),
             Side::Round { o, z, r, m } => {
                 let d = b - k(o);
                 let h = d.dot(k(z));
                 let e = d - k(z).scale(h);
                 (e.dot(e).sqrt() - Jet::constant(r)) * m.0 + h * m.1
+            }
+            Side::Normals { face, ref corners } => {
+                let ed = &self.edges[e];
+                let (at, (lo, hi)) = (b.value(), ed.range);
+                let t = ed.curve.project(at, lo, hi);
+                let (c, d, dd) = ed.curve.d2(t);
+                let slope = d.norm2() - (at - c).dot(dd);
+                // Of the places nearest a corner some lie on another side of the one way than of the
+                // other: the mean of the two tells (the pseudonormal of Bærentzen and Aanæs, IEEE Trans.
+                // Visualization and Computer Graphics 11(3), 2005).
+                let near = |x: &&(f64, Vec3)| (x.0 - t).abs() * d.norm() <= tol::LINEAR;
+                let corner = corners.iter().find(near);
+                let moves = corner.is_none() && lo < t && t < hi && slope > 0.0;
+                let t = if moves {
+                    (b - k(at)).dot(k(d)) * slope.recip()
+                } else {
+                    Jet::constant(0.0)
+                };
+                let (mut foot, mut way) = (k(c), k(corner.map_or(d, |x| x.1)));
+                foot.add_along(d, &t);
+                way.add_along(dd, &t);
+                let m = self.level(face, foot).1.cross(way);
+                (b - foot).dot(m) * m.dot(m).sqrt().recip()
             }
         }
     }
@@ -446,6 +490,12 @@ pub(super) enum Pinch {
     /// grazing point's path touches the face to the third order, so its other crossing of the
     /// face comes into it. The end and the face, and which of the two sheets is the grazing one.
     Fold(f64, usize, usize),
+    /// A face at an end of the motion crossed by the grazing sheet of the face across a smooth edge:
+    /// where, at that end, the edge starts to graze. The point leaves the one face as the motion ends,
+    /// and touched the other not long before, or the other way about at the start; both sheets are
+    /// tangent there to the body as it stands at that end, so to each other. The end and the face, and
+    /// which of the two sheets is the grazing one.
+    Across(f64, usize, usize),
     /// A face's grazing sheet crossed by the sweep of one of its own edges: where the path of a
     /// point of the edge touches the face to the third order. The face, and which of the two sheets
     /// is the edge's.
@@ -461,6 +511,11 @@ impl Pinch {
     /// longer on the wall ([`Net::meeting`]).
     fn turns(self) -> bool {
         matches!(self, Pinch::Along(..) | Pinch::Swallowtail(_))
+    }
+
+    /// Whether the two sheets are tangent there, so that it has no way out to be followed along.
+    fn tangent(self) -> bool {
+        self.turns() || matches!(self, Pinch::Across(..))
     }
 }
 
@@ -897,9 +952,9 @@ impl<'a> Net<'a> {
                 .flat_map(|w| [w[0], 0.5 * (w[0] + w[1]), w[1]])
                 .map(bend)
                 .collect();
-            // Smooth where the faces' normals are the same direction.
             let none = |b: f64| b.abs() <= tol::ANGULAR;
-            let smooth = ends.iter().all(|&b| none(b));
+            // Smooth as [`turn::parted`] has it.
+            let smooth = ends.iter().all(|b| b.abs() <= tol::TANGENT);
             let inner = &ends[1..ends.len() - 1];
             let convex = inner[0] < 0.0;
             // At its two ends alone an edge may be smooth and still be all of one kind.
@@ -913,6 +968,11 @@ impl<'a> Net<'a> {
                 return Err(unsupported(
                     "an edge smooth in part, or convex in part and concave in part",
                 ));
+            }
+            // One whose turn has no bound was left whole, and may turn between the places read.
+            let own = [fa, fb].map(|f| (&faces[f].surface, faces[f].out));
+            if smooth && !turn::tangent(curve, range, own) {
+                return Err(unsupported("an edge smooth in part"));
             }
             let side = if smooth {
                 let t = 0.5 * (range.0 + range.1);
@@ -930,8 +990,13 @@ impl<'a> Net<'a> {
                         "a smooth edge of a face held in its own surface for an instant",
                     ));
                 }
+                // Read off the face whose normal is had without a search, where one is.
+                let searched = |f: usize| {
+                    matches!(faces[f].surface, Surface::Nurbs(_) | Surface::Extrusion(_))
+                };
+                let face = if searched(fa) { fb } else { fa };
                 Some(
-                    Side::of(curve, t, a)
+                    Side::of(curve, range, vs[0] == vs[1], a, face)
                         .ok_or_else(|| unsupported("a smooth edge with no side"))?,
                 )
             } else {
@@ -1698,7 +1763,7 @@ impl<'a> Net<'a> {
             Con::Side(e) => {
                 let b = sh.generator_jet(q)?.1;
                 match &self.edges[e].side {
-                    Some(side) => side.height(b),
+                    Some(side) => self.over_side(e, side, b),
                     None => self.level(self.other(e, self.face_of(s)?), b).0,
                 }
             }
@@ -2597,6 +2662,12 @@ impl<'a> Net<'a> {
             .filter(|x| x.0 <= within)
             .min_by(|a, b| a.0.total_cmp(&b.0))
             .map(|x| x.1)
+    }
+
+    /// The smooth edges between the faces `f` and `g`.
+    fn smooth_between(&self, f: usize, g: usize) -> impl Iterator<Item = usize> + '_ {
+        (self.faces[f].edges.iter().copied())
+            .filter(move |&e| self.edges[e].side.is_some() && self.other(e, f) == g)
     }
 
     fn grazes(&self, f: usize) -> impl Iterator<Item = usize> + '_ {
@@ -3957,7 +4028,12 @@ impl<'a> Net<'a> {
                     return None;
                 }
                 if matches!(self.sheets[edge].map, SheetMap::Graze { .. }) {
-                    return (self.face_of(edge)? == f).then_some(Pinch::Fold(*tau, f, i));
+                    let g = self.face_of(edge)?;
+                    if g == f {
+                        return Some(Pinch::Fold(*tau, f, i));
+                    }
+                    let across = !self.faces[g].held && self.smooth_between(f, g).next().is_some();
+                    return across.then_some(Pinch::Across(*tau, f, i));
                 }
                 let e = self.edge_of(edge)?;
                 return self.faces[f]
@@ -4019,6 +4095,24 @@ impl<'a> Net<'a> {
                 };
                 let w = self.onto(Sys::On(edge, Con::Tau(end)), [from, from], &[(0, more)])?;
                 let y = self.sheets[edge].generator(w.q[0])?.1;
+                let c = self.inverse(cap, end, y, Some(q[1 - i]))?;
+                self.node(sys, if i == 1 { [c, w.q[0]] } else { [w.q[0], c] })
+            }
+            Pinch::Across(end, f, i) => {
+                let (cap, graze) = if i == 1 { (a, b) } else { (b, a) };
+                let from = self.sheets[graze].at_instant(end, q[i]);
+                let on = Sys::On(graze, Con::Tau(end));
+                let far = |w: &Node| (w.q[0] - from).norm();
+                let w = (self.smooth_between(f, self.face_of(graze)?))
+                    .filter_map(|e| Some((e, self.onto(on, [from, from], &[(0, Con::Side(e))])?)))
+                    // The side of an edge runs on past its ends.
+                    .filter(|(e, w)| {
+                        let own = self.sheets[graze].generator(w.q[0]);
+                        own.is_some_and(|(_, y)| self.on_edge(*e, y))
+                    })
+                    .map(|(_, w)| w)
+                    .min_by(|x, y| far(x).total_cmp(&far(y)))?;
+                let y = self.sheets[graze].generator(w.q[0])?.1;
                 let c = self.inverse(cap, end, y, Some(q[1 - i]))?;
                 self.node(sys, if i == 1 { [c, w.q[0]] } else { [w.q[0], c] })
             }
@@ -4310,12 +4404,28 @@ impl<'a> Net<'a> {
         w: Node,
         crew: &Crew,
     ) -> Result<Option<(Vec<Node>, Stop)>> {
-        let Sys::Cross(a, _) = sys else {
+        let Sys::Cross(a, b) = sys else {
             return Ok(None);
         };
         let Some((tau, y)) = self.sheets[a].generator(w.q[0]) else {
             return Ok(None);
         };
+        if let Pinch::Across(end, _, i) = m {
+            // The point's place in the body at the end lies past the edge on its way through the body,
+            // and the one it touched before on the near side: from as far off either way.
+            let (cap, graze) = if i == 1 { (a, b) } else { (b, a) };
+            let speed = self.carve.motion.body_twist(end).at(y).norm();
+            let at = |h: f64| {
+                let gone = (h / speed).min(0.5);
+                let tau = if end > 0.5 { end - gone } else { end + gone };
+                let half = (self.carve.pose(tau).inverse().point(w.p) - y) * 0.5;
+                let on = self.inverse(cap, end, y - half, Some(w.q[1 - i]))?;
+                let by = self.inverse(graze, tau, y + half, Some(w.q[i]))?;
+                let q = if i == 1 { [on, by] } else { [by, on] };
+                self.onto(sys, q, &[(i, Con::Tau(tau))])
+            };
+            return self.parting_at(sys, w, &at, crew);
+        }
         let v = self.carve.motion.body_twist(tau).at(y);
         // The two contacts' ways from the pinch along the sheet: there its map drops rank, and the
         // points either way along the way it does run into one, `d·Δx + u·Δτ = 0` for the sheet's
@@ -4861,7 +4971,8 @@ impl<'a> Net<'a> {
         };
         let mut grew = false;
         for c in contacts {
-            if !(self.corners[k].contacts.iter()).any(|d| self.same(p, d, &c)) {
+            let known = |d: &Contact| self.same(p, d, &c) || self.over_smooth(p, d, &c);
+            if !self.corners[k].contacts.iter().any(known) {
                 self.corners[k].contacts.push(c);
                 grew = true;
             }
@@ -5090,7 +5201,14 @@ impl<'a> Net<'a> {
                     let Some(b) = self.cap_sheet(f, end) else {
                         continue;
                     };
-                    pairs.extend(self.grazes(f).map(|a| Sys::Cross(a.min(b), a.max(b))));
+                    let across = es
+                        .iter()
+                        .filter(|&&e| self.edges[e].side.is_some() && self.held_by(e).is_none())
+                        .filter(|&&e| self.edges[e].faces.contains(&f))
+                        .map(|&e| self.other(e, f));
+                    let own = std::iter::once(f).chain(across);
+                    let grazes = own.flat_map(|g| self.grazes(g));
+                    pairs.extend(grazes.map(|a| Sys::Cross(a.min(b), a.max(b))));
                 }
             }
             for sys in pairs {
@@ -5105,7 +5223,7 @@ impl<'a> Net<'a> {
                 else {
                     continue;
                 };
-                if !m.turns() {
+                if !m.tangent() {
                     let Some((_, x)) = self.tangent(sys, &w) else {
                         continue;
                     };
@@ -5389,6 +5507,41 @@ impl<'a> Net<'a> {
             }
         }
         true
+    }
+
+    /// Whether two contacts at `p` are one, over a smooth edge.
+    ///
+    /// The faces beside it may meet there at an angle of `tol::TANGENT` and be `tol::LINEAR` apart, and
+    /// where the edge starts to graze is told by each a little elsewhere. Between the two instants the
+    /// point crosses the edge near it. Where its height over each of the two faces is bounded to change by
+    /// no more than `tol::LINEAR` either way of the middle ([`Net::height`]), it touches the body all the
+    /// while.
+    fn over_smooth(&self, p: Point3, a: &Contact, b: &Contact) -> bool {
+        let far = a.y.dist(b.y);
+        // Farther apart, the two faces are told from each other whatever angle they meet at.
+        if far > tol::RESOLVED {
+            return false;
+        }
+        let near = self.parts(a.y, far + tol::LINEAR).1;
+        let mut smooth = near
+            .into_iter()
+            .filter(|&e| self.edges[e].side.is_some())
+            .peekable();
+        if smooth.peek().is_none() {
+            return false;
+        }
+        let (x, y) = (a.tau.min(b.tau), a.tau.max(b.tau));
+        let (m, h) = (0.5 * (x + y), 0.5 * (y - x));
+        let s = self.carve.speed_over(p, (x, y));
+        let c = self.carve.pose(m).inverse().point(p);
+        let t = s * h + SAME;
+        let still = |f: usize| {
+            // Over a face held in its own surface the height stays as it is.
+            self.faces[f].held
+                || (self.height(f, None, (c, p), self.bend(f, c, t), t, (m, h), s))
+                    .is_some_and(|a| a.slope.abs() * h + 0.5 * a.bend * h * h <= tol::LINEAR)
+        };
+        smooth.any(|e| self.edges[e].faces.iter().all(|&f| still(f)))
     }
 
     /// Whether the body moves by `p` less than twice [`SAME`] between the instants of two contacts: `p`,

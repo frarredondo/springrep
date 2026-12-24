@@ -171,6 +171,10 @@ fn curve_jet(c: &Curve, t: Jet) -> Option<Jet3> {
             let f = &ci.frame;
             Some(k(f.origin) + (k(f.x).scale(t.cos()) + k(f.y).scale(t.sin())).times(ci.radius))
         }
+        Curve::Ellipse(e) => {
+            let (x, y) = (e.frame.x * e.major, e.frame.y * e.minor);
+            Some(k(e.frame.origin) + k(x).scale(t.cos()) + k(y).scale(t.sin()))
+        }
         _ => spline::curve_jet(c, t),
     }
 }

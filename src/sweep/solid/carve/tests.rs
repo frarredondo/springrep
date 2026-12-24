@@ -6,6 +6,7 @@ use super::{Carve, Class, Fine, Kind, Outcome};
 mod build;
 mod crossed;
 mod domain;
+mod eased;
 mod exact;
 mod fitted;
 mod groups;
@@ -124,9 +125,13 @@ fn slotted_rod() -> Brep {
 
 /// The trim tests' bar with a spline side, at the cube's corner, two fifths its size.
 fn wavy_bar() -> Brep {
+    wavy_bar_of(0.4)
+}
+
+/// [`wavy_bar`], `scale` the trim tests' size.
+fn wavy_bar_of(scale: f64) -> Brep {
     use crate::geom::NurbsCurve;
     use crate::profile::{NamedSegment, Profile, Segment};
-    let scale = 0.4;
     let ctrl = [(3.0, 0.0), (3.0, 1.5), (1.5, 0.6), (0.0, 1.6), (0.0, 0.0)]
         .iter()
         .map(|&(x, y)| Point3::new(scale * x, scale * y, 0.0))

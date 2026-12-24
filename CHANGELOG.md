@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+Sweeping a body by carving takes the smooth edges of rounds as they are
+built: tangent to within the tolerance directions along surfaces are
+told apart by, no longer to rounding, and along an ellipse or a spline
+as well as a line or a circle. Edges on ellipses and on splines that
+close on themselves now sweep their own sheets there too.
+
 A short edge of a carved sweep that runs from a swallowtail's tip to a
 corner standing within the tolerance off its sheet is drawn on its face
 no nearer the sheet than its ends are, so the face's border no longer

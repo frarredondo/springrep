@@ -46,16 +46,20 @@ fn de_boor(p: usize, u: &[f64], i: usize, t: Jet, mut d: Vec<Weighted>) -> Weigh
     d[p]
 }
 
-/// A spline curve's point at the jet `t`; `None` for a curve that is no spline, or runs round.
+/// A spline curve's point at the jet `t`; `None` for a curve that is no spline.
 pub(super) fn curve_jet(c: &Curve, t: Jet) -> Option<Jet3> {
+    // A closed curve's parameter runs on past its knots.
+    let t = match (c.period(), c.domain()) {
+        (Some(whole), (lo, hi)) if t.value() < lo || t.value() > hi => {
+            t + -whole * ((t.value() - lo) / whole).floor()
+        }
+        _ => t,
+    };
     let run = |p: usize, u: &[f64], n: usize, at: &dyn Fn(usize) -> Weighted| {
         let i = span(p, u, n, t.value());
         de_boor(p, u, i, t, (i - p..=i).map(at).collect())
     };
     let (x, w) = if let Some(c) = c.spline() {
-        if c.is_periodic() {
-            return None;
-        }
         let ctrl = c.control_points();
         run(c.degree(), c.knots(), ctrl.len(), &|k| {
             weighted(ctrl[k], 1.0)
