@@ -36,7 +36,7 @@ use crate::{
     mesh::bvh::Bvh,
     numeric::{bisect, solve_dense},
     rays::Rays,
-    tol,
+    threads, tol,
     topo::{Brep, EdgeId, FaceId},
 };
 
@@ -366,6 +366,21 @@ pub(crate) fn scene_in(
     tolerance: f64,
     smooth: bool,
 ) -> Result<Vec<Piece>> {
+    scene_with_workers(ctx, bodies, direction, tolerance, smooth, default_workers())
+}
+
+fn default_workers() -> usize {
+    std::thread::available_parallelism().map_or(1, |n| n.get())
+}
+
+fn scene_with_workers(
+    ctx: &Ctx,
+    bodies: &[&Brep],
+    direction: Vec3,
+    tolerance: f64,
+    smooth: bool,
+    worker_cap: usize,
+) -> Result<Vec<Piece>> {
     let d = direction
         .unit()
         .ok_or_else(|| Error::InvalidInput("a view needs a direction".into()))?;
@@ -375,13 +390,14 @@ pub(crate) fn scene_in(
         ));
     }
     let mut out = Vec::new();
-    draw_bodies(
+    draw_bodies_with_workers(
         ctx,
         bodies,
         d,
         tolerance,
         smooth,
         true,
+        worker_cap,
         |s, visible, a, z, points| {
             out.push(Piece {
                 body: s.body,
@@ -473,6 +489,7 @@ fn world_aabb(bb: &Aabb, to_world: &Transform, is_identity: bool) -> Aabb {
     out
 }
 
+#[allow(clippy::too_many_arguments)]
 fn extract_body_strokes(
     ctx: &Ctx,
     body_idx: usize,
@@ -481,12 +498,13 @@ fn extract_body_strokes(
     tolerance: f64,
     all_smooth: bool,
     view: &Frame,
+    face_workers: usize,
 ) -> Result<BodyStrokes> {
     let flat = |p: Point3| {
         let l = view.to_local(p);
         Vec2::new(l.x, l.y)
     };
-    let mut raw = strokes(ctx, body, d, tolerance, all_smooth)?;
+    let mut raw = strokes(ctx, body, d, tolerance, all_smooth, face_workers)?;
     let mut body_samples = Vec::with_capacity(raw.len());
     let mut body_flats = Vec::with_capacity(raw.len());
     let mut body_self_cuts = Vec::with_capacity(raw.len());
@@ -813,6 +831,172 @@ fn emit_stroke_runs(
     Ok(())
 }
 
+/// Splits `worker_cap` across body workers and per-body face workers so nested
+/// `spread_try_chunks` calls never exceed `worker_cap` concurrent threads.
+fn stroke_worker_budget(active_bodies: usize, worker_cap: usize) -> (usize, usize) {
+    let cap = worker_cap.max(1);
+    if active_bodies <= 1 || cap <= 1 {
+        return (1, cap);
+    }
+    let body_workers = active_bodies.min(cap);
+    let face_workers = (cap / body_workers).max(1);
+    (body_workers, face_workers)
+}
+
+fn visibility_workers(total_intervals: usize, worker_cap: usize) -> usize {
+    if total_intervals <= 128 || worker_cap <= 1 {
+        1
+    } else {
+        (total_intervals / 64).clamp(1, worker_cap)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn extract_all_body_strokes(
+    ctx: &Ctx,
+    bodies: &[&Brep],
+    active_bodies: &[usize],
+    d: Vec3,
+    tolerance: f64,
+    all_smooth: bool,
+    view: &Frame,
+    worker_cap: usize,
+) -> Result<Vec<BodyStrokes>> {
+    let (body_workers, face_workers) = stroke_worker_budget(active_bodies.len(), worker_cap);
+    if body_workers <= 1 {
+        return active_bodies
+            .iter()
+            .map(|&i| {
+                extract_body_strokes(
+                    ctx,
+                    i,
+                    bodies[i],
+                    d,
+                    tolerance,
+                    all_smooth,
+                    view,
+                    face_workers,
+                )
+            })
+            .collect();
+    }
+    let mut indexed: Vec<(usize, BodyStrokes)> = threads::spread_try_chunks(
+        body_workers,
+        active_bodies.len(),
+        1,
+        || (),
+        |_, range| {
+            let pos = range.start;
+            let i = active_bodies[pos];
+            Ok((
+                pos,
+                extract_body_strokes(
+                    ctx,
+                    i,
+                    bodies[i],
+                    d,
+                    tolerance,
+                    all_smooth,
+                    view,
+                    face_workers,
+                )?,
+            ))
+        },
+    )?;
+    indexed.sort_unstable_by_key(|(pos, _)| *pos);
+    Ok(indexed.into_iter().map(|(_, bs)| bs).collect())
+}
+
+fn prepare_proto_rays<'a>(
+    ctx: &Ctx,
+    bodies: &'a [&Brep],
+    protos: &[usize],
+    worker_cap: usize,
+) -> Result<Option<Vec<Option<Rays<'a>>>>> {
+    if protos.len() > 1 && worker_cap > 1 {
+        threads::spread_try_chunks(
+            protos.len().min(worker_cap),
+            protos.len(),
+            1,
+            || (),
+            |_, range| {
+                ctx.poll()?;
+                let b = bodies[protos[range.start]];
+                if b.face_count() > 0 {
+                    let _ = Rays::new(b)?;
+                }
+                Ok(())
+            },
+        )?;
+        Ok(None)
+    } else {
+        Ok(Some(build_proto_rays(ctx, bodies, protos)?))
+    }
+}
+
+type StrokeRuns = Vec<(bool, f64, f64)>;
+
+fn classify_all_strokes<'a>(
+    ctx: &Ctx,
+    sc: &SceneContext<'a>,
+    strokes: &[Stroke],
+    sorted_cuts: &[Vec<f64>],
+    single_worker_rays: Option<Vec<Option<Rays<'a>>>>,
+    worker_cap: usize,
+) -> Result<Vec<StrokeRuns>> {
+    let total_intervals: usize = sorted_cuts
+        .iter()
+        .map(|ts| ts.len().saturating_sub(1))
+        .sum();
+    let vis_workers = visibility_workers(total_intervals, worker_cap);
+    if vis_workers <= 1 {
+        let proto_rays = match single_worker_rays {
+            Some(rays) => rays,
+            None => build_proto_rays(ctx, sc.bodies, sc.protos)?,
+        };
+        let mut cands = Vec::new();
+        return strokes
+            .iter()
+            .zip(sorted_cuts)
+            .map(|(s, ts)| {
+                ctx.poll()?;
+                classify_stroke(ctx, sc, &proto_rays, &mut cands, s, ts)
+            })
+            .collect();
+    }
+    let mut batches: Vec<(usize, Vec<StrokeRuns>)> = threads::spread_try_chunks(
+        vis_workers,
+        strokes.len(),
+        16,
+        || (None::<Vec<Option<Rays<'a>>>>, Vec::new()),
+        |(proto_rays, cands), range| {
+            if proto_rays.is_none() {
+                *proto_rays = Some(build_proto_rays(ctx, sc.bodies, sc.protos)?);
+            }
+            let proto_rays = proto_rays.as_ref().unwrap();
+            let start = range.start;
+            let mut part = Vec::with_capacity(range.len());
+            for idx in range {
+                part.push(classify_stroke(
+                    ctx,
+                    sc,
+                    proto_rays,
+                    cands,
+                    &strokes[idx],
+                    &sorted_cuts[idx],
+                )?);
+            }
+            Ok((start, part))
+        },
+    )?;
+    batches.sort_unstable_by_key(|(start, _)| *start);
+    let mut out = Vec::with_capacity(strokes.len());
+    for (_, part) in batches {
+        out.extend(part);
+    }
+    Ok(out)
+}
+
 fn draw_bodies(
     ctx: &Ctx,
     bodies: &[&Brep],
@@ -820,6 +1004,29 @@ fn draw_bodies(
     tolerance: f64,
     all_smooth: bool,
     is_scene: bool,
+    emit: impl FnMut(&Stroke, bool, f64, f64, Vec<Point3>),
+) -> Result<()> {
+    draw_bodies_with_workers(
+        ctx,
+        bodies,
+        d,
+        tolerance,
+        all_smooth,
+        is_scene,
+        default_workers(),
+        emit,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_bodies_with_workers(
+    ctx: &Ctx,
+    bodies: &[&Brep],
+    d: Vec3,
+    tolerance: f64,
+    all_smooth: bool,
+    is_scene: bool,
+    worker_cap: usize,
     emit: impl FnMut(&Stroke, bool, f64, f64, Vec<Point3>),
 ) -> Result<()> {
     ctx.poll()?;
@@ -877,16 +1084,23 @@ fn draw_bodies(
     let blur = (2.0 * near * scale).sqrt().min(tolerance);
 
     // Extract each non-empty body's strokes directly in its own world coordinates so rigid-motion
-    // rounding never perturbs seam-aligned outlines or mating edges.
+    // rounding never perturbs seam-aligned outlines or mating edges, running in parallel across
+    // bodies (and across faces within the worker budget when there are few bodies).
     let active_bodies: Vec<usize> = bodies
         .iter()
         .enumerate()
         .filter_map(|(i, b)| (b.face_count() > 0).then_some(i))
         .collect();
-    let body_results: Vec<BodyStrokes> = active_bodies
-        .iter()
-        .map(|&i| extract_body_strokes(ctx, i, bodies[i], d, tolerance, all_smooth, &view))
-        .collect::<Result<Vec<_>>>()?;
+    let body_results = extract_all_body_strokes(
+        ctx,
+        bodies,
+        &active_bodies,
+        d,
+        tolerance,
+        all_smooth,
+        &view,
+        worker_cap,
+    )?;
     let mut ss = merge_body_strokes(body_results);
 
     let mut boxes: Vec<Option<Box2>> = Vec::with_capacity(ss.strokes.len());
@@ -918,8 +1132,8 @@ fn draw_bodies(
         &mut ss.cuts,
     )?;
 
-    // Build Rays once per unique rigid prototype.
-    let proto_rays = build_proto_rays(ctx, bodies, &protos)?;
+    // Prepare Rays seeds once per unique rigid prototype (in parallel across prototypes).
+    let single_worker_rays = prepare_proto_rays(ctx, bodies, &protos, worker_cap)?;
     let body_view_boxes: Vec<Aabb> = instances
         .iter()
         .map(|inst| {
@@ -958,16 +1172,14 @@ fn draw_bodies(
         .map(|(s, stroke_cuts)| canonical_cuts(s.t0, s.t1, stroke_cuts))
         .collect();
 
-    let mut cands = Vec::new();
-    let all_runs: Vec<Vec<(bool, f64, f64)>> = ss
-        .strokes
-        .iter()
-        .zip(&sorted_cuts)
-        .map(|(s, ts)| {
-            ctx.poll()?;
-            classify_stroke(ctx, &sc, &proto_rays, &mut cands, s, ts)
-        })
-        .collect::<Result<Vec<_>>>()?;
+    let all_runs = classify_all_strokes(
+        ctx,
+        &sc,
+        &ss.strokes,
+        &sorted_cuts,
+        single_worker_rays,
+        worker_cap,
+    )?;
 
     emit_stroke_runs(ctx, &ss.strokes, &ss.samples, all_runs, emit)
 }
@@ -1107,7 +1319,14 @@ fn face_outlines(
 
 /// Edges other than seams and unrequested smooth edges, and the outlines that lie on each face
 /// between the edges already drawn there.
-fn strokes(ctx: &Ctx, b: &Brep, d: Vec3, tolerance: f64, all_smooth: bool) -> Result<Vec<Stroke>> {
+fn strokes(
+    ctx: &Ctx,
+    b: &Brep,
+    d: Vec3,
+    tolerance: f64,
+    all_smooth: bool,
+    face_workers: usize,
+) -> Result<Vec<Stroke>> {
     let mut edges = Vec::new();
     let mut edge_index: Vec<Option<usize>> = vec![None; b.edge_ids().count()];
     let mut face_edge_ids: Vec<Vec<usize>> = vec![Vec::new(); b.face_count()];
@@ -1147,15 +1366,39 @@ fn strokes(ctx: &Ctx, b: &Brep, d: Vec3, tolerance: f64, all_smooth: bool) -> Re
             met: Vec::new(),
         });
     }
+    let candidate_faces: Vec<FaceId> = b
+        .face_ids()
+        .filter(|&f| face_may_have_outlines(&b.face(f).surface, d))
+        .collect();
     let mut out: Vec<Stroke> = Vec::new();
     let mut met: Vec<(EdgeId, f64)> = Vec::new();
-    for f in b.face_ids() {
-        if !face_may_have_outlines(&b.face(f).surface, d) {
-            continue;
+    if face_workers <= 1 || candidate_faces.len() < 2 {
+        for f in candidate_faces {
+            let (fo, fm) =
+                face_outlines(ctx, b, f, d, tolerance, &edges, &face_edge_ids[f.index()])?;
+            out.extend(fo);
+            met.extend(fm);
         }
-        let (fo, fm) = face_outlines(ctx, b, f, d, tolerance, &edges, &face_edge_ids[f.index()])?;
-        out.extend(fo);
-        met.extend(fm);
+    } else {
+        let mut ordered: Vec<(usize, FaceOutlines)> = threads::spread_try_chunks(
+            candidate_faces.len().min(face_workers),
+            candidate_faces.len(),
+            1,
+            || (),
+            |_, range| {
+                let pos = range.start;
+                let f = candidate_faces[pos];
+                Ok((
+                    pos,
+                    face_outlines(ctx, b, f, d, tolerance, &edges, &face_edge_ids[f.index()])?,
+                ))
+            },
+        )?;
+        ordered.sort_unstable_by_key(|(pos, _)| *pos);
+        for (_, (fo, fm)) in ordered {
+            out.extend(fo);
+            met.extend(fm);
+        }
     }
     for (e, t) in met {
         if let Some(idx) = edge_index[e.index()] {
@@ -3546,6 +3789,163 @@ mod tests {
             assert_eq!(
                 a.curve.as_ref().map(|(_, s, e)| (s.to_bits(), e.to_bits())),
                 b.curve.as_ref().map(|(_, s, e)| (s.to_bits(), e.to_bits()))
+            );
+        }
+    }
+
+    #[test]
+    fn scene_output_is_invariant_across_1_2_and_many_threads() {
+        let assert_same_pieces = |left: &[Piece], right: &[Piece], label: &str| {
+            assert_eq!(left.len(), right.len(), "{label}: piece count");
+            for (idx, (a, b)) in left.iter().zip(right).enumerate() {
+                assert_eq!(a.body, b.body, "{label} piece {idx}: body");
+                assert_eq!(a.source, b.source, "{label} piece {idx}: source");
+                assert_eq!(a.kind, b.kind, "{label} piece {idx}: kind");
+                assert_eq!(a.visible, b.visible, "{label} piece {idx}: visible");
+                assert_eq!(a.points.len(), b.points.len(), "{label} piece {idx}: pts");
+                for (pa, pb) in a.points.iter().zip(&b.points) {
+                    assert_eq!(pa.x.to_bits(), pb.x.to_bits(), "{label} piece {idx}: x");
+                    assert_eq!(pa.y.to_bits(), pb.y.to_bits(), "{label} piece {idx}: y");
+                    assert_eq!(pa.z.to_bits(), pb.z.to_bits(), "{label} piece {idx}: z");
+                }
+                assert_eq!(
+                    a.curve.as_ref().map(|(_, s, e)| (s.to_bits(), e.to_bits())),
+                    b.curve.as_ref().map(|(_, s, e)| (s.to_bits(), e.to_bits())),
+                    "{label} piece {idx}: curve"
+                );
+            }
+        };
+
+        let b0 = primitive::block(&Frame::WORLD, Vec3::new(10.0, 6.0, 4.0), "b0").unwrap();
+        let edges: Vec<_> = b0.edge_ids().collect();
+        let filleted = crate::blend::fillet_edges(&b0, &edges, 1.0, "f").unwrap();
+        let dir = Vec3::new(0.3, -0.4, -0.86).unit().unwrap();
+
+        // Single multi-face curved body (exercises parallel face-outline extraction and visibility).
+        let single_1 = scene_with_workers(&Ctx::NONE, &[&filleted], dir, 0.05, true, 1).unwrap();
+        for workers in [2usize, 8] {
+            let got =
+                scene_with_workers(&Ctx::NONE, &[&filleted], dir, 0.05, true, workers).unwrap();
+            assert_same_pieces(&single_1, &got, &format!("single workers={workers}"));
+        }
+
+        // Multi-body scene with congruent copies, a mirrored copy, a renamed copy, and a spring.
+        let wire = crate::profile::Profile::circle(Vec2::new(6.0, 0.0), 2.0);
+        let screw = crate::sweep::Helix {
+            origin: Point3::ZERO,
+            axis: Vec3::Z,
+            rise: 5.0 / TAU,
+            sign: 1.0,
+        };
+        let spring_frame = Frame::new(Point3::ZERO, Vec3::Y, Vec3::X).unwrap();
+        let spring =
+            crate::sweep::helix(&wire, &spring_frame, &screw, 2.0 * TAU, "spring").unwrap();
+        let mut spring_moved = spring.clone();
+        spring_moved.transform(&Transform::translation(Vec3::new(22.0, 0.0, -4.0)));
+        let mut spring_far = spring.clone();
+        spring_far.transform(&Transform::translation(Vec3::new(-22.0, 12.0, 2.0)));
+        let mut moved = filleted.clone();
+        moved.transform(&Transform::translation(Vec3::new(12.0, 4.0, -3.0)));
+        let mut moved_2 = filleted.clone();
+        moved_2.transform(&Transform::translation(Vec3::new(24.0, -10.0, 3.0)));
+        let mut moved_3 = filleted.clone();
+        moved_3.transform(&Transform::translation(Vec3::new(-24.0, -12.0, -5.0)));
+        let mut rotated = filleted.clone();
+        rotated.transform(
+            &Transform::rotation(
+                Point3::ZERO,
+                Vec3::new(0.4, -0.3, 0.85).unit().unwrap(),
+                0.8,
+            )
+            .then(&Transform::translation(Vec3::new(-14.0, 3.0, 2.0))),
+        );
+        let mut mirrored = filleted.clone();
+        mirrored
+            .transform_similar(
+                [[-1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+                Vec3::new(0.0, -14.0, 0.0),
+            )
+            .unwrap();
+        let b_other = primitive::block(&Frame::WORLD, Vec3::new(10.0, 6.0, 4.0), "other").unwrap();
+        let other_edges: Vec<_> = b_other.edge_ids().collect();
+        let mut renamed = crate::blend::fillet_edges(&b_other, &other_edges, 1.0, "f2").unwrap();
+        renamed.transform(&Transform::translation(Vec3::new(0.0, 14.0, -2.0)));
+
+        let bodies = [
+            &filleted,
+            &moved,
+            &moved_2,
+            &moved_3,
+            &rotated,
+            &mirrored,
+            &renamed,
+            &spring,
+            &spring_moved,
+            &spring_far,
+        ];
+        let multi_1 = scene_with_workers(&Ctx::NONE, &bodies, dir, 0.05, true, 1).unwrap();
+        // Each piece comes from at least one visibility interval, so >=512 pieces guarantees
+        // `total_intervals >= 512` and exercises all 8 visibility workers.
+        assert!(
+            multi_1.len() >= 512 && visibility_workers(multi_1.len(), 8) == 8,
+            "expected >=512 pieces so all 8 visibility workers run, got {}",
+            multi_1.len()
+        );
+        for workers in [2usize, 8] {
+            let got = scene_with_workers(&Ctx::NONE, &bodies, dir, 0.05, true, workers).unwrap();
+            assert_same_pieces(&multi_1, &got, &format!("multi workers={workers}"));
+        }
+    }
+
+    #[test]
+    fn stroke_worker_budget_never_oversubscribes_threads() {
+        for worker_cap in [1usize, 2, 4, 8, 10, 32] {
+            assert_eq!(stroke_worker_budget(1, worker_cap), (1, worker_cap));
+            for active_bodies in 1..=32 {
+                let (body_w, face_w) = stroke_worker_budget(active_bodies, worker_cap);
+                assert!(body_w >= 1 && face_w >= 1);
+                assert!(
+                    body_w * face_w <= worker_cap,
+                    "active_bodies={active_bodies}, worker_cap={worker_cap}: {body_w} * {face_w} > {worker_cap}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn scene_with_workers_stops_all_workers_when_ctx_is_canceled() {
+        let b0 = primitive::block(&Frame::WORLD, Vec3::new(10.0, 6.0, 4.0), "b0").unwrap();
+        let edges: Vec<_> = b0.edge_ids().collect();
+        let filleted = crate::blend::fillet_edges(&b0, &edges, 1.0, "f").unwrap();
+        let mut bodies = vec![filleted.clone()];
+        for i in 1..8 {
+            let mut c = filleted.clone();
+            c.transform(&Transform::translation(Vec3::new(
+                14.0 * (i % 4) as f64,
+                10.0 * (i / 4) as f64,
+                -2.0 * i as f64,
+            )));
+            bodies.push(c);
+        }
+        let refs: Vec<&Brep> = bodies.iter().collect();
+        let dir = Vec3::new(0.25, -0.35, -0.9).unit().unwrap();
+        let full_polls = {
+            let ctx = Ctx::canceling_at(u64::MAX);
+            assert!(
+                !scene_with_workers(&ctx, &refs, dir, 0.05, true, 8)
+                    .unwrap()
+                    .is_empty()
+            );
+            ctx.polls()
+        };
+        for cut in [5, (full_polls / 4).max(1), (full_polls / 2).max(1)] {
+            let ctx = Ctx::canceling_at(cut);
+            let res = scene_with_workers(&ctx, &refs, dir, 0.05, true, 8);
+            assert!(matches!(res, Err(Error::Canceled)), "cut={cut}: {res:?}");
+            assert!(
+                ctx.polls() < full_polls,
+                "cut={cut}: expected early stop, polls={} vs full={full_polls}",
+                ctx.polls()
             );
         }
     }

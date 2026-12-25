@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+Drawing a scene now runs stroke extraction, face outline tracing, ray setup, and
+visibility checks across available threads while keeping identical output (#1070).
+
 Drawing a scene with repeated congruent bodies now builds ray structures once
 per unique shape, prunes visibility queries through a view-space box tree of
 bodies, and avoids cloning bodies into a combined solid (#1070).

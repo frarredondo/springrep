@@ -10,7 +10,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    rc::Rc,
+    sync::Arc,
 };
 
 use super::{StrokeCurve, grazing_with_d1_cached, parameter_line_on_face};
@@ -41,10 +41,10 @@ const STEPS: usize = 8;
 /// zero, so there the point is the polyline's own.
 #[derive(Clone, Debug)]
 pub(super) struct SplineOutline {
-    surface: Rc<Surface>,
+    surface: Arc<Surface>,
     view: Vec3,
-    path: Rc<[Vec2]>,
-    lengths: Rc<[f64]>,
+    path: Arc<[Vec2]>,
+    lengths: Arc<[f64]>,
     crease: bool,
 }
 
@@ -192,7 +192,7 @@ pub(super) fn outlines(
         .iter()
         .flat_map(|c| [c.place(c.from), c.place(c.to)])
         .collect();
-    let surface = Rc::new(s.clone());
+    let surface = Arc::new(s.clone());
     let branches = chains(search.arcs(), near, &ends);
     let creases = creases.iter().flat_map(|c| {
         let period = if c.along_v {
