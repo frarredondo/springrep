@@ -2466,6 +2466,13 @@ rigidly: `solid(body: &Brep, motion: &Motion, feature: &str) -> Result<Brep>`, t
 - `Motion::Along { path, range, up }`: carried by a frame riding a curve, its origin on the curve,
   its x along the tangent and its z as near `up` as square to the tangent allows; the body is drawn
   in the frame at the range's start.
+- `Motion::Translate { path, range }`: carried along a curve without turning, so every point of the body
+  traces a copy of the path: `M(τ)` is the shift by `c(t) − c(range.0)`, `t` running evenly over the
+  range. The path is twice continuously differentiable along its parameter there; one with a corner,
+  or whose speed or second derivative jumps, is refused, since the grazing curves are read from its
+  first derivative and move at a rate that takes its second. A body that turns nowhere is besides
+  refused where the path comes to rest, as at a cusp. Along a line it is the slide. A carve, which
+  bounds the placement to its fourth derivative, takes a path with no knot inside the range alone.
 - `Motion::Then(a, b)`: two motions over one parameter, `M(τ) = B(τ)·A(τ)`: `a` places the body,
   and `b` carries the whole of it.
 

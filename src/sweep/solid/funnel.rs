@@ -44,7 +44,7 @@ pub(crate) mod iv;
 pub(in crate::sweep::solid) mod tests;
 
 use self::iv::{Ad, D, D2, D3, Iv, Iv3};
-use super::motion::Motion;
+use super::motion::{Motion, translating};
 use crate::{
     Error, Result,
     ctx::Ctx as Run,
@@ -1073,8 +1073,24 @@ fn pose<T: Ad>(m: &Motion, tau: T) -> Option<Pose<T>> {
                 t: hull3(a.t, b.t),
             },
         )?,
+        Motion::Translate { path, range } => Pose::translation(translated(path, *range, tau, 0)?),
         Motion::Then(a, b) => pose(a, tau)?.then(&pose(b, tau)?),
     })
+}
+
+/// The `m`th derivative along `path`'s own parameter of its place from where `range` starts, as a
+/// function of `tau`; `None` where [`translating::bounds`] has none.
+fn translated<T: Ad>(path: &Curve, range: (f64, f64), tau: T, m: usize) -> Option<[T; 3]> {
+    let dt = range.1 - range.0;
+    let at = tau.iv();
+    let s = Iv::new(range.0 + dt * at.lo, range.0 + dt * at.hi)
+        .spread(4.0 * f64::EPSILON * (range.0.abs() + range.1.abs()));
+    let b = translating::bounds(path, range.0, s)?;
+    Some(std::array::from_fn(|i| {
+        tau.lift(std::array::from_fn(|k| {
+            b[m + k][i].scale(dt.powi(k as i32))
+        }))
+    }))
 }
 
 fn inner3<T: Ad>(a: [T; 3], b: [T; 3]) -> T {
@@ -1086,12 +1102,8 @@ fn scaled3<T: Ad>(a: [T; 3], k: T) -> [T; 3] {
 }
 
 /// Bounds of a spline path and of its first five derivatives over the parameters `s`, which lie
-/// in one of its spans: the span as a Bézier curve, each derivative's control points from the
-/// differences of the last one's, cut down to `s` by de Casteljau's steps, whose hull holds the
-/// derivative there (G. Farin, "Curves and Surfaces for CAGD", 5th ed., 2002, secs. 4.3, 5.3).
-/// The control points of a piece cut past the span's end are still that polynomial's over the
-/// piece. `None` for another kind of curve, or parameters across a knot, where the higher
-/// derivatives jump.
+/// in one of its spans, by [`span_bounds`]. `None` for another kind of curve, or parameters across
+/// a knot, where the higher derivatives jump.
 fn path_bounds(path: &Curve, s: Iv) -> Option<[[Iv; 3]; 6]> {
     let Curve::BSpline(b) = path else {
         return None;
@@ -1114,10 +1126,23 @@ fn path_bounds(path: &Curve, s: Iv) -> Option<[[Iv; 3]; 6]> {
         .find(|&(i, &(x, y))| (i == 0 || x <= s.lo) && (i == last || s.hi <= y))
         .map(|(_, &k)| k)?;
     let piece = b.segment(ka, kb).ok()?;
-    let mut ctrl: Vec<Vec3> = piece.control_points().to_vec();
-    if ctrl.len() != p + 1 {
-        return None;
-    }
+    let ctrl = piece.control_points().to_vec();
+    // Cutting the span out of the spline put a knot in `p` times at each end.
+    (ctrl.len() == p + 1).then(|| span_bounds(ctrl, (ka, kb), s, 2 * p))
+}
+
+/// Bounds of a polynomial curve and of its first five derivatives over the parameters `s`: `ctrl`
+/// are its control points as a Bézier curve over `[ka, kb]`, each rounded in no more than `steps`
+/// steps between two points. Each derivative's control points are the differences of the last one's,
+/// cut down to `s` by de Casteljau's steps, whose hull holds the derivative there (G. Farin,
+/// "Curves and Surfaces for CAGD", 5th ed., 2002, secs. 4.3, 5.3). The control points of a piece
+/// cut past the span's end are still that polynomial's over the piece.
+pub(crate) fn span_bounds(
+    mut ctrl: Vec<Vec3>,
+    (ka, kb): (f64, f64),
+    s: Iv,
+    steps: usize,
+) -> [[Iv; 3]; 6] {
     let h = kb - ka;
     let (xa, xb) = ((s.lo - ka) / h, (s.hi - ka) / h);
     let mut out = [[Iv::ZERO; 3]; 6];
@@ -1126,9 +1151,9 @@ fn path_bounds(path: &Curve, s: Iv) -> Option<[[Iv; 3]; 6]> {
     // of the larger of the points it reads and writes, `big` the largest of them.
     let rounded = |steps: usize, big: f64| (4 * steps) as f64 * f64::EPSILON * big;
     // How far a point of `ctrl` may lie from the span's own at this order of derivative. At
-    // first what cutting the span out of the spline rounded off, a knot put in `p` times at each
-    // end; then, from one order to the next, what the differences below make of it.
-    let mut carried = rounded(2 * p, size(&ctrl));
+    // first what the steps it came by rounded off; then, from one order to the next, what the
+    // differences below make of it.
+    let mut carried = rounded(steps, size(&ctrl));
     for slot in out.iter_mut() {
         if ctrl.is_empty() {
             break;
@@ -1181,7 +1206,7 @@ fn path_bounds(path: &Curve, s: Iv) -> Option<[[Iv; 3]; 6]> {
             .collect();
         carried = 2.0 * carried * (n as f64 / h) + rounded(1, size(&ctrl));
     }
-    Some(out)
+    out
 }
 
 fn hull3<T: Ad>(a: [T; 3], b: [T; 3]) -> [T; 3] {
@@ -1353,6 +1378,12 @@ fn twist_of<T: Ad>(m: &Motion, tau: T) -> Option<([T; 3], [T; 3])> {
             },
             &|a: ([T; 3], [T; 3]), b: ([T; 3], [T; 3])| (hull3(a.0, b.0), hull3(a.1, b.1)),
         ),
+        // A body that does not turn goes at the path's speed in its own frame too.
+        Motion::Translate { path, range } => {
+            let speed = translated(path, *range, tau, 1)?;
+            let dt = range.1 - range.0;
+            Some((constant3(Vec3::ZERO), speed.map(|x| x.scale(dt))))
+        }
         Motion::Then(a, b) => {
             let pa = pose(a, tau)?;
             let (oa, va) = twist_of(a, tau)?;

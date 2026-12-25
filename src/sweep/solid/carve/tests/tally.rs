@@ -1,7 +1,7 @@
-//! Carves on one thread or dealt round by hand, from the body's mesh or along a glide, and what
+//! Carves on one thread or dealt round by hand, from the body's mesh, and what
 //! their labels add up to: what the tests and the measures read of a carve.
 
-use super::super::{Carve, Cells, Fine, Glide, Kind, Label, Outcome, Room, Run, SHARE, WallPoint};
+use super::super::{Carve, Cells, Fine, Kind, Label, Outcome, Room, Run, SHARE, WallPoint};
 use super::groups::Groups;
 use crate::{
     hash::HashMap,
@@ -89,21 +89,7 @@ impl<'a> Carve<'a> {
     /// form exists: outside a convex body or a prism the closed form is only a bound on the
     /// distance, the mesh's is the distance itself near the faces.
     pub(super) fn meshed(body: &'a Brep, motion: &'a Motion) -> Option<Carve<'a>> {
-        Self::with(body, motion, Shape::Meshed(Box::new(Body::of(body)?)), None)
-    }
-
-    /// [`Carve::meshed`], the body slid along `glide` after `motion` places it.
-    pub(super) fn meshed_gliding(
-        body: &'a Brep,
-        motion: &'a Motion,
-        glide: Glide,
-    ) -> Option<Carve<'a>> {
-        Self::with(
-            body,
-            motion,
-            Shape::Meshed(Box::new(Body::of(body)?)),
-            Some(glide),
-        )
+        Self::with(body, motion, Shape::Meshed(Box::new(Body::of(body)?)))
     }
 
     /// How deep the body as drawn holds `q`, a point in its own frame: no read counted.

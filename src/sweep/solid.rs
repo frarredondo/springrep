@@ -77,8 +77,13 @@ pub(crate) mod twins {
 /// [`solid`] under `ctx`, leaving it as it is.
 fn solid_in(ctx: &Ctx, body: &Brep, motion: &Motion, feature: &str) -> Result<Brep> {
     motion.validate()?;
-    let joined = motion.slides();
-    let motion = joined.as_ref().unwrap_or(motion);
+    let plain = motion.plain();
+    let motion = &plain.slides().unwrap_or(plain);
+    if motion.rests() {
+        return invalid(
+            "a body that turns nowhere is translated along a path that does not come to rest",
+        );
+    }
     let mut solids = body.solid_ids();
     let (Some(s), None) = (solids.next(), solids.next()) else {
         return invalid("a sweep moves one solid");

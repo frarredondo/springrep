@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+`Motion::Translate` carries a swept body along any curve without turning it,
+so every point of it traces a copy of the path; after turns, in
+`Motion::Then`, it moves the point they turn about.
 Sweeping a body by carving no longer takes the size of its cells from the
 body's narrowest edge where that asks for more cells than can be held: a
 body with a sliver edge, or one thin all over, is carved in cells sized for
