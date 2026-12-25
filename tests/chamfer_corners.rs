@@ -230,6 +230,23 @@ fn a_flat_corner_fits_an_upright_shorter_than_twice_the_setback() {
 }
 
 #[test]
+fn a_flat_corner_on_a_short_upright_builds_at_any_size() {
+    // The plate as thick as the setback and half as thick again: what one corner takes goes as
+    // the cube of the size.
+    for s in [0.01, 0.1, 1.0, 20.0, 21.0, 30.0, 100.0] {
+        for h in [1.0, 1.5] {
+            let plate = boxed([0.0; 3], [10.0 * s, 10.0 * s, h * s], "b");
+            let three = [[5.0, 10.0, h], [10.0, 5.0, h], [10.0, 10.0, h / 2.0]]
+                .map(|p| Point3::new(p[0], p[1], p[2]) * s);
+            let got = bevelled(&plate, &edges_at(&plate, &three), s, Corner::Flat).unwrap();
+            sound(&got);
+            let want = 100.0 * h - 9.0 - (h - 1.0) / 2.0 - 5.0 / 6.0;
+            close(measure::volume(&got) / s.powi(3), want);
+        }
+    }
+}
+
+#[test]
 fn a_flat_corner_is_refused_where_its_bevels_cross_past_an_upright() {
     // The plate is thinner than the setback, so the bevels' contact lines cross below it.
     for h in [0.5, 0.9, 0.999] {
@@ -305,22 +322,26 @@ fn a_flat_corner_at_a_slight_kink_keeps_to_its_corner() {
     // part and of the kink's edge takes the lower part too. The corner's plane stands almost
     // along the uprights and meets the upper one 10 up, and the lower bevel runs about as far
     // before it leaves it; the corner's face is within 0.6 of the kink. The wall stands alone,
-    // hangs from a plate its top ends on, and is a pocket opening there, square and turned.
-    let d = 0.4;
+    // hangs from a plate its top ends on, and is a pocket opening there, square and turned, from a
+    // tenth of that size to thirty times it.
     let turned = Frame::new(
         Vec3::new(3.0, -2.0, 7.0),
         Vec3::new(1.0, 2.0, 2.0).unit().unwrap(),
         Vec3::new(2.0, 1.0, -2.0).unit().unwrap(),
     )
     .unwrap();
-    for frame in [Frame::WORLD, turned] {
+    for (frame, s) in [0.1, 1.0, 5.0, 30.0]
+        .map(|s| [(Frame::WORLD, s), (turned, s)])
+        .concat()
+    {
+        let d = 0.4 * s;
         let corners = [[0.0, 0.0], [0.3, -4.0], [5.0, -4.0], [5.0, 2.0], [0.0, 2.0]];
         let side = Profile::polygon(
-            &corners.map(|[x, y]| Vec2::new(x, y)),
+            &corners.map(|[x, y]| Vec2::new(x, y) * s),
             &["lean", "foot", "back", "top", "front"],
         );
-        let wall = extrude(&side, &frame, 10.0, "wall").unwrap();
-        let world = |x: f64, y: f64, z: f64| frame.to_world(Vec3::new(x, y, z));
+        let wall = extrude(&side, &frame, 10.0 * s, "wall").unwrap();
+        let world = |x: f64, y: f64, z: f64| frame.to_world(Vec3::new(x, y, z) * s);
         let kink = world(0.0, 0.0, 10.0);
         let to = |p: Point3| (p - kink).unit().unwrap();
         let along = [
@@ -329,11 +350,11 @@ fn a_flat_corner_at_a_slight_kink_keeps_to_its_corner() {
             to(world(0.3, -4.0, 10.0)),
         ];
         let takes = measure::volume(&wall) - measure::volume(&flat_cut(&wall, kink, along, d));
-        assert!(takes > 0.5);
+        assert!(takes > 0.5 * s.powi(3));
         let picks = [world(0.0, 1.0, 10.0), world(0.0, 0.0, 5.0)];
         let slab = |y: f64, name: &str| {
             let at = Frame::new(world(-10.0, y, -10.0), frame.z, frame.x).unwrap();
-            block(&at, Vec3::new(30.0, 8.0, 30.0), name).unwrap()
+            block(&at, Vec3::new(30.0, 8.0, 30.0) * s, name).unwrap()
         };
         let hung = union(&wall, &slab(2.0, "plate")).unwrap();
         let pocket = difference(&slab(-6.0, "stock"), &wall).unwrap();
