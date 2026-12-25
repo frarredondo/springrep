@@ -2402,17 +2402,15 @@ fn blend_settled(
     }
     if let Kind::Fillet { radius } = kind
         && let Some(o) = overlap(body, &picked, &sections, &outlines)
-        && let Some(why) = unfit_between(body, &picked, &o, radius)
     {
-        return invalid(&why);
-    }
-    if let Kind::Fillet { radius } = kind
-        && let Some(o) = overlap(body, &picked, &sections, &outlines)
-        && swallowed_strip(body, &picked, &o)
-    {
-        return over_strip(
-            ctx, body, pairs, skip, &picked, &sections, &outlines, &o, radius, feature, spines,
-        );
+        if let Some(why) = unfit_between(body, &picked, &o, radius) {
+            return invalid(&why);
+        }
+        if swallowed_strip(body, &picked, &o) {
+            return over_strip(
+                ctx, body, pairs, skip, &picked, &sections, &outlines, &o, radius, feature, spines,
+            );
+        }
     }
     check_apart(body, &picked, &sections, &outlines)?;
 
@@ -6414,12 +6412,11 @@ fn over_strip(
             blend_picked(ctx, body, pairs, skip, picked, kind, feature, spines)
         }
     };
-    let unbuilt = |pk: &Picked, why: &str| {
+    let names = |pk: &Picked, why: &str| {
         let [a, b] = pk.faces.map(|f| face_label(body, f));
-        Error::Unsupported(format!(
-            "a fillet of the edge between faces {a} and {b} {why}"
-        ))
+        format!("a fillet of the edge between faces {a} and {b}{why}")
     };
+    let unbuilt = |pk: &Picked, why: &str| Error::Unsupported(names(pk, why));
     let [first, second] = o.edges.map(|i| &picked[i]);
     let convex = sections[o.edges[0]].convex;
     if convex != sections[o.edges[1]].convex {
@@ -6430,13 +6427,23 @@ fn over_strip(
             .iter()
             .find(|(pk, _)| carried(body, pk.edge, &out).is_none());
         if let Some((pk, _)) = covered {
-            return Err(unbuilt(pk, "that a concave round made with it covers"));
+            return Err(unbuilt(
+                pk,
+                " that a concave round made with it covers or shortens",
+            ));
         }
         let rest = pick(&out, pairs, skip, false)?;
         let over = if convex { first } else { second };
+        let with = if rest.len() > 1 {
+            ", made with the other convex edges picked,"
+        } else {
+            ""
+        };
+        let failed = |why: &str| names(over, &format!("{with} run on over a concave round: {why}"));
         return make(&out, rest).map_err(|e| match e {
             Error::Canceled => e,
-            e => unbuilt(over, &format!("run on over a concave round: {e}")),
+            Error::InvalidInput(why) => Error::InvalidInput(failed(&why)),
+            e => Error::Unsupported(failed(&e.to_string())),
         });
     }
 
@@ -6527,7 +6534,7 @@ fn over_strip(
             let wall = face_label(body, wall);
             return Err(unbuilt(
                 pk,
-                &format!("in one round over face {under} that runs over an edge of face {wall}"),
+                &format!(" in one round over face {under} that runs over an edge of face {wall}"),
             ));
         }
     }
@@ -6545,7 +6552,7 @@ fn over_strip(
     if let Some(pk) = left {
         return Err(unbuilt(
             pk,
-            &format!("where one round takes face {under} away"),
+            &format!(" where one round takes face {under} away"),
         ));
     }
 
@@ -6585,7 +6592,7 @@ fn over_strip(
         // meet in.
         None => {
             let failed =
-                |why: &str| unbuilt(first, &format!("in one round over face {under}: {why}"));
+                |why: &str| unbuilt(first, &format!(" in one round over face {under}: {why}"));
             let bare =
                 crate::edit::twins::delete_faces(ctx, body, &[strip]).map_err(|e| match e {
                     Error::Canceled => e,
@@ -6611,7 +6618,7 @@ fn over_strip(
             for pk in &beside {
                 let left = remains(body, pk.edge, &bare)
                     .and_then(|at| crate::measure::edge_at(&bare, at))
-                    .ok_or_else(|| unbuilt(pk, &format!("beside one round over face {under}")))?;
+                    .ok_or_else(|| unbuilt(pk, &format!(" beside one round over face {under}")))?;
                 edges.push(left.0);
             }
             let own = format!("{feature}.over");
