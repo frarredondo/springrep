@@ -5930,4 +5930,75 @@ pub(crate) mod tests {
         .unwrap();
         assert_eq!(finite.breakpoints(-1.0, 1.0), vec![0.0]);
     }
+
+    #[test]
+    fn nurbs_d1_by_polys_and_d2_match_finite_differences_across_degrees() {
+        for (pu, pv) in [
+            (1, 1),
+            (1, 2),
+            (1, 3),
+            (2, 1),
+            (2, 2),
+            (2, 3),
+            (3, 1),
+            (3, 2),
+            (3, 3),
+            (4, 4),
+        ] {
+            let nu = pu + 2;
+            let nv = pv + 2;
+            let make_knots = |p: usize, n: usize| {
+                let mut k = vec![0.0; p + 1];
+                let interior = n - p - 1;
+                for m in 1..=interior {
+                    k.push(m as f64 / (interior + 1) as f64);
+                }
+                k.extend(std::iter::repeat_n(1.0, p + 1));
+                k
+            };
+            let ku = make_knots(pu, nu);
+            let kv = make_knots(pv, nv);
+            let mut ctrl = Vec::with_capacity(nu * nv);
+            let mut weights = Vec::with_capacity(nu * nv);
+            for i in 0..nu {
+                for j in 0..nv {
+                    let x = i as f64;
+                    let y = j as f64;
+                    let z = 0.25 * (x * 0.7).sin() + 0.3 * (y * 0.5).cos();
+                    ctrl.push(Point3::new(x, y, z));
+                    weights.push(1.0 + 0.1 * ((i + 2 * j) % 4) as f64);
+                }
+            }
+            let surf =
+                NurbsSurface::new((pu, pv), (ku, kv), (nu, nv), ctrl, Some(weights)).unwrap();
+            let h = 1e-6;
+            for &(u, v) in &[(0.2, 0.3), (0.25, 0.32), (0.65, 0.75)] {
+                let d2 = surf.d2(u, v);
+                let (p1, su1, sv1) = surf.d1_by_polys(u, v);
+                assert!(p1.dist(d2[0]) <= 1e-11, "({pu},{pv}) pos");
+                assert!(su1.dist(d2[1]) <= 1e-10, "({pu},{pv}) su");
+                assert!(sv1.dist(d2[2]) <= 1e-10, "({pu},{pv}) sv");
+                let du_fd = (surf.eval(u + h, v) - surf.eval(u - h, v)) * (0.5 / h);
+                let dv_fd = (surf.eval(u, v + h) - surf.eval(u, v - h)) * (0.5 / h);
+                assert!(su1.dist(du_fd) <= 1e-5 * (1.0 + du_fd.norm()));
+                assert!(sv1.dist(dv_fd) <= 1e-5 * (1.0 + dv_fd.norm()));
+                let (su_p, sv_p) = {
+                    let (_, a, b) = surf.d1_by_polys(u + h, v);
+                    (a, b)
+                };
+                let (su_m, sv_m) = {
+                    let (_, a, b) = surf.d1_by_polys(u - h, v);
+                    (a, b)
+                };
+                let sv_vp = surf.d1_by_polys(u, v + h).2;
+                let sv_vm = surf.d1_by_polys(u, v - h).2;
+                let uu_fd = (su_p - su_m) * (0.5 / h);
+                let uv_fd = (sv_p - sv_m) * (0.5 / h);
+                let vv_fd = (sv_vp - sv_vm) * (0.5 / h);
+                assert!(d2[3].dist(uu_fd) <= 1e-5 * (1.0 + uu_fd.norm()));
+                assert!(d2[4].dist(uv_fd) <= 1e-5 * (1.0 + uv_fd.norm()));
+                assert!(d2[5].dist(vv_fd) <= 1e-5 * (1.0 + vv_fd.norm()));
+            }
+        }
+    }
 }
