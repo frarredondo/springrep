@@ -2802,4 +2802,174 @@ mod tests {
             vis_len(5)
         );
     }
+
+    #[test]
+    fn congruent_mirrored_and_renamed_bodies_match_closed_form_visibility() {
+        use crate::profile::Profile;
+
+        let make_l = |name: &str| {
+            let pts = [
+                Vec2::new(0.0, 0.0),
+                Vec2::new(8.0, 0.0),
+                Vec2::new(8.0, 2.0),
+                Vec2::new(3.0, 2.0),
+                Vec2::new(3.0, 5.0),
+                Vec2::new(0.0, 5.0),
+            ];
+            let prof = Profile::polygon(&pts, &["e0", "e1", "e2", "e3", "e4", "e5"]);
+            crate::sweep::extrude(&prof, &Frame::WORLD, 4.0, name).unwrap()
+        };
+
+        let base = make_l("orig");
+        let mut translated = base.clone();
+        translated.transform(&Transform::translation(Vec3::new(25.0, 0.0, 0.0)));
+
+        let rot = Transform::rotation(
+            Point3::new(0.0, 0.0, 0.0),
+            Vec3::new(0.3, -0.5, 0.8).unit().unwrap(),
+            0.7,
+        )
+        .then(&Transform::translation(Vec3::new(50.0, 0.0, 0.0)));
+        let mut rotated = base.clone();
+        rotated.transform(&rot);
+
+        let mut mirrored = base.clone();
+        mirrored
+            .transform_similar(
+                [[-1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+                Vec3::new(-15.0, 0.0, 0.0),
+            )
+            .unwrap();
+
+        let mut renamed = make_l("other_name");
+        renamed.transform(&Transform::translation(Vec3::new(0.0, 25.0, 0.0)));
+
+        // Small block tucked completely behind body 0's 8x2x4 base flange along (0.1, 0.1, -1).
+        let hidden_rear = primitive::block(
+            &Frame::WORLD.translated(Vec3::new(2.0, 0.5, -5.0)),
+            Vec3::new(2.0, 1.0, 2.0),
+            "rear",
+        )
+        .unwrap();
+
+        let bodies = [
+            &base,
+            &translated,
+            &rotated,
+            &mirrored,
+            &renamed,
+            &hidden_rear,
+        ];
+        let dir = Vec3::new(0.1, 0.1, -1.0).unit().unwrap();
+        let pieces = scene(&bodies, dir, 0.05, false).unwrap();
+
+        let len_of = |body_idx: usize, vis: Option<bool>| -> f64 {
+            pieces
+                .iter()
+                .filter(|p| p.body == body_idx && vis.is_none_or(|v| p.visible == v))
+                .map(|p| p.points.windows(2).map(|w| w[0].dist(w[1])).sum::<f64>())
+                .sum()
+        };
+
+        // Every L-prism has closed-form total edge length 26 + 26 + 24 = 76.
+        for i in 0..5 {
+            let total = len_of(i, None);
+            assert!(
+                (total - 76.0).abs() < 1e-6,
+                "body {i} total edge length {total} != 76"
+            );
+        }
+        // Unrotated L-prisms (base, translated, renamed) expose 51 visible and 25 hidden.
+        for i in [0usize, 1, 4] {
+            assert!(
+                (len_of(i, Some(true)) - 51.0).abs() < 1e-6,
+                "body {i} visible={} != 51",
+                len_of(i, Some(true))
+            );
+            assert!(
+                (len_of(i, Some(false)) - 25.0).abs() < 1e-6,
+                "body {i} hidden={} != 25",
+                len_of(i, Some(false))
+            );
+        }
+        // Mirrored L-prism lies in x in [-23, -15], y in [0, 5], z in [0, 4]: its +X outer faces
+        // now face -X (towards the viewer at (-0.1, -0.1, +1)), exposing the stepped side instead
+        // of the flat back wall; every point must stay inside its mirrored x-range.
+        for p in pieces.iter().filter(|p| p.body == 3) {
+            for pt in &p.points {
+                assert!(
+                    pt.x >= -23.0 - 1e-6 && pt.x <= -15.0 + 1e-6,
+                    "mirrored body point out of mirrored x range: {pt:?}"
+                );
+            }
+        }
+        // Rear block behind body 0 is completely occluded.
+        assert!(
+            len_of(5, Some(true)) < 1e-6,
+            "rear block should be completely hidden, visible={}",
+            len_of(5, Some(true))
+        );
+        assert!(
+            (len_of(5, Some(false)) - 20.0).abs() < 1e-6,
+            "rear block hidden edge length={} != 20",
+            len_of(5, Some(false))
+        );
+    }
+
+    #[test]
+    fn congruent_copies_share_one_ray_structure_without_initializing_copies() {
+        let base = primitive::cylinder(&Frame::WORLD, 3.0, 8.0, "cyl_a").unwrap();
+        let mut copies = Vec::new();
+        for i in 1..=4 {
+            let mut c = base.clone();
+            let rot = Transform::rotation(
+                Point3::ZERO,
+                Vec3::new(0.2, 0.7, 0.5).unit().unwrap(),
+                0.4 * i as f64,
+            )
+            .then(&Transform::translation(Vec3::new(
+                15.0 * i as f64,
+                0.0,
+                0.0,
+            )));
+            c.transform(&rot);
+            copies.push(c);
+        }
+        let mut renamed = primitive::cylinder(&Frame::WORLD, 3.0, 8.0, "cyl_other_name").unwrap();
+        renamed.transform(&Transform::translation(Vec3::new(0.0, 20.0, 0.0)));
+
+        let mut mirrored = base.clone();
+        mirrored
+            .transform_similar(
+                [[-1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+                Vec3::new(-20.0, 0.0, 0.0),
+            )
+            .unwrap();
+
+        let mut refs: Vec<&Brep> = vec![&base];
+        refs.extend(copies.iter());
+        refs.push(&renamed);
+        refs.push(&mirrored);
+
+        let dir = Vec3::new(0.3, -0.4, -0.85).unit().unwrap();
+        let pieces = scene(&refs, dir, 0.05, false).unwrap();
+        assert!(!pieces.is_empty());
+
+        let has_rays = |b: &Brep| b.arena_if_init().and_then(|a| a.rays.get()).is_some();
+        assert!(has_rays(&base), "prototype body must initialize its Rays");
+        for (i, c) in copies.iter().enumerate() {
+            assert!(
+                !has_rays(c),
+                "congruent copy {i} should reuse prototype Rays without building its own"
+            );
+        }
+        assert!(
+            !has_rays(&renamed),
+            "renamed body with identical shape should reuse prototype Rays"
+        );
+        assert!(
+            has_rays(&mirrored),
+            "mirrored body is not congruent by proper rigid motion and needs its own Rays"
+        );
+    }
 }
