@@ -1216,6 +1216,93 @@ pub(crate) fn line_nurbs_uv(
     found.ts.into_iter().map(|t| (t, None)).collect()
 }
 
+/// Updates the 6-bit AABB clearance bitmask for one homogeneous control point `q` in ray coordinates.
+#[inline]
+fn patch_clear_mask(mask: &mut u8, q: [f64; 4], z_lo: f64, z_hi: f64) {
+    let w_tol = tol::LINEAR * q[3];
+    if q[0] <= w_tol {
+        *mask &= !0b00_0001;
+    }
+    if -q[0] <= w_tol {
+        *mask &= !0b00_0010;
+    }
+    if q[1] <= w_tol {
+        *mask &= !0b00_0100;
+    }
+    if -q[1] <= w_tol {
+        *mask &= !0b00_1000;
+    }
+    if q[2] <= z_hi * q[3] {
+        *mask &= !0b01_0000;
+    }
+    if z_lo * q[3] <= q[2] {
+        *mask &= !0b10_0000;
+    }
+}
+
+/// 2D convex-hull separating-axis culling along the patch centroid and corner-chord normals in the
+/// ray's perpendicular plane so diagonal or silhouette-grazing patches cull early.
+fn patch_clear_sep(net: &[[f64; 4]], rows: usize, cols: usize) -> bool {
+    let test_axis = |ax: f64, ay: f64| -> bool {
+        let mut pos = true;
+        let mut neg = true;
+        for q in net {
+            let d = ax * q[0] + ay * q[1];
+            let w_tol = tol::LINEAR * q[3];
+            if d <= w_tol {
+                pos = false;
+            }
+            if d >= -w_tol {
+                neg = false;
+            }
+            if !pos && !neg {
+                return false;
+            }
+        }
+        true
+    };
+    let mut cx = 0.0;
+    let mut cy = 0.0;
+    for q in net {
+        cx += q[0];
+        cy += q[1];
+    }
+    let cn = cx.hypot(cy);
+    if cn > 1e-30 && test_axis(cx / cn, cy / cn) {
+        return true;
+    }
+    let test_chord = |a: [f64; 4], b: [f64; 4]| -> bool {
+        let dx = b[0] / b[3] - a[0] / a[3];
+        let dy = b[1] / b[3] - a[1] / a[3];
+        let dn = dx.hypot(dy);
+        dn > 1e-30 && test_axis(-dy / dn, dx / dn)
+    };
+    let p00 = net[0];
+    let pu0 = net[(rows - 1) * cols];
+    let p0v = net[cols - 1];
+    let puv = net[rows * cols - 1];
+    if rows >= 2 && (test_chord(p00, pu0) || test_chord(p0v, puv)) {
+        return true;
+    }
+    if cols >= 2 && (test_chord(p00, p0v) || test_chord(pu0, puv)) {
+        return true;
+    }
+    rows >= 2 && cols >= 2 && (test_chord(p00, puv) || test_chord(pu0, p0v))
+}
+
+/// Whether every control point stands clear of zero in coordinate 0 or 1 on one side, beyond the
+/// ray range, or strictly on one side of a 2D separating axis.
+fn patch_clear(net: &[[f64; 4]], rows: usize, cols: usize, z_lo: f64, z_hi: f64) -> bool {
+    let mut mask: u8 = 0b11_1111;
+    for &q in net {
+        patch_clear_mask(&mut mask, q, z_lo, z_hi);
+        if mask == 0 {
+            return patch_clear_sep(net, rows, cols);
+        }
+    }
+    true
+}
+
 /// [`line_spline`], returning each crossing's parameter along the line together with its surface
 /// parameters `(u, v)` when known directly from the solved Bézier patch.
 pub(crate) fn line_spline_uv(
@@ -1238,46 +1325,85 @@ pub(crate) fn line_spline_uv(
         let rel = Vec3::new(q[0], q[1], q[2]) - o * q[3];
         [rel.dot(e1), rel.dot(e2), rel.dot(d), q[3]]
     };
-    // Whether every control point stands clear of zero in coordinate `c` on one side, or beyond
-    // an end of the range along the line: the patch then holds no crossing in the range.
-    let clear = |patch: &Bezier| {
-        let pts = patch.points();
-        let beyond = |f: &dyn Fn(&[f64; 4]) -> f64| pts.iter().all(|q| f(q) > 0.0);
-        (0..2).any(|c| {
-            beyond(&|q| q[c] - tol::LINEAR * q[3]) || beyond(&|q| -q[c] - tol::LINEAR * q[3])
-        }) || beyond(&|q| q[2] - (range.1 + tol::LINEAR) * q[3])
-            || beyond(&|q| (range.0 - tol::LINEAR) * q[3] - q[2])
-    };
+    let z_hi = range.1 + tol::LINEAR;
+    let z_lo = range.0 - tol::LINEAR;
     let mut near = Vec::new();
     ns.bezier_tree().along(o, d, range, tol::LINEAR, &mut near);
+    if near.is_empty() {
+        return Some(Vec::new());
+    }
     let beziers = ns.beziers();
-    let mut open: Vec<Bezier> = near
-        .into_iter()
-        .map(|i| beziers[i].mapped(own))
-        .filter(|b| !clear(b))
-        .collect();
+    let rows = beziers[near[0]].rows();
+    let cols = beziers[near[0]].cols();
+    let stride = rows * cols;
+
+    // Flat LIFO patch pool avoids per-patch heap allocation during subdivision.
+    let mut open: Vec<(Vec2, Vec2)> = Vec::with_capacity(near.len() * 2);
+    let mut pool: Vec<[f64; 4]> = Vec::with_capacity(near.len() * 2 * stride);
+    let mut cur_stack = [[0.0; 4]; 25];
+    let mut first_stack = [[0.0; 4]; 25];
+    let mut second_stack = [[0.0; 4]; 25];
+    let mut cur_heap = Vec::new();
+    let mut first_heap = Vec::new();
+    let mut second_heap = Vec::new();
+    let (cur_buf, first_buf, second_buf) = if stride <= 25 {
+        (
+            &mut cur_stack[..stride],
+            &mut first_stack[..stride],
+            &mut second_stack[..stride],
+        )
+    } else {
+        cur_heap.resize(stride, [0.0; 4]);
+        first_heap.resize(stride, [0.0; 4]);
+        second_heap.resize(stride, [0.0; 4]);
+        (
+            cur_heap.as_mut_slice(),
+            first_heap.as_mut_slice(),
+            second_heap.as_mut_slice(),
+        )
+    };
+    for i in near {
+        let bz = &beziers[i];
+        debug_assert_eq!(bz.rows(), rows);
+        debug_assert_eq!(bz.cols(), cols);
+        let mut mask: u8 = 0b11_1111;
+        for (dst, &src) in cur_buf.iter_mut().zip(bz.points()) {
+            let q = own(src);
+            *dst = q;
+            if mask != 0 {
+                patch_clear_mask(&mut mask, q, z_lo, z_hi);
+            }
+        }
+        if mask == 0 && !patch_clear_sep(cur_buf, rows, cols) {
+            open.push((bz.lo, bz.hi));
+            pool.extend_from_slice(cur_buf);
+        }
+    }
     let mut hits: Vec<(f64, Option<Vec2>)> = Vec::new();
     // Each patch of the tolerance's size the line passes: its stretch of the line, and where on
     // the surface it lies.
     let mut small: Vec<(f64, f64, Vec2)> = Vec::new();
     let mut check_at = SPLINE_RUN;
     let mut opened = 0;
-    while let Some(patch) = open.pop() {
+    while let Some((lo, hi)) = open.pop() {
+        let start = pool.len() - stride;
+        cur_buf.copy_from_slice(&pool[start..]);
+        pool.truncate(start);
         opened += 1;
         if opened > SPLINE_PATCHES {
             return None;
         }
-        if let Some((t, uv)) = only_crossing(&patch) {
+        if let Some((t, uv)) = only_crossing_slice(rows, cols, cur_buf, lo, hi) {
             if t >= range.0 - tol::LINEAR && t <= range.1 + tol::LINEAR {
                 hits.push((t, Some(uv)));
             }
             continue;
         }
-        let bb = patch.bbox();
-        let span = patch.hi - patch.lo;
+        let bb = Bezier::bbox_slice(cur_buf);
+        let span = hi - lo;
         let spent = span.x.abs().max(span.y.abs()) <= 1e-14;
         if bb.diagonal() <= tol::LINEAR || spent {
-            small.push((bb.min.z, bb.max.z, (patch.lo + patch.hi) * 0.5));
+            small.push((bb.min.z, bb.max.z, (lo + hi) * 0.5));
             // Asked again each time their number doubles, so that a line in the surface stops
             // soon and the asking costs no more than the patches.
             if small.len() > check_at {
@@ -1288,12 +1414,22 @@ pub(crate) fn line_spline_uv(
             }
             continue;
         }
-        open.extend(
-            patch
-                .halves(patch.longer_in_u())
-                .into_iter()
-                .filter(|h| !clear(h)),
-        );
+        let across_u = Bezier::longer_in_u_slice(rows, cols, cur_buf);
+        Bezier::halves_into(rows, cols, cur_buf, across_u, first_buf, second_buf);
+        let mid = (lo + hi) * 0.5;
+        let (first_hi, second_lo) = if across_u {
+            (Vec2::new(mid.x, hi.y), Vec2::new(mid.x, lo.y))
+        } else {
+            (Vec2::new(hi.x, mid.y), Vec2::new(lo.x, mid.y))
+        };
+        if !patch_clear(first_buf, rows, cols, z_lo, z_hi) {
+            open.push((lo, first_hi));
+            pool.extend_from_slice(first_buf);
+        }
+        if !patch_clear(second_buf, rows, cols, z_lo, z_hi) {
+            open.push((second_lo, hi));
+            pool.extend_from_slice(second_buf);
+        }
     }
     if runs_on(&mut small) {
         return None;
@@ -1340,8 +1476,14 @@ pub(crate) fn line_spline_uv(
 /// map is one to one, and it is where its matrix of slopes, turned by a fixed matrix, keeps a
 /// positive definite symmetric part: then two points of the patch always map apart. The slopes
 /// are bounded by the steps between control points, so the bound holds all over the patch.
-fn only_crossing(patch: &Bezier) -> Option<(f64, Vec2)> {
-    let slopes = [patch.slopes(0), patch.slopes(1)];
+fn only_crossing_slice(
+    rows: usize,
+    cols: usize,
+    net: &[[f64; 4]],
+    lo: Vec2,
+    hi: Vec2,
+) -> Option<(f64, Vec2)> {
+    let slopes = Bezier::slopes_xy_slice(rows, cols, net);
     let mid = |r: (f64, f64)| 0.5 * (r.0 + r.1);
     // The slopes at their middle, and the turn that makes them the identity there.
     let m = [
@@ -1373,7 +1515,7 @@ fn only_crossing(patch: &Bezier) -> Option<(f64, Vec2)> {
     // One crossing at most: Newton's method from the middle finds it, or it lies outside.
     let (mut s, mut t) = (0.5, 0.5);
     for _ in 0..40 {
-        let [q, qs, qt] = patch.at(s, t);
+        let [q, qs, qt] = Bezier::at_xy_slice(rows, cols, net, s, t);
         let (ds, dt) = numeric::solve2(qs[0], qt[0], qs[1], qt[1], -q[0], -q[1])?;
         (s, t) = (s + ds, t + dt);
         if !(-0.5..=1.5).contains(&s) || !(-0.5..=1.5).contains(&t) {
@@ -1388,14 +1530,11 @@ fn only_crossing(patch: &Bezier) -> Option<(f64, Vec2)> {
         return None;
     }
     let (sc, tc) = (s.clamp(0.0, 1.0), t.clamp(0.0, 1.0));
-    let [q, ..] = patch.at(sc, tc);
+    let q = Bezier::at_point_slice(rows, cols, net, sc, tc);
     // On the line within rounding, or the search settled short of it.
     let off = q[0].hypot(q[1]) / q[3];
     let hit_t = q[2] / q[3];
-    let uv = Vec2::new(
-        patch.lo.x + sc * (patch.hi.x - patch.lo.x),
-        patch.lo.y + tc * (patch.hi.y - patch.lo.y),
-    );
+    let uv = Vec2::new(lo.x + sc * (hi.x - lo.x), lo.y + tc * (hi.y - lo.y));
     (off <= 1e-3 * tol::LINEAR * (1.0 + hit_t.abs())).then_some((hit_t, uv))
 }
 

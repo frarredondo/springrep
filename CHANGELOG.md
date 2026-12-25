@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+Intersecting a ray with a spline face is faster and allocates less, speeding up
+scene drawing and ray casting on curved bodies (#1070).
+
 Intersecting a ray with a spline face now queries the surface's Bézier patch
 tree directly and reuses the solved surface parameters instead of projecting
 each crossing point back onto the surface (#1070).

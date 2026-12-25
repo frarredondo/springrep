@@ -604,66 +604,106 @@ impl Bezier {
 
     /// The box of the control points, which holds the patch.
     pub(crate) fn bbox(&self) -> Aabb {
+        Self::bbox_slice(&self.net)
+    }
+
+    pub(crate) fn rows(&self) -> usize {
+        self.rows
+    }
+
+    pub(crate) fn cols(&self) -> usize {
+        self.cols
+    }
+
+    /// The box of homogeneous control points `net`, which holds the patch.
+    pub(crate) fn bbox_slice(net: &[[f64; 4]]) -> Aabb {
         let mut bb = Aabb::EMPTY;
-        for q in &self.net {
-            bb.add(Vec3::new(q[0] / q[3], q[1] / q[3], q[2] / q[3]));
+        for q in net {
+            let inv_w = 1.0 / q[3];
+            bb.add(Vec3::new(q[0] * inv_w, q[1] * inv_w, q[2] * inv_w));
         }
         bb
     }
 
-    /// The patch's two halves, cut across u or across v at the middle (de Casteljau).
-    pub(crate) fn halves(&self, across_u: bool) -> [Bezier; 2] {
-        let (lines, len) = if across_u {
-            (self.cols, self.rows)
-        } else {
-            (self.rows, self.cols)
-        };
-        let at = |line: usize, k: usize| {
-            if across_u {
-                k * self.cols + line
-            } else {
-                line * self.cols + k
+    /// Halves `src` (`rows * cols`) across `u` or `v` at the midpoint into `first` and `second`.
+    pub(crate) fn halves_into(
+        rows: usize,
+        cols: usize,
+        src: &[[f64; 4]],
+        across_u: bool,
+        first: &mut [[f64; 4]],
+        second: &mut [[f64; 4]],
+    ) {
+        second.copy_from_slice(src);
+        if across_u {
+            for col in 0..cols {
+                for step in 0..rows {
+                    first[step * cols + col] = second[col];
+                    for k in 0..rows - 1 - step {
+                        let i = k * cols + col;
+                        let j = i + cols;
+                        let a = second[i];
+                        let b = second[j];
+                        second[i] = [
+                            0.5 * (a[0] + b[0]),
+                            0.5 * (a[1] + b[1]),
+                            0.5 * (a[2] + b[2]),
+                            0.5 * (a[3] + b[3]),
+                        ];
+                    }
+                }
             }
-        };
-        let (mut first, mut second) = (vec![[0.; 4]; self.net.len()], self.net.clone());
-        for line in 0..lines {
-            for step in 0..len {
-                first[at(line, step)] = second[at(line, 0)];
-                for k in 0..len - 1 - step {
-                    let (i, j) = (at(line, k), at(line, k + 1));
-                    second[i] = std::array::from_fn(|c| 0.5 * (second[i][c] + second[j][c]));
+        } else {
+            for row in 0..rows {
+                let base = row * cols;
+                let f_row = &mut first[base..base + cols];
+                let s_row = &mut second[base..base + cols];
+                for (step, slot) in f_row.iter_mut().enumerate() {
+                    *slot = s_row[0];
+                    for k in 0..cols - 1 - step {
+                        let a = s_row[k];
+                        let b = s_row[k + 1];
+                        s_row[k] = [
+                            0.5 * (a[0] + b[0]),
+                            0.5 * (a[1] + b[1]),
+                            0.5 * (a[2] + b[2]),
+                            0.5 * (a[3] + b[3]),
+                        ];
+                    }
                 }
             }
         }
+    }
+
+    /// The patch's two halves, cut across u or across v at the middle (de Casteljau).
+    pub(crate) fn halves(&self, across_u: bool) -> [Bezier; 2] {
+        let rows = self.rows;
+        let cols = self.cols;
+        let mut first = vec![[0.0; 4]; self.net.len()];
+        let mut second = vec![[0.0; 4]; self.net.len()];
+        Self::halves_into(rows, cols, &self.net, across_u, &mut first, &mut second);
         let mid = (self.lo + self.hi) * 0.5;
         let (first_hi, second_lo) = if across_u {
             (Vec2::new(mid.x, self.hi.y), Vec2::new(mid.x, self.lo.y))
         } else {
             (Vec2::new(self.hi.x, mid.y), Vec2::new(self.lo.x, mid.y))
         };
-        let half = |lo: Vec2, hi: Vec2, net: Vec<[f64; 4]>| Bezier {
-            lo,
-            hi,
-            rows: self.rows,
-            cols: self.cols,
-            net,
-        };
         [
-            half(self.lo, first_hi, first),
-            half(second_lo, self.hi, second),
+            Bezier {
+                lo: self.lo,
+                hi: first_hi,
+                rows,
+                cols,
+                net: first,
+            },
+            Bezier {
+                lo: second_lo,
+                hi: self.hi,
+                rows,
+                cols,
+                net: second,
+            },
         ]
-    }
-
-    /// The patch with each control point, in homogeneous coordinates, put through a linear map:
-    /// the same piece of surface in other coordinates.
-    pub(crate) fn mapped(&self, f: impl Fn([f64; 4]) -> [f64; 4]) -> Bezier {
-        Bezier {
-            lo: self.lo,
-            hi: self.hi,
-            rows: self.rows,
-            cols: self.cols,
-            net: self.net.iter().map(|&q| f(q)).collect(),
-        }
     }
 
     /// The control points.
@@ -676,33 +716,176 @@ impl Bezier {
         (self.rows, self.cols)
     }
 
-    /// The least and greatest slope of homogeneous coordinate `c` across u and across v, each
-    /// over the patch's own unit square: its derivative is a Bézier patch whose control values
-    /// are the steps between neighbouring control points, so it lies between their extremes.
-    pub(crate) fn slopes(&self, c: usize) -> [(f64, f64); 2] {
-        let at = |i: usize, j: usize| self.net[i * self.cols + j][c];
-        let span = |values: &mut dyn Iterator<Item = f64>| {
-            values.fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), x| {
-                (lo.min(x), hi.max(x))
-            })
-        };
-        let (pu, pv) = ((self.rows - 1) as f64, (self.cols - 1) as f64);
-        let across_u = span(
-            &mut (0..self.rows - 1)
-                .flat_map(|i| (0..self.cols).map(move |j| (i, j)))
-                .map(|(i, j)| pu * (at(i + 1, j) - at(i, j))),
-        );
-        let across_v = span(
-            &mut (0..self.rows)
-                .flat_map(|i| (0..self.cols - 1).map(move |j| (i, j)))
-                .map(|(i, j)| pv * (at(i, j + 1) - at(i, j))),
-        );
-        [across_u, across_v]
+    /// The least and greatest slopes of homogeneous coordinates `0` and `1` across u and across v,
+    /// computed in one pass over the control net.
+    pub(crate) fn slopes_xy_slice(
+        rows: usize,
+        cols: usize,
+        net: &[[f64; 4]],
+    ) -> [[(f64, f64); 2]; 2] {
+        let pu = (rows - 1) as f64;
+        let pv = (cols - 1) as f64;
+        let mut u0 = (f64::INFINITY, f64::NEG_INFINITY);
+        let mut u1 = (f64::INFINITY, f64::NEG_INFINITY);
+        let mut v0 = (f64::INFINITY, f64::NEG_INFINITY);
+        let mut v1 = (f64::INFINITY, f64::NEG_INFINITY);
+        for i in 0..rows {
+            let row = &net[i * cols..(i + 1) * cols];
+            for j in 0..cols - 1 {
+                let d0 = row[j + 1][0] - row[j][0];
+                let d1 = row[j + 1][1] - row[j][1];
+                v0.0 = v0.0.min(d0);
+                v0.1 = v0.1.max(d0);
+                v1.0 = v1.0.min(d1);
+                v1.1 = v1.1.max(d1);
+            }
+            if i + 1 < rows {
+                let next = &net[(i + 1) * cols..(i + 2) * cols];
+                for j in 0..cols {
+                    let d0 = next[j][0] - row[j][0];
+                    let d1 = next[j][1] - row[j][1];
+                    u0.0 = u0.0.min(d0);
+                    u0.1 = u0.1.max(d0);
+                    u1.0 = u1.0.min(d1);
+                    u1.1 = u1.1.max(d1);
+                }
+            }
+        }
+        [
+            [(u0.0 * pu, u0.1 * pu), (v0.0 * pv, v0.1 * pv)],
+            [(u1.0 * pu, u1.1 * pu), (v1.0 * pv, v1.1 * pv)],
+        ]
+    }
+
+    /// Evaluates only coordinates 0 and 1 (value, u-derivative, v-derivative) of a homogeneous
+    /// patch slice at `(s, t)` via Bernstein basis polynomials.
+    pub(crate) fn at_xy_slice(
+        rows: usize,
+        cols: usize,
+        net: &[[f64; 4]],
+        s: f64,
+        t: f64,
+    ) -> [[f64; 2]; 3] {
+        if rows <= M && cols <= M {
+            let mut bs = [0.0; M];
+            let mut dbs = [0.0; M];
+            let mut bt = [0.0; M];
+            let mut dbt = [0.0; M];
+            bernstein_val_der(rows, s, &mut bs, &mut dbs);
+            bernstein_val_der(cols, t, &mut bt, &mut dbt);
+            let mut val = [0.0; 2];
+            let mut du = [0.0; 2];
+            let mut dv = [0.0; 2];
+            for i in 0..rows {
+                let row = &net[i * cols..(i + 1) * cols];
+                let mut r0 = 0.0;
+                let mut r1 = 0.0;
+                let mut rt0 = 0.0;
+                let mut rt1 = 0.0;
+                for j in 0..cols {
+                    let q = row[j];
+                    let b = bt[j];
+                    let db = dbt[j];
+                    r0 += b * q[0];
+                    r1 += b * q[1];
+                    rt0 += db * q[0];
+                    rt1 += db * q[1];
+                }
+                let b = bs[i];
+                let db = dbs[i];
+                val[0] += b * r0;
+                val[1] += b * r1;
+                du[0] += db * r0;
+                du[1] += db * r1;
+                dv[0] += b * rt0;
+                dv[1] += b * rt1;
+            }
+            return [val, du, dv];
+        }
+        let full = Self::at_slice(rows, cols, net, s, t);
+        [
+            [full[0][0], full[0][1]],
+            [full[1][0], full[1][1]],
+            [full[2][0], full[2][1]],
+        ]
+    }
+
+    /// Evaluates the homogeneous value `[x, y, z, w]` of a patch slice at `(s, t)`.
+    pub(crate) fn at_point_slice(
+        rows: usize,
+        cols: usize,
+        net: &[[f64; 4]],
+        s: f64,
+        t: f64,
+    ) -> [f64; 4] {
+        if rows <= M && cols <= M {
+            let mut bs = [0.0; M];
+            let mut bt = [0.0; M];
+            bernstein_val(rows, s, &mut bs);
+            bernstein_val(cols, t, &mut bt);
+            let mut val = [0.0; 4];
+            for i in 0..rows {
+                let row = &net[i * cols..(i + 1) * cols];
+                let mut r = [0.0; 4];
+                for j in 0..cols {
+                    let b = bt[j];
+                    let q = row[j];
+                    r[0] += b * q[0];
+                    r[1] += b * q[1];
+                    r[2] += b * q[2];
+                    r[3] += b * q[3];
+                }
+                let b = bs[i];
+                val[0] += b * r[0];
+                val[1] += b * r[1];
+                val[2] += b * r[2];
+                val[3] += b * r[3];
+            }
+            return val;
+        }
+        Self::at_slice(rows, cols, net, s, t)[0]
     }
 
     /// The patch at `(s, t)` of its own unit square, and its slopes across u and across v there,
-    /// all in homogeneous coordinates (de Casteljau).
+    /// all in homogeneous coordinates.
     pub(crate) fn at(&self, s: f64, t: f64) -> [[f64; 4]; 3] {
+        Self::at_slice(self.rows, self.cols, &self.net, s, t)
+    }
+
+    fn at_slice(rows: usize, cols: usize, net: &[[f64; 4]], s: f64, t: f64) -> [[f64; 4]; 3] {
+        if rows <= M && cols <= M {
+            let mut bs = [0.0; M];
+            let mut dbs = [0.0; M];
+            let mut bt = [0.0; M];
+            let mut dbt = [0.0; M];
+            bernstein_val_der(rows, s, &mut bs, &mut dbs);
+            bernstein_val_der(cols, t, &mut bt, &mut dbt);
+            let mut val = [0.0; 4];
+            let mut du = [0.0; 4];
+            let mut dv = [0.0; 4];
+            for i in 0..rows {
+                let row = &net[i * cols..(i + 1) * cols];
+                let mut r = [0.0; 4];
+                let mut rt = [0.0; 4];
+                for j in 0..cols {
+                    let b = bt[j];
+                    let db = dbt[j];
+                    let q = row[j];
+                    for c in 0..4 {
+                        r[c] += b * q[c];
+                        rt[c] += db * q[c];
+                    }
+                }
+                let b = bs[i];
+                let db = dbs[i];
+                for c in 0..4 {
+                    val[c] += b * r[c];
+                    du[c] += db * r[c];
+                    dv[c] += b * rt[c];
+                }
+            }
+            return [val, du, dv];
+        }
         let mix = |a: [f64; 4], b: [f64; 4], x: f64| -> [f64; 4] {
             std::array::from_fn(|c| (1.0 - x) * a[c] + x * b[c])
         };
@@ -720,8 +903,8 @@ impl Bezier {
                 std::array::from_fn(|c| n * (level[1][c] - level[0][c])),
             )
         };
-        let along: Vec<([f64; 4], [f64; 4])> = (0..self.rows)
-            .map(|i| fold(self.net[i * self.cols..(i + 1) * self.cols].to_vec(), t))
+        let along: Vec<([f64; 4], [f64; 4])> = (0..rows)
+            .map(|i| fold(net[i * cols..(i + 1) * cols].to_vec(), t))
             .collect();
         let (value, across_u) = fold(along.iter().map(|r| r.0).collect(), s);
         let (across_v, _) = fold(along.iter().map(|r| r.1).collect(), s);
@@ -730,15 +913,120 @@ impl Bezier {
 
     /// Whether the patch runs further across u than across v, by its control points' spread.
     pub(crate) fn longer_in_u(&self) -> bool {
+        Self::longer_in_u_slice(self.rows, self.cols, &self.net)
+    }
+
+    /// Whether a homogeneous patch slice runs further across u than across v.
+    pub(crate) fn longer_in_u_slice(rows: usize, cols: usize, net: &[[f64; 4]]) -> bool {
         let point = |i: usize, j: usize| {
-            let q = self.net[i * self.cols + j];
-            Vec3::new(q[0] / q[3], q[1] / q[3], q[2] / q[3])
+            let q = net[i * cols + j];
+            let inv_w = 1.0 / q[3];
+            Vec3::new(q[0] * inv_w, q[1] * inv_w, q[2] * inv_w)
         };
-        let across_u = point(0, 0).dist(point(self.rows - 1, 0))
-            + point(0, self.cols - 1).dist(point(self.rows - 1, self.cols - 1));
-        let across_v = point(0, 0).dist(point(0, self.cols - 1))
-            + point(self.rows - 1, 0).dist(point(self.rows - 1, self.cols - 1));
+        let across_u = point(0, 0).dist(point(rows - 1, 0))
+            + point(0, cols - 1).dist(point(rows - 1, cols - 1));
+        let across_v = point(0, 0).dist(point(0, cols - 1))
+            + point(rows - 1, 0).dist(point(rows - 1, cols - 1));
         across_u >= across_v
+    }
+}
+
+/// Bernstein basis values `B_{i,n}(x)` for `len = n + 1 <= M`.
+#[inline]
+fn bernstein_val(len: usize, x: f64, val: &mut [f64; M]) {
+    let u = 1.0 - x;
+    match len {
+        0 => {}
+        1 => val[0] = 1.0,
+        2 => {
+            val[0] = u;
+            val[1] = x;
+        }
+        3 => {
+            val[0] = u * u;
+            val[1] = 2.0 * u * x;
+            val[2] = x * x;
+        }
+        4 => {
+            let u2 = u * u;
+            let x2 = x * x;
+            val[0] = u2 * u;
+            val[1] = 3.0 * u2 * x;
+            val[2] = 3.0 * u * x2;
+            val[3] = x2 * x;
+        }
+        _ => {
+            let n = len - 1;
+            val[0] = 1.0;
+            for deg in 1..=n {
+                val[deg] = val[deg - 1] * x;
+                for k in (1..deg).rev() {
+                    val[k] = val[k] * u + val[k - 1] * x;
+                }
+                val[0] *= u;
+            }
+        }
+    }
+}
+
+/// Bernstein basis values `B_{i,n}(x)` and derivatives `B'_{i,n}(x)` for `len = n + 1 <= M`.
+#[inline]
+fn bernstein_val_der(len: usize, x: f64, val: &mut [f64; M], der: &mut [f64; M]) {
+    let u = 1.0 - x;
+    match len {
+        0 => {}
+        1 => {
+            val[0] = 1.0;
+            der[0] = 0.0;
+        }
+        2 => {
+            val[0] = u;
+            val[1] = x;
+            der[0] = -1.0;
+            der[1] = 1.0;
+        }
+        3 => {
+            val[0] = u * u;
+            val[1] = 2.0 * u * x;
+            val[2] = x * x;
+            der[0] = -2.0 * u;
+            der[1] = 2.0 * (u - x);
+            der[2] = 2.0 * x;
+        }
+        4 => {
+            let u2 = u * u;
+            let x2 = x * x;
+            let ux2 = 2.0 * u * x;
+            val[0] = u2 * u;
+            val[1] = 3.0 * u2 * x;
+            val[2] = 3.0 * u * x2;
+            val[3] = x2 * x;
+            der[0] = -3.0 * u2;
+            der[1] = 3.0 * (u2 - ux2);
+            der[2] = 3.0 * (ux2 - x2);
+            der[3] = 3.0 * x2;
+        }
+        _ => {
+            let n = len - 1;
+            let mut prev = [0.0; M];
+            prev[0] = 1.0;
+            for deg in 1..n {
+                prev[deg] = prev[deg - 1] * x;
+                for k in (1..deg).rev() {
+                    prev[k] = prev[k] * u + prev[k - 1] * x;
+                }
+                prev[0] *= u;
+            }
+            let nf = n as f64;
+            val[0] = prev[0] * u;
+            der[0] = -nf * prev[0];
+            for k in 1..n {
+                val[k] = prev[k] * u + prev[k - 1] * x;
+                der[k] = nf * (prev[k - 1] - prev[k]);
+            }
+            val[n] = prev[n - 1] * x;
+            der[n] = nf * prev[n - 1];
+        }
     }
 }
 
@@ -5929,5 +6217,77 @@ pub(crate) mod tests {
         )
         .unwrap();
         assert_eq!(finite.breakpoints(-1.0, 1.0), vec![0.0]);
+    }
+
+    #[test]
+    fn bezier_slice_helpers_match_bernstein_and_de_casteljau_across_degrees() {
+        for (rows, cols) in [(2, 2), (3, 2), (3, 3), (4, 4), (6, 5), (M + 1, 3)] {
+            let mut net = Vec::with_capacity(rows * cols);
+            for i in 0..rows {
+                for j in 0..cols {
+                    let u = i as f64 / (rows - 1) as f64;
+                    let v = j as f64 / (cols - 1) as f64;
+                    let w = 1.0 + 0.1 * ((i + 2 * j) % 4) as f64;
+                    let x = (2.0 * u + 0.5 * v) * w;
+                    let y = (0.3 * u * u - 1.5 * v + 0.2 * u * v) * w;
+                    let z = (u - v).powi(2) * w;
+                    net.push([x, y, z, w]);
+                }
+            }
+            let (s, t) = (0.37, 0.62);
+            let full = Bezier::at_slice(rows, cols, &net, s, t);
+            let xy = Bezier::at_xy_slice(rows, cols, &net, s, t);
+            let pt = Bezier::at_point_slice(rows, cols, &net, s, t);
+            for c in 0..4 {
+                assert!((pt[c] - full[0][c]).abs() <= 1e-12);
+            }
+            for k in 0..3 {
+                assert!((xy[k][0] - full[k][0]).abs() <= 1e-12);
+                assert!((xy[k][1] - full[k][1]).abs() <= 1e-12);
+            }
+            // Check derivatives against central finite differences and slope bounds.
+            let h = 1e-6;
+            let fp_u = Bezier::at_point_slice(rows, cols, &net, s + h, t);
+            let fm_u = Bezier::at_point_slice(rows, cols, &net, s - h, t);
+            let fp_v = Bezier::at_point_slice(rows, cols, &net, s, t + h);
+            let fm_v = Bezier::at_point_slice(rows, cols, &net, s, t - h);
+            let slopes = Bezier::slopes_xy_slice(rows, cols, &net);
+            for c in 0..2 {
+                let du_fd = (fp_u[c] - fm_u[c]) / (2.0 * h);
+                let dv_fd = (fp_v[c] - fm_v[c]) / (2.0 * h);
+                assert!((xy[1][c] - du_fd).abs() <= 1e-6 * (1.0 + du_fd.abs()));
+                assert!((xy[2][c] - dv_fd).abs() <= 1e-6 * (1.0 + dv_fd.abs()));
+                assert!(xy[1][c] >= slopes[c][0].0 - 1e-10 && xy[1][c] <= slopes[c][0].1 + 1e-10);
+                assert!(xy[2][c] >= slopes[c][1].0 - 1e-10 && xy[2][c] <= slopes[c][1].1 + 1e-10);
+            }
+            // Check halves_into reproduces the parent patch at corresponding local parameters.
+            let mut first = vec![[0.0; 4]; net.len()];
+            let mut second = vec![[0.0; 4]; net.len()];
+            for across_u in [true, false] {
+                Bezier::halves_into(rows, cols, &net, across_u, &mut first, &mut second);
+                let (s0, t0) = if across_u { (0.25, 0.6) } else { (0.6, 0.25) };
+                let (s1, t1) = if across_u { (0.75, 0.6) } else { (0.6, 0.75) };
+                let p0 = Bezier::at_point_slice(rows, cols, &net, s0, t0);
+                let p1 = Bezier::at_point_slice(rows, cols, &net, s1, t1);
+                let q0 = Bezier::at_point_slice(
+                    rows,
+                    cols,
+                    &first,
+                    if across_u { 0.5 } else { 0.6 },
+                    if across_u { 0.6 } else { 0.5 },
+                );
+                let q1 = Bezier::at_point_slice(
+                    rows,
+                    cols,
+                    &second,
+                    if across_u { 0.5 } else { 0.6 },
+                    if across_u { 0.6 } else { 0.5 },
+                );
+                for c in 0..4 {
+                    assert!((p0[c] - q0[c]).abs() <= 1e-11);
+                    assert!((p1[c] - q1[c]).abs() <= 1e-11);
+                }
+            }
+        }
     }
 }
