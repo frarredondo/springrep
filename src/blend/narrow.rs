@@ -90,26 +90,55 @@ impl Narrow<'_> {
             return Err(self.unbuilt(pk, " that a concave round made with it covers or shortens"));
         }
         let rest = pick(&out, self.pairs, self.skip, false)?;
-        let [first, second] = self.o.edges;
-        let over = if self.sections[first].convex {
-            first
-        } else {
-            second
-        };
-        let with = if rest.len() > 1 {
-            ", made with the other convex edges picked,"
-        } else {
+        let n = usize::from(!self.sections[self.o.edges[0]].convex);
+        let over = &self.picked[self.o.edges[n]];
+        let others: Vec<Picked> = (rest.iter())
+            .filter(|pk| pk.pairs != over.pairs)
+            .cloned()
+            .collect();
+        let with = if others.is_empty() {
             ""
+        } else {
+            ", made with the other convex edges picked,"
         };
         let failed = |why: &str| {
             let why = format!("{with} run on over a concave round: {why}");
-            self.says(&self.picked[over], &why)
+            self.says(over, &why)
         };
         self.make(&out, rest).map_err(|e| match e {
             Error::Canceled => e,
-            Error::InvalidInput(why) => Error::InvalidInput(failed(&why)),
+            // The input is at fault where the ball has no room on the wall, or where another edge
+            // fails without this one. Otherwise the round is there and was not built.
+            Error::InvalidInput(why) if self.passes_wall(n) => Error::InvalidInput(failed(&why)),
+            Error::InvalidInput(why) => match self.make(&out, others) {
+                Err(e @ (Error::InvalidInput(_) | Error::Canceled)) => e,
+                _ => self.unbuilt(over, &format!("{with} run on over a concave round: {why}")),
+            },
             e => Error::Unsupported(failed(&e.to_string())),
         })
+    }
+
+    /// Whether the ball of the convex edge `n` of the two, rolling on over the concave one's round,
+    /// touches the wall past its end. The balls touch each other, so their centres are two radii
+    /// apart.
+    fn passes_wall(&self, n: usize) -> bool {
+        let (o, r) = (self.o, self.radius);
+        let side = |n: usize, k: usize| {
+            let s = &self.sections[o.edges[n]];
+            let frame = s.path.frame();
+            let (m, p) = (s.m[k], s.path.place_along(s.p, 0.5));
+            (p, frame.x * m.x + frame.y * m.y, frame.z)
+        };
+        let strip = self.picked[o.edges[0]].faces[o.sides[0]];
+        let wall = self.picked[o.edges[n]].faces[1 - o.sides[n]];
+        let (p, along, axis) = side(n, 1 - o.sides[n]);
+        let (q, inward, _) = side(1 - n, o.sides[1 - n]);
+        let inner = q + inward * o.widths[1 - n] + outward(self.body, strip, q) * r;
+        let from = p - outward(self.body, wall, p) * r - inner;
+        let from = from - axis * from.dot(axis);
+        let off = from.dot(along);
+        let touch = (off * off - from.dot(from) + 4.0 * r * r).sqrt() - off;
+        touch > span_along(self.body, wall, p, along).1 + tol::LINEAR
     }
 
     /// A ball too large for the strip rolls on the walls past the edges and the strip goes, as if
