@@ -1531,7 +1531,11 @@ its own edge does not meet, is refused: the face's boundary would cross itself.
   construction gives a vertex, its bevel lines' ends. It cuts a convex corner, and fills a concave
   one with a tool trimmed to the pocket's planes. Three points always span it; four or more must
   lie in it (an octahedron's apex), and a corner whose crossings do not (a pyramid's apex on a
-  rectangle) is refused.
+  rectangle) is refused. The plane may meet an edge past the edge's end, as it does by a short
+  edge or beside a slight kink, so long as the crossings themselves lie on the body: the corner's
+  face goes no further than they do. The tool is then only what the bevels leave past the plane,
+  and a bevel that would run past the end of another one's edge stops at the plane through the
+  corner and the line where the two cross.
 
 - **Over a smaller round** ([`blend/corner.rs`](../src/blend/corner.rs)). A fillet larger than a
   round it runs over, bent the same way (a plate's rim over its rounded corner, a pocket's floor

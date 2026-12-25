@@ -2453,7 +2453,7 @@ fn blend_settled(
                     continue;
                 }
                 if let Some((first, extra)) =
-                    corner_trims(body, &picked[*i], &sections[*i], &outlines[*i], v)?
+                    corner_trims(body, &picked[*i], &sections[*i], &outlines[*i], v, &[])?
                 {
                     ends[*i][end] = End::Trim(first);
                     beyonds[*i][end] = Ok(run::Beyond {
@@ -2902,19 +2902,26 @@ fn blend_settled(
                     let point = pairs.3 == Corner::Point;
                     let flat =
                         flat_corner::find(body, &picked, &sections, &outlines, at, v, point)?;
-                    for &i in at {
+                    for (k, &i) in at.iter().enumerate() {
                         let end = end_index(body, picked[i].edge, v);
-                        ends[i][end] =
-                            match corner_trims(body, &picked[i], &sections[i], &outlines[i], v)? {
-                                Some((first, extra)) => {
-                                    beyonds[i][end] = Ok(run::Beyond {
-                                        extra,
-                                        ..Default::default()
-                                    });
-                                    End::Trim(first)
-                                }
-                                None => free_end(body, &picked[i], &outlines[i], v)?,
-                            };
+                        let miters = flat.as_ref().map_or(&[][..], |flat| &flat.miters[k]);
+                        ends[i][end] = match corner_trims(
+                            body,
+                            &picked[i],
+                            &sections[i],
+                            &outlines[i],
+                            v,
+                            miters,
+                        )? {
+                            Some((first, extra)) => {
+                                beyonds[i][end] = Ok(run::Beyond {
+                                    extra,
+                                    ..Default::default()
+                                });
+                                End::Trim(first)
+                            }
+                            None => free_end(body, &picked[i], &outlines[i], v)?,
+                        };
                     }
                     flats.extend(flat);
                     cornered = true;
@@ -6979,22 +6986,24 @@ fn facing(b: &Brep, (origin, keep): (Point3, Vec3)) -> (usize, f64) {
 /// The end of a straight piece at a corner `v` where several planes besides its edge's own two
 /// meet, every edge there convex: the body there is the region inside all the corner's planes, so
 /// the piece runs past the vertex and is trimmed by each other plane, keeping the side its edge
-/// lies on. The trim that needs the longest run, and the rest. None at any other vertex.
+/// lies on. The trim that needs the longest run, and the rest. None at any other vertex. With
+/// `miters`, which a flat corner gives, convex or concave, the piece is trimmed by them too.
 fn corner_trims(
     body: &Brep,
     pk: &Picked,
     s: &Section,
     o: &Outline,
     v: VertexId,
+    miters: &[Clip],
 ) -> Result<Option<(Clip, Vec<Clip>)>> {
-    if !matches!(s.path, Path::Prism { .. }) || !s.convex {
+    if !matches!(s.path, Path::Prism { .. }) || (!s.convex && miters.is_empty()) {
         return Ok(None);
     }
     let others: Vec<FaceId> = faces_at(body, v)
         .into_iter()
         .filter(|f| !pk.faces.contains(f))
         .collect();
-    if others.len() < 2
+    if others.len() + miters.len() < 2
         || others
             .iter()
             .any(|&f| !matches!(body.face(f).surface, Surface::Plane(_)))
@@ -7005,7 +7014,7 @@ fn corner_trims(
         .coedge_ids()
         .filter(|&c| body.coedge_start(c) == v)
         .all(|c| run::convex(body, c) == Some(true));
-    if !all_convex {
+    if !all_convex && miters.is_empty() {
         return Ok(None);
     }
     let at = body.vertex(v).point;
@@ -7013,6 +7022,9 @@ fn corner_trims(
         .ok_or_else(|| Error::Numerical("an edge with no tangent".into()))?;
     let q = inward_point(body, pk.edge, v, o.radius);
     let mut clips: Vec<(f64, Clip)> = Vec::new();
+    for &miter in miters {
+        clips.push((overrun(o, &miter, at, along)?, miter));
+    }
     for f in others {
         let Surface::Plane(p) = &body.face(f).surface else {
             unreachable!("every other face is a plane");

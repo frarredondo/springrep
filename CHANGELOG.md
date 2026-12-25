@@ -28,6 +28,11 @@ A fillet beside a pocket, a slot or a post is refused where it would run
 straight on past a rim its ball should ride, and no longer puts a roof over
 the pocket or cuts under the post (#1049).
 
+Chamfers that close a corner flat are built where one of the edges there is
+too short for the corner's plane to meet it, as beside a slight kink, as long
+as the points where their bevels cross on the corner's faces lie on the body
+(#1066).
+
 A short edge of a carved sweep that runs from a swallowtail's tip to a
 corner standing within the tolerance off its sheet is drawn on its face
 no nearer the sheet than its ends are, so the face's border no longer
