@@ -6494,6 +6494,30 @@ fn over_strip(
         };
         (0..picked.len()).any(beside)
     });
+    // The faces past the strip's ends: a point on each, its normal there, and whether it falls away
+    // from the strip or stands on it.
+    let mut tips: Vec<(Point3, Vec3, Option<bool>)> = Vec::new();
+    for &c in &body.lp(body.face(strip).loops[0]).coedges {
+        let edge = body.coedge(c).edge;
+        if edge != first.edge && edge != second.edge {
+            let at = body.vertex(body.edge(edge).start).point;
+            let faces = body.edge_uses(edge).iter().map(|&c| body.coedge_face(c));
+            let falls = run::convex(body, c);
+            tips.extend(
+                faces
+                    .filter(|&f| f != strip)
+                    .map(|f| (at, outward(body, f, at), falls)),
+            );
+        }
+    }
+    // Whether the round passes over `q` on a wall: it runs on to those faces where they lean out.
+    let between = |s: &Section, q: Point3| {
+        let short = |&(at, d, falls): &(Point3, Vec3, Option<bool>)| {
+            let off = (q - at).dot(d);
+            falls.is_some_and(|falls| if falls { off } else { -off } < -tol::LINEAR)
+        };
+        in_section(s, q).1 || tips.iter().all(short)
+    };
     for (n, &wall) in walls.iter().enumerate() {
         let (p, along, _) = sides[n];
         if !crowded[n] && reach(n) > span_along(body, wall, p, along).1 + tol::LINEAR {
@@ -6521,7 +6545,7 @@ fn over_strip(
                 && !picked.iter().any(|pk| pk.edge == id)
                 && samples.chain(curve.extremes(along, t0, t1)).any(|t| {
                     let q = curve.eval(t);
-                    in_section(s, q).1 && (q - p).dot(along) < reach(n) - tol::LINEAR
+                    between(s, q) && (q - p).dot(along) < reach(n) - tol::LINEAR
                 })
         };
         let broken = body.face(wall).loops.iter().enumerate().any(|(i, &l)| {
@@ -6566,22 +6590,11 @@ fn over_strip(
         (sides[1].0, -sides[1].2),
         (touch[0], down),
     ];
-    let mut past = vec![(sides[0].0, outward(body, strip, sides[0].0))];
-    for &c in &body.lp(body.face(strip).loops[0]).coedges {
-        let edge = body.coedge(c).edge;
-        if edge != first.edge && edge != second.edge {
-            let at = body.vertex(body.edge(edge).start).point;
-            let end = body.edge_uses(edge).iter().map(|&c| body.coedge_face(c));
-            past.extend(
-                end.filter(|&f| f != strip)
-                    .map(|f| (at, outward(body, f, at))),
-            );
-        }
-    }
+    let top = (sides[0].0, outward(body, strip, sides[0].0));
     let clear = |f: FaceId| {
         let span = |(at, d): (Point3, Vec3)| span_along(body, f, at, d);
-        past.iter().all(|&p| span(p).1 <= tol::LINEAR)
-            || beside.iter().any(|&p| span(p).0 >= -tol::LINEAR)
+        let mut past = tips.iter().map(|&(at, d, _)| (at, d)).chain([top]);
+        past.all(|p| span(p).1 <= tol::LINEAR) || beside.iter().any(|&p| span(p).0 >= -tol::LINEAR)
     };
     let cut = (convex && !crowded && body.face_ids().all(|f| f == strip || clear(f)))
         .then(|| shaped::fillet_faces(body, walls[0], walls[1], radius, feature))
