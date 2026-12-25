@@ -198,10 +198,28 @@ fn widest(b: &Brep) -> f64 {
 impl Seeds {
     fn new(b: &Brep) -> Result<Arc<Seeds>> {
         let widest = widest(b);
-        if boxable(b, false) {
-            return Ok(Seeds::boxed(face_boxes(b), widest));
+        let mut box_faces = Vec::new();
+        let mut mesh_faces = Vec::new();
+        for f in b.face_ids() {
+            if face_is_boxable(b, f, false) {
+                box_faces.push(f);
+            } else {
+                mesh_faces.push(f);
+            }
         }
-        Seeds::meshed(b, widest)
+        if mesh_faces.is_empty() {
+            return Ok(Seeds::boxed(
+                box_faces
+                    .into_iter()
+                    .map(|f| (f, face_box_exact(b, f)))
+                    .collect(),
+                widest,
+            ));
+        }
+        if box_faces.is_empty() {
+            return Seeds::meshed(b, widest);
+        }
+        Seeds::hybrid(b, &box_faces, &mesh_faces, widest)
     }
 
     /// The seeds whose cells are the faces' boxes.
@@ -220,6 +238,53 @@ impl Seeds {
             reach,
             convex: OnceLock::new(),
         })
+    }
+
+    /// Hybrid seeds: exact boxes for analytic faces and seed-mesh triangles only for curved/spline
+    /// faces whose line intersection benefits from tight spatial subdivision.
+    fn hybrid(
+        b: &Brep,
+        box_faces: &[FaceId],
+        mesh_faces: &[FaceId],
+        widest: f64,
+    ) -> Result<Arc<Seeds>> {
+        let (m, options) = mesh::seed_mesh_faces(b, mesh_faces)?;
+        let mut face_of = vec![None; m.triangles.len()];
+        for (f, range) in &m.faces {
+            for k in range.clone() {
+                face_of[k] = Some(*f);
+            }
+        }
+        let mut cells = Vec::with_capacity(box_faces.len() + m.triangles.len());
+        let mut boxes = Vec::with_capacity(box_faces.len() + m.triangles.len());
+        let mut reach = Aabb::EMPTY;
+        for &f in box_faces {
+            let bb = face_box_exact(b, f);
+            reach.union(&bb);
+            boxes.push(bb);
+            cells.push((f, Cell::Box(bb)));
+        }
+        for (t, f) in m.triangles.iter().zip(face_of) {
+            let f = f.expect("every mesh triangle lies in its face's range");
+            let tri = t.map(|i| m.positions[i as usize]);
+            let mut bb = Aabb::EMPTY;
+            for p in tri {
+                bb.add(p);
+            }
+            reach.union(&bb);
+            boxes.push(bb);
+            cells.push((f, Cell::Tri(tri)));
+        }
+        let deflection = options.linear;
+        Ok(Arc::new(Seeds {
+            cells,
+            tree: Bvh::of_boxes(boxes),
+            deflection,
+            pad: (2.0 * deflection).max(2.0 * widest),
+            widest,
+            reach,
+            convex: OnceLock::new(),
+        }))
     }
 
     /// The seeds from the arena's seed mesh, its triangles the cells.
@@ -251,7 +316,7 @@ impl Seeds {
             cells,
             tree,
             deflection: seed.options.linear,
-            pad: 2.0 * seed.options.linear,
+            pad: (2.0 * seed.options.linear).max(2.0 * widest),
             widest,
             reach,
             convex: OnceLock::new(),
@@ -259,100 +324,89 @@ impl Seeds {
     }
 }
 
-/// Whether [`face_boxes`] bounds every face of `b`: where every face lies on a plane, cylinder,
-/// cone, sphere or torus, whose meeting with a line has a closed form, and no edge is a rational
-/// spline; or, with `splines`, also where faces lie on spline surfaces and edges are rational
-/// splines, which lie in the hulls of their control points as well.
-///
-/// Without `splines`, these are the arenas whose seeds are boxes: a face is searched along the
-/// whole stretch of a ray through its box at no more cost than through a triangle. A spline face
-/// is searched along such a stretch by the same exact intersection as along a triangle's,
-/// [`ray_meetings`], which cuts the surface into Bézier patches, drops each whose control points
-/// the line clears or whose stretch of the line lies beyond the range, and solves or halves the
-/// rest, within the same bound on its work: a longer stretch finds every crossing a shorter one
-/// does, at more cost. So an image falls back to boxes only where it cannot be meshed.
-fn boxable(b: &Brep, splines: bool) -> bool {
-    b.face_ids().all(|f| {
-        let face = b.face(f);
-        let surface = match &face.surface {
-            Surface::Plane(_) | Surface::Cylinder(_) | Surface::Sphere(_) | Surface::Torus(_) => {
-                true
-            }
-            Surface::Cone(c) => c.half_angle.cos().abs() > 1e-9,
-            Surface::Nurbs(_) => splines,
-            _ => false,
-        };
-        surface
-            && (splines
-                || face.loops.iter().all(|&lp| {
-                    b.lp(lp).coedges.iter().all(|&co| {
-                        let edge = b.edge(b.coedge(co).edge);
-                        !matches!(edge.curve, Some(Curve::Nurbs(_)))
-                    })
-                }))
-    })
+/// Whether [`face_box_exact`] bounds face `f` cleanly without needing per-triangle seeding: where
+/// `f` lies on a plane, cylinder, cone, sphere or torus, whose meeting with a line has a closed
+/// form, and no edge is a rational spline; or, with `splines`, also where `f` lies on a spline
+/// surface or has rational spline edges, which lie in the hulls of their control points as well.
+fn face_is_boxable(b: &Brep, f: FaceId, splines: bool) -> bool {
+    let face = b.face(f);
+    let surface = match &face.surface {
+        Surface::Plane(_) | Surface::Cylinder(_) | Surface::Sphere(_) | Surface::Torus(_) => true,
+        Surface::Cone(c) => c.half_angle.cos().abs() > 1e-9,
+        Surface::Nurbs(_) => splines,
+        _ => false,
+    };
+    surface
+        && (splines
+            || face.loops.iter().all(|&lp| {
+                b.lp(lp).coedges.iter().all(|&co| {
+                    let edge = b.edge(b.coedge(co).edge);
+                    !matches!(edge.curve, Some(Curve::Nurbs(_)))
+                })
+            }))
 }
 
-/// Each face's box, for an arena [`boxable`] bounds. The box holds the face's edges, at their ends
-/// and coordinate extremes or, for a spline or a rational spline, its control points, and for a
-/// sphere, a torus or a spline surface the whole surface: a plane face lies in the convex hull of
-/// its edges, a cylinder or cone face is ruled by lines along which each coordinate peaks at the
-/// face's boundary, and a spline surface or curve lies in the convex hull of its control points,
-/// its weights being positive (Piegl and Tiller, *The NURBS Book*, 2nd ed., 1997, §4.2, §4.4).
-fn face_boxes(b: &Brep) -> Vec<(FaceId, Aabb)> {
+/// One face's exact bounding box, for a face [`face_is_boxable`] bounds. The box holds the face's
+/// edges, at their ends and coordinate extremes or, for a spline or a rational spline, its control
+/// points, and for a sphere, a torus or a spline surface the whole surface: a plane face lies in
+/// the convex hull of its edges, a cylinder or cone face is ruled by lines along which each
+/// coordinate peaks at the face's boundary, and a spline surface or curve lies in the convex hull
+/// of its control points, its weights being positive (Piegl and Tiller, *The NURBS Book*, 2nd ed.,
+/// 1997, §4.2, §4.4).
+fn face_box_exact(b: &Brep, f: FaceId) -> Aabb {
     let axes = [Vec3::X, Vec3::Y, Vec3::Z];
-    b.face_ids()
-        .map(|f| {
-            let face = b.face(f);
-            let mut bb = Aabb::EMPTY;
-            match &face.surface {
-                Surface::Nurbs(ns) => ns.control_points().iter().for_each(|&q| bb.add(q)),
-                Surface::Sphere(s) => {
-                    let r = Vec3::new(s.radius, s.radius, s.radius);
-                    bb.add(s.frame.origin - r);
-                    bb.add(s.frame.origin + r);
-                }
-                Surface::Torus(t) => {
-                    // Across its axis as far as the outer equator, along it the tube's radius.
-                    let z = t.frame.z;
-                    let k = [z.x, z.y, z.z].map(|a| {
-                        (t.major + t.minor) * (1.0 - a * a).max(0.0).sqrt() + t.minor * a.abs()
-                    });
-                    let r = Vec3::new(k[0], k[1], k[2]);
-                    bb.add(t.frame.origin - r);
-                    bb.add(t.frame.origin + r);
-                }
-                // A plane, cylinder or cone face: its edges bound it.
-                _ => {}
+    let face = b.face(f);
+    let mut bb = Aabb::EMPTY;
+    match &face.surface {
+        Surface::Nurbs(ns) => ns.control_points().iter().for_each(|&q| bb.add(q)),
+        Surface::Sphere(s) => {
+            let r = Vec3::new(s.radius, s.radius, s.radius);
+            bb.add(s.frame.origin - r);
+            bb.add(s.frame.origin + r);
+        }
+        Surface::Torus(t) => {
+            // Across its axis as far as the outer equator, along it the tube's radius.
+            let z = t.frame.z;
+            let k = [z.x, z.y, z.z]
+                .map(|a| (t.major + t.minor) * (1.0 - a * a).max(0.0).sqrt() + t.minor * a.abs());
+            let r = Vec3::new(k[0], k[1], k[2]);
+            bb.add(t.frame.origin - r);
+            bb.add(t.frame.origin + r);
+        }
+        // A plane, cylinder or cone face: its edges bound it.
+        _ => {}
+    }
+    for &lp in &face.loops {
+        for &co in &b.lp(lp).coedges {
+            let edge = b.edge(b.coedge(co).edge);
+            bb.add(b.vertex(edge.start).point);
+            bb.add(b.vertex(edge.end).point);
+            let Some(c) = &edge.curve else { continue };
+            // A spline lies in the convex hull of its control points.
+            if let Curve::Nurbs(n) = c {
+                n.control_points().iter().for_each(|&q| bb.add(q));
+                continue;
             }
-            for &lp in &face.loops {
-                for &co in &b.lp(lp).coedges {
-                    let edge = b.edge(b.coedge(co).edge);
-                    bb.add(b.vertex(edge.start).point);
-                    bb.add(b.vertex(edge.end).point);
-                    let Some(c) = &edge.curve else { continue };
-                    // A spline lies in the convex hull of its control points.
-                    if let Curve::Nurbs(n) = c {
-                        n.control_points().iter().for_each(|&q| bb.add(q));
-                        continue;
-                    }
-                    if let Some(s) = c.spline() {
-                        s.control_points().iter().for_each(|&q| bb.add(q));
-                        continue;
-                    }
-                    let (t0, t1) = edge.range;
-                    bb.add(c.eval(t0));
-                    bb.add(c.eval(t1));
-                    for ax in axes {
-                        for t in c.extremes(ax, t0, t1) {
-                            bb.add(c.eval(t));
-                        }
-                    }
+            if let Some(s) = c.spline() {
+                s.control_points().iter().for_each(|&q| bb.add(q));
+                continue;
+            }
+            let (t0, t1) = edge.range;
+            bb.add(c.eval(t0));
+            bb.add(c.eval(t1));
+            for ax in axes {
+                for t in c.extremes(ax, t0, t1) {
+                    bb.add(c.eval(t));
                 }
             }
-            (f, bb)
-        })
-        .collect()
+        }
+    }
+    bb
+}
+
+/// Each face's box, for an arena whose faces [`face_is_boxable`] bounds.
+fn face_boxes(b: &Brep) -> Vec<(FaceId, Aabb)> {
+    b.face_ids().map(|f| (f, face_box_exact(b, f))).collect()
 }
 
 impl<'a> Rays<'a> {
@@ -402,11 +456,11 @@ impl<'a> Rays<'a> {
     /// Whether these rays put off building the arena's seeds until a point or a ray needs them:
     /// where the arena is an affine image whose source settles points (see [`mapped`]), and its
     /// faces' boxes can stand in for its mesh should that fail, which the planes and spline
-    /// surfaces an image's faces lie on always can ([`boxable`]). A point the source settles
+    /// surfaces an image's faces lie on always can ([`face_is_boxable`]). A point the source settles
     /// then needs no mesh of the image, and every other answer is the one the seeds give as if
     /// built at once: they are the same seeds, the arena's, built by the same call.
     fn puts_off_seeds(&self) -> bool {
-        self.mapped.is_some() && boxable(self.b, true)
+        self.mapped.is_some() && self.b.face_ids().all(|f| face_is_boxable(self.b, f, true))
     }
 
     /// The arena's seeds, built now if put off: those every ray of the arena shares, or, where an
@@ -417,7 +471,7 @@ impl<'a> Rays<'a> {
             match self.b.arena().rays.get_or_init(|| Seeds::new(self.b)) {
                 Ok(seeds) => seeds.clone(),
                 // Only rays that put their seeds off come here, `new` having failed for any
-                // other, and those [`boxable`] has bounded.
+                // other, and those [`face_is_boxable`] has bounded.
                 Err(_) => Seeds::boxed(face_boxes(self.b), widest(self.b)),
             }
         })
@@ -767,30 +821,74 @@ impl<'a> Rays<'a> {
         near: &[usize],
     ) -> (Vec<FaceSpanGroup>, Vec<(f64, f64)>) {
         let seeds = self.seeds();
-        let pad = seeds.pad;
-        let (s0, s1) = (t0 - pad, t1 + pad);
-        let (a, z) = (o + d * s0, o + d * s1);
+        let tri_pad = (2.0 * seeds.deflection).max(2.0 * seeds.widest);
+        let box_pad = 2.0 * seeds.widest;
+        let (s0_tri, s1_tri) = (t0 - tri_pad, t1 + tri_pad);
+        let (s0_box, s1_box) = (t0 - box_pad, t1 + box_pad);
+        let (a_tri, z_tri) = (o + d * s0_tri, o + d * s1_tri);
+        let ortho = (seeds.deflection > 0.0).then(|| {
+            let e1 = d.any_perpendicular();
+            (e1, d.cross(e1))
+        });
         let mut raw: Vec<(FaceId, f64, f64)> = Vec::with_capacity(near.len());
         for &k in near {
             let (f, cell) = &seeds.cells[k];
             let (lo, hi) = match cell {
                 Cell::Tri(tri) => {
-                    if segment_triangle(a, z, tri).0 > pad {
+                    let r0 = tri[0] - o;
+                    let r1 = tri[1] - o;
+                    let r2 = tri[2] - o;
+                    let t_a = r0.dot(d);
+                    let t_b = r1.dot(d);
+                    let t_c = r2.dot(d);
+                    let along_lo = t_a.min(t_b).min(t_c);
+                    let along_hi = t_a.max(t_b).max(t_c);
+                    if along_hi < s0_tri - tri_pad || along_lo > s1_tri + tri_pad {
+                        continue;
+                    }
+                    let mut hit_inside = false;
+                    if let Some((e1, e2)) = ortho {
+                        let u0 = r0.dot(e1);
+                        let u1 = r1.dot(e1);
+                        let u2 = r2.dot(e1);
+                        if u0.max(u1).max(u2) < -tri_pad || u0.min(u1).min(u2) > tri_pad {
+                            continue;
+                        }
+                        let v0 = r0.dot(e2);
+                        let v1 = r1.dot(e2);
+                        let v2 = r2.dot(e2);
+                        if v0.max(v1).max(v2) < -tri_pad || v0.min(v1).min(v2) > tri_pad {
+                            continue;
+                        }
+                        if along_lo >= s0_tri && along_hi <= s1_tri {
+                            let c0 = u1 * v0 - v1 * u0;
+                            let c1 = u2 * v1 - v2 * u1;
+                            let c2 = u0 * v2 - v0 * u2;
+                            if (c0 >= 0.0 && c1 >= 0.0 && c2 >= 0.0)
+                                || (c0 <= 0.0 && c1 <= 0.0 && c2 <= 0.0)
+                            {
+                                hit_inside = true;
+                            }
+                        }
+                    }
+                    if !hit_inside && segment_triangle(a_tri, z_tri, tri).0 > tri_pad {
                         continue;
                     }
                     // The surface over this triangle lies within the deflection of it, so the ray
                     // can meet it only this far past the triangle's own reach along the ray.
-                    let along = tri.map(|v| (v - o).dot(d));
-                    let lo = along.iter().copied().fold(f64::INFINITY, f64::min) - pad;
-                    let hi = along.iter().copied().fold(f64::NEG_INFINITY, f64::max) + pad;
-                    (lo, hi)
+                    (
+                        (along_lo - tri_pad).max(s0_tri),
+                        (along_hi + tri_pad).min(s1_tri),
+                    )
                 }
-                Cell::Box(bb) => match through_box(o, d, bb, pad) {
-                    Some(span) => span,
+                Cell::Box(bb) => match through_box(o, d, bb, box_pad) {
+                    Some((lo, hi)) => (lo.max(s0_box), hi.min(s1_box)),
                     None => continue,
                 },
             };
-            raw.push((*f, lo.max(s0), hi.min(s1)));
+            if lo <= hi {
+                raw.push((*f, lo, hi));
+            }
         }
         if raw.is_empty() {
             return (Vec::new(), Vec::new());
@@ -1762,5 +1860,146 @@ mod tests {
             built_full, 40,
             "expected full crossings to touch all 40 Z faces"
         );
+    }
+
+    #[test]
+    fn hybrid_seeds_box_analytic_faces_and_match_meshed_on_mixed_solid() {
+        let block = primitive::block(&Frame::WORLD, Vec3::new(10.0, 8.0, 6.0), "b").unwrap();
+        let ellipsoid = primitive::ellipsoid(
+            &Frame::WORLD.translated(Vec3::new(8.0, 4.0, 3.0)),
+            Vec3::new(3.5, 2.5, 2.0),
+            "e",
+        )
+        .unwrap();
+        let mixed = boolean::union(&block, &ellipsoid).unwrap();
+        let mut hybrid = Rays::new(&mixed).unwrap();
+        hybrid.convex = OnceCell::from(None);
+
+        let mut meshed = Rays::new(&mixed).unwrap();
+        meshed.seeds = OnceCell::from(Seeds::meshed(&mixed, widest(&mixed)).unwrap());
+        meshed.convex = OnceCell::from(None);
+
+        // Pin exact closed-form axis hits through the block face (x = 0) and ellipsoid tip (x = 11.5).
+        let axis_hits = hybrid
+            .cast(Point3::new(-5.0, 4.0, 3.0), Vec3::X, (0.0, 30.0))
+            .unwrap();
+        assert_eq!(axis_hits.len(), 2, "expected entry + exit: {axis_hits:?}");
+        assert!((axis_hits[0].t - 5.0).abs() <= tol::LINEAR);
+        assert!((axis_hits[1].t - 16.5).abs() <= tol::LINEAR);
+
+        // Pin exact closed-form Z hits through the protruding ellipsoid cap at x = 10.5.
+        let half_z = 2.0 * (1.0 - (2.5_f64 / 3.5).powi(2)).sqrt();
+        let cap_hits = hybrid
+            .cast(Point3::new(10.5, 4.0, -5.0), Vec3::Z, (0.0, 20.0))
+            .unwrap();
+        assert_eq!(cap_hits.len(), 2, "expected cap entry + exit: {cap_hits:?}");
+        assert!((cap_hits[0].t - (8.0 - half_z)).abs() <= tol::LINEAR);
+        assert!((cap_hits[1].t - (8.0 + half_z)).abs() <= tol::LINEAR);
+
+        // Hybrid seeds box analytic faces instead of meshing the entire solid.
+        let hybrid_cells = &hybrid.seeds().cells;
+        let has_box = hybrid_cells.iter().any(|(_, c)| matches!(c, Cell::Box(_)));
+        let has_tri = hybrid_cells.iter().any(|(_, c)| matches!(c, Cell::Tri(_)));
+        assert!(has_box && has_tri, "expected hybrid box+tri seeds");
+        assert!(
+            hybrid_cells.len() < meshed.seeds().cells.len(),
+            "expected fewer hybrid cells ({}) than meshed ({})",
+            hybrid_cells.len(),
+            meshed.seeds().cells.len()
+        );
+
+        let bb = measure::bbox(&mixed);
+        let middle = (bb.min + bb.max) * 0.5;
+        let size = bb.diagonal();
+        for (k, o) in spread(&mixed, 150).into_iter().enumerate() {
+            let d = DIRECTIONS[k % DIRECTIONS.len()];
+            let d = (middle - o + Vec3::from_array(d)).unit().unwrap();
+            let x = hybrid.cast(o, d, (0.0, 100.0)).unwrap();
+            let y = meshed.cast(o, d, (0.0, 100.0)).unwrap();
+            assert_eq!(x.len(), y.len(), "from {o:?}: {x:?} vs {y:?}");
+            assert!(
+                x.iter()
+                    .zip(&y)
+                    .all(|(a, b)| (a.t - b.t).abs() <= 1e-9 * size),
+                "from {o:?}: {x:?} vs {y:?}"
+            );
+            assert_eq!(
+                hybrid.any_crossing(o, d, (0.0, 100.0), |_| true),
+                !y.is_empty()
+            );
+        }
+    }
+
+    #[test]
+    fn curved_tolerant_solid_pads_triangles_by_widest_and_matches_closed_form() {
+        // Curved NURBS solid with edge tolerances raised above mesh deflection: both `pad` and
+        // `tri_pad` must keep `2 * widest` so boundary-tolerant rays agree with closed forms.
+        let mut ell = primitive::ellipsoid(&Frame::WORLD, Vec3::new(3.0, 2.0, 2.0), "ell").unwrap();
+        for e in ell.edge_ids().collect::<Vec<_>>() {
+            ell.set_edge_tolerance(e, 0.25);
+        }
+        let rays = Rays::new(&ell).unwrap();
+        let seeds = rays.seeds();
+        assert!(
+            seeds.widest > seeds.deflection,
+            "expected widest ({}) > deflection ({})",
+            seeds.widest,
+            seeds.deflection
+        );
+        assert!(
+            seeds.pad >= 2.0 * seeds.widest,
+            "expected pad ({}) >= 2 * widest ({})",
+            seeds.pad,
+            2.0 * seeds.widest
+        );
+        // A ray passing 0.1 outside the ellipsoid equator lies past `2 * deflection` but well
+        // inside `2 * widest`; `face_spans` must keep the curved face's triangles rather than
+        // pruning them with deflection alone.
+        let mut near = Vec::new();
+        let graze_o = Point3::new(-10.0, 2.1, 0.0);
+        seeds
+            .tree
+            .along(graze_o, Vec3::X, (0.0, 20.0), seeds.pad, &mut near);
+        let (graze_faces, _) = rays.face_spans(graze_o, Vec3::X, (0.0, 20.0), &near);
+        assert!(
+            !graze_faces.is_empty(),
+            "expected curved triangles within 2 * widest to survive face_spans"
+        );
+        for k in -10i32..=10 {
+            let y = 0.2 * k as f64;
+            let o = Point3::new(-10.0, y, 0.0);
+            let d = Vec3::X;
+            let hits = rays.crossings(o, d, (0.0, 20.0));
+            if k.abs() < 10 {
+                let dx = 3.0 * (1.0 - (y / 2.0).powi(2)).sqrt();
+                assert_eq!(hits.len(), 2, "at y={y}: {hits:?}");
+                assert!((hits[0].t - (10.0 - dx)).abs() <= tol::LINEAR);
+                assert!((hits[1].t - (10.0 + dx)).abs() <= tol::LINEAR);
+            }
+            let got = rays.any_crossing(o, d, (0.0, 20.0), |_| true);
+            assert_eq!(got, !hits.is_empty(), "mismatch at y={y}");
+        }
+
+        // Also check a hybrid solid (analytic block + curved ellipsoid) with widened tolerances.
+        let block = primitive::block(&Frame::WORLD, Vec3::new(10.0, 8.0, 6.0), "b").unwrap();
+        let bulge = primitive::ellipsoid(
+            &Frame::WORLD.translated(Vec3::new(8.0, 4.0, 3.0)),
+            Vec3::new(3.5, 2.5, 2.0),
+            "e",
+        )
+        .unwrap();
+        let mut mixed = boolean::union(&block, &bulge).unwrap();
+        for e in mixed.edge_ids().collect::<Vec<_>>() {
+            mixed.set_edge_tolerance(e, 0.25);
+        }
+        let mixed_rays = Rays::new(&mixed).unwrap();
+        assert!(mixed_rays.seeds().pad >= 2.0 * mixed_rays.seeds().widest);
+        for dy in [-2.6, -2.4, -1.5, 0.0, 1.5, 2.4, 2.6] {
+            let o = Point3::new(-5.0, 4.0 + dy, 3.0);
+            let d = Vec3::X;
+            let hits = mixed_rays.crossings(o, d, (0.0, 30.0));
+            let any = mixed_rays.any_crossing(o, d, (0.0, 30.0), |_| true);
+            assert_eq!(any, !hits.is_empty(), "mixed tolerant mismatch at dy={dy}");
+        }
     }
 }

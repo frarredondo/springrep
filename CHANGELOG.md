@@ -14,6 +14,10 @@ A ray that grazes the outer rim of a torus within the tolerance always
 touches it there, so a drawing no longer shows scraps of an edge that lies
 behind a ring or a round, on the line of its outline (#1070).
 
+Preparing rays on a body with both analytic and curved faces now meshes only the
+curved faces while bounding each analytic face with a single box, and prunes
+seed triangles in the plane across the ray before distance checks (#1070).
+
 Drawing a scene stops looking along a line of sight at the first face that
 hides the point, so scenes of stacked bodies are drawn sooner (#1070).
 

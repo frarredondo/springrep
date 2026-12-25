@@ -131,6 +131,19 @@ pub(crate) fn seed_mesh(b: &Brep) -> Result<Arc<SeedMesh>> {
     b.arena().seed.get_or_init(build).clone()
 }
 
+/// Builds a seed mesh covering only `faces` of `b`, using the same seeding deflection ladder as
+/// [`seed_mesh`].
+pub(crate) fn seed_mesh_faces(b: &Brep, faces: &[FaceId]) -> Result<(Mesh, MeshOptions)> {
+    let mut err = None;
+    for options in SEEDS.iter().map(|o| seeding(o, b)) {
+        match tessellate_faces(b, faces, &options) {
+            Ok(mesh) => return Ok((mesh, options)),
+            Err(e) => err = Some(e),
+        }
+    }
+    Err(err.expect("a mesh was tried"))
+}
+
 /// The parameters at which an edge's curve is sampled.
 pub fn edge_params(curve: &Curve, t0: f64, t1: f64, opt: &MeshOptions) -> Vec<f64> {
     match curve {
