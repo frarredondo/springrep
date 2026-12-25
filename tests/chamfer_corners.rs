@@ -293,6 +293,64 @@ fn a_flat_corner_on_a_short_upright_leaves_the_floor_and_the_opening() {
     close(measure::volume(&got), 2000.0 - 100.0 * h + takes);
 }
 
+#[test]
+fn a_crossing_on_another_face_does_not_hold_a_flat_corner() {
+    // A plate thinner than the setback, whose bevels cross below its two sides, on fins that stand
+    // under it in those sides' planes, clear of the corner.
+    for h in [0.9, 0.99] {
+        let parts = [
+            boxed([0.0; 3], [10.0, 10.0, h], "plate"),
+            boxed([2.0, 2.0, -1.0], [8.0, 8.0, 0.0], "under"),
+            boxed([0.0, 0.0, -1.0], [2.0, 2.0, -0.5], "bridge"),
+            boxed([0.5, -0.5, -0.5], [1.5, 0.0, 0.0], "front"),
+            boxed([-0.5, 0.5, -0.5], [0.0, 1.5, 0.0], "left"),
+        ];
+        let body = parts.into_iter().reduce(|a, b| union(&a, &b).unwrap());
+        let body = body.unwrap();
+        for p in [[1.0, 0.0, h - 1.0], [0.0, 1.0, h - 1.0]] {
+            let (_, off) = measure::face_at(&body, Point3::new(p[0], p[1], p[2])).unwrap();
+            assert!(off <= 1e-9, "{off} from the body");
+        }
+        let three = [[5.0, 0.0, h], [0.0, 5.0, h], [0.0, 0.0, h / 2.0]]
+            .map(|p| Point3::new(p[0], p[1], p[2]));
+        let refused = bevelled(&body, &edges_at(&body, &three), 1.0, Corner::Flat);
+        assert!(
+            matches!(&refused, Err(Error::Unsupported(why)) if why.contains("runs past the end")),
+            "{refused:?}"
+        );
+    }
+}
+
+#[test]
+fn a_flat_corner_beside_a_wall_leaves_it_where_another_runs_past_an_edge() {
+    // Two posts on a plate, 1½ and 3 high, and a wall 0.2 from the higher one's corner, all in one
+    // call: only the lower one's plane runs past its upright, and the wall is left whole.
+    let parts = [
+        boxed([0.0; 3], [40.0, 30.0, 5.0], "plate"),
+        boxed([2.0, 5.0, 5.0], [12.0, 15.0, 6.5], "low"),
+        boxed([25.0, 10.0, 5.0], [35.0, 20.0, 8.0], "high"),
+        boxed([19.8, 7.0, 5.0], [24.8, 23.0, 13.0], "wall"),
+    ];
+    let body = parts.into_iter().reduce(|a, b| union(&a, &b).unwrap());
+    let body = body.unwrap();
+    let picks = [
+        [7.0, 5.0, 6.5],
+        [2.0, 10.0, 6.5],
+        [2.0, 5.0, 5.75],
+        [30.0, 10.0, 8.0],
+        [25.0, 15.0, 8.0],
+        [25.0, 10.0, 6.5],
+    ]
+    .map(|p| Point3::new(p[0], p[1], p[2]));
+    let got = bevelled(&body, &edges_at(&body, &picks), 1.0, Corner::Flat).unwrap();
+    sound(&got);
+    let takes = |h: f64| 9.0 + (h - 1.0) / 2.0 + 5.0 / 6.0;
+    close(
+        measure::volume(&got),
+        6000.0 + 150.0 + 300.0 + 640.0 - takes(1.5) - takes(3.0),
+    );
+}
+
 /// What the convex `body` keeps of a corner at `p`, whose three edges leave along `along`, once
 /// each is bevelled `d` and the corner closed flat: what lies short of the four planes.
 fn flat_cut(body: &Brep, p: Point3, along: [Vec3; 3], d: f64) -> Brep {
