@@ -193,9 +193,10 @@ pub(super) fn find(
         others
             .filter(|&(j, _)| past_end && j != k)
             .filter(|&(_, (_, &(d, length)))| n.dot(d) * (length - tol::LINEAR) < 1.0)
-            .map(|(_, (&m, _))| Clip::Plane {
+            .filter_map(|(_, (&m, _))| (m - n).unit())
+            .map(|keep| Clip::Plane {
                 origin: corner,
-                keep: m - n,
+                keep,
             })
             .collect()
     };
