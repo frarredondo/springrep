@@ -383,6 +383,28 @@ fn a_round_does_not_run_over_a_walls_outline() {
     }
 }
 
+/// Where the ridge's end leans out its walls run on past the end of the face between them, and so
+/// does the round. A ledge there is in its way too.
+#[test]
+fn a_round_does_not_run_over_a_ledge_past_the_end_of_the_face() {
+    // The end is at z = 8 on top and half the depth further on below.
+    let across = Frame::new(Vec3::new(-9.0, 0.0, 0.0), Vec3::X, Vec3::Z).unwrap();
+    let lean = [(8.0, 0.0), (4.0, -8.0), (30.0, -8.0), (30.0, 44.0)].map(|(z, d)| Vec2::new(z, d));
+    let lean = extrude(
+        &Profile::polygon(&lean, &["a", "b", "c", "d"]),
+        &across,
+        18.0,
+        "w",
+    );
+    let long = boolean::difference(&ridge(60.0, 60.0), &lean.unwrap()).unwrap();
+    let at = Frame::WORLD.translated(Vec3::new(1.2, -3.0, 8.1));
+    let ledge = primitive::block(&at, Vec3::new(5.8, 1.5, 0.5), "b").unwrap();
+    let body = boolean::union(&long, &ledge).unwrap();
+    assert_eq!(check(&body), []);
+    let edges = [-1.0, 1.0].map(|x| edge_at(&body, Vec3::new(x, 0.0, 4.0)).unwrap().0);
+    unsupported(&body, &edges, 3.0, "runs over an edge of face p.s");
+}
+
 /// An opening inside a wall does not break its outline, and the round is made on over it, as one
 /// over a single edge is: it takes off what the opening left of the same section.
 #[test]
