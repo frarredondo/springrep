@@ -1,0 +1,345 @@
+//! A fillet of both long edges of a flat face, by a ball too large for the two rounds to lie side
+//! by side on it. Between two outside corners whose walls lean out, or two inside corners whose
+//! walls lean back, the ball touches both walls past the face and leaves one round in its place.
+//! Where the walls close in no ball fits. At a step the inside round is made first and the outside
+//! one runs on over it, as at a corner. Every expected volume is the section's closed form.
+
+use springrep::{
+    Error,
+    blend::{fillet_edges, fillet_radii},
+    boolean,
+    check::check,
+    math::{Frame, Vec2, Vec3},
+    measure::{edge_at, volume},
+    pick::faces_named,
+    primitive,
+    profile::Profile,
+    sweep::extrude,
+    topo::{Brep, EdgeId},
+};
+use std::f64::consts::{FRAC_PI_4, PI};
+
+const LENGTH: f64 = 10.0;
+
+/// The bar of section `points`, the face from each point to the next named `s` and its index.
+fn bar(points: &[(f64, f64)]) -> Brep {
+    let points: Vec<Vec2> = points.iter().map(|&(x, y)| Vec2::new(x, y)).collect();
+    let names: Vec<String> = (0..points.len()).map(|i| format!("s{i}")).collect();
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    let section = Profile::polygon(&points, &names);
+    extrude(&section, &Frame::WORLD, LENGTH, "p").unwrap()
+}
+
+fn edge(body: &Brep, x: f64, y: f64, z: f64) -> EdgeId {
+    let (edge, off) = edge_at(body, Vec3::new(x, y, z)).unwrap();
+    assert!(off < 1e-9, "no edge at {x} {y} {z}");
+    edge
+}
+
+/// The edges at the ends of a face from (-1, 0) to (1, 0).
+fn both(body: &Brep) -> [EdgeId; 2] {
+    [-1.0, 1.0].map(|x| edge(body, x, 0.0, LENGTH / 2.0))
+}
+
+#[track_caller]
+fn adds(body: &Brep, out: &Brep, want: f64) {
+    assert_eq!(check(out), []);
+    let got = volume(out) - volume(body);
+    assert!((got - want).abs() < 1e-8 * volume(body), "{got} {want}");
+}
+
+#[track_caller]
+fn no_room(body: &Brep, edges: &[EdgeId], r: f64, why: &str) {
+    match fillet_edges(body, edges, r, "f") {
+        Err(Error::InvalidInput(said)) => assert!(said.contains(why), "{said}"),
+        other => panic!("{r}: expected a refusal, got {:?}", other.map(|_| ())),
+    }
+}
+
+#[track_caller]
+fn unsupported(body: &Brep, edges: &[EdgeId], r: f64, why: &str) {
+    match fillet_edges(body, edges, r, "f") {
+        Err(Error::Unsupported(said)) => assert!(said.contains(why), "{said}"),
+        other => panic!("{r}: expected a refusal, got {:?}", other.map(|_| ())),
+    }
+}
+
+/// What a round takes off, or fills in, where a wall turns by `turn`.
+fn spandrel(r: f64, turn: f64) -> f64 {
+    r * r * ((turn / 2.0).tan() - turn / 2.0)
+}
+
+/// What one round over a face 2 wide takes off or fills in, the walls turning from the face by
+/// `a` and `b`: the round of the corner the walls meet in, less the triangle over the face.
+fn one_round(r: f64, a: f64, b: f64) -> f64 {
+    spandrel(r, a + b) - 2.0 * a.sin() * b.sin() / (a + b).sin()
+}
+
+/// Walls 8 long that turn from the face by `a` and `b`, in degrees, below it.
+fn ridge(a: f64, b: f64) -> Brep {
+    let (a, b) = (a.to_radians(), b.to_radians());
+    let left = (-1.0 - 8.0 * a.cos(), -8.0 * a.sin());
+    let right = (1.0 + 8.0 * b.cos(), -8.0 * b.sin());
+    bar(&[
+        (-1.0, 0.0),
+        (left.0, left.1),
+        (left.0, -9.0),
+        (right.0, -9.0),
+        right,
+        (1.0, 0.0),
+    ])
+}
+
+/// The same walls above the face, in a block.
+fn valley(a: f64, b: f64) -> Brep {
+    let (a, b) = (a.to_radians(), b.to_radians());
+    let left = -1.0 - 8.0 * a.cos() / a.sin();
+    let right = 1.0 + 8.0 * b.cos() / b.sin();
+    bar(&[
+        (-30.0, -30.0),
+        (30.0, -30.0),
+        (30.0, 8.0),
+        (right, 8.0),
+        (1.0, 0.0),
+        (-1.0, 0.0),
+        (left, 8.0),
+        (-30.0, 8.0),
+    ])
+}
+
+/// The radius at which the two rounds touch on the face.
+fn contact(a: f64, b: f64) -> f64 {
+    2.0 / ((a / 2.0).to_radians().tan() + (b / 2.0).to_radians().tan())
+}
+
+#[test]
+fn walls_that_close_in_leave_the_ball_no_room() {
+    let body = bar(&[(-0.5, -4.0), (0.5, -4.0), (1.0, 0.0), (-1.0, 0.0)]);
+    for r in [0.9, 1.1, 1.2, 3.0] {
+        no_room(&body, &both(&body), r, "does not fit between faces");
+    }
+    let turn = PI - 8.0_f64.atan();
+    let out = fillet_edges(&body, &both(&body), 0.85, "f").unwrap();
+    adds(&body, &out, -2.0 * LENGTH * spandrel(0.85, turn));
+
+    let body = bar(&[(-3.0, -4.0), (-1.0, -4.0), (1.0, 0.0), (-1.0, 0.0)]);
+    no_room(&body, &both(&body), 1.2, "does not fit between faces");
+}
+
+#[test]
+fn inside_corners_under_walls_that_close_in_leave_the_ball_no_room() {
+    let body = valley(95.0, 95.0);
+    for past in [1.01, 1.3, 2.0] {
+        let r = past * contact(95.0, 95.0);
+        no_room(&body, &both(&body), r, "does not fit between faces");
+    }
+}
+
+#[test]
+fn one_round_fills_a_valley_the_ball_does_not_reach_the_floor_of() {
+    for (a, b) in [(45.0, 45.0), (60.0, 30.0), (100.0, 50.0)] {
+        let body = valley(a, b);
+        let [p, q] = both(&body);
+        for past in [1.0001, 1.04, 1.5] {
+            let r = past * contact(a, b);
+            let want = LENGTH * one_round(r, a.to_radians(), b.to_radians());
+            for edges in [[p, q], [q, p]] {
+                adds(&body, &fillet_edges(&body, &edges, r, "f").unwrap(), want);
+            }
+        }
+    }
+    let body = valley(45.0, 45.0);
+    let r = 6.0;
+    let want = LENGTH * (r * r * (1.0 - FRAC_PI_4) - 1.0);
+    adds(
+        &body,
+        &fillet_edges(&body, &both(&body), r, "f").unwrap(),
+        want,
+    );
+}
+
+#[test]
+fn a_step_rounds_its_inside_corner_first() {
+    let body = bar(&[
+        (-9.0, -9.0),
+        (1.0, -9.0),
+        (1.0, 0.0),
+        (-1.0, 0.0),
+        (-5.0, 4.0),
+        (-9.0, 4.0),
+    ]);
+    let [inside, outside] = both(&body);
+    for r in [1.43, 1.5, 1.7] {
+        // The inside ball touches the tread and the riser. The outside one touches the falling
+        // wall and the inside round: its centre is `r` from the wall and `2r` from the other's.
+        let c = Vec2::new(-1.0 + r * (PI / 8.0).tan(), r);
+        let x = 1.0 - r;
+        let d = Vec2::new(x, c.y - (4.0 * r * r - (x - c.x).powi(2)).sqrt());
+        let riser = c - Vec2::new(1.0, 1.0) * (r / 2.0_f64.sqrt());
+        let wall = Vec2::new(1.0, d.y);
+        let meet = (c + d) * 0.5;
+        let path = [riser, meet, wall, Vec2::new(1.0, 0.0), Vec2::new(-1.0, 0.0)];
+        let under: f64 = (0..5).map(|i| path[(i + 1) % 5].cross(path[i]) / 2.0).sum();
+        let bulge = |p: Vec2, q: Vec2| {
+            let turn = 2.0 * ((q - p).norm() / (2.0 * r)).asin();
+            r * r * (turn - turn.sin()) / 2.0
+        };
+        let want = LENGTH * (under - bulge(riser, meet) + bulge(meet, wall));
+        for edges in [[inside, outside], [outside, inside]] {
+            adds(&body, &fillet_edges(&body, &edges, r, "f").unwrap(), want);
+        }
+        let radii = [(inside, r), (outside, r)];
+        adds(&body, &fillet_radii(&body, &radii, "f").unwrap(), want);
+    }
+    // The inside round reaches the outside edge.
+    unsupported(&body, &[inside, outside], 5.0, "p.s");
+}
+
+#[test]
+fn one_round_takes_a_ridge_until_the_ball_passes_its_walls() {
+    for (a, b) in [(60.0, 60.0), (45.0, 80.0)] {
+        let body = ridge(a, b);
+        for past in [1.0001, 1.3, 1.6] {
+            let r = past * contact(a, b);
+            let out = fillet_edges(&body, &both(&body), r, "f").unwrap();
+            let want = -LENGTH * one_round(r, a.to_radians(), b.to_radians());
+            adds(&body, &out, want);
+            assert_eq!(faces_named(&out, "f.round").len(), 1);
+        }
+    }
+    let body = bar(&[(-1.5, -4.0), (1.5, -4.0), (1.0, 0.0), (-1.0, 0.0)]);
+    let turn = 8.0_f64.atan();
+    let out = fillet_edges(&body, &both(&body), 1.5, "f").unwrap();
+    adds(&body, &out, -LENGTH * one_round(1.5, turn, turn));
+    for r in [1.52, 1.8] {
+        no_room(&body, &both(&body), r, "past the end of face");
+    }
+}
+
+/// The round goes in the face's place and no farther: a post that stands at the face's end, over
+/// the walls, keeps its shape.
+#[test]
+fn a_round_over_a_ridge_leaves_what_stands_at_its_end() {
+    let ridge = ridge(60.0, 60.0);
+    let at = Frame::WORLD.translated(Vec3::new(-6.0, -9.0, LENGTH));
+    let post = primitive::block(&at, Vec3::new(12.0, 12.0, 4.0), "post").unwrap();
+    let body = boolean::union(&ridge, &post).unwrap();
+    let r = 1.3 * contact(60.0, 60.0);
+    let out = fillet_edges(&body, &both(&body), r, "f").unwrap();
+    let turn = 60.0_f64.to_radians();
+    adds(&body, &out, -LENGTH * one_round(r, turn, turn));
+}
+
+/// A ledge along half of each wall, and the mouth of a pocket in a valley's wall: the round is
+/// right while its ball touches the wall short of them, and refused where it would touch past.
+#[test]
+fn a_round_does_not_run_over_what_breaks_a_wall() {
+    let turn = 60.0_f64.to_radians();
+    let block = |y: f64, z: f64, high: f64, long: f64| {
+        let at = Frame::WORLD.translated(Vec3::new(-9.0, y, z));
+        primitive::block(&at, Vec3::new(18.0, high, long), "b").unwrap()
+    };
+    let ledge = block(-9.0, 5.0, 7.6, 5.0);
+    let stepped = boolean::union(&ridge(60.0, 60.0), &ledge).unwrap();
+    let pocket = block(1.4, 3.0, 2.0, 4.0);
+    let pocketed = boolean::difference(&valley(60.0, 60.0), &pocket).unwrap();
+    for (body, sign) in [(stepped, -1.0), (pocketed, 1.0)] {
+        let want = sign * LENGTH * one_round(2.0, turn, turn);
+        adds(
+            &body,
+            &fillet_edges(&body, &both(&body), 2.0, "f").unwrap(),
+            want,
+        );
+        for r in [2.2, 3.0] {
+            unsupported(&body, &both(&body), r, "runs over an edge of face p.s");
+        }
+    }
+}
+
+/// An edge along the end of a face that one round replaces is not left sharp in silence, and is
+/// rounded where the round's end runs on from a wall's.
+#[test]
+fn an_edge_across_the_end_of_a_face_that_goes_is_not_dropped() {
+    let body = ridge(60.0, 60.0);
+    let r = 1.3 * contact(60.0, 60.0);
+    let [p, q] = both(&body);
+    let end = edge(&body, 0.0, 0.0, 0.0);
+    unsupported(&body, &[p, q, end], r, "takes face p.s5 away");
+
+    let (sin, cos) = 60.0_f64.to_radians().sin_cos();
+    let wall = edge(&body, 1.0 + 4.0 * cos, -4.0 * sin, 0.0);
+    let out = fillet_edges(&body, &[p, q, end, wall], r, "f").unwrap();
+    let alone = fillet_edges(&body, &[p, q], r, "f").unwrap();
+    assert_eq!(check(&out), []);
+    assert!(volume(&out) < volume(&alone) - 1.0);
+}
+
+/// Three narrow faces side by side, on a bar's corner and on a hole's: a ball too large for each
+/// leaves one round in place of all three.
+#[test]
+fn one_round_takes_neighbouring_faces() {
+    // One corner of a square cut three times, each cut turned 22.5° from the last.
+    let turn = PI / 8.0;
+    let mut points = vec![(-10.0, -10.0), (10.0, -10.0), (10.0, 5.0)];
+    let mut at = Vec2::new(10.0, 5.0);
+    for i in 1..4 {
+        let a = PI / 2.0 + f64::from(i) * turn;
+        at = at + Vec2::new(a.cos(), a.sin());
+        points.push((at.x, at.y));
+    }
+    points.push((-10.0, at.y));
+    let bar = bar(&points);
+    let at_corners = |body: &Brep| -> Vec<EdgeId> {
+        let corners = points[2..6].iter();
+        corners
+            .map(|&(x, y)| edge(body, x, y, LENGTH / 2.0))
+            .collect()
+    };
+    // The corner the two sides beside the cuts meet in, less what the cuts took.
+    let cut: Vec<(f64, f64)> = std::iter::once((10.0, at.y))
+        .chain(points[2..6].iter().copied())
+        .collect();
+    let took: f64 = (0..5)
+        .map(|i| {
+            let ((a, b), (c, d)) = (cut[i], cut[(i + 1) % 5]);
+            (a * d - b * c) / 2.0
+        })
+        .sum::<f64>()
+        .abs();
+    let block = primitive::block(
+        &Frame::WORLD.translated(Vec3::new(-15.0, -15.0, 0.0)),
+        Vec3::new(30.0, 30.0, LENGTH),
+        "b",
+    )
+    .unwrap();
+    let hole = boolean::difference(&block, &bar).unwrap();
+    for r in [4.0, 6.0] {
+        let want = LENGTH * (spandrel(r, PI / 2.0) - took);
+        adds(
+            &bar,
+            &fillet_edges(&bar, &at_corners(&bar), r, "f").unwrap(),
+            -want,
+        );
+        adds(
+            &hole,
+            &fillet_edges(&hole, &at_corners(&hole), r, "f").unwrap(),
+            want,
+        );
+    }
+}
+
+/// The walls of a valley over a plate too thin to hold the corner they meet in.
+#[test]
+fn a_valley_whose_walls_meet_past_the_body_is_refused() {
+    let body = bar(&[
+        (-9.0, -0.5),
+        (9.0, -0.5),
+        (9.0, 4.0),
+        (5.0, 4.0),
+        (1.0, 0.0),
+        (-1.0, 0.0),
+        (-5.0, 4.0),
+        (-9.0, 4.0),
+    ]);
+    unsupported(&body, &both(&body), 2.5, "in one round over face p.s4");
+}
