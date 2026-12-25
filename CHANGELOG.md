@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+Drawing a scene stops looking along a line of sight at the first face that
+hides the point, so scenes of stacked bodies are drawn sooner (#1070).
+
 Sweeping a body with free-form faces along a motion whose velocity changes
 on the body no longer refuses a spline face as possibly singular, or runs
 without end, where its grazing curves fold: the grazing set is read in

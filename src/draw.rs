@@ -563,22 +563,25 @@ fn draw(
 
         let own_body = |f: FaceId| scene.faces[f.index()].0 == body;
         // Solid exits are found beside the stroke. Sheets and other bodies use its sightline.
-        let own_exit = rays
-            .crossings(origin, -d, (0.0, far))
-            .into_iter()
-            .any(|h| own_body(h.face) && !on_sheet(h.face) && h.normal.dot(-d) > 1e-9);
+        let own_exit = rays.any_crossing(origin, -d, (0.0, far), |h| {
+            own_body(h.face) && !on_sheet(h.face) && h.normal.dot(-d) > 1e-9
+        });
         if own_exit {
             return Some(true);
         }
         let mut grazes = false;
-        for h in rays.crossings(p, -d, (tol::LINEAR, far)) {
+        let blocked = rays.any_crossing(p, -d, (tol::LINEAR, far), |h| {
             if own_body(h.face) && (!on_sheet(h.face) || h.t < advance) {
-                continue;
+                return false;
             }
             if h.normal.dot(d).abs() > tol::TANGENT {
-                return Some(true);
+                return true;
             }
             grazes = true;
+            false
+        });
+        if blocked {
+            return Some(true);
         }
         (!grazes).then_some(false)
     };
