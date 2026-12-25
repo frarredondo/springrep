@@ -582,7 +582,7 @@ pub(crate) fn curve_surface_in(
             }
         }
         (Curve::Line(l), Surface::Cylinder(cyl)) => line_cylinder(l.origin, l.dir, cyl),
-        (Curve::Line(l), Surface::Torus(t)) => line_torus(l.origin, l.dir, t, range),
+        (Curve::Line(l), Surface::Torus(t)) => line_torus(l.origin, l.dir, t, range, 0.0),
         (Curve::Circle(ci), Surface::Sphere(sp)) => return circle_sphere(ci, sp, range),
         // A line along an extrusion's generators keeps one distance from it.
         (Curve::Line(l), Surface::Extrusion(e)) if l.dir.cross(e.dir).norm() <= tol::ANGULAR => {
@@ -1371,11 +1371,11 @@ fn only_crossing(patch: &Bezier) -> Option<f64> {
 /// `(|p|² + R² − r²)² − 4R²ρ²` along the line, so the quartic's stationary points split the line
 /// into stretches with one crossing at most and mark every place it can touch. That holds for a
 /// tube that reaches its axis as for a ring: the quartic is the product of the two sheets' own.
-fn line_torus(o: Point3, d: Vec3, t: &Torus, range: (f64, f64)) -> Hits {
+/// Only the line's stretch within `past` of the torus's bounding sphere is searched.
+fn line_torus(o: Point3, d: Vec3, t: &Torus, range: (f64, f64), past: f64) -> Hits {
     let (lo, ld) = (t.frame.to_local(o), t.frame.dir_to_local(d));
     let (big, small) = (t.major, t.minor);
-    // Only where the line is within the torus's bounding sphere.
-    let (b, c) = (lo.dot(ld), lo.dot(lo) - (big + small).powi(2));
+    let (b, c) = (lo.dot(ld), lo.dot(lo) - (big + small + past).powi(2));
     let disc = b * b - c;
     if disc < 0.0 {
         return Hits::default();
@@ -1989,11 +1989,25 @@ pub(crate) fn line_crossings(
 ) -> Option<Vec<f64>> {
     let hits = match s {
         _ if ray_surface_is_closed_form(s) => return Some(ray_surface(s, p, d, range.1)),
-        Surface::Torus(t) => line_torus(p, d, t, range),
+        Surface::Torus(t) => line_torus(p, d, t, range, 0.0),
         Surface::Nurbs(ns) => line_spline(p, d, s, ns, range)?,
         _ => return None,
     };
     (!hits.on_surface).then_some(hits.ts)
+}
+
+/// Where the line `o + t·d` (`d` unit), a ray's, meets the surface over `range`: as
+/// [`curve_surface`], but a line within the tolerance of a torus's outer rim always touches it
+/// there. A line that passes the torus's bounding sphere by, if only by rounding, has no meeting
+/// in [`curve_surface`], and one just inside it can have the sphere's own crossings beside the
+/// touch. Booleans keep that answer: they trace two faces' intersection from the meetings, and
+/// where the faces touch all round, the curve traced depends on where it starts.
+pub(crate) fn ray_meetings(o: Point3, d: Vec3, range: (f64, f64), s: &Surface) -> Hits {
+    match s {
+        // Past the sphere by more than the tolerance, the search ends clear of the surface.
+        Surface::Torus(t) => line_torus(o, d, t, range, 10.0 * tol::LINEAR),
+        _ => curve_surface(&Curve::Line(Line { origin: o, dir: d }), range, s),
+    }
 }
 
 /// The parameters `t > 0` where the ray `p + t·d` (`d` unit) crosses the surface, up to `t_max`.

@@ -256,6 +256,24 @@ fn a_ray_along_a_torus_diameter_crosses_four_times_and_down_its_axis_none() {
 }
 
 #[test]
+fn a_ray_that_grazes_a_rings_outer_rim_touches_it_once_wherever_it_passes() {
+    // Down past the rim, 9 above it, at 360 angles round the ring: a touch where the ray passes
+    // within the tolerance 1e-7 of the rim, in the tube or out of it, and a miss beyond that.
+    let rings = [(1.4, 0.45), (5.5, 1.5), (10.0, 2.0), (59.7, 0.3)];
+    for (major, minor) in rings {
+        let ring = primitive::torus(&Frame::WORLD, major, minor, "ring").unwrap();
+        for (off, touches) in [(-5e-8, 1), (-5e-10, 1), (0.0, 1), (5e-8, 1), (2e-7, 0)] {
+            for degrees in 0..360 {
+                let (s, c) = f64::from(degrees).to_radians().sin_cos();
+                let rho = major + minor + off;
+                let hits = cast(&ring, Vec3::new(rho * c, rho * s, 9.0), -Vec3::Z, FAR);
+                assert_ts(&hits, &[9.0][..touches]);
+            }
+        }
+    }
+}
+
+#[test]
 fn a_ray_across_a_spline_extrusion_crosses_where_the_outline_does() {
     // A disc whose outline is a periodic spline, 10 high, crossed at mid-height along y = 9: the
     // crossings are where the outline passes y = 9, found by sampling its curve and bisecting
