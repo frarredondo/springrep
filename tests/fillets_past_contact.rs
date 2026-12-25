@@ -556,6 +556,52 @@ fn a_round_does_not_run_over_a_ledge_past_the_end_of_the_face() {
     unsupported(&body, &edges, 3.0, "runs over an edge of face p.s");
 }
 
+/// What a wedge on the right wall adds or takes: it starts at the corner where the picked edge ends
+/// and widens down the wall, along `down` from there, `from` to `from + deep` out of the wall.
+fn wedge(down: Vec3, out: Vec3, from: f64, deep: f64) -> Brep {
+    let at = Vec3::new(1.0, 0.0, 0.0) + out * from;
+    let frame = Frame::new(at, out, down).unwrap();
+    let points = [(0.0, 0.0), (5.0, 0.0), (5.0, 6.0)].map(|(t, z)| {
+        let on = frame.to_local(at + down * t + Vec3::new(0.0, 0.0, z));
+        Vec2::new(on.x, on.y)
+    });
+    let points = Profile::polygon(&points, &["a", "b", "c"]);
+    extrude(&points, &frame, deep, "w").unwrap()
+}
+
+/// A gusset on a ridge's wall and a notch in a valley's, each from the corner where a picked edge
+/// ends: the round would cut into the one and hang over the other.
+#[test]
+fn a_round_does_not_run_over_what_starts_at_a_corner_of_the_face() {
+    let (sin, cos) = 60.0_f64.to_radians().sin_cos();
+    let (down, out) = (Vec3::new(cos, -sin, 0.0), Vec3::new(sin, cos, 0.0));
+    let gusset = boolean::union(&ridge(60.0, 60.0), &wedge(down, out, 0.0, 0.5)).unwrap();
+    let (up, out) = (Vec3::new(cos, sin, 0.0), Vec3::new(-sin, cos, 0.0));
+    let notch = boolean::difference(&valley(60.0, 60.0), &wedge(up, out, -0.4, 0.8)).unwrap();
+    for (body, wall) in [(gusset, "p.s4"), (notch, "p.s3")] {
+        assert_eq!(check(&body), []);
+        for r in [2.0, 3.0] {
+            let why = format!("runs over an edge of face {wall}");
+            unsupported(&body, &both(&body), r, &why);
+        }
+    }
+}
+
+/// A notch in a ridge's wall from the corner where a picked edge ends does not stop the round, as it
+/// does not stop one edge's own: the round takes what the notch left.
+#[test]
+fn a_round_over_a_ridge_runs_on_over_a_notch_from_a_corner_of_the_face() {
+    let (sin, cos) = 60.0_f64.to_radians().sin_cos();
+    let (down, out) = (Vec3::new(cos, -sin, 0.0), Vec3::new(sin, cos, 0.0));
+    let (ridge, wedge) = (ridge(60.0, 60.0), wedge(down, out, -0.4, 0.8));
+    let notched = boolean::difference(&ridge, &wedge).unwrap();
+    for r in [2.0, 2.5, 3.0] {
+        let round = |body: &Brep| fillet_edges(body, &both(body), r, "f").unwrap();
+        let want = boolean::difference(&round(&ridge), &wedge).unwrap();
+        adds(&notched, &round(&notched), volume(&want) - volume(&notched));
+    }
+}
+
 /// An opening inside a wall does not break its outline, and the round is made on over it, as one
 /// over a single edge is: it takes off what the opening left of the same section.
 #[test]
