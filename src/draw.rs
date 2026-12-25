@@ -2731,4 +2731,28 @@ mod tests {
             "expected cross-body pruning: single={single} polls, both={both} polls"
         );
     }
+
+    #[test]
+    fn a_finer_tolerance_does_not_add_work_to_where_circles_and_ellipses_cross() {
+        let disc = |x: f64, z: f64, tilt: f64| {
+            let axis = Vec3::new(tilt, 0.0, 1.0);
+            let frame = Frame::new(Point3::new(x, 0.0, z), axis, Vec3::Y).unwrap();
+            primitive::cylinder(&frame, 100.0, 1.0, "disc").unwrap()
+        };
+        // Seen from above, the first two rims are concentric, and the others cross both.
+        let discs = [
+            disc(0.0, 0.0, 0.0),
+            disc(0.0, 200.0, 0.7),
+            disc(60.0, 400.0, 0.0),
+            disc(90.0, 600.0, -0.4),
+        ];
+        let work = |tolerance: f64| {
+            let ctx = Ctx::canceling_at(u64::MAX);
+            let seen = Vec::from_iter(&discs);
+            let pieces = scene_in(&ctx, &seen, -Vec3::Z, tolerance, false).unwrap();
+            (pieces.len(), ctx.polls())
+        };
+        let [coarse, fine] = [0.1, 1e-4].map(work);
+        assert_eq!(coarse, fine, "pieces and polls");
+    }
 }

@@ -3210,3 +3210,49 @@ fn a_disc_that_ends_where_an_edge_on_rim_turns_back_leaves_it_whole() {
         }
     }
 }
+
+#[test]
+fn a_rim_is_hidden_where_a_tilted_disc_covers_less_of_it_than_its_chords_stray() {
+    let (radius, tilted_radius) = (100.0, 60.0);
+    // Turned about the view, so that no point the rims are sampled at is near the crossings.
+    let turn = |x: f64, y: f64, z: f64| {
+        let (sin, cos) = f64::sin_cos(1.0);
+        Vec3::new(x * cos - y * sin, x * sin + y * cos, z)
+    };
+    let disc = cylinder(&Frame::WORLD, radius, 5.0, "disc").unwrap();
+    for over in [2e-3, 1e-4, 1e-5] {
+        // The tilted rim is an ellipse as wide as 4/5 of its circle, its end `over` past the edge
+        // of the disc below.
+        let width = 0.8 * tilted_radius;
+        let center = radius + width - over;
+        let origin = turn(center, 0.0, 100.0);
+        let axis = turn(0.6, 0.0, 0.8);
+        let tilted = Frame::new(origin, axis, axis.any_perpendicular()).unwrap();
+        let above = cylinder(&tilted, tilted_radius, 1.0, "above").unwrap();
+        // (x - center)² / width² + (radius² - x²) / tilted_radius² = 1, whose root beside the edge
+        // is `q / a`, or `c / q` without canceling.
+        let (w, r) = (width * width, tilted_radius * tilted_radius);
+        let a = 1.0 / w - 1.0 / r;
+        let half = center / w;
+        let c = center * center / w + radius * radius / r - 1.0;
+        let x = c / (half + f64::sqrt(half * half - a * c));
+        let y = f64::sqrt((radius - x) * (radius + x));
+
+        let pieces = scene(&[&disc, &above], -Vec3::Z, 0.05, false).unwrap();
+        let hidden: Vec<&Piece> = pieces
+            .iter()
+            .filter(|p| p.body == 0 && !p.visible)
+            .collect();
+        assert_eq!(hidden.len(), 2, "{over}: the upper rim and the lower one");
+        for piece in hidden {
+            let z = piece.points[0].z;
+            let mut ends = [piece.points[0], piece.points[piece.points.len() - 1]];
+            let along = turn(0.0, 1.0, 0.0);
+            ends.sort_by(|p, q| p.dot(along).total_cmp(&q.dot(along)));
+            for (end, y) in ends.into_iter().zip([-y, y]) {
+                let off = end.dist(turn(x, y, z));
+                assert!(off <= 1e-6, "{over}: {off} mm off");
+            }
+        }
+    }
+}
