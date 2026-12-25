@@ -1769,4 +1769,145 @@ mod tests {
             "expected full crossings to touch all 40 Z faces"
         );
     }
+
+    #[test]
+    fn hybrid_seeds_box_analytic_faces_and_match_meshed_on_mixed_solid() {
+        let block = primitive::block(&Frame::WORLD, Vec3::new(10.0, 8.0, 6.0), "b").unwrap();
+        let ellipsoid = primitive::ellipsoid(
+            &Frame::WORLD.translated(Vec3::new(8.0, 4.0, 3.0)),
+            Vec3::new(3.5, 2.5, 2.0),
+            "e",
+        )
+        .unwrap();
+        let mixed = boolean::union(&block, &ellipsoid).unwrap();
+        let mut hybrid = Rays::new(&mixed).unwrap();
+        hybrid.convex = OnceCell::from(None);
+
+        let mut meshed = Rays::new(&mixed).unwrap();
+        meshed.seeds = OnceCell::from(Seeds::meshed(&mixed, widest(&mixed)).unwrap());
+        meshed.convex = OnceCell::from(None);
+
+        // Pin exact closed-form axis hits through the block face (x = 0) and ellipsoid tip (x = 11.5).
+        let axis_hits = hybrid
+            .cast(Point3::new(-5.0, 4.0, 3.0), Vec3::X, (0.0, 30.0))
+            .unwrap();
+        assert_eq!(axis_hits.len(), 2, "expected entry + exit: {axis_hits:?}");
+        assert!((axis_hits[0].t - 5.0).abs() <= tol::LINEAR);
+        assert!((axis_hits[1].t - 16.5).abs() <= tol::LINEAR);
+
+        // Pin exact closed-form Z hits through the protruding ellipsoid cap at x = 10.5.
+        let half_z = 2.0 * (1.0 - (2.5_f64 / 3.5).powi(2)).sqrt();
+        let cap_hits = hybrid
+            .cast(Point3::new(10.5, 4.0, -5.0), Vec3::Z, (0.0, 20.0))
+            .unwrap();
+        assert_eq!(cap_hits.len(), 2, "expected cap entry + exit: {cap_hits:?}");
+        assert!((cap_hits[0].t - (8.0 - half_z)).abs() <= tol::LINEAR);
+        assert!((cap_hits[1].t - (8.0 + half_z)).abs() <= tol::LINEAR);
+
+        // Hybrid seeds box analytic faces instead of meshing the entire solid.
+        let hybrid_cells = &hybrid.seeds().cells;
+        let has_box = hybrid_cells.iter().any(|(_, c)| matches!(c, Cell::Box(_)));
+        let has_tri = hybrid_cells.iter().any(|(_, c)| matches!(c, Cell::Tri(_)));
+        assert!(has_box && has_tri, "expected hybrid box+tri seeds");
+        assert!(
+            hybrid_cells.len() < meshed.seeds().cells.len(),
+            "expected fewer hybrid cells ({}) than meshed ({})",
+            hybrid_cells.len(),
+            meshed.seeds().cells.len()
+        );
+
+        let bb = measure::bbox(&mixed);
+        let middle = (bb.min + bb.max) * 0.5;
+        let size = bb.diagonal();
+        for (k, o) in spread(&mixed, 150).into_iter().enumerate() {
+            let d = DIRECTIONS[k % DIRECTIONS.len()];
+            let d = (middle - o + Vec3::from_array(d)).unit().unwrap();
+            let x = hybrid.cast(o, d, (0.0, 100.0)).unwrap();
+            let y = meshed.cast(o, d, (0.0, 100.0)).unwrap();
+            assert_eq!(x.len(), y.len(), "from {o:?}: {x:?} vs {y:?}");
+            assert!(
+                x.iter()
+                    .zip(&y)
+                    .all(|(a, b)| (a.t - b.t).abs() <= 1e-9 * size),
+                "from {o:?}: {x:?} vs {y:?}"
+            );
+            assert_eq!(
+                hybrid.any_crossing(o, d, (0.0, 100.0), |_| true),
+                !y.is_empty()
+            );
+        }
+    }
+
+    #[test]
+    fn curved_tolerant_solid_pads_triangles_by_widest_and_matches_closed_form() {
+        // Curved NURBS solid with edge tolerances raised above mesh deflection: both `pad` and
+        // `tri_pad` must keep `2 * widest` so boundary-tolerant rays agree with closed forms.
+        let mut ell = primitive::ellipsoid(&Frame::WORLD, Vec3::new(3.0, 2.0, 2.0), "ell").unwrap();
+        for e in ell.edge_ids().collect::<Vec<_>>() {
+            ell.set_edge_tolerance(e, 0.25);
+        }
+        let rays = Rays::new(&ell).unwrap();
+        let seeds = rays.seeds();
+        assert!(
+            seeds.widest > seeds.deflection,
+            "expected widest ({}) > deflection ({})",
+            seeds.widest,
+            seeds.deflection
+        );
+        assert!(
+            seeds.pad >= 2.0 * seeds.widest,
+            "expected pad ({}) >= 2 * widest ({})",
+            seeds.pad,
+            2.0 * seeds.widest
+        );
+        // A ray passing 0.1 outside the ellipsoid equator lies past `2 * deflection` but well
+        // inside `2 * widest`; `face_spans` must keep the curved face's triangles rather than
+        // pruning them with deflection alone.
+        let mut near = Vec::new();
+        let graze_o = Point3::new(-10.0, 2.1, 0.0);
+        seeds
+            .tree
+            .along(graze_o, Vec3::X, (0.0, 20.0), seeds.pad, &mut near);
+        let (graze_faces, _) = rays.face_spans(graze_o, Vec3::X, (0.0, 20.0), &near);
+        assert!(
+            !graze_faces.is_empty(),
+            "expected curved triangles within 2 * widest to survive face_spans"
+        );
+        for k in -10i32..=10 {
+            let y = 0.2 * k as f64;
+            let o = Point3::new(-10.0, y, 0.0);
+            let d = Vec3::X;
+            let hits = rays.crossings(o, d, (0.0, 20.0));
+            if k.abs() < 10 {
+                let dx = 3.0 * (1.0 - (y / 2.0).powi(2)).sqrt();
+                assert_eq!(hits.len(), 2, "at y={y}: {hits:?}");
+                assert!((hits[0].t - (10.0 - dx)).abs() <= tol::LINEAR);
+                assert!((hits[1].t - (10.0 + dx)).abs() <= tol::LINEAR);
+            }
+            let got = rays.any_crossing(o, d, (0.0, 20.0), |_| true);
+            assert_eq!(got, !hits.is_empty(), "mismatch at y={y}");
+        }
+
+        // Also check a hybrid solid (analytic block + curved ellipsoid) with widened tolerances.
+        let block = primitive::block(&Frame::WORLD, Vec3::new(10.0, 8.0, 6.0), "b").unwrap();
+        let bulge = primitive::ellipsoid(
+            &Frame::WORLD.translated(Vec3::new(8.0, 4.0, 3.0)),
+            Vec3::new(3.5, 2.5, 2.0),
+            "e",
+        )
+        .unwrap();
+        let mut mixed = boolean::union(&block, &bulge).unwrap();
+        for e in mixed.edge_ids().collect::<Vec<_>>() {
+            mixed.set_edge_tolerance(e, 0.25);
+        }
+        let mixed_rays = Rays::new(&mixed).unwrap();
+        assert!(mixed_rays.seeds().pad >= 2.0 * mixed_rays.seeds().widest);
+        for dy in [-2.6, -2.4, -1.5, 0.0, 1.5, 2.4, 2.6] {
+            let o = Point3::new(-5.0, 4.0 + dy, 3.0);
+            let d = Vec3::X;
+            let hits = mixed_rays.crossings(o, d, (0.0, 30.0));
+            let any = mixed_rays.any_crossing(o, d, (0.0, 30.0), |_| true);
+            assert_eq!(any, !hits.is_empty(), "mixed tolerant mismatch at dy={dy}");
+        }
+    }
 }
