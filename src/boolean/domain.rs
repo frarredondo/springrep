@@ -294,13 +294,13 @@ impl Trim {
         }
     }
 
-    pub(crate) fn distance(&self, p: Point3) -> f64 {
+    pub(crate) fn within(&self, p: Point3, tol: f64) -> bool {
         match &self.curve {
             Some(c) => {
                 let (lo, hi) = (self.t0.min(self.t1), self.t0.max(self.t1));
-                c.eval(c.project(p, lo, hi)).dist(p)
+                c.within(p, lo, hi, tol)
             }
-            None => self.pole.dist(p),
+            None => self.pole.dist(p) <= tol,
         }
     }
 }
@@ -313,8 +313,8 @@ pub(crate) trait Run {
     fn param(&self, f: f64) -> f64;
     /// [`Trim::uv`].
     fn uv(&self, s: &Surface, t: f64, hint: Vec2) -> Vec2;
-    /// [`Trim::distance`].
-    fn distance(&self, p: Point3) -> f64;
+    /// Whether `p` lies within `tol` of the trim.
+    fn within(&self, p: Point3, tol: f64) -> bool;
     /// Its ends in the parameter plane where it is a line there; `None` otherwise.
     fn straight(&self) -> Option<[Vec2; 2]>;
 }
@@ -329,8 +329,8 @@ impl Run for Trim {
         Trim::uv(self, s, t, hint)
     }
     #[inline]
-    fn distance(&self, p: Point3) -> f64 {
-        Trim::distance(self, p)
+    fn within(&self, p: Point3, tol: f64) -> bool {
+        Trim::within(self, p, tol)
     }
     #[inline]
     fn straight(&self) -> Option<[Vec2; 2]> {
@@ -378,7 +378,7 @@ impl FrozenTrim {
     }
 }
 
-// The bodies of `Trim::param`, `Trim::uv` and `Trim::distance`, the map's and curve's holds aside.
+// The bodies of `Trim::param`, `Trim::uv` and `Trim::within`, the map's and curve's holds aside.
 impl Run for FrozenTrim {
     fn param(&self, f: f64) -> f64 {
         self.t0 + (self.t1 - self.t0) * f
@@ -401,13 +401,13 @@ impl Run for FrozenTrim {
             },
         }
     }
-    fn distance(&self, p: Point3) -> f64 {
+    fn within(&self, p: Point3, tol: f64) -> bool {
         match &self.curve {
             Some(c) => {
                 let (lo, hi) = (self.t0.min(self.t1), self.t0.max(self.t1));
-                c.eval(c.project(p, lo, hi)).dist(p)
+                c.within(p, lo, hi, tol)
             }
-            None => self.pole.dist(p),
+            None => self.pole.dist(p) <= tol,
         }
     }
     fn straight(&self) -> Option<[Vec2; 2]> {
@@ -1375,7 +1375,7 @@ impl<T: Run, C: Cells> DomainOf<T, C> {
             for (k, (tr, bb)) in l.iter().zip(boxes).enumerate() {
                 let t = self.trim_tol(li, k);
                 let near = (0..3).all(|k| p[k] >= bb.min[k] - t && p[k] <= bb.max[k] + t);
-                if near && tr.distance(p) <= t {
+                if near && tr.within(p, t) {
                     return true;
                 }
             }
@@ -1622,7 +1622,7 @@ impl Domain {
                     let t = self.trim_tol(li, k);
                     pts.iter().all(|p| {
                         (0..3).all(|j| p[j] >= bb.min[j] - t && p[j] <= bb.max[j] + t)
-                            && tr.distance(*p) <= t
+                            && tr.within(*p, t)
                     })
                 })
             })
@@ -1636,7 +1636,7 @@ impl Domain {
             for (k, (tr, bb)) in l.iter().zip(boxes).enumerate() {
                 let t = self.trim_tol(li, k);
                 let near = (0..3).all(|k| p[k] >= bb.min[k] - t && p[k] <= bb.max[k] + t);
-                if !near || tr.distance(p) > t {
+                if !near || !tr.within(p, t) {
                     continue;
                 }
                 let Some(c) = tr.curve.as_ref() else {

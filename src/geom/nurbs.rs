@@ -878,20 +878,27 @@ pub struct NurbsCurve {
     spans: CurveSpanCache,
 }
 
-/// One nonempty knot span of a [`NurbsCurve`] with a ball holding its control points: every point
-/// of the curve on the span lies in their convex hull and so inside the ball.
+/// One nonempty knot span of a [`NurbsCurve`] with a ball and box holding its control points:
+/// every point of the curve on the span lies in their convex hull and so inside both.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct CurveSpan {
     pub t0: f64,
     pub t1: f64,
     pub centre: Point3,
     pub radius: f64,
+    pub bbox: Aabb,
+}
+
+#[derive(Debug)]
+struct CurveSpans {
+    spans: Vec<CurveSpan>,
+    tree: OnceLock<Option<Bvh>>,
 }
 
 /// Each nonempty knot span's [`CurveSpan`], worked out on first use and shared with the curve's
 /// copies. It depends only on the curve, so it never takes part in equality.
 #[derive(Clone, Debug, Default)]
-struct CurveSpanCache(Arc<OnceLock<Vec<CurveSpan>>>);
+struct CurveSpanCache(Arc<OnceLock<CurveSpans>>);
 
 impl PartialEq for CurveSpanCache {
     fn eq(&self, _: &CurveSpanCache) -> bool {
@@ -1014,18 +1021,6 @@ impl NurbsCurve {
         self.basis.breakpoints(t0, t1, self.period)
     }
 
-    /// The box of the control points that shape the curve at `t`. Its weights being positive, the
-    /// curve over the knot span there lies in their convex hull, and so in the box.
-    pub(crate) fn span_box(&self, t: f64) -> Aabb {
-        let t = self.basis.wrap(t, self.period);
-        let (p, i) = (self.basis.degree, self.basis.span(t));
-        let mut bb = Aabb::EMPTY;
-        for &q in &self.ctrl[i - p..=i] {
-            bb.add(q);
-        }
-        bb
-    }
-
     /// The point and its first two derivatives at `t`.
     pub fn d2(&self, t: f64) -> (Point3, Vec3, Vec3) {
         self.ders(t, 2)
@@ -1120,25 +1115,49 @@ impl NurbsCurve {
         })
     }
 
-    /// The nonempty knot spans with a ball holding each span's control points.
-    pub(crate) fn spans(&self) -> &[CurveSpan] {
+    fn curve_spans(&self) -> &CurveSpans {
         self.spans.0.get_or_init(|| {
             let p = self.basis.degree;
-            (p..self.ctrl.len())
+            let spans = (p..self.ctrl.len())
                 .filter(|&i| self.basis.knots[i + 1] > self.basis.knots[i])
                 .map(|i| {
                     let pts = &self.ctrl[i - p..=i];
                     let centre = pts.iter().fold(Vec3::ZERO, |a, &q| a + q) / pts.len() as f64;
                     let radius = pts.iter().map(|q| q.dist(centre)).fold(0.0, f64::max);
+                    let mut bbox = Aabb::EMPTY;
+                    for &q in pts {
+                        bbox.add(q);
+                    }
                     CurveSpan {
                         t0: self.basis.knots[i],
                         t1: self.basis.knots[i + 1],
                         centre,
                         radius: radius * (1.0 + 1e-12) + 1e-12,
+                        bbox,
                     }
                 })
-                .collect()
+                .collect();
+            CurveSpans {
+                spans,
+                tree: OnceLock::new(),
+            }
         })
+    }
+
+    /// The nonempty knot spans with a ball and box holding each span's control points.
+    pub(crate) fn spans(&self) -> &[CurveSpan] {
+        &self.curve_spans().spans
+    }
+
+    /// A box hierarchy over [`NurbsCurve::spans`]'s control-point boxes for curves of many spans.
+    pub(crate) fn span_tree(&self) -> Option<&Bvh> {
+        let cs = self.curve_spans();
+        cs.tree
+            .get_or_init(|| {
+                (cs.spans.len() > 16)
+                    .then(|| Bvh::of_boxes(cs.spans.iter().map(|s| s.bbox).collect()))
+            })
+            .as_ref()
     }
 
     /// Whether the curve is periodic, its ends meeting, but turns where they meet: the direction it
