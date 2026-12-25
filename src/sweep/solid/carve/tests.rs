@@ -9,6 +9,7 @@ mod domain;
 mod eased;
 mod exact;
 mod fitted;
+mod graze;
 mod groups;
 mod hard;
 mod patches;

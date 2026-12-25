@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+Sweeping a body with free-form faces along a motion whose velocity changes
+on the body no longer refuses a spline face as possibly singular, or runs
+without end, where its grazing curves fold: the grazing set is read in
+parts, each along whichever of the face's two parameters or the instant it
+is steepest in, so curves that are born, end or meet during the motion are
+followed. Parts end at knots where the face's derivatives jump.
 `Motion::Translate` carries a swept body along any curve without turning it,
 so every point of it traces a copy of the path; after turns, in
 `Motion::Then`, it moves the point they turn about.

@@ -64,7 +64,7 @@ use crate::{
         motion::{ROUNDED, gauss5},
         moving::{ClosedForm, place, ruled},
         trim::{
-            Meshed, Part,
+            Meshed, Part, brent,
             sheets::{ExactSheet, Over, Owner, Room, SheetMap, min_norm_step, spline},
         },
     },
@@ -334,11 +334,15 @@ pub(super) enum Con {
     /// How that factor changes as the sheet's point stands still.
     Way(usize, bool),
     /// On a side of the room that a grazing sheet, told first, is the chart of: which of its coordinates
-    /// is constant there, and whether it is the greater of the two such sides ([`Room::sides`]).
+    /// is constant there, and whether it is the greater of the two such sides ([`Room::sides`]). Of a
+    /// sheet where the rate is steepest along one coordinate, the side `(by, more)`
+    /// ([`spline::Boxes::side`]).
     Cut(usize, usize, bool),
     Side(usize),
     Bend(usize),
     Turn(usize),
+    /// On a grazing sheet: where its point of the face has the parameter `u`, or `v` where so told, given.
+    Knot(bool, f64),
 }
 
 /// A curve's equations: two sheets' points meet, or one sheet's point meets a condition.
@@ -1505,7 +1509,9 @@ impl<'a> Net<'a> {
             SheetMap::Graze {
                 surface, form, out, ..
             } => {
-                let uv = surface.project(y);
+                // A part that ends at a knot has a surface that ends there too.
+                let whole = self.sided(s).and(self.face_of(s));
+                let uv = whole.map_or(surface, |f| &self.faces[f].surface).project(y);
                 let x = match form {
                     ClosedForm::Line { .. } => {
                         let a = sh.face_uv(Vec2::new(tau, 0.0))?;
@@ -1519,8 +1525,10 @@ impl<'a> Net<'a> {
                     ClosedForm::Across { .. }
                     | ClosedForm::Ruling { .. }
                     | ClosedForm::Meridian { .. } => uv.y,
-                    ClosedForm::Solved(b) if b.along == 0 => uv.y,
-                    ClosedForm::Solved(_) => uv.x,
+                    ClosedForm::Solved(b) => {
+                        let q = b.place(uv, tau);
+                        return Some(hint.map_or(q, |h| self.beside(s, q, h)));
+                    }
                     ClosedForm::Round(pole) => {
                         let mut uv = uv;
                         // As far round the face as the chart runs, or as the place looked from is.
@@ -1615,8 +1623,36 @@ impl<'a> Net<'a> {
             let x = place(surface, Jet3::constant(y - Point3::ZERO))?;
             Some(over.past(tau, x.value(), but))
         };
+        if let Some((boxes, surface)) = self.sided(s) {
+            let read = || {
+                let whole = &self.faces[self.face_of(s)?].surface;
+                let near = whole.project(y);
+                // Beyond its knots the part's surface is no longer the face's.
+                let off = boxes.past_knots([near.x, near.y, tau], but);
+                if off > tol::ANGULAR {
+                    return Some(off);
+                }
+                let (u, v) = spline::foot_jet(surface, Jet3::constant(y - Point3::ZERO), near)?;
+                let at = [u.value(), v.value(), tau];
+                boxes.past(surface, self.carve.motion, at, but)
+            };
+            return read().unwrap_or(f64::INFINITY);
+        }
         self.over(s)
             .map_or(0.0, |o| past(o).unwrap_or(f64::INFINITY))
+    }
+
+    /// The boxes sheet `s` is solved in, and its surface, where it is a part of its face's grazing set
+    /// that has sides of its own ([`spline::Boxes::sides`]).
+    fn sided(&self, s: usize) -> Option<(&spline::Boxes, &Surface)> {
+        self.sheets[s]
+            .solved()
+            .filter(|x| x.0.sides().next().is_some())
+    }
+
+    /// Whether sheet `s` is the chart of a part of its face's grazing set, not of all of it.
+    fn is_part(&self, s: usize) -> bool {
+        self.over(s).is_some() || self.sided(s).is_some()
     }
 
     /// Whether each contact of `z`, a point of the curve `sys`, is in what its sheet is the chart of.
@@ -1671,6 +1707,11 @@ impl<'a> Net<'a> {
         (sides.filter(|x| x.2.is_finite()))
             .map(move |(by, more, _)| (Con::Cut(s, by, more), if more { -1.0 } else { 1.0 }))
             .chain(beyond.flat_map(|t| self.own_cuts(t)).map(|c| (c, 0.0)))
+            .chain(
+                (self.sided(s).into_iter())
+                    .flat_map(|(boxes, _)| boxes.sides())
+                    .map(move |(by, more)| (Con::Cut(s, by, more), if more { -1.0 } else { 1.0 })),
+            )
     }
 
     /// The sides of what sheet `s` is the chart of that are curves of it.
@@ -1678,6 +1719,11 @@ impl<'a> Net<'a> {
         (self.over(s).and_then(Over::own).into_iter())
             .flat_map(Room::own_sides)
             .map(move |(by, more, _)| Con::Cut(s, by, more))
+            .chain(
+                (self.sided(s).into_iter())
+                    .flat_map(|(boxes, _)| boxes.own_sides())
+                    .map(move |(by, more)| Con::Cut(s, by, more)),
+            )
     }
 
     /// The periods of sheet `s`'s two parameters.
@@ -1692,8 +1738,10 @@ impl<'a> Net<'a> {
                 | ClosedForm::Parallel { .. } => [None, surface.u_period()],
                 ClosedForm::Meridian { .. } => [None, surface.v_period()],
                 ClosedForm::Round(pole) => [None, pole.period()],
-                ClosedForm::Solved(b) if b.along == 0 => [None, surface.v_period()],
-                ClosedForm::Solved(_) => [None, surface.u_period()],
+                ClosedForm::Solved(b) => {
+                    let of = [surface.u_period(), surface.v_period(), None];
+                    b.others().map(|k| of[k])
+                }
                 _ => [None, None],
             },
         }
@@ -1715,6 +1763,10 @@ impl<'a> Net<'a> {
                 return Some((tau - t, way));
             }
             Con::Par(t) => return Some((q.y - t, Vec2::new(0.0, 1.0))),
+            Con::Knot(v, t) => {
+                let uv = sh.face_uv_jet(q)?;
+                (if v { uv.1 } else { uv.0 }) - Jet::constant(t)
+            }
             Con::Line { at, way } => return Some((way.cross(q - at), Vec2::new(-way.y, way.x))),
             Con::Rate(f) => {
                 let (tau, b) = sh.generator_jet(q)?;
@@ -1738,6 +1790,24 @@ impl<'a> Net<'a> {
                 let pose = sh.motion.pose_jet(tau)?;
                 self.part(f, rulings, tau, pose.back_vector(p - pose.t))?
                     .diff(2)
+            }
+            Con::Cut(of, by, more) if let Some((boxes, own)) = self.sided(of) => {
+                // The part's own polynomials tell its sides on it alone: far past its knots they are
+                // nothing of the face's, whose own steepness goes on over them.
+                let f = self.face_of(of)?;
+                let surface = if s == of { own } else { &self.faces[f].surface };
+                let at = if self.face_of(s) == Some(f) && sh.solved().is_some() {
+                    sh.solved_jet(q)?
+                } else {
+                    let (tau, b) = sh.generator_jet(q)?;
+                    let near = surface.project(b.value());
+                    let (u, v) = spline::foot_jet(surface, b, near)?;
+                    [u, v, tau]
+                };
+                let now = at.map(|x| x.value());
+                let (value, slopes) = boxes.side(surface, &sh.motion, now, (by, more))?;
+                let along = |i: usize| (0..3).map(|k| slopes[k] * at[k].grad()[i]).sum();
+                return Some((value, Vec2::new(along(0), along(1))));
             }
             Con::Cut(of, by, more) => {
                 let room = self.over(of)?.own()?;
@@ -2012,13 +2082,17 @@ impl<'a> Net<'a> {
     /// stretch to the power `order` against rounding's share, is no more than that, and as many are
     /// taken as the stretch is longer. `None` where the height has changed in kind over it, and is
     /// read by itself.
+    ///
+    /// Over a face of splines a rule has an error of that order only while the point's foot stays on one
+    /// polynomial piece, for the higher derivatives jump at a knot: the stretch is parted at the
+    /// instants the foot passes one ([`Net::knots_passed`]).
     fn rules(
         &self,
         f: usize,
         p: Point3,
         (at, a): (f64, f64),
         order: i32,
-    ) -> Option<impl Iterator<Item = (f64, f64)> + use<>> {
+    ) -> Option<Vec<(f64, f64)>> {
         let quick = self.quick(f, p, at, a);
         let share = a.abs() * quick;
         if share > 1.0 {
@@ -2029,11 +2103,63 @@ impl<'a> Net<'a> {
         let speed = self.carve.speed(p).max(f64::MIN_POSITIVE);
         let far = (p.norm() * quick / speed).max(1.0);
         let one_rule = (f64::EPSILON * far).powf(1.0 / f64::from(order));
-        let n = (share / one_rule).ceil().max(1.0);
-        Some((0..n as usize).flat_map(move |k| {
-            let rule = gauss5().into_iter();
-            rule.map(move |(x, w)| ((k as f64 + x) / n, w / n))
-        }))
+        let over = |lo: f64, hi: f64| {
+            let n = ((hi - lo) * share / one_rule).ceil().max(1.0);
+            (0..n as usize).flat_map(move |k| {
+                let (from, long) = (lo + (hi - lo) * k as f64 / n, (hi - lo) / n);
+                let rule = gauss5().into_iter();
+                rule.map(move |(x, w)| (from + x * long, w * long))
+            })
+        };
+        let whole: Vec<(f64, f64)> = over(0.0, 1.0).collect();
+        let passed = self.knots_passed(f, p, (at, a), whole.iter().map(|r| r.0));
+        if passed.is_empty() {
+            return Some(whole);
+        }
+        let ends = std::iter::once(0.0).chain(passed.iter().copied());
+        let ends = ends.zip(passed.iter().copied().chain([1.0]));
+        Some(ends.flat_map(|(lo, hi)| over(lo, hi)).collect())
+    }
+
+    /// The shares of the stretch of [`Net::rules`] at which the foot of the point `p` on the spline face `f`
+    /// passes a knot, in order: between two of the shares `read`, or an end, that it lies on either side at.
+    fn knots_passed(
+        &self,
+        f: usize,
+        p: Point3,
+        (at, a): (f64, f64),
+        read: impl Iterator<Item = f64>,
+    ) -> Vec<f64> {
+        let surface = &self.faces[f].surface;
+        let knots = spline::knots(surface);
+        if knots.iter().all(|k| k.is_empty()) {
+            return Vec::new();
+        }
+        let foot = |x: f64| {
+            let y = self.carve.pose(at - a * (1.0 - x)).inverse().point(p);
+            let uv = surface.project(y);
+            [uv.x, uv.y]
+        };
+        let mut passed = Vec::new();
+        let mut from = (0.0, foot(0.0));
+        for x in read.chain([1.0]) {
+            let to = (x, foot(x));
+            for (k, knots) in knots.iter().enumerate() {
+                let (lo, hi) = (from.1[k].min(to.1[k]), from.1[k].max(to.1[k]));
+                let first = knots.partition_point(|&t| t <= lo);
+                let mut last = lo;
+                for &t in knots[first..].iter().take_while(|&&t| t < hi) {
+                    if t > last {
+                        let ends = ((from.0, from.1[k] - t), (to.0, to.1[k] - t));
+                        passed.push(brent::root(&mut |x| foot(x)[k] - t, ends.0, ends.1, 0.0));
+                        last = t;
+                    }
+                }
+            }
+            from = to;
+        }
+        passed.sort_by(f64::total_cmp);
+        passed
     }
 
     /// How quickly the height over face `f` of the place of the point `p` in the body's frame changes,
@@ -3580,7 +3706,7 @@ impl<'a> Net<'a> {
         self.run.poll()?;
         let first = at.nodes.len() == 1;
         let own_sheets = self.sheets_of(sys);
-        let parted = own_sheets.iter().any(|&s| self.over(s).is_some());
+        let parted = own_sheets.iter().any(|&s| self.is_part(s));
         let (r, x) = self
             .heading(sys, &z, sense)
             .ok_or_else(|| {
@@ -3960,7 +4086,24 @@ impl<'a> Net<'a> {
             }
             let middle = self.halfway(sys, &z, &n).filter(|_| l > 2.0 * SAME);
             let read = middle.and_then(|m| Some((m, self.con(s, m.q[i], c)?.0)));
-            let Some((m, v)) = read else { break };
+            let Some((m, v)) = read else {
+                // Across a knot where its face's second derivatives jump, the rate's slopes do: of a
+                // part that ends there the side is none.
+                let off = |w: &Node| {
+                    let x = self.contacts(sys, w)?[i];
+                    let of = match c {
+                        Con::Cut(of, 0 | 1, _) => self.sided(of).zip(self.face_of(of)),
+                        _ => None,
+                    };
+                    let ((boxes, _), f) = of?;
+                    let uv = self.faces[f].surface.project(x.y);
+                    Some(boxes.past_knots([uv.x, uv.y, x.tau], None) > 0.0)
+                };
+                if off(&z) == Some(true) || off(&n) == Some(true) {
+                    return Crossed::Jumped;
+                }
+                break;
+            };
             let short = (v > 0.0) == (a > 0.0);
             let (end, value) = if short {
                 (&mut z, &mut a)
@@ -3996,8 +4139,7 @@ impl<'a> Net<'a> {
     /// Whether `a` and `b` are charts of one grazing set, or one chart of it: a place of the one that
     /// lies on the other too, near the side between them, has parameters on both.
     pub(super) fn one_set(&self, a: usize, b: usize) -> bool {
-        let part = |s: usize| self.over(s).is_some();
-        a == b || part(a) && part(b) && self.face_of(a) == self.face_of(b)
+        a == b || self.is_part(a) && self.is_part(b) && self.face_of(a) == self.face_of(b)
     }
 
     /// The parameters of both places of the curve's point `z` on the first of its sheets, where both
@@ -4008,6 +4150,16 @@ impl<'a> Net<'a> {
             self.rolled(a, z.q[1], z.q[0])
         } else {
             let (tau, y) = self.sheets[b].generator(z.q[1])?;
+            // Past a knot the first ends at, its own polynomials do not pass there: the place is told by
+            // the coordinates the two share.
+            if let Some((boxes, _)) = self.sided(a)
+                && let Some(at) = self.sheets[b].solved_jet(z.q[1])
+            {
+                let [u, v, _] = at.map(|x| x.value());
+                if boxes.past_knots([u, v, tau], None) > tol::ANGULAR {
+                    return Some([z.q[0], boxes.place(Vec2::new(u, v), tau)]);
+                }
+            }
             let q = self.inverse(a, tau, y, Some(z.q[0]))?;
             // Its place there is that of the other branch where the two are not one set there.
             (self.sheets[a].generator(q)?.1.dist(y) <= SAME).then_some(q)?
@@ -4149,6 +4301,11 @@ impl<'a> Net<'a> {
                     _ => return None,
                 };
                 let mut w = self.onto(Sys::On(a, one), [mid, mid], &[(0, two)]);
+                if let Pinch::Swallowtail(f) = m {
+                    let far = |w: &Node| (w.q[0] - mid).norm();
+                    let knots = self.swallowtails_on_knots(a, f, mid);
+                    w = (w.into_iter().chain(knots)).min_by(|a, b| far(a).total_cmp(&far(b)));
+                }
                 // The two also run into one where the face is held in its own surface for an
                 // instant and its rate past that does not change.
                 if let Pinch::Swallowtail(f) = m
@@ -4170,6 +4327,46 @@ impl<'a> Net<'a> {
                 Some(w)
             }
         }
+    }
+
+    /// The swallowtails of the grazing sheet `s` of the spline face `f` that lie on a knot next to its place
+    /// at `q`: there the fold's turn ([`Con::Turn`]), which goes with a third derivative of the face, jumps
+    /// past zero from one of its polynomial pieces to the next, and is zero nowhere near.
+    fn swallowtails_on_knots(&self, s: usize, f: usize, q: Vec2) -> Vec<Node> {
+        let sh = &self.sheets[s];
+        let Some((u, v)) = sh.face_uv_jet(q) else {
+            return Vec::new();
+        };
+        let mut found = Vec::new();
+        for ((along_v, at), knots) in ([(false, u.value()), (true, v.value())].into_iter())
+            .zip(spline::knots(&self.faces[f].surface))
+        {
+            let k = knots.partition_point(|&t| t <= at);
+            let next = [k.checked_sub(1), Some(k)].into_iter().flatten();
+            for &t in next.filter_map(|k| knots.get(k)) {
+                // Not the ends, past which there is no other piece.
+                if t <= knots[0] || t >= knots[knots.len() - 1] {
+                    continue;
+                }
+                let knot = Con::Knot(along_v, t);
+                let Some(w) = self.onto(Sys::On(s, Con::Bend(f)), [q, q], &[(0, knot)]) else {
+                    continue;
+                };
+                // As far to either side as the turn's own differences are read over, and as much
+                // again, so that none of them is taken across the knot.
+                let turn = |side: f64| {
+                    let (_, g) = self.con(s, w.q[0], knot)?;
+                    let step = (sh.hi - sh.lo) * f64::EPSILON.cbrt();
+                    let way = g * (1.0 / g.norm());
+                    let d = way * (2.0 * side * step.x.max(step.y));
+                    Some(self.con(s, w.q[0] + d, Con::Turn(f))?.0)
+                };
+                if (turn(-1.0).zip(turn(1.0))).is_some_and(|(a, b)| a * b < 0.0) {
+                    found.push(w);
+                }
+            }
+        }
+        found
     }
 
     /// The curve's way at `z` in the sense `sense`: its determinants' own, or against it.

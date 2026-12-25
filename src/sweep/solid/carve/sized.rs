@@ -91,14 +91,27 @@ pub(crate) fn sweep_told(
     // The cells' size that the solid is taken by, and what is read of the edges too narrow for them.
     let mut held = (0.0, Vec::new());
     let got = moved(run, body, motion, &mut |stock| {
-        let (w, cut) = begun(stock, &spans, MOST, rep)?;
-        let mut stock = stock.clone();
-        let side = 0.5 * size_for(w);
-        if spans[0] < w {
-            stock.tracks = stock.read_tracks(w, side)?;
+        // The solid a carve of `stock` leads to, with the cells' size it is taken by and what is
+        // read of the edges too narrow for them.
+        let carved = |stock: &Stock, rep: &mut Report| {
+            let (w, cut) = begun(stock, &spans, MOST, rep)?;
+            let mut stock = stock.clone();
+            let side = 0.5 * size_for(w);
+            if spans[0] < w {
+                stock.tracks = stock.read_tracks(w, side)?;
+            }
+            let kept = (side, stock.tracks.clone());
+            Ok::<_, Error>((settled(&stock, (size_for(w), cut), name, rep), kept))
+        };
+        let mut got;
+        (got, held) = carved(stock, rep)?;
+        // A spline face's grazing sheet is kept whole where it can be.
+        if got.as_ref().is_err_and(|e| *e != Error::Canceled)
+            && let Some(parted) = stock.parted()?
+        {
+            *rep = Report::default();
+            (got, held) = carved(&parted, rep)?;
         }
-        held = (side, stock.tracks.clone());
-        let got = settled(&stock, (size_for(w), cut), name, rep);
         if got.as_ref().is_err_and(|e| *e != Error::Canceled) {
             split = stock.split();
         }

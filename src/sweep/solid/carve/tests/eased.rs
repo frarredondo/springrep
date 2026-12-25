@@ -26,14 +26,19 @@ use crate::{
 /// The bar with a spline side, the edge between that and its end rounded by the kernel's own rolling
 /// ball: the round's contacts are splines, fitted.
 pub(super) fn rounded_bar() -> Brep {
-    let bar = wavy_bar_of(1.0);
+    rounded_bar_of(1.0, 0.3)
+}
+
+/// [`rounded_bar`], `scale` the trim tests' size and rounded by a ball of the radius `radius`.
+pub(super) fn rounded_bar_of(scale: f64, radius: f64) -> Brep {
+    let bar = wavy_bar_of(scale);
     let end = |e: &EdgeId| {
         let (e, z) = (bar.edge(*e), corner().origin.z);
         !matches!(e.curve, Some(Curve::Line(_))) && bar.vertex(e.start).point.z > z + 1.0
     };
     let edges: Vec<EdgeId> = bar.edge_ids().filter(end).collect();
     assert_eq!(edges.len(), 1);
-    blend::fillet_edges(&bar, &edges, 0.3, "round").unwrap()
+    blend::fillet_edges(&bar, &edges, radius, "round").unwrap()
 }
 
 /// A sector of an upright cylinder on an ellipse, its wall going over into a vault that leans in to

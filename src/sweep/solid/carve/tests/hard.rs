@@ -821,7 +821,8 @@ fn a_sheet_that_jumps_along_itself_over_a_knot_is_fitted() {
                 lo.y + (hi.y - lo.y) * share(j),
             )
         };
-        let own = |q: Vec2| sh.face_uv(q).is_some_and(|uv| boxes.reaches(uv));
+        let own =
+            |q: Vec2| (sh.solved_jet(q)).is_some_and(|at| boxes.reaches(at.map(|x| x.value())));
         if !(0..=64).all(|i| (0..=64).all(|j| own(place(i, j)))) {
             continue;
         }
