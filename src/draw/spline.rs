@@ -860,4 +860,115 @@ mod tests {
         assert!(search.sides.iter().all(|side| !side.positive));
         assert!(search.arcs.is_empty());
     }
+
+    #[test]
+    fn chains_joins_many_arcs_into_one_branch() {
+        let n = 40usize;
+        let arcs: Vec<Vec<Vec2>> = (0..n)
+            .map(|i| {
+                let a = Vec2::new(i as f64 * 0.1, (i as f64 * 0.1).sin());
+                let b = Vec2::new((i + 1) as f64 * 0.1, ((i + 1) as f64 * 0.1).sin());
+                if i % 2 == 0 { vec![a, b] } else { vec![b, a] }
+            })
+            .collect();
+        let joined = chains(arcs, 1e-6, &[]);
+        assert_eq!(joined.len(), 1);
+        assert_eq!(joined[0].len(), n + 1);
+    }
+
+    #[test]
+    fn chains_is_deterministic_at_shared_junctions_and_crease_stops() {
+        // Three arcs meet at `(1.0, 0.0)` with equal 0.0 endpoint gap, plus a fourth arc stopped
+        // by a crease at `(2.0, 0.0)`. Repeated calls must produce identical chain geometry.
+        let base = vec![
+            vec![Vec2::new(0.0, 0.0), Vec2::new(1.0, 0.0)],
+            vec![Vec2::new(1.0, 0.0), Vec2::new(1.0, 1.0)],
+            vec![Vec2::new(1.0, 0.0), Vec2::new(2.0, 0.0)],
+            vec![Vec2::new(2.0, 0.0), Vec2::new(3.0, 0.0)],
+        ];
+        let stops = [Vec2::new(2.0, 0.0)];
+        let first = chains(base.clone(), 1e-6, &stops);
+        for _ in 0..8 {
+            assert_eq!(chains(base.clone(), 1e-6, &stops), first);
+        }
+        // The stop at `(2.0, 0.0)` must prevent joining across it.
+        assert!(
+            first
+                .iter()
+                .all(|c| !(c.contains(&Vec2::new(1.0, 0.0)) && c.contains(&Vec2::new(3.0, 0.0)))),
+            "chain crossed stop point: {first:?}"
+        );
+    }
+
+    #[test]
+    fn spline_outline_eval_uv_and_d1_stay_on_grazing_locus_of_curved_surfaces() {
+        use std::f64::consts::TAU;
+
+        let ell = crate::primitive::ellipsoid(
+            &crate::math::Frame::WORLD,
+            Vec3::new(3.0, 2.0, 1.5),
+            "ell",
+        )
+        .unwrap();
+        let wire = crate::profile::Profile::circle(Vec2::new(6.0, 0.0), 2.0);
+        let screw = crate::sweep::Helix {
+            origin: Point3::ZERO,
+            axis: Vec3::Z,
+            rise: 5.0 / TAU,
+            sign: 1.0,
+        };
+        let frame = crate::math::Frame::new(Point3::ZERO, Vec3::Y, Vec3::X).unwrap();
+        let spring = crate::sweep::helix(&wire, &frame, &screw, 2.0 * TAU, "spring").unwrap();
+        let d = Vec3::new(0.3, -0.4, -0.86).unit().unwrap();
+
+        let mut checked = 0usize;
+        for body in [&ell, &spring] {
+            for f in body.face_ids() {
+                let s = &body.face(f).surface;
+                let Surface::Nurbs(ns) = s else { continue };
+                let polys = crate::measure::uv_polygons(body, f);
+                let curves = outlines(&Ctx::NONE, s, ns, &polys, d).unwrap();
+                for (curve, t0, t1) in curves {
+                    let StrokeCurve::SplineOutline(o) = curve else {
+                        continue;
+                    };
+                    let h = 1e-6 * (t1 - t0).min(1.0);
+                    for k in 1..6 {
+                        let t = t0 + (t1 - t0) * k as f64 / 6.0;
+                        let p = o.eval(t);
+                        let uv = o.uv(t);
+                        let (pd, td) = o.d1(t);
+                        assert!(p.dist(pd) <= 1e-12);
+                        let (ps, su, sv) = s.d1(uv.x, uv.y);
+                        assert!(ps.dist(p) <= tol::LINEAR);
+                        let n = su.cross(sv);
+                        if !o.crease && n.norm() > 1e-6 {
+                            assert!(
+                                n.dot(d).abs() <= 1e-9 * n.norm(),
+                                "grazing residual {} at t={t} (uv={uv:?}, |n|={})",
+                                n.dot(d).abs() / n.norm(),
+                                n.norm()
+                            );
+                            if t - h > t0 && t + h < t1 {
+                                let fd = (o.eval(t + h) - o.eval(t - h)) * (0.5 / h);
+                                if fd.norm() > 1e-6
+                                    && let (Some(u_td), Some(u_fd)) = (td.unit(), fd.unit())
+                                {
+                                    assert!(
+                                        u_td.dot(u_fd) > 1.0 - 1e-4,
+                                        "tangent mismatch at t={t}: {u_td:?} vs {u_fd:?}"
+                                    );
+                                }
+                            }
+                            checked += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            checked >= 20,
+            "expected >=20 spline outline checks, got {checked}"
+        );
+    }
 }
