@@ -24,6 +24,11 @@ hides the point, so scenes of stacked bodies are drawn sooner (#1070).
 Intersecting a ray with a spline face is faster and allocates less, speeding up
 scene drawing and ray casting on curved bodies (#1070).
 
+Intersecting a line or ray with an extruded spline face now skips profile spans
+outside the plane or ray range, reuses the profile crossing's surface
+parameters, and no longer reports a coplanar ray segment past the profile as
+lying on the surface (#1070).
+
 Intersecting a ray with a spline face now queries the surface's Bézier patch
 tree directly and reuses the solved surface parameters instead of projecting
 each crossing point back onto the surface (#1070).

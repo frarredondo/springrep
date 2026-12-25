@@ -22,7 +22,7 @@ use std::sync::{Arc, OnceLock};
 use crate::{
     boolean::{
         classify::DIRECTIONS,
-        csi::{line_nurbs_uv, ray_meetings},
+        csi::{line_extrusion_uv, line_nurbs_uv, ray_meetings},
         domain::{Domain, Frozen, Where},
         face_domain,
     },
@@ -957,6 +957,10 @@ impl<'a> Rays<'a> {
             };
             if let Surface::Nurbs(ns) = s {
                 for (t, uv_hint) in line_nurbs_uv(o, d, s, ns, span) {
+                    record(t, uv_hint);
+                }
+            } else if let Surface::Extrusion(ext) = s {
+                for (t, uv_hint) in line_extrusion_uv(o, d, ext, span) {
                     record(t, uv_hint);
                 }
             } else {
@@ -2086,5 +2090,39 @@ mod tests {
             }
         }
         assert_eq!(tested, 8);
+    }
+
+    #[test]
+    fn line_extrusion_uv_matches_ray_crossings_on_spline_extrusion() {
+        use crate::boolean::csi::curve_surface;
+        use crate::geom::{BSpline, Extrusion, Line};
+        let pts = vec![
+            Point3::new(0.0, 0.0, 0.0),
+            Point3::new(1.0, 2.0, 0.0),
+            Point3::new(2.0, -1.5, 0.0),
+            Point3::new(3.0, 2.5, 0.0),
+            Point3::new(4.0, -1.0, 0.0),
+            Point3::new(5.0, 1.5, 0.0),
+        ];
+        let curve = Curve::BSpline(BSpline::interpolate(&pts).unwrap());
+        let ext = Extrusion {
+            curve,
+            dir: Vec3::Z,
+        };
+        let s = Surface::Extrusion(Box::new(ext.clone()));
+        let o = Point3::new(-1.0, 0.4, 2.5);
+        let d = Vec3::new(1.0, 0.1, 0.2).unit().unwrap();
+        let all_ts = curve_surface(&Curve::Line(Line { origin: o, dir: d }), (0.0, 10.0), &s).ts;
+        let uv_hits = line_extrusion_uv(o, d, &ext, (0.0, 10.0));
+        let in_range: Vec<f64> = all_ts
+            .into_iter()
+            .filter(|&t| (0.0..=10.0).contains(&t))
+            .collect();
+        assert_eq!(uv_hits.len(), in_range.len());
+        for ((t, uv), expected) in uv_hits.iter().zip(&in_range) {
+            assert!((t - expected).abs() <= tol::LINEAR);
+            let uv = uv.expect("extrusion crossing gives uv");
+            assert!(s.eval(uv.x, uv.y).dist(o + d * *t) <= tol::LINEAR);
+        }
     }
 }
