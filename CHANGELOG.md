@@ -33,6 +33,9 @@ Intersecting a ray with a spline face now queries the surface's Bézier patch
 tree directly and reuses the solved surface parameters instead of projecting
 each crossing point back onto the surface (#1070).
 
+Drawing outlines and evaluating surface derivatives on NURBS and other curved
+faces is faster (#1070).
+
 Sweeping a body with free-form faces along a motion whose velocity changes
 on the body no longer refuses a spline face as possibly singular, or runs
 without end, where its grazing curves fold: the grazing set is read in
