@@ -2102,7 +2102,8 @@ fn blend_settled(
                     .iter()
                     .all(|&i| swept(&picked[i]) && slides(&picked[i]).is_none())
         });
-        // Two of its rounds past contact on a face between them are one all the same.
+        // Two of its rounds past contact on a face between them are made as below all the same: the
+        // ball would roll over that face as if the other round were not there.
         if rolled.is_some()
             && let Kind::Fillet { radius } = kind
             && let Some((sections, outlines)) = (picked.iter())
@@ -2113,7 +2114,6 @@ fn blend_settled(
                 })
                 .collect::<Option<(Vec<Section>, Vec<Outline>)>>()
             && let Some(o) = overlap(body, &picked, &sections, &outlines)
-            && sections[o.edges[0]].convex == sections[o.edges[1]].convex
             && swallowed_strip(body, &picked, &o)
         {
             if let Some(why) = unfit_between(body, &picked, &o, radius) {
