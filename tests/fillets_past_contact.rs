@@ -158,33 +158,51 @@ fn one_round_fills_a_valley_the_ball_does_not_reach_the_floor_of() {
     );
 }
 
-#[test]
-fn a_step_rounds_its_inside_corner_first() {
-    let body = bar(&[
-        (-9.0, -9.0),
-        (1.0, -9.0),
+/// A tread from (-1, 0) to (1, 0) between a riser and a falling wall that turn from it by `a` and
+/// `b`, in degrees, each 14 long.
+fn step(a: f64, b: f64) -> Brep {
+    let (a, b) = (a.to_radians(), b.to_radians());
+    let riser = (-1.0 - 14.0 * a.cos(), 14.0 * a.sin());
+    let wall = (1.0 + 14.0 * b.cos(), -14.0 * b.sin());
+    let left = -30.0;
+    bar(&[
+        (left, wall.1),
+        wall,
         (1.0, 0.0),
         (-1.0, 0.0),
-        (-5.0, 4.0),
-        (-9.0, 4.0),
-    ]);
+        riser,
+        (left, riser.1),
+    ])
+}
+
+/// What both rounds of a [`step`] add to its section. The inside ball touches the tread and the
+/// riser. The outside one touches the falling wall and the inside round: its centre is `r` from the
+/// wall and `2r` from the other's.
+fn both_rounds(r: f64, a: f64, b: f64) -> f64 {
+    let (a, b) = (a.to_radians(), b.to_radians());
+    let c = Vec2::new(-1.0 + r * (a / 2.0).tan(), r);
+    let (out, down) = (Vec2::new(b.sin(), b.cos()), Vec2::new(b.cos(), -b.sin()));
+    let from = Vec2::new(1.0, 0.0) - out * r - c;
+    let along = from.dot(down);
+    let d = c + from + down * ((along * along - from.dot(from) + 4.0 * r * r).sqrt() - along);
+    let riser = c - Vec2::new(a.sin(), a.cos()) * r;
+    let wall = d + out * r;
+    let meet = (c + d) * 0.5;
+    let path = [riser, meet, wall, Vec2::new(1.0, 0.0), Vec2::new(-1.0, 0.0)];
+    let under: f64 = (0..5).map(|i| path[(i + 1) % 5].cross(path[i]) / 2.0).sum();
+    let bulge = |p: Vec2, q: Vec2| {
+        let turn = 2.0 * ((q - p).norm() / (2.0 * r)).asin();
+        r * r * (turn - turn.sin()) / 2.0
+    };
+    under - bulge(riser, meet) + bulge(meet, wall)
+}
+
+#[test]
+fn a_step_rounds_its_inside_corner_first() {
+    let body = step(45.0, 90.0);
     let [inside, outside] = both(&body);
     for r in [1.43, 1.5, 1.7] {
-        // The inside ball touches the tread and the riser. The outside one touches the falling
-        // wall and the inside round: its centre is `r` from the wall and `2r` from the other's.
-        let c = Vec2::new(-1.0 + r * (PI / 8.0).tan(), r);
-        let x = 1.0 - r;
-        let d = Vec2::new(x, c.y - (4.0 * r * r - (x - c.x).powi(2)).sqrt());
-        let riser = c - Vec2::new(1.0, 1.0) * (r / 2.0_f64.sqrt());
-        let wall = Vec2::new(1.0, d.y);
-        let meet = (c + d) * 0.5;
-        let path = [riser, meet, wall, Vec2::new(1.0, 0.0), Vec2::new(-1.0, 0.0)];
-        let under: f64 = (0..5).map(|i| path[(i + 1) % 5].cross(path[i]) / 2.0).sum();
-        let bulge = |p: Vec2, q: Vec2| {
-            let turn = 2.0 * ((q - p).norm() / (2.0 * r)).asin();
-            r * r * (turn - turn.sin()) / 2.0
-        };
-        let want = LENGTH * (under - bulge(riser, meet) + bulge(meet, wall));
+        let want = LENGTH * both_rounds(r, 45.0, 90.0);
         for edges in [[inside, outside], [outside, inside]] {
             adds(&body, &fillet_edges(&body, &edges, r, "f").unwrap(), want);
         }
@@ -193,6 +211,30 @@ fn a_step_rounds_its_inside_corner_first() {
     }
     // The inside round reaches the outside edge.
     unsupported(&body, &[inside, outside], 5.0, "p.s");
+}
+
+/// So it does where the outside corner's strip alone is wider than the tread, up to where the
+/// inside round's own takes all of it.
+#[test]
+fn a_step_rounds_its_inside_corner_first_where_the_outside_round_passes_the_tread() {
+    let scenes = [
+        (45.0, 90.0),
+        (30.0, 90.0),
+        (45.0, 120.0),
+        (90.0, 90.0),
+        (60.0, 60.0),
+    ];
+    for (a, b) in scenes {
+        let body = step(a, b);
+        let most = 2.0 / (a / 2.0).to_radians().tan();
+        let past = (b / 2.0).to_radians().tan();
+        for r in [2.02 / past, 0.5 * (2.0 / past + most), 0.97 * most] {
+            if 2.0 / past < r && r < most && r > 1.01 * contact(a, b) {
+                let out = fillet_edges(&body, &both(&body), r, "f").unwrap();
+                adds(&body, &out, LENGTH * both_rounds(r, a, b));
+            }
+        }
+    }
 }
 
 #[test]
