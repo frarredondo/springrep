@@ -28,9 +28,17 @@ struct Walls {
     sides: [(Point3, Vec3, Vec3); 2],
     /// How far along each wall from its edge a ball that touches both walls touches it.
     reach: [f64; 2],
-    /// The faces past the strip's ends: a point on each, its normal there, and whether it falls
-    /// away from the strip or stands on it.
-    tips: Vec<(Point3, Vec3, Option<bool>)>,
+    /// The faces past the strip's ends.
+    tips: Vec<Tip>,
+}
+
+struct Tip {
+    face: FaceId,
+    /// A point where it meets the strip, and its normal there.
+    at: Point3,
+    normal: Vec3,
+    /// Whether it falls away from the strip or stands on it.
+    falls: Option<bool>,
 }
 
 impl Narrow<'_> {
@@ -224,26 +232,26 @@ impl Narrow<'_> {
         let crowded = crowded.contains(&true);
         let asked = pick(self.body, self.pairs, self.skip, false)?;
         self.check_ends(&w, &asked)?;
-        let cut = (w.convex && !crowded && self.clear(&w))
-            .then(|| {
-                let [a, b] = w.faces;
-                shaped::fillet_faces(self.body, a, b, self.radius, self.feature)
-            })
-            .and_then(Result::ok);
-        let out = match cut {
-            Some(out) => out,
-            None => {
-                let beside = asked
-                    .iter()
-                    .filter(|pk| crowded && !pk.faces.contains(&w.strip));
-                self.without_strip(&w, &beside.collect::<Vec<_>>())?
-            }
+        let finish = |out: Brep| {
+            let rest = pick(&out, self.pairs, self.skip, false)?;
+            self.make(&out, rest)
         };
-        if crowded {
-            return Ok(out);
+        // A concave edge the ball does not reach can be rounded after, its own ball against this
+        // round. Where that does not come out it is made first instead, as beside one edge.
+        if w.convex && [0, 1].into_iter().all(|n| self.short(&w, n)) && self.clear(&w) {
+            let [a, b] = w.faces;
+            let cut = shaped::fillet_faces(self.body, a, b, self.radius, self.feature);
+            match cut.map(finish) {
+                Ok(Err(e)) if !crowded || e == Error::Canceled => return Err(e),
+                Ok(Ok(out)) => return Ok(out),
+                _ => {}
+            }
         }
-        let rest = pick(&out, self.pairs, self.skip, false)?;
-        self.make(&out, rest)
+        let beside = asked
+            .iter()
+            .filter(|pk| crowded && !pk.faces.contains(&w.strip));
+        let out = self.without_strip(&w, &beside.collect::<Vec<_>>())?;
+        if crowded { Ok(out) } else { finish(out) }
     }
 
     /// The walls, unless they close in on the side the ball is on, where no such ball fits between
@@ -283,7 +291,12 @@ impl Narrow<'_> {
                 let uses = body.edge_uses(edge).iter().map(|&c| body.coedge_face(c));
                 let falls = run::convex(body, c);
                 let past = uses.filter(|&f| f != strip);
-                tips.extend(past.map(|f| (at, outward(body, f, at), falls)));
+                tips.extend(past.map(|face| Tip {
+                    face,
+                    at,
+                    normal: outward(body, face, at),
+                    falls,
+                }));
             }
         }
         Ok(Walls {
@@ -296,22 +309,37 @@ impl Narrow<'_> {
         })
     }
 
+    /// The picked edges that run beside the two on wall `n`: whether each is convex, how far along
+    /// the wall it is and how wide its own strip there.
+    fn beside<'b>(&'b self, w: &'b Walls, n: usize) -> impl Iterator<Item = (bool, f64, f64)> + 'b {
+        let (p, along, _) = w.sides[n];
+        let runs = self.sections[self.o.edges[n]].path.frame().z;
+        (0..self.picked.len()).filter_map(move |i| {
+            let s = &self.sections[i];
+            let off = (s.path.place_along(s.p, 0.5) - p).dot(along);
+            let mut strips = self.picked[i].faces.iter().zip(&self.outlines[i].reach);
+            let beside = !self.o.edges.contains(&i)
+                && matches!(s.path, Path::Prism { .. })
+                && parallel(s.path.frame().z, runs);
+            let (_, &(_, width)) = strips.find(|&(&f, _)| beside && f == w.faces[n])?;
+            Some((s.convex, off, width))
+        })
+    }
+
     /// Whether the round is to be made with another picked edge, beside it on wall `n`: a convex
     /// one where it runs on into that edge's strip, and a concave one always, since that edge may
     /// be one of two that make a wider round.
     fn crowded(&self, w: &Walls, n: usize) -> bool {
-        let (p, along, _) = w.sides[n];
-        let runs = self.sections[self.o.edges[n]].path.frame().z;
-        (0..self.picked.len()).any(|i| {
-            let s = &self.sections[i];
-            let off = (s.path.place_along(s.p, 0.5) - p).dot(along);
-            let mut strips = self.picked[i].faces.iter().zip(&self.outlines[i].reach);
-            !self.o.edges.contains(&i)
-                && matches!(s.path, Path::Prism { .. })
-                && parallel(s.path.frame().z, runs)
-                && strips.any(|(&f, &(_, width))| {
-                    f == w.faces[n] && (!w.convex || off - width < w.reach[n] - tol::LINEAR)
-                })
+        self.beside(w, n)
+            .any(|(_, off, width)| !w.convex || off - width < w.reach[n] - tol::LINEAR)
+    }
+
+    /// Whether the ball touches wall `n` short of every edge beside the two, and of the strip of
+    /// every convex one.
+    fn short(&self, w: &Walls, n: usize) -> bool {
+        self.beside(w, n).all(|(convex, off, width)| {
+            let end = if convex { off - width } else { off };
+            w.reach[n] <= end + tol::LINEAR
         })
     }
 
@@ -331,9 +359,10 @@ impl Narrow<'_> {
         let (pk, s) = (&self.picked[i], &self.sections[i]);
         // The round runs on to the faces past the strip's ends where they lean out.
         let between = |q: Point3| {
-            let short = |&(at, d, falls): &(Point3, Vec3, Option<bool>)| {
-                let off = (q - at).dot(d);
-                falls.is_some_and(|falls| if falls { off } else { -off } < -tol::LINEAR)
+            let short = |tip: &Tip| {
+                let off = (q - tip.at).dot(tip.normal);
+                tip.falls
+                    .is_some_and(|falls| if falls { off } else { -off } < -tol::LINEAR)
             };
             in_section(s, q).1 || w.tips.iter().all(short)
         };
@@ -402,11 +431,32 @@ impl Narrow<'_> {
             (touch[0], down),
         ];
         let top = (sides[0].0, outward(body, w.strip, sides[0].0));
+        // The corner the walls meet in, which with the two contacts bounds what is cut.
+        let ((p, along, _), (q, _, other)) = (sides[0], sides[1]);
+        let corner = p + along * (other.dot(q - p) / along.dot(other));
+        let axis = self.sections[self.o.edges[0]].path.frame().z;
+        // A plane along the round that keeps all of it on one side.
+        let misses = |f: FaceId| {
+            let Surface::Plane(plane) = &body.face(f).surface else {
+                return false;
+            };
+            let (at, normal) = (plane.frame.origin, plane.frame.z);
+            let off = [corner, touch[0], touch[1]].map(|v| (v - at).dot(normal));
+            normal.dot(axis).abs() <= tol::ANGULAR
+                && (off.iter().all(|&d| d <= tol::LINEAR) || off.iter().all(|&d| d >= -tol::LINEAR))
+        };
+        // A flat end is the bound itself of what lies past it.
+        let bounds = |f: FaceId| {
+            let flat = matches!(body.face(f).surface, Surface::Plane(_));
+            flat && w.tips.iter().any(|t| t.face == f && t.falls == Some(true))
+        };
         let clear = |f: FaceId| {
             let span = |(at, d): (Point3, Vec3)| span_along(body, f, at, d);
-            let mut past = w.tips.iter().map(|&(at, d, _)| (at, d)).chain([top]);
+            let mut past = w.tips.iter().map(|t| (t.at, t.normal)).chain([top]);
             past.all(|p| span(p).1 <= tol::LINEAR)
                 || beside.iter().any(|&p| span(p).0 >= -tol::LINEAR)
+                || misses(f)
+                || bounds(f)
         };
         body.face_ids().all(|f| f == w.strip || clear(f))
     }
