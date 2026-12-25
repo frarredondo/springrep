@@ -1363,10 +1363,11 @@ Three ends need more than the edge's own corner, and each is still read from top
 
 Two edges either side of a flat face may be rounded by a ball too large for both strips, between
 planes that are not parallel. Two of one convexity are one round where the planes meet over the
-face: the ball touches both past it, and the face goes. A round that would run past the end of
-either plane, or over a ledge or an opening in it, is refused, and so is any ball where the planes
-close in on its side. Of a concave edge and a convex one the concave is rounded first, and the
-convex one's ball rolls on over its round, as where such edges meet at a corner.
+face: the ball touches both past it, and the face goes. A round that would run past the outline of
+either plane, or over a ledge or a boss on it, is refused, and so is any ball where the planes close
+in on its side. Over an opening inside a plane a convex round is made on, as one edge's own round
+is. Of a concave edge and a convex one the concave is rounded first, and the convex one's ball rolls
+on over its round, as where such edges meet at a corner.
 
 Where the pieces do not close up that way the tools are used instead: each is cut away at a convex
 edge and added at a concave one with a boolean, so the result is split, sewn, merged and checked as
