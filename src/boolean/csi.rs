@@ -591,7 +591,7 @@ pub(crate) fn curve_surface_in(
                 on_surface: signed_distance(s, l.origin).abs() <= tol::LINEAR,
             }
         }
-        (Curve::Line(l), Surface::Extrusion(e)) => line_extrusion(l.origin, l.dir, e),
+        (Curve::Line(l), Surface::Extrusion(e)) => line_extrusion(l.origin, l.dir, e, range),
         (Curve::Line(l), Surface::Revolution(r)) => match line_revolution(l.origin, l.dir, r) {
             Some(hits) => hits,
             None => return numeric_hits(c, range, s, boxes),
@@ -907,11 +907,88 @@ fn in_order(mut ts: Vec<f64>) -> Vec<f64> {
 /// of the profile's parameter alone, the profile's signed distance from that plane: a sine wave
 /// on a circle or an ellipse, and on a spline a polynomial over each piece. Sampling along the
 /// line instead steps over crossings closer than its step, as a gear's root has.
-fn line_extrusion(o: Point3, d: Vec3, e: &Extrusion) -> Hits {
-    let across = d - e.dir * d.dot(e.dir);
-    let Some(n) = e.dir.cross(across).unit() else {
+fn line_extrusion(o: Point3, d: Vec3, e: &Extrusion, range: (f64, f64)) -> Hits {
+    if range.0 > range.1 {
+        return Hits::default();
+    }
+    let finite_range = (range.0.is_finite() && range.1.is_finite()).then_some(range);
+    let Some((across, on_profile)) = line_extrusion_profile(o, d, e, finite_range) else {
         return Hits::default();
     };
+    if on_profile.on_surface {
+        return on_profile;
+    }
+    let c = &e.curve;
+    let inv_across2 = 1.0 / across.norm2();
+    let ts = on_profile
+        .ts
+        .into_iter()
+        .map(|u| (c.eval(u) - o).dot(across) * inv_across2)
+        .collect();
+    Hits {
+        ts: in_order(ts),
+        on_surface: false,
+    }
+}
+
+/// [`line_extrusion`] restricted to ray parameter `range`, returning each crossing's ray parameter
+/// together with its exact `(u, v)` surface parameters so ray queries avoid re-projecting onto the
+/// extrusion profile curve.
+pub(crate) fn line_extrusion_uv(
+    o: Point3,
+    d: Vec3,
+    e: &Extrusion,
+    range: (f64, f64),
+) -> Vec<(f64, Option<Vec2>)> {
+    if range.0 > range.1 {
+        return Vec::new();
+    }
+    let finite_range = (range.0.is_finite() && range.1.is_finite()).then_some(range);
+    let Some((across, on_profile)) = line_extrusion_profile(o, d, e, finite_range) else {
+        return Vec::new();
+    };
+    if on_profile.on_surface {
+        return Vec::new();
+    }
+    let c = &e.curve;
+    let inv_across2 = 1.0 / across.norm2();
+    let t_lo = range.0 - 2.0 * tol::LINEAR;
+    let t_hi = range.1 + 2.0 * tol::LINEAR;
+    let mut hits: Vec<(f64, Option<Vec2>)> = Vec::with_capacity(on_profile.ts.len());
+    for u in on_profile.ts {
+        let q = c.eval(u);
+        let t = (q - o).dot(across) * inv_across2;
+        if t >= t_lo && t <= t_hi {
+            let v = (o + d * t - q).dot(e.dir);
+            hits.push((t, Some(Vec2::new(u, v))));
+        }
+    }
+    hits.sort_by(|a, b| a.0.total_cmp(&b.0));
+    hits.dedup_by(|a, b| (a.0 - b.0).abs() <= 1e-12 * (1.0 + a.0.abs().max(b.0.abs())));
+    hits
+}
+
+/// Profile parameters where the extrusion profile meets the plane through `(o, d)` along `e.dir`.
+/// When `range` is given, spline spans whose control-point hull projects outside `range` along
+/// `across` are pruned before root finding.
+fn line_extrusion_profile(
+    o: Point3,
+    d: Vec3,
+    e: &Extrusion,
+    range: Option<(f64, f64)>,
+) -> Option<(Vec3, Hits)> {
+    let across = d - e.dir * d.dot(e.dir);
+    if across.norm() <= tol::ANGULAR {
+        return None;
+    }
+    let n = e.dir.cross(across).unit()?;
+    let across_n2 = across.norm2();
+    let range_bounds = range.map(|(r0, r1)| {
+        (
+            (r0 - 2.0 * tol::LINEAR) * across_n2,
+            (r1 + 2.0 * tol::LINEAR) * across_n2,
+        )
+    });
     let c = &e.curve;
     let height = |u: f64| n.dot(c.eval(u) - o);
     let (lo, hi) = c.domain();
@@ -942,6 +1019,22 @@ fn line_extrusion(o: Point3, d: Vec3, e: &Extrusion) -> Hits {
                 }
             }
         }
+        Curve::BSpline(b) if lo.is_finite() && hi.is_finite() => spline_extrusion_profile(
+            b.degree(),
+            b.knots(),
+            b.control_points(),
+            None,
+            (o, n, across, range_bounds),
+            &height,
+        ),
+        Curve::Nurbs(nc) if lo.is_finite() && hi.is_finite() => spline_extrusion_profile(
+            nc.degree(),
+            nc.knots(),
+            nc.control_points(),
+            Some(&|u| nc.weight(u)),
+            (o, n, across, range_bounds),
+            &height,
+        ),
         _ => match pieces(c, (lo, hi)) {
             Some(pieces) => {
                 let (ts, flat) = piece_roots(&pieces, 1, &height, &mut |u| height(u));
@@ -960,17 +1053,112 @@ fn line_extrusion(o: Point3, d: Vec3, e: &Extrusion) -> Hits {
             }
         },
     };
-    if on_profile.on_surface {
-        return on_profile;
+    Some((across, on_profile))
+}
+
+/// Shared convex-hull pruned root search for `BSpline` (`weight = None`) and `Nurbs` (`weight = Some`)
+/// extrusion profiles against the plane through `(o, across)` with unit normal `n`.
+fn spline_extrusion_profile(
+    p: usize,
+    knots: &[f64],
+    ctrl: &[Point3],
+    weight: Option<&dyn Fn(f64) -> f64>,
+    (o, n, across, range_bounds): (Point3, Vec3, Vec3, Option<(f64, f64)>),
+    height: &dyn Fn(f64) -> f64,
+) -> Hits {
+    let mut roots = Vec::new();
+    let mut flat = true;
+    let mut skipped_height = false;
+    let mut any_active = false;
+    let mut values = Vec::new();
+    let mut knots_buf = Vec::new();
+    for i in p..ctrl.len() {
+        let (a, z) = (knots[i], knots[i + 1]);
+        if z <= a {
+            continue;
+        }
+        let mut pos = true;
+        let mut neg = true;
+        let mut inc = weight.is_none();
+        let mut dec = weight.is_none();
+        let mut prev_h = 0.0;
+        let mut t_min = f64::INFINITY;
+        let mut t_max = f64::NEG_INFINITY;
+        for (idx, &cp) in ctrl[i - p..=i].iter().enumerate() {
+            let rel = cp - o;
+            let h = n.dot(rel);
+            if h <= tol::LINEAR {
+                pos = false;
+            }
+            if h >= -tol::LINEAR {
+                neg = false;
+            }
+            if weight.is_none() && idx > 0 {
+                if h < prev_h {
+                    inc = false;
+                }
+                if h > prev_h {
+                    dec = false;
+                }
+            }
+            prev_h = h;
+            if range_bounds.is_some() {
+                let proj = rel.dot(across);
+                t_min = t_min.min(proj);
+                t_max = t_max.max(proj);
+            }
+        }
+        if let Some((rb_lo, rb_hi)) = range_bounds
+            && (t_max < rb_lo || t_min > rb_hi)
+        {
+            continue;
+        }
+        if pos || neg {
+            skipped_height = true;
+            continue;
+        }
+        any_active = true;
+        if inc || dec {
+            let ha = height(a);
+            let hz = height(z);
+            flat &= ha.abs() <= tol::LINEAR && hz.abs() <= tol::LINEAR;
+            roots.extend(roots_between(&mut |u| height(u), &[a, z]));
+            continue;
+        }
+        let denom = p.max(1) as f64;
+        values.clear();
+        for j in 0..=p {
+            let u = a + (z - a) * (j as f64 / denom);
+            let hv = height(u);
+            flat &= hv.abs() <= tol::LINEAR;
+            values.push(match weight {
+                Some(w) => hv * w(u),
+                None => hv,
+            });
+        }
+        knots_buf.clear();
+        knots_buf.push(a);
+        if let Some(coefficients) = fitted(&values) {
+            knots_buf.extend(
+                stationary_points(&coefficients, 0.0, 1.0)
+                    .into_iter()
+                    .map(|s| a + (z - a) * s),
+            );
+        }
+        knots_buf.push(z);
+        roots.extend(roots_between(&mut |u| height(u), &knots_buf));
     }
-    let ts = on_profile
-        .ts
-        .into_iter()
-        .map(|u| (c.eval(u) - o).dot(across) / across.norm2())
-        .collect();
-    Hits {
-        ts: in_order(ts),
-        on_surface: false,
+    if !any_active {
+        Hits {
+            ts: Vec::new(),
+            on_surface: false,
+        }
+    } else {
+        let on_surface = flat && !skipped_height;
+        Hits {
+            ts: if on_surface { Vec::new() } else { roots },
+            on_surface,
+        }
     }
 }
 
@@ -3391,6 +3579,37 @@ mod tests {
                     assert!((a - b).abs() <= tol::LINEAR, "sub={sub:?}: {a} vs {b}");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn line_extrusion_profile_range_pruned_planar_spline_is_not_on_surface() {
+        let ctrl = vec![
+            Point3::new(0.0, 0.0, 0.0),
+            Point3::new(5.0, 0.0, 0.0),
+            Point3::new(10.0, 0.0, 0.0),
+        ];
+        let knots = vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+        let bsp = crate::geom::BSpline::new(2, knots.clone(), ctrl.clone()).unwrap();
+        let nurbs =
+            crate::geom::NurbsCurve::new(2, knots, ctrl, Some(vec![1.0, 1.2, 1.0])).unwrap();
+        for curve in [Curve::BSpline(bsp), Curve::Nurbs(Box::new(nurbs))] {
+            let ext = Extrusion {
+                curve,
+                dir: Vec3::Z,
+            };
+            let (_, hits) =
+                line_extrusion_profile(Point3::ZERO, Vec3::X, &ext, Some((20.0, 30.0))).unwrap();
+            assert!(
+                !hits.on_surface && hits.ts.is_empty(),
+                "range-pruned extrusion must not report on_surface: {hits:?}"
+            );
+            let (_, hits_in) =
+                line_extrusion_profile(Point3::ZERO, Vec3::X, &ext, Some((0.0, 10.0))).unwrap();
+            assert!(
+                hits_in.on_surface,
+                "in-range coplanar extrusion should still report on_surface: {hits_in:?}"
+            );
         }
     }
 }
