@@ -633,6 +633,74 @@ mod tests {
         assert!(e.eval(s).dist(inside) <= best + 1e-12);
     }
 
+    /// An exact rational quadratic circle of radius `r` in the xy plane, built from `arcs` equal
+    /// spans (`arcs > 16` exercises the span tree as well as rational weights).
+    fn rational_circle(r: f64, arcs: usize) -> Curve {
+        let half = PI / arcs as f64;
+        let w = half.cos();
+        let rm = r / w;
+        let mut ctrl = Vec::with_capacity(2 * arcs + 1);
+        let mut weights = Vec::with_capacity(2 * arcs + 1);
+        for i in 0..arcs {
+            let a0 = TAU * i as f64 / arcs as f64;
+            let am = a0 + half;
+            ctrl.push(Vec3::new(r * a0.cos(), r * a0.sin(), 0.0));
+            weights.push(1.0);
+            ctrl.push(Vec3::new(rm * am.cos(), rm * am.sin(), 0.0));
+            weights.push(w);
+        }
+        ctrl.push(Vec3::new(r, 0.0, 0.0));
+        weights.push(1.0);
+        let mut knots = vec![0.0, 0.0, 0.0];
+        for i in 1..arcs {
+            let k = i as f64;
+            knots.push(k);
+            knots.push(k);
+        }
+        let end = arcs as f64;
+        knots.extend([end, end, end]);
+        Curve::Nurbs(Box::new(
+            NurbsCurve::new(2, knots, ctrl, Some(weights)).unwrap(),
+        ))
+    }
+
+    #[test]
+    fn nurbs_projection_matches_closed_form_circle_and_subranges() {
+        let r = 5.0;
+        let c = rational_circle(r, 24);
+        let (a, b) = c.domain();
+        for (rad, z) in [(0.5, 0.0), (5.0, 0.0), (5.0, 3.0), (9.0, -4.0), (20.0, 7.0)] {
+            for k in 0..37 {
+                let theta = TAU * (k as f64 + 0.19) / 37.0;
+                let p = Vec3::new(rad * theta.cos(), rad * theta.sin(), z);
+                let want_dist = (rad - r).hypot(z);
+                let t = c.project(p, a, b);
+                assert!((a..=b).contains(&t));
+                let q = c.eval(t);
+                assert!(
+                    (q.dist(p) - want_dist).abs() < 1e-11,
+                    "full: p={p:?} got={} want={want_dist}",
+                    q.dist(p)
+                );
+                let expected_foot = Vec3::new(r * theta.cos(), r * theta.sin(), 0.0);
+                assert!(
+                    q.dist(expected_foot) < 1e-10,
+                    "foot mismatch at theta={theta}"
+                );
+            }
+        }
+        // Subrange restricted to the first quadrant (angles 0..pi/2, parameters 0..6):
+        // a point in the third quadrant projects to the closer of the two arc endpoints.
+        let p_q3 = Vec3::new(-4.0, -6.0, 2.0);
+        let t_sub = c.project(p_q3, 0.0, 6.0);
+        assert!((0.0..=6.0).contains(&t_sub));
+        let d_start = Vec3::new(r, 0.0, 0.0).dist(p_q3);
+        let d_end = Vec3::new(0.0, r, 0.0).dist(p_q3);
+        assert!((c.eval(t_sub).dist(p_q3) - d_start.min(d_end)).abs() < 1e-11);
+        // Degenerate zero-length range returns its endpoint.
+        assert_eq!(c.project(Vec3::new(10.0, 0.0, 0.0), 3.5, 3.5), 3.5);
+    }
+
     #[test]
     fn ellipse_projection_and_extremes() {
         let frame = Frame::WORLD;
