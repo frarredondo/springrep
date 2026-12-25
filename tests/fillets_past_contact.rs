@@ -299,6 +299,60 @@ fn a_round_does_not_run_over_what_breaks_a_wall() {
     }
 }
 
+/// A wall that ends short on part of its length, one with a notch in its edge, and a boss on a
+/// valley's wall: the wall's own outline breaks off before the ball touches it.
+#[test]
+fn a_round_does_not_run_over_a_walls_outline() {
+    let block =
+        |at: Vec3, size: Vec3| primitive::block(&Frame::WORLD.translated(at), size, "b").unwrap();
+    let ridge = ridge(60.0, 60.0);
+    let notch = block(Vec3::new(-9.0, -9.5, 4.0), Vec3::new(18.0, 7.5, 2.0));
+    let notched = boolean::difference(&ridge, &notch).unwrap();
+    // A slope across the foot, 1.1 below the top at one end and 7.7 at the other.
+    let slope = [(-2.0, -0.2), (12.0, 9.0), (12.0, 20.0), (-2.0, 20.0)];
+    let slope = slope.map(|(z, below)| Vec2::new(z, below));
+    let across = Frame::new(Vec3::new(-9.0, 0.0, 0.0), Vec3::X, Vec3::Z).unwrap();
+    let slope = extrude(
+        &Profile::polygon(&slope, &["a", "b", "c", "d"]),
+        &across,
+        18.0,
+        "w",
+    );
+    let tapered = boolean::difference(&ridge, &slope.unwrap()).unwrap();
+    let boss = block(Vec3::new(1.5, 2.0, 4.0), Vec3::new(8.0, 2.0, 2.0));
+    let bossed = boolean::union(&valley(60.0, 60.0), &boss).unwrap();
+    for body in [notched, tapered, bossed] {
+        assert_eq!(check(&body), []);
+        unsupported(&body, &both(&body), 3.0, "runs over an edge of face p.s");
+    }
+}
+
+/// An opening inside a wall does not break its outline, and the round is made on over it, as one
+/// over a single edge is: it takes off what the opening left of the same section.
+#[test]
+fn a_round_runs_on_over_an_opening_in_a_wall() {
+    let (low, high, long) = (-3.5, -2.0, 4.0);
+    let at = Frame::WORLD.translated(Vec3::new(-9.0, low, 3.0));
+    let hole = primitive::block(&at, Vec3::new(18.0, high - low, long), "b").unwrap();
+    let body = boolean::difference(&ridge(60.0, 60.0), &hole).unwrap();
+    let r = 3.0;
+    // The walls meet at y = √3 and the ball's centre is 2r below, touching them at half its radius
+    // above that. The section of the opening the round would take lies above there.
+    let centre = 3.0_f64.sqrt() - 2.0 * r;
+    let touch = centre + r / 2.0;
+    assert!(low < touch && touch < high);
+    let wall = |y: f64| y - y * y / (2.0 * 3.0_f64.sqrt());
+    let arc = |t: f64| (t * (r * r - t * t).sqrt() + r * r * (t / r).asin()) / 2.0;
+    let opened = 2.0 * (wall(high) - wall(touch) - arc(high - centre) + arc(touch - centre));
+    let turn = 60.0_f64.to_radians();
+    let out = fillet_edges(&body, &both(&body), r, "f").unwrap();
+    adds(
+        &body,
+        &out,
+        long * opened - LENGTH * one_round(r, turn, turn),
+    );
+}
+
 /// An edge along the end of a face that one round replaces is not left sharp in silence, and is
 /// rounded where the round's end runs on from a wall's.
 #[test]
