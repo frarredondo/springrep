@@ -2731,4 +2731,38 @@ mod tests {
             "expected cross-body pruning: single={single} polls, both={both} polls"
         );
     }
+
+    /// `n` discs on each other from 300 mm in radius down by 1 mm each, so that seen from above
+    /// their rims are concentric circles.
+    fn terrace(n: usize) -> Vec<Brep> {
+        let disc = |i: usize| {
+            let frame = Frame::WORLD.translated(Vec3::Z * i as f64);
+            primitive::cylinder(&frame, 300.0 - i as f64, 1.0, "disc").unwrap()
+        };
+        (0..n).map(disc).collect()
+    }
+
+    #[test]
+    fn concentric_rims_do_not_compare_all_their_chords() {
+        let work = |n: usize| {
+            let discs = terrace(n);
+            let ctx = Ctx::canceling_at(u64::MAX);
+            let seen = Vec::from_iter(&discs);
+            let pieces = scene_in(&ctx, &seen, -Vec3::Z, 0.01, false).unwrap();
+            // Of each disc the lower rim lies just behind the upper one, and nothing covers them.
+            assert_eq!(pieces.len(), 2 * n);
+            for piece in &pieces {
+                let around: f64 = piece.points.windows(2).map(|w| w[0].dist(w[1])).sum();
+                let circle = TAU * (300.0 - piece.body as f64);
+                assert!((around - circle).abs() <= 0.1, "{around} of {circle} mm");
+                assert!(piece.visible);
+            }
+            ctx.polls()
+        };
+        let [few, many] = [8, 16].map(work);
+        assert!(
+            2 * many <= 5 * few,
+            "8 discs take {few} polls and 16 take {many}"
+        );
+    }
 }
