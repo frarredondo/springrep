@@ -9,7 +9,7 @@ use springrep::{
     blend::{fillet_edges, fillet_radii},
     boolean,
     check::check,
-    math::{Frame, Vec2, Vec3},
+    math::{Frame, Transform, Vec2, Vec3},
     measure::{edge_at, volume},
     pick::faces_named,
     primitive,
@@ -228,6 +228,49 @@ fn a_round_over_a_ridge_leaves_what_stands_at_its_end() {
     let out = fillet_edges(&body, &both(&body), r, "f").unwrap();
     let turn = 60.0_f64.to_radians();
     adds(&body, &out, -LENGTH * one_round(r, turn, turn));
+}
+
+/// What stands past the ridge's end lower than its top, or narrower, or hangs clear over it, keeps
+/// its shape too.
+#[test]
+fn a_round_over_a_ridge_leaves_what_stands_lower_past_its_end() {
+    let turn = 60.0_f64.to_radians();
+    let block = |x: f64, y: (f64, f64), z: f64, long: f64| {
+        let at = Frame::WORLD.translated(Vec3::new(-x, y.0, z));
+        primitive::block(&at, Vec3::new(2.0 * x, y.1 - y.0, long), "b").unwrap()
+    };
+    let ridge = ridge(60.0, 60.0);
+    let mut bodies: Vec<(Brep, f64)> = [
+        (1.2, (-9.0, -0.5), 2.25),
+        (2.0, (-9.0, -1.0), 3.0),
+        (2.4, (-9.0, -0.5), 3.0),
+        (1.0, (-2.0, -0.5), 2.5),
+        (0.3, (-0.6, -0.2), 4.5),
+    ]
+    .map(|(x, y, r)| {
+        (
+            boolean::union(&ridge, &block(x, y, LENGTH, 4.0)).unwrap(),
+            r,
+        )
+    })
+    .into();
+    let mut lower = ridge.clone();
+    lower.transform(&Transform::translation(Vec3::new(0.0, -0.5, LENGTH)));
+    bodies.push((boolean::union(&ridge, &lower).unwrap(), 2.5));
+    for (body, r) in bodies {
+        assert_eq!(check(&body), []);
+        let out = fillet_edges(&body, &both(&body), r, "f").unwrap();
+        adds(&body, &out, -LENGTH * one_round(r, turn, turn));
+    }
+
+    // A bar held clear over the ridge, where the walls would meet.
+    let bar = boolean::union(
+        &block(0.2, (0.5, 0.8), -1.0, 12.0),
+        &block(3.0, (-9.0, 0.8), -2.0, 1.0),
+    );
+    let handle = boolean::union(&bar.unwrap(), &block(3.0, (-9.0, -8.0), -1.5, 2.0)).unwrap();
+    let body = boolean::union(&ridge, &handle).unwrap();
+    unsupported(&body, &both(&body), 4.5, "in one round over face p.s5");
 }
 
 /// A ledge along half of each wall, and the mouth of a pocket in a valley's wall: the round is
