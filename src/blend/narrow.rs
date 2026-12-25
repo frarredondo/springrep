@@ -366,8 +366,20 @@ impl Narrow<'_> {
             };
             in_section(s, q).1 || w.tips.iter().all(short)
         };
+        // Where the wall ends on the strip and on the faces past its ends, at the picked edge. One
+        // edge's own convex round is made on over a notch from there too.
         let picks = body.edge(pk.edge);
-        let ends = [picks.start, picks.end];
+        let ends = |c: CoedgeId| {
+            let edge = body.coedge(c).edge;
+            let on = |f: FaceId| f == w.strip || w.tips.iter().any(|t| t.face == f);
+            let at = |v: VertexId| v == picks.start || v == picks.end;
+            (at(body.edge(edge).start) || at(body.edge(edge).end))
+                && (body
+                    .edge_uses(edge)
+                    .iter()
+                    .any(|&u| on(body.coedge_face(u)))
+                    || w.convex && run::convex(body, c) == Some(true))
+        };
         let crossed = |&c: &CoedgeId| {
             let id = body.coedge(c).edge;
             let edge = body.edge(id);
@@ -376,8 +388,7 @@ impl Narrow<'_> {
             };
             let (t0, t1) = edge.range;
             let samples = (0..=16).map(|i| t0 + (t1 - t0) * f64::from(i) / 16.0);
-            !ends.contains(&edge.start)
-                && !ends.contains(&edge.end)
+            !ends(c)
                 && !self.picked.iter().any(|pk| pk.edge == id)
                 && samples.chain(curve.extremes(along, t0, t1)).any(|t| {
                     let q = curve.eval(t);
