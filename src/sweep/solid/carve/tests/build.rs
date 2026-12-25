@@ -1383,7 +1383,7 @@ fn a_face_round_a_swallowtail_is_parted_there() {
     let (body, motion) = super::hard::case("ball turning tightly");
     let mut rep = Report::default();
     let creases = moved(&Ctx::NONE, &body, &motion, &mut |stock| {
-        let cut = stock.cut((0.2, 0.2), &mut rep)?;
+        let cut = stock.cut((0.2, 0.2), &mut rep)?.unwrap();
         let plan = stock.plan(&cut, &[], &mut rep).map_err(Refusal::error)?;
         plan.creases()
     });
@@ -1541,7 +1541,7 @@ fn a_wall_point_between_a_curve_and_its_chord_is_in_the_curves_region() {
     let side = super::Carve::new(&body, &motion).unwrap().size / 64.0;
     let mut rep = Report::default();
     let corners = moved(&Ctx::NONE, &body, &motion, &mut |stock| {
-        let cut = stock.cut((side, side), &mut rep)?;
+        let cut = stock.cut((side, side), &mut rep)?.unwrap();
         let plan = stock.plan(&cut, &[], &mut rep).map_err(Refusal::error)?;
         Ok(plan.corners().len())
     });

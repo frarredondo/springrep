@@ -50,7 +50,7 @@ use super::bend::{self, Bend};
 use super::shared::Crew;
 use super::slid;
 use super::turn;
-use super::{Carve, Fine, Kind, Leaves, Outcome, WallPoint, beside};
+use super::{Carve, Fine, Kind, Leaves, Outcome, WallPoint, beside, tracks::Track};
 
 use crate::{
     Error, Result,
@@ -416,9 +416,9 @@ pub(super) enum Job {
 /// Two wall points of neighboring cells on two sheets: a curve passes within `reach` of `mid`.
 #[derive(Clone, Copy)]
 pub(super) struct Near {
-    mid: Point3,
-    reach: f64,
-    contacts: [Contact; 2],
+    pub mid: Point3,
+    pub reach: f64,
+    pub contacts: [Contact; 2],
 }
 
 /// Two neighboring cells on two sheets, by their places among the carve's.
@@ -5733,7 +5733,7 @@ impl<'a> Net<'a> {
     }
 
     /// Follows the curve of `sys` through `z`, and all that hang on it; whether it could be followed.
-    fn seed(&mut self, sys: Sys, z: Node, crew: &Crew) -> Result<bool> {
+    pub(super) fn seed(&mut self, sys: Sys, z: Node, crew: &Crew) -> Result<bool> {
         let Some((_, x)) = self.tangent(sys, &z) else {
             return Ok(false);
         };
@@ -5893,11 +5893,12 @@ impl<'a> Net<'a> {
     /// Follows the wall's curves from the carve's neighboring cells whose labels name different
     /// sheets. Returns how many pairs of cells were tried, and those between which no curve was found:
     /// each is held against the regions the curves close ([`Net::parted_by_regions`]). `kept` are the
-    /// curves followed from cells twice as wide.
+    /// curves followed from cells twice as wide, and `tracks` what is read of the edges narrower than
+    /// the cells.
     pub(super) fn follow(
         &mut self,
-        out: &Outcome,
-        walls: &[Option<WallPoint>],
+        (out, walls): (&Outcome, &[Option<WallPoint>]),
+        tracks: &[Track],
         kept: &[(WallCurve, [Vertex; 2])],
         crew: &Crew,
     ) -> Result<(usize, Vec<Unmet>)> {
@@ -5946,6 +5947,7 @@ impl<'a> Net<'a> {
                 }
             }
         }
+        self.follow_tracks(tracks, crew)?;
         self.cut_at_corners()?;
         self.drop_hidden();
         Ok((tried, open))
@@ -6063,6 +6065,13 @@ impl<'a> Net<'a> {
 /// be apart.
 pub(super) fn reach_of(a: f64, b: f64) -> f64 {
     2.0 * (a + b)
+}
+
+impl WallCurve {
+    /// Whether it passes within `within` of `p`.
+    pub(super) fn passes(&self, p: Point3, within: f64) -> bool {
+        passes(&self.nodes, p, within)
+    }
 }
 
 fn passes(nodes: &[Node], p: Point3, within: f64) -> bool {

@@ -30,8 +30,9 @@ use std::{
 };
 
 use super::{
-    Carve, Fine, Label, Outcome, WallPoint, shared,
+    Carve, Fine, Label, MOST, Outcome, WallPoint, shared,
     thin::Built,
+    tracks::Track,
     turn,
     walk::{
         Con, Contact, HALVINGS, Net, Node, SAME, Sys, Unmet, Vertex, WallCurve, lengths, reach_of,
@@ -2337,7 +2338,7 @@ pub(crate) fn sweep_between(
     rep: &mut Report,
 ) -> Result<Brep> {
     moved(&Run::NONE, body, motion, &mut |stock| {
-        let cut = stock.cut(sizes, rep)?;
+        let cut = stock.cut(sizes, rep)?.ok_or_else(too_many)?;
         let plan = stock.plan(&cut, &[], rep).map_err(Refusal::error)?;
         stock.build(plan, &cut, name, rep).map_err(Refusal::error)
     })
@@ -2364,6 +2365,7 @@ pub(super) fn moved<T>(
         carve: &carve,
         body,
         sheets,
+        tracks: Vec::new(),
     })
 }
 
@@ -2394,10 +2396,12 @@ impl From<Error> for Refusal {
 /// A body moving, its carve and its exact sheets.
 #[derive(Clone)]
 pub(super) struct Stock<'a> {
-    run: &'a Run,
+    pub run: &'a Run,
     pub carve: &'a Carve<'a>,
     pub body: &'a Brep,
     pub sheets: Vec<ExactSheet>,
+    /// What is read of the edges narrower than the cells are sized for.
+    pub tracks: Vec<Track>,
 }
 
 /// A carve's cells and their labels.
@@ -3000,6 +3004,11 @@ fn label(carve: &Carve, f: &Fine, r: f64) -> Label {
     l
 }
 
+/// Why a carve is given up that would come to more cells than one may.
+pub(super) fn too_many() -> Error {
+    unsupported(&format!("{MOST} wall cells or more"))
+}
+
 /// Seconds since `clock`, which starts again.
 fn lap(clock: &mut Instant) -> f64 {
     std::mem::replace(clock, Instant::now())
@@ -3065,24 +3074,32 @@ impl<'a> Stock<'a> {
     }
 
     /// The carve in cells no larger than `coarse`, parted down to `finest` where their labels
-    /// differ or are missing.
-    pub(super) fn cut(&self, (coarse, finest): (f64, f64), rep: &mut Report) -> Result<Cut> {
+    /// differ or are missing; `None` where that comes to [`MOST`] wall cells or more.
+    pub(super) fn cut(
+        &self,
+        (coarse, finest): (f64, f64),
+        rep: &mut Report,
+    ) -> Result<Option<Cut>> {
         let mut clock = Instant::now();
-        let (out, labels) = shared::carve_labeled(
+        let made = shared::carve_labeled(
             self.run,
             (self.body, self.carve.motion),
             self.carve,
-            coarse,
+            (coarse, MOST),
             &label,
         )?;
         rep.seconds[0] += lap(&mut clock);
+        let Some((out, labels)) = made else {
+            return Ok(None);
+        };
         self.part(Cut { out, labels }, finest, rep)
     }
 
-    /// `cut` parted further, down to `finest`, where its labels differ or are missing.
-    pub(super) fn part(&self, cut: Cut, finest: f64, rep: &mut Report) -> Result<Cut> {
+    /// `cut` parted further, down to `finest`, where its labels differ or are missing;
+    /// `None` as for [`Stock::cut`].
+    pub(super) fn part(&self, cut: Cut, finest: f64, rep: &mut Report) -> Result<Option<Cut>> {
         if finest >= cut.out.side {
-            return Ok(cut);
+            return Ok(Some(cut));
         }
         let mut clock = Instant::now();
         let net = self.net(finest)?;
@@ -3095,18 +3112,23 @@ impl<'a> Stock<'a> {
         let named = shared::each(&net, of, labels.len(), &|| Some(()), &|net, (), i| {
             name(net, labels[i])
         })?;
-        let (out, named) = self.carve.refine(out, named, finest, &mut |cells| {
-            shared::each(&net, of, cells.len(), &|| Some(()), &|net, (), i| {
-                let made = |f: &Fine, r: f64| name(net, label(net.carve, f, r));
-                net.carve.parted(&cells[i], &made)
-            })
-        })?;
+        let parted = self
+            .carve
+            .refine(out, named, (finest, MOST), &mut |cells| {
+                shared::each(&net, of, cells.len(), &|| Some(()), &|net, (), i| {
+                    let made = |f: &Fine, r: f64| name(net, label(net.carve, f, r));
+                    net.carve.parted(&cells[i], &made)
+                })
+            })?;
         rep.seconds[1] += lap(&mut clock);
+        let Some((out, named)) = parted else {
+            return Ok(None);
+        };
         let labels = named.into_iter().map(|x| x.0).collect();
-        Ok(Cut { out, labels })
+        Ok(Some(Cut { out, labels }))
     }
 
-    fn net(&self, side: f64) -> Result<Net<'a>> {
+    pub(super) fn net(&self, side: f64) -> Result<Net<'a>> {
         Net::new(self.run, self.carve, self.body, self.sheets.clone(), side)
     }
 
@@ -3127,7 +3149,7 @@ impl<'a> Stock<'a> {
         let walls: Vec<Option<WallPoint>> = labels.iter().map(|l| l.wall).collect();
         let of = (self.body, self.carve.motion);
         let followed = shared::crewed(&mut net, of, |net, crew| {
-            net.follow(out, &walls, before, crew)
+            net.follow((out, &walls), &self.tracks, before, crew)
         });
         rep.search.reaches = net.reaches.get();
         rep.curves = net.curves.iter().map(|c| net.title(c.sys)).collect();
@@ -3297,14 +3319,14 @@ impl<'a> Stock<'a> {
     /// by cell, and its volume in the bracket the cells prove, to what the tolerance over its faces
     /// comes to.
     pub(super) fn hold(&self, solid: &Brep, side: f64, rep: &mut Report) -> Result<()> {
-        let cut = self.cut((side, side), rep)?;
+        let cut = self.cut((side, side), rep)?.ok_or_else(too_many)?;
         rep.carved(&cut.out);
         let mut clock = Instant::now();
         rep.witness = witness(
             &self.net(side)?,
             (self.body, self.carve.motion),
             (&cut.out, &cut.labels),
-            solid,
+            (&self.tracks, solid),
             None,
         )?;
         rep.witnessed += lap(&mut clock);
@@ -3375,7 +3397,7 @@ impl<'a> Stock<'a> {
             &net,
             (self.body, self.carve.motion),
             (&cut.out, &cut.labels),
-            &solid,
+            (&self.tracks, &solid),
             Some(&drawn),
         )?;
         rep.witnessed += lap(&mut clock);

@@ -20,7 +20,10 @@
 //!
 //! Nothing smaller than the stated resolution is promised to be told apart.
 
-use std::cell::Cell;
+use std::{
+    cell::Cell,
+    sync::atomic::{AtomicUsize, Ordering},
+};
 
 use super::motion::{BackBounds, Motion, Stretch, Twist};
 use super::trim::{Body, Foot, Part, Shape};
@@ -68,6 +71,38 @@ const SETTLE_READS: usize = 64;
 /// The fewest cells a thread is dealt (see [`shared::carve_labeled`]): so many subtrees a thread
 /// even out their costs. It changes no class.
 const SHARE: usize = 32;
+
+/// A carve comes to fewer wall cells than this at every level: a fail-safe on its time and its memory,
+/// held while the cells are made ([`Room`]). A sweep not settled by then is refused, naming what
+/// kept it from being.
+const MOST: usize = 1 << 20;
+
+/// How many wall cells each level of a carve has come to, whichever thread made them, of the `most` it
+/// has to stay under. Each has eight cells within it, so what a carve holds is bounded by this too.
+pub(crate) struct Room {
+    most: usize,
+    walls: Vec<AtomicUsize>,
+}
+
+impl Room {
+    /// For the levels down to `depth`.
+    pub(crate) fn new(depth: usize, most: usize) -> Room {
+        Room {
+            most,
+            walls: (0..=depth).map(|_| AtomicUsize::new(0)).collect(),
+        }
+    }
+
+    /// Takes the room of one wall cell at `level`, and says whether there was some.
+    fn take(&self, level: usize) -> bool {
+        self.walls[level].fetch_add(1, Ordering::Relaxed) + 1 < self.most
+    }
+
+    /// Whether a level has come to as many as it may not.
+    fn is_full(&self) -> bool {
+        (self.walls.iter()).any(|n| n.load(Ordering::Relaxed) >= self.most)
+    }
+}
 
 /// How a cell stands to the swept solid.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -737,12 +772,14 @@ impl<'a> Carve<'a> {
     /// parent's runs hold: so the margin the parent needs past its own `−r` is `o + r' − r = 0`,
     /// and the child searches only its parent's runs and drops no instant that matters to it. Its
     /// own runs, found within them, are subsets of them.
+    ///
+    /// It stops where `room` has none left for a wall cell, and what it made is no carve then.
     fn descend(
         &self,
         mut cells: Cells,
         from: usize,
         to: usize,
-        depth: usize,
+        (depth, room): (usize, &Room),
         out: &mut Outcome,
     ) -> Cells {
         for level in from..to.min(depth + 1) {
@@ -754,6 +791,9 @@ impl<'a> Carve<'a> {
             for (ijk, within) in cells {
                 let (c, r) = self.cell(level, ijk);
                 let w = self.walk(c, r, &within);
+                if room.is_full() || w.class == Class::Wall && !room.take(level) {
+                    return Vec::new();
+                }
                 counts.count(w.class, 1);
                 match w.class {
                     Class::Removed => {
@@ -832,7 +872,8 @@ impl<'a> Carve<'a> {
     /// `finest`: only those with no wall point, and those a neighbor of which, of whatever size,
     /// is named otherwise. The rest are left as they are: their 26 neighbors say with them that
     /// one sheet forms the wall there. `named` are the cells' labels and names, and the new ones
-    /// are returned; the cells that remain keep their order, the new ones after them.
+    /// are returned; the cells that remain keep their order, the new ones after them. `None` where a
+    /// round might leave `most` or more.
     ///
     /// The cells are parted in rounds, `part` parting each round's as [`Carve::parted`] does.
     /// Whether two cells part each other changes only with one of them, so a round looks about the
@@ -841,9 +882,9 @@ impl<'a> Carve<'a> {
         &self,
         out: Outcome,
         named: Vec<Named<N>>,
-        finest: f64,
+        (finest, most): (f64, usize),
         part: &mut dyn FnMut(&[Fine]) -> Round<N>,
-    ) -> Result<(Outcome, Vec<Named<N>>)> {
+    ) -> Result<Option<(Outcome, Vec<Named<N>>)>> {
         let last = ((self.size / finest).log2().ceil().max(0.0)) as usize;
         let mut out = out;
         let mut cells: Vec<Option<(Fine, Label, Option<N>)>> = std::mem::take(&mut out.fine)
@@ -889,6 +930,9 @@ impl<'a> Carve<'a> {
             if go.is_empty() {
                 break;
             }
+            if at.len() + 7 * go.len() >= most {
+                return Ok(None);
+            }
             let gone: Vec<Fine> = (go.iter())
                 .filter_map(|&i| cells[i].take().map(|c| c.0))
                 .collect();
@@ -931,7 +975,7 @@ impl<'a> Carve<'a> {
             out.fine.push(f);
             named.push((l, n));
         }
-        Ok((out, named))
+        Ok(Some((out, named)))
     }
 
     /// The eight cells `f` is parted into, each wall cell of them with what `name` makes of it.
@@ -1398,6 +1442,7 @@ mod sized;
 pub(super) use sized::sweep;
 mod slid;
 mod thin;
+mod tracks;
 mod turn;
 
 /// Whether a sweep of `body` along a motion whose velocity on it changes is to be carved before it
