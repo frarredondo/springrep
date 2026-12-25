@@ -3,7 +3,10 @@
 use std::f64::consts::{PI, TAU};
 
 use super::{BSpline, IntersectionCurve, NurbsCurve};
-use crate::math::{Aabb, Frame, Point3, Transform, Vec3};
+use crate::{
+    math::{Aabb, Frame, Point3, Transform, Vec3},
+    mesh::bvh::point_gap,
+};
 
 /// `origin + t·dir`, with `dir` a unit vector, so `t` is arc length.
 #[derive(Clone, Debug, PartialEq)]
@@ -218,17 +221,40 @@ impl Curve {
                     .unwrap_or(s)
             }
             Curve::Nurbs(n) => {
+                if t0 >= t1 {
+                    return t0;
+                }
                 let (a, b) = n.domain();
                 if n.period().is_none() && (t0 < a || t1 > b) {
                     self.project_numeric(p, t0, t1)
                 } else {
-                    self.project_pieces(p, t0, t1, |t| n.span_box(t))
+                    self.project_nurbs(n, p, t0, t1)
                 }
             }
             _ => match self.spline() {
                 Some(b) => b.nearest(p, None, t0, t1),
                 None => self.project_numeric(p, t0, t1),
             },
+        }
+    }
+
+    /// Whether any point of the curve over `[t0, t1]` lies within `tol` of `p`.
+    /// For splines, skips knot spans whose control-point hulls lie farther than `tol` from `p`.
+    pub(crate) fn within(&self, p: Point3, t0: f64, t1: f64, tol: f64) -> bool {
+        if t0 >= t1 {
+            return self.eval(t0).dist(p) <= tol;
+        }
+        match self {
+            Curve::Nurbs(n) => {
+                let (a, b) = n.domain();
+                if n.period().is_none() && (t0 < a || t1 > b) {
+                    return self.eval(self.project_numeric(p, t0, t1)).dist(p) <= tol;
+                }
+                self.nurbs_within(n, p, t0, t1, tol)
+            }
+            Curve::BSpline(b) => b.within(p, t0, t1, tol),
+            Curve::Intersection(c) => c.approx.within(p, t0, t1, tol),
+            _ => self.eval(self.project(p, t0, t1)).dist(p) <= tol,
         }
     }
 
@@ -288,85 +314,181 @@ impl Curve {
         best.1
     }
 
-    /// [`Curve::project_numeric`] searching only the pieces between breakpoints whose box, from
-    /// `hull`, could hold a point nearer than the best found, nearest box first. Each piece is
-    /// sampled as there, and a sample is a local least as there, its neighbour across a piece's end
-    /// being the same point.
-    fn project_pieces(&self, p: Point3, t0: f64, t1: f64, hull: impl Fn(f64) -> Aabb) -> f64 {
-        let wrap = self.period().filter(|&w| t1 - t0 >= w * (1.0 - 1e-12));
-        let mut cuts = vec![t0];
-        cuts.extend(self.breakpoints(t0, t1));
-        cuts.push(t1);
-        let gap = |bb: &Aabb| {
-            let d = Vec3::new(
-                (bb.min.x - p.x).max(p.x - bb.max.x).max(0.0),
-                (bb.min.y - p.y).max(p.y - bb.max.y).max(0.0),
-                (bb.min.z - p.z).max(p.z - bb.max.z).max(0.0),
-            );
-            d.norm()
-        };
-        let mut order: Vec<(f64, usize)> = cuts
-            .windows(2)
-            .enumerate()
-            .map(|(i, w)| (gap(&hull(0.5 * (w[0] + w[1]))), i))
-            .collect();
-        order.sort_by(|a, b| a.0.total_cmp(&b.0));
-        let last = cuts.len() - 2;
+    /// Nearest point on one knot span piece `[a, b]` within `[t0, t1]`, sampled and refined as in
+    /// [`Curve::project_numeric`].
+    fn search_piece(
+        &self,
+        p: Point3,
+        a: f64,
+        b: f64,
+        t0: f64,
+        t1: f64,
+        wrap: Option<f64>,
+    ) -> (f64, f64) {
         let n = 16;
-        let mut best = (f64::INFINITY, t0);
+        let mut best = (f64::INFINITY, a);
         let mut ds = [0.0; 17];
-        for (g, i) in order {
-            if g > best.0 {
-                break;
+        for (k, d) in ds.iter_mut().enumerate() {
+            let t = a + (b - a) * k as f64 / n as f64;
+            *d = self.eval(t).dist(p);
+            if *d < best.0 {
+                best = (*d, t);
             }
-            let (a, b) = (cuts[i], cuts[i + 1]);
-            for (k, d) in ds.iter_mut().enumerate() {
-                let t = a + (b - a) * k as f64 / n as f64;
-                *d = self.eval(t).dist(p);
-                if *d < best.0 {
-                    best = (*d, t);
-                }
+        }
+        for k in 0..=n {
+            let before = if k > 0 { ds[k - 1] } else { f64::INFINITY };
+            let after = if k < n { ds[k + 1] } else { f64::INFINITY };
+            if ds[k] > before || ds[k] > after {
+                continue;
             }
-            for k in 0..=n {
-                let before = if k > 0 {
-                    ds[k - 1]
-                } else if i == 0 {
-                    f64::INFINITY
-                } else {
-                    ds[0]
-                };
-                let after = if k < n {
-                    ds[k + 1]
-                } else if i == last {
-                    f64::INFINITY
-                } else {
-                    ds[n]
-                };
-                if ds[k] > before || ds[k] > after {
-                    continue;
-                }
-                let mut t = self.refine_nearest(p, a + (b - a) * k as f64 / n as f64, t0, t1, wrap);
-                let mut dt = self.eval(t).dist(p);
-                // A piece whose parameter runs at very different rates along it (a rational
-                // piece of a long ellipse round its narrow end) can throw Newton's step out of
-                // the sample's neighbourhood, to a point farther than the sample: the least
-                // between the neighbours is then found where the distance's rate changes sign.
-                if dt > ds[k] {
-                    let at = |j: usize| a + (b - a) * j as f64 / n as f64;
-                    let (lo, hi) = (at(k.saturating_sub(1)), at((k + 1).min(n)));
-                    if let Some(s) = self.nearest_between(p, lo, hi) {
-                        let near = self.eval(s).dist(p);
-                        if near < dt {
-                            (t, dt) = (s, near);
-                        }
+            let mut t = self.refine_nearest(p, a + (b - a) * k as f64 / n as f64, t0, t1, wrap);
+            let mut dt = self.eval(t).dist(p);
+            // A piece whose parameter runs at very different rates along it (a rational
+            // piece of a long ellipse round its narrow end) can throw Newton's step out of
+            // the sample's neighbourhood, to a point farther than the sample: the least
+            // between the neighbours is then found where the distance's rate changes sign.
+            if dt > ds[k] {
+                let at = |j: usize| a + (b - a) * j as f64 / n as f64;
+                let (lo, hi) = (at(k.saturating_sub(1)), at((k + 1).min(n)));
+                if let Some(s) = self.nearest_between(p, lo, hi) {
+                    let near = self.eval(s).dist(p);
+                    if near < dt {
+                        (t, dt) = (s, near);
                     }
                 }
-                if dt < best.0 {
-                    best = (dt, t);
+            }
+            if dt < best.0 {
+                best = (dt, t);
+            }
+        }
+        best
+    }
+
+    /// Nearest point of a [`NurbsCurve`] over `[t0, t1]` using its cached span boxes: searches
+    /// the span of least box gap first to bound the distance, then only spans whose box gap is
+    /// within that bound.
+    fn project_nurbs(&self, n: &NurbsCurve, p: Point3, t0: f64, t1: f64) -> f64 {
+        let wrap = n.period().filter(|&w| t1 - t0 >= w * (1.0 - 1e-12));
+        let (da, db) = n.domain();
+        let (k0, k1, period) = match n.period() {
+            Some(period) => (
+                ((t0 - db) / period).floor() as i64,
+                ((t1 - da) / period).ceil() as i64,
+                period,
+            ),
+            None => (0, 0, 0.0),
+        };
+        let spans = n.spans();
+        if spans.len() == 1 && k0 == k1 {
+            let shift = k0 as f64 * period;
+            let lo = (spans[0].t0 + shift).max(t0);
+            let hi = (spans[0].t1 + shift).min(t1);
+            return if lo < hi {
+                self.search_piece(p, lo, hi, t0, t1, wrap).1
+            } else {
+                t0
+            };
+        }
+        let margin = 1e-12 * (1.0 + p.max_abs());
+        let mut first_piece: Option<(f64, f64, f64, usize, i64)> = None;
+        for k in k0..=k1 {
+            let shift = k as f64 * period;
+            let start = spans.partition_point(|s| s.t1 + shift <= t0);
+            for (idx, s) in spans[start..].iter().enumerate() {
+                if s.t0 + shift >= t1 {
+                    break;
+                }
+                let lo = (s.t0 + shift).max(t0);
+                let hi = (s.t1 + shift).min(t1);
+                if lo >= hi {
+                    continue;
+                }
+                let g = point_gap(&s.bbox, p);
+                if first_piece.is_none_or(|f| g < f.0) {
+                    first_piece = Some((g, lo, hi, start + idx, k));
                 }
             }
         }
+        let Some((_, first_lo, first_hi, first_idx, first_k)) = first_piece else {
+            return t0;
+        };
+        let mut best = self.search_piece(p, first_lo, first_hi, t0, t1, wrap);
+        let limit = best.0 + margin;
+        let mut rest: Vec<(f64, f64, f64)> = Vec::new();
+        for k in k0..=k1 {
+            let shift = k as f64 * period;
+            let start = spans.partition_point(|s| s.t1 + shift <= t0);
+            for (offset, s) in spans[start..].iter().enumerate() {
+                if s.t0 + shift >= t1 {
+                    break;
+                }
+                let idx = start + offset;
+                if idx == first_idx && k == first_k {
+                    continue;
+                }
+                let g = point_gap(&s.bbox, p);
+                if g > limit || (s.centre - p).norm() - s.radius > limit {
+                    continue;
+                }
+                let lo = (s.t0 + shift).max(t0);
+                let hi = (s.t1 + shift).min(t1);
+                if lo < hi {
+                    rest.push((g, lo, hi));
+                }
+            }
+        }
+        rest.sort_by(|a, b| a.0.total_cmp(&b.0));
+        for (g, lo, hi) in rest {
+            if g > best.0 + margin {
+                break;
+            }
+            let found = self.search_piece(p, lo, hi, t0, t1, wrap);
+            if found.0 < best.0 {
+                best = found;
+            }
+        }
         best.1
+    }
+
+    /// Whether a [`NurbsCurve`] comes within `tol` of `p` on `[t0, t1]`, checking only spans
+    /// whose cached control-point box is within `tol` of `p`.
+    fn nurbs_within(&self, n: &NurbsCurve, p: Point3, t0: f64, t1: f64, tol: f64) -> bool {
+        let wrap = n.period().filter(|&w| t1 - t0 >= w * (1.0 - 1e-12));
+        let (da, db) = n.domain();
+        let (k0, k1, period) = match n.period() {
+            Some(period) => (
+                ((t0 - db) / period).floor() as i64,
+                ((t1 - da) / period).ceil() as i64,
+                period,
+            ),
+            None => (0, 0, 0.0),
+        };
+        let pad = tol + 1e-12 * (1.0 + p.max_abs());
+        let spans = n.spans();
+        let check_span = |s: &super::nurbs::CurveSpan| -> bool {
+            if (s.centre - p).norm() - s.radius > pad {
+                return false;
+            }
+            for k in k0..=k1 {
+                let shift = k as f64 * period;
+                if s.t1 + shift <= t0 || s.t0 + shift >= t1 {
+                    continue;
+                }
+                let lo = (s.t0 + shift).max(t0);
+                let hi = (s.t1 + shift).min(t1);
+                if lo < hi && self.search_piece(p, lo, hi, t0, t1, wrap).0 <= tol {
+                    return true;
+                }
+            }
+            false
+        };
+        if let Some(tree) = n.span_tree() {
+            tree.any_within_point(p, pad, |i| check_span(&spans[i]))
+        } else {
+            spans
+                .iter()
+                .any(|s| point_gap(&s.bbox, p) <= pad && check_span(s))
+        }
     }
 
     /// The parameter in [lo, hi] where the distance to `p` stops falling and starts rising, the
@@ -631,6 +753,192 @@ mod tests {
             .map(|k| e.eval(TAU * k as f64 / 100_000.0).dist(inside))
             .fold(f64::INFINITY, f64::min);
         assert!(e.eval(s).dist(inside) <= best + 1e-12);
+    }
+
+    /// An exact rational quadratic circle of radius `r` in the xy plane, built from `arcs` equal
+    /// spans (`arcs > 16` exercises the span tree as well as rational weights).
+    fn rational_circle(r: f64, arcs: usize) -> Curve {
+        let half = PI / arcs as f64;
+        let w = half.cos();
+        let rm = r / w;
+        let mut ctrl = Vec::with_capacity(2 * arcs + 1);
+        let mut weights = Vec::with_capacity(2 * arcs + 1);
+        for i in 0..arcs {
+            let a0 = TAU * i as f64 / arcs as f64;
+            let am = a0 + half;
+            ctrl.push(Vec3::new(r * a0.cos(), r * a0.sin(), 0.0));
+            weights.push(1.0);
+            ctrl.push(Vec3::new(rm * am.cos(), rm * am.sin(), 0.0));
+            weights.push(w);
+        }
+        ctrl.push(Vec3::new(r, 0.0, 0.0));
+        weights.push(1.0);
+        let mut knots = vec![0.0, 0.0, 0.0];
+        for i in 1..arcs {
+            let k = i as f64;
+            knots.push(k);
+            knots.push(k);
+        }
+        let end = arcs as f64;
+        knots.extend([end, end, end]);
+        Curve::Nurbs(Box::new(
+            NurbsCurve::new(2, knots, ctrl, Some(weights)).unwrap(),
+        ))
+    }
+
+    #[test]
+    fn nurbs_projection_matches_closed_form_circle_and_subranges() {
+        let r = 5.0;
+        let c = rational_circle(r, 24);
+        let (a, b) = c.domain();
+        for (rad, z) in [(0.5, 0.0), (5.0, 0.0), (5.0, 3.0), (9.0, -4.0), (20.0, 7.0)] {
+            for k in 0..37 {
+                let theta = TAU * (k as f64 + 0.19) / 37.0;
+                let p = Vec3::new(rad * theta.cos(), rad * theta.sin(), z);
+                let want_dist = (rad - r).hypot(z);
+                let t = c.project(p, a, b);
+                assert!((a..=b).contains(&t));
+                let q = c.eval(t);
+                assert!(
+                    (q.dist(p) - want_dist).abs() < 1e-11,
+                    "full: p={p:?} got={} want={want_dist}",
+                    q.dist(p)
+                );
+                let expected_foot = Vec3::new(r * theta.cos(), r * theta.sin(), 0.0);
+                assert!(
+                    q.dist(expected_foot) < 1e-10,
+                    "foot mismatch at theta={theta}"
+                );
+            }
+        }
+        // Subrange restricted to the first quadrant (angles 0..pi/2, parameters 0..6):
+        // a point in the third quadrant projects to the closer of the two arc endpoints.
+        let p_q3 = Vec3::new(-4.0, -6.0, 2.0);
+        let t_sub = c.project(p_q3, 0.0, 6.0);
+        assert!((0.0..=6.0).contains(&t_sub));
+        let d_start = Vec3::new(r, 0.0, 0.0).dist(p_q3);
+        let d_end = Vec3::new(0.0, r, 0.0).dist(p_q3);
+        assert!((c.eval(t_sub).dist(p_q3) - d_start.min(d_end)).abs() < 1e-11);
+        // Degenerate zero-length range returns its endpoint.
+        assert_eq!(c.project(Vec3::new(10.0, 0.0, 0.0), 3.5, 3.5), 3.5);
+    }
+
+    #[test]
+    fn within_matches_projection_for_nurbs_bspline_intersection_and_conics() {
+        use super::super::{Cylinder, Surface};
+
+        for closed in [false, true] {
+            let nurbs = coil(closed);
+            let bspline = {
+                let Curve::Nurbs(n) = &nurbs else {
+                    unreachable!()
+                };
+                if closed {
+                    let ctrl = n.control_points();
+                    Curve::BSpline(BSpline::periodic_uniform(3, &ctrl[..ctrl.len() - 1]).unwrap())
+                } else {
+                    Curve::BSpline(
+                        BSpline::new(3, n.knots().to_vec(), n.control_points().to_vec()).unwrap(),
+                    )
+                }
+            };
+            for c in [nurbs, bspline] {
+                let (a, b) = c.domain();
+                let mut ranges = vec![(a, b), (a + 3.3, b - 10.1), (a + 20.0, a + 21.5)];
+                if c.period().is_some() {
+                    ranges.push((b - 4.0, b + 3.0));
+                }
+                for (t0, t1) in ranges {
+                    for step in 0..25 {
+                        let t = t0 + (t1 - t0) * (step as f64 / 24.0);
+                        let on = c.eval(t);
+                        assert!(c.within(on, t0, t1, 1e-6));
+                        let off_in = on + Vec3::new(0.4e-6, 0.4e-6, 0.0);
+                        let off_out = on + Vec3::new(2.0e-3, 0.0, 0.0);
+                        for p in [off_in, off_out, on + Vec3::new(3.0, -2.0, 1.0)] {
+                            let d = c.eval(c.project(p, t0, t1)).dist(p);
+                            for tol in [1e-6, 1e-3, 0.5] {
+                                if (d - tol).abs() > 1e-11 {
+                                    assert_eq!(
+                                        c.within(p, t0, t1, tol),
+                                        d <= tol,
+                                        "{p:?} d={d} tol={tol}"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Open and closed intersection curves (two orthogonal cylinders, >16 spans).
+        let cyl_z = Surface::Cylinder(Cylinder {
+            frame: Frame::WORLD,
+            radius: 5.0,
+        });
+        let cyl_x = Surface::Cylinder(Cylinder {
+            frame: Frame::new(Point3::ZERO, Vec3::X, Vec3::Y).unwrap(),
+            radius: 3.0,
+        });
+        let loop_pts: Vec<Point3> = (0..40)
+            .map(|i| {
+                let a = TAU * i as f64 / 40.0;
+                let y = 3.0 * a.cos();
+                let z = 3.0 * a.sin();
+                Vec3::new((25.0 - y * y).sqrt(), y, z)
+            })
+            .collect();
+        let closed_ic = Curve::Intersection(Box::new(
+            IntersectionCurve::fit(&loop_pts, cyl_z.clone(), cyl_x.clone(), true).unwrap(),
+        ));
+        let open_ic = Curve::Intersection(Box::new(
+            IntersectionCurve::fit(&loop_pts[..25], cyl_z, cyl_x, false).unwrap(),
+        ));
+        for ic in [&closed_ic, &open_ic] {
+            let (a, b) = ic.domain();
+            let mut ranges = vec![(a, b), (a + 0.2 * (b - a), b - 0.15 * (b - a))];
+            if ic.period().is_some() {
+                ranges.push((b - 0.2 * (b - a), b + 0.15 * (b - a)));
+            }
+            for (t0, t1) in ranges {
+                for step in 0..20 {
+                    let t = t0 + (t1 - t0) * (step as f64 + 0.23) / 20.0;
+                    let on = ic.eval(t);
+                    let (_, tan) = ic.d1(t);
+                    let perp = tan.any_perpendicular();
+                    assert!(ic.within(on, t0, t1, 1e-6));
+                    for off in [0.4e-6, 2.0e-6, 0.5e-3, 2.0e-3, 2.0] {
+                        let p = on + perp * off;
+                        let d = ic.eval(ic.project(p, t0, t1)).dist(p);
+                        for tol in [1e-6, 1e-3, 0.5] {
+                            if (d - tol).abs() > 1e-11 {
+                                assert_eq!(
+                                    ic.within(p, t0, t1, tol),
+                                    d <= tol,
+                                    "ic {p:?} d={d} tol={tol}"
+                                );
+                            }
+                        }
+                    }
+                }
+                // Degenerate zero-length range checks distance to endpoint alone.
+                let at = ic.eval(t0);
+                assert!(ic.within(at, t0, t0, 1e-9));
+                assert!(!ic.within(at + Vec3::X * 0.1, t0, t0, 1e-3));
+            }
+        }
+
+        // Analytic fallback curves (line, circle, ellipse).
+        let line = Curve::Line(Line {
+            origin: Point3::ZERO,
+            dir: Vec3::X,
+        });
+        assert!(line.within(Vec3::new(3.0, 0.5e-3, 0.0), 0.0, 10.0, 1e-3));
+        assert!(!line.within(Vec3::new(3.0, 2.0e-3, 0.0), 0.0, 10.0, 1e-3));
+        let circ = circle();
+        assert!(circ.within(Vec3::new(6.0, 2.0, 3.0), 0.0, TAU, 1e-9));
+        assert!(!circ.within(Vec3::new(6.0, 2.0, 3.1), 0.0, TAU, 1e-3));
     }
 
     #[test]

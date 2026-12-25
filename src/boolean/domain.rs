@@ -294,13 +294,13 @@ impl Trim {
         }
     }
 
-    pub(crate) fn distance(&self, p: Point3) -> f64 {
+    pub(crate) fn within(&self, p: Point3, tol: f64) -> bool {
         match &self.curve {
             Some(c) => {
                 let (lo, hi) = (self.t0.min(self.t1), self.t0.max(self.t1));
-                c.eval(c.project(p, lo, hi)).dist(p)
+                c.within(p, lo, hi, tol)
             }
-            None => self.pole.dist(p),
+            None => self.pole.dist(p) <= tol,
         }
     }
 }
@@ -313,8 +313,8 @@ pub(crate) trait Run {
     fn param(&self, f: f64) -> f64;
     /// [`Trim::uv`].
     fn uv(&self, s: &Surface, t: f64, hint: Vec2) -> Vec2;
-    /// [`Trim::distance`].
-    fn distance(&self, p: Point3) -> f64;
+    /// Whether `p` lies within `tol` of the trim.
+    fn within(&self, p: Point3, tol: f64) -> bool;
     /// Its ends in the parameter plane where it is a line there; `None` otherwise.
     fn straight(&self) -> Option<[Vec2; 2]>;
 }
@@ -329,8 +329,8 @@ impl Run for Trim {
         Trim::uv(self, s, t, hint)
     }
     #[inline]
-    fn distance(&self, p: Point3) -> f64 {
-        Trim::distance(self, p)
+    fn within(&self, p: Point3, tol: f64) -> bool {
+        Trim::within(self, p, tol)
     }
     #[inline]
     fn straight(&self) -> Option<[Vec2; 2]> {
@@ -378,7 +378,7 @@ impl FrozenTrim {
     }
 }
 
-// The bodies of `Trim::param`, `Trim::uv` and `Trim::distance`, the map's and curve's holds aside.
+// The bodies of `Trim::param`, `Trim::uv` and `Trim::within`, the map's and curve's holds aside.
 impl Run for FrozenTrim {
     fn param(&self, f: f64) -> f64 {
         self.t0 + (self.t1 - self.t0) * f
@@ -401,13 +401,13 @@ impl Run for FrozenTrim {
             },
         }
     }
-    fn distance(&self, p: Point3) -> f64 {
+    fn within(&self, p: Point3, tol: f64) -> bool {
         match &self.curve {
             Some(c) => {
                 let (lo, hi) = (self.t0.min(self.t1), self.t0.max(self.t1));
-                c.eval(c.project(p, lo, hi)).dist(p)
+                c.within(p, lo, hi, tol)
             }
-            None => self.pole.dist(p),
+            None => self.pole.dist(p) <= tol,
         }
     }
     fn straight(&self) -> Option<[Vec2; 2]> {
@@ -1375,7 +1375,7 @@ impl<T: Run, C: Cells> DomainOf<T, C> {
             for (k, (tr, bb)) in l.iter().zip(boxes).enumerate() {
                 let t = self.trim_tol(li, k);
                 let near = (0..3).all(|k| p[k] >= bb.min[k] - t && p[k] <= bb.max[k] + t);
-                if near && tr.distance(p) <= t {
+                if near && tr.within(p, t) {
                     return true;
                 }
             }
@@ -1622,7 +1622,7 @@ impl Domain {
                     let t = self.trim_tol(li, k);
                     pts.iter().all(|p| {
                         (0..3).all(|j| p[j] >= bb.min[j] - t && p[j] <= bb.max[j] + t)
-                            && tr.distance(*p) <= t
+                            && tr.within(*p, t)
                     })
                 })
             })
@@ -1636,7 +1636,7 @@ impl Domain {
             for (k, (tr, bb)) in l.iter().zip(boxes).enumerate() {
                 let t = self.trim_tol(li, k);
                 let near = (0..3).all(|k| p[k] >= bb.min[k] - t && p[k] <= bb.max[k] + t);
-                if !near || tr.distance(p) > t {
+                if !near || !tr.within(p, t) {
                     continue;
                 }
                 let Some(c) = tr.curve.as_ref() else {
@@ -2698,5 +2698,154 @@ mod tests {
             wide >= 400,
             "{wide} of 450 discs a fifth of the way to the outline"
         );
+    }
+
+    #[test]
+    fn on_boundary_pins_bspline_nurbs_and_intersection_edges() {
+        use crate::geom::{BSpline, Cylinder, IntersectionCurve, NurbsCurve, Plane};
+
+        // 1) Multi-span BSpline loop on the xy plane (circle of radius 10 interpolated by 40 pts).
+        let b_pts: Vec<Vec3> = (0..40)
+            .map(|i| {
+                let a = TAU * i as f64 / 40.0;
+                Vec3::new(10.0 * a.cos(), 10.0 * a.sin(), 0.0)
+            })
+            .collect();
+        let bspline = BSpline::interpolate_periodic(&b_pts).unwrap();
+        let (bt0, bt1) = bspline.domain();
+        let b_curve = Curve::BSpline(bspline);
+        let b_start = b_curve.eval(bt0);
+        let plane = Surface::Plane(Plane {
+            frame: Frame::WORLD,
+        });
+        let b_dom = Domain::new(
+            plane.clone(),
+            false,
+            vec![vec![Trim {
+                piece: 0,
+                forward: true,
+                curve: Some(Rc::new(b_curve.clone())),
+                pole: Vec3::ZERO,
+                t0: bt0,
+                t1: bt1,
+                map: UvMap::Projected,
+                uv0: Vec2::new(b_start.x, b_start.y),
+                uv1: Vec2::new(b_start.x, b_start.y),
+                v0: 0,
+                v1: 0,
+            }]],
+        );
+
+        // 2) Multi-span rational NURBS circle of radius 6 with 24 spans (> 16).
+        let arcs = 24usize;
+        let half = std::f64::consts::PI / arcs as f64;
+        let w = half.cos();
+        let r = 6.0;
+        let rm = r / w;
+        let mut ctrl = Vec::with_capacity(2 * arcs + 1);
+        let mut weights = Vec::with_capacity(2 * arcs + 1);
+        for i in 0..arcs {
+            let a0 = TAU * i as f64 / arcs as f64;
+            let am = a0 + half;
+            ctrl.push(Vec3::new(r * a0.cos(), r * a0.sin(), 0.0));
+            weights.push(1.0);
+            ctrl.push(Vec3::new(rm * am.cos(), rm * am.sin(), 0.0));
+            weights.push(w);
+        }
+        ctrl.push(Vec3::new(r, 0.0, 0.0));
+        weights.push(1.0);
+        let mut knots = vec![0.0, 0.0, 0.0];
+        for i in 1..arcs {
+            knots.push(i as f64);
+            knots.push(i as f64);
+        }
+        knots.extend([arcs as f64; 3]);
+        let nurbs = NurbsCurve::new(2, knots, ctrl, Some(weights)).unwrap();
+        let (nt0, nt1) = nurbs.domain();
+        let n_curve = Curve::Nurbs(Box::new(nurbs));
+        let n_start = n_curve.eval(nt0);
+        let n_dom = Domain::new(
+            plane,
+            false,
+            vec![vec![Trim {
+                piece: 0,
+                forward: true,
+                curve: Some(Rc::new(n_curve.clone())),
+                pole: Vec3::ZERO,
+                t0: nt0,
+                t1: nt1,
+                map: UvMap::Projected,
+                uv0: Vec2::new(n_start.x, n_start.y),
+                uv1: Vec2::new(n_start.x, n_start.y),
+                v0: 0,
+                v1: 0,
+            }]],
+        );
+
+        // 3) Real IntersectionCurve between two orthogonal cylinders (radius 5 along Z, radius 3 along X).
+        let cyl_z = Surface::Cylinder(Cylinder {
+            frame: Frame::WORLD,
+            radius: 5.0,
+        });
+        let cyl_x = Surface::Cylinder(Cylinder {
+            frame: Frame::new(Point3::ZERO, Vec3::X, Vec3::Y).unwrap(),
+            radius: 3.0,
+        });
+        let ic_pts: Vec<Vec3> = (0..40)
+            .map(|i| {
+                let a = TAU * i as f64 / 40.0;
+                let y = 3.0 * a.cos();
+                let z = 3.0 * a.sin();
+                let x = (25.0 - y * y).sqrt();
+                Vec3::new(x, y, z)
+            })
+            .collect();
+        let ic = IntersectionCurve::fit(&ic_pts, cyl_z.clone(), cyl_x, true).unwrap();
+        let (it0, it1) = ic.approx.domain();
+        let i_curve = Curve::Intersection(Box::new(ic));
+        let i_start = cyl_z.project(i_curve.eval(it0));
+        let i_dom = Domain::new(
+            cyl_z,
+            false,
+            vec![vec![Trim {
+                piece: 0,
+                forward: true,
+                curve: Some(Rc::new(i_curve.clone())),
+                pole: Vec3::ZERO,
+                t0: it0,
+                t1: it1,
+                map: UvMap::Projected,
+                uv0: i_start,
+                uv1: i_start,
+                v0: 0,
+                v1: 0,
+            }]],
+        );
+
+        for (name, dom, curve, t0, t1) in [
+            ("bspline", &b_dom, &b_curve, bt0, bt1),
+            ("nurbs", &n_dom, &n_curve, nt0, nt1),
+            ("intersection", &i_dom, &i_curve, it0, it1),
+        ] {
+            for k in 0..16 {
+                let t = t0 + (t1 - t0) * (k as f64 + 0.31) / 16.0;
+                let on = curve.eval(t);
+                let (_, tan) = curve.d1(t);
+                let perp = tan.any_perpendicular();
+                assert!(dom.on_boundary(on), "{name}: exact point at t={t}");
+                assert!(
+                    dom.on_boundary(on + perp * (0.4 * tol::LINEAR)),
+                    "{name}: inside tol at t={t}"
+                );
+                assert!(
+                    !dom.on_boundary(on + perp * (3.0 * tol::LINEAR)),
+                    "{name}: outside tol at t={t}"
+                );
+                assert!(
+                    !dom.on_boundary(on + perp * 0.5),
+                    "{name}: far point at t={t}"
+                );
+            }
+        }
     }
 }

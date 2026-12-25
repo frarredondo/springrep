@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+Projecting a point onto a NURBS curve of many spans, and asking whether a point
+lies on a face's boundary, skip the spans that lie too far away to matter. Rays
+cast at a helical spring take about a third of the time (#1070).
+
 Sweeping a body with free-form faces along a motion whose velocity changes
 on the body no longer refuses a spline face as possibly singular, or runs
 without end, where its grazing curves fold: the grazing set is read in

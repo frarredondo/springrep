@@ -223,6 +223,54 @@ impl Bvh {
         best
     }
 
+    /// Whether `visit` returns true for any box within straight-line distance `d` of `p`.
+    pub(crate) fn any_within_point(
+        &self,
+        p: Point3,
+        d: f64,
+        mut visit: impl FnMut(usize) -> bool,
+    ) -> bool {
+        if self.nodes.is_empty() {
+            return false;
+        }
+        let mut buf = [0usize; 64];
+        let mut len = 1usize;
+        let mut overflow = Vec::new();
+        while let Some(n) = overflow.pop().or_else(|| {
+            if len > 0 {
+                len -= 1;
+                Some(buf[len])
+            } else {
+                None
+            }
+        }) {
+            let (bb, node) = &self.nodes[n];
+            if point_gap(bb, p) > d {
+                continue;
+            }
+            match *node {
+                Node::Inner(l, r) => {
+                    for child in [l, r] {
+                        if len < buf.len() {
+                            buf[len] = child;
+                            len += 1;
+                        } else {
+                            overflow.push(child);
+                        }
+                    }
+                }
+                Node::Leaf(lo, hi) => {
+                    for &i in &self.order[lo..hi] {
+                        if point_gap(&self.boxes[i], p) <= d && visit(i) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        false
+    }
+
     /// Every box within straight-line distance `d` of `q`.
     pub(crate) fn within(&self, q: &Aabb, d: f64, out: &mut Vec<usize>) {
         out.clear();
@@ -498,7 +546,7 @@ fn line_meets(b: &Aabb, q: &Aabb, d: Vec3) -> bool {
 }
 
 /// The distance of `p` from the box.
-fn point_gap(b: &Aabb, p: Point3) -> f64 {
+pub(crate) fn point_gap(b: &Aabb, p: Point3) -> f64 {
     let gap = |lo: f64, hi: f64, x: f64| (lo - x).max(x - hi).max(0.0);
     let (x, y, z) = (
         gap(b.min.x, b.max.x, p.x),
@@ -799,6 +847,33 @@ mod tests {
                     let p = point() * 1.5;
                     let want = (0..count).map(|i| of(i, p)).fold(most, f64::min);
                     assert_eq!(tree.nearest_to(p, most, |i| of(i, p)), want);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn any_within_point_agrees_with_scanning_every_box() {
+        let mut steps = steps(13579);
+        let mut next = || (steps() >> 11) as f64 / (1u64 << 53) as f64 * 10.0;
+        let mut point = || Vec3::new(next(), next(), next());
+        for count in [0, 1, 5, 300] {
+            let boxes: Vec<Aabb> = (0..count)
+                .map(|_| {
+                    let mut bb = Aabb::EMPTY;
+                    let p = point();
+                    bb.add(p);
+                    bb.add(p + point() * 0.1);
+                    bb
+                })
+                .collect();
+            let tree = Bvh::of_boxes(boxes.clone());
+            for radius in [0.0, 0.25, 1.5] {
+                for _ in 0..40 {
+                    let p = point() * 1.2;
+                    let want = (0..count).any(|i| point_gap(&boxes[i], p) <= radius && i % 3 == 0);
+                    let got = tree.any_within_point(p, radius, |i| i % 3 == 0);
+                    assert_eq!(got, want);
                 }
             }
         }
