@@ -23,12 +23,12 @@ use std::sync::{Arc, OnceLock};
 use crate::{
     boolean::{
         classify::DIRECTIONS,
-        csi::curve_surface,
+        csi::ray_meetings,
         domain::{Domain, Frozen, Where},
         face_domain,
     },
     error::{Error, Result},
-    geom::{Curve, Line, Surface},
+    geom::{Curve, Surface},
     math::{Aabb, Point3, Vec3},
     mesh::{
         self,
@@ -259,7 +259,7 @@ impl Seeds {
 /// Without `splines`, these are the arenas whose seeds are boxes: a face is searched along the
 /// whole stretch of a ray through its box at no more cost than through a triangle. A spline face
 /// is searched along such a stretch by the same exact intersection as along a triangle's,
-/// [`curve_surface`], which cuts the surface into Bézier patches, drops each whose control points
+/// [`ray_meetings`], which cuts the surface into Bézier patches, drops each whose control points
 /// the line clears or whose stretch of the line lies beyond the range, and solves or halves the
 /// rest, within the same bound on its work: a longer stretch finds every crossing a shorter one
 /// does, at more cost. So an image falls back to boxes only where it cannot be meshed.
@@ -625,7 +625,7 @@ impl<'a> Rays<'a> {
     ///
     /// The cells say where to look, and no more: each face is searched over the stretches of the
     /// ray that pass one of its cells, and what is found there is every meeting of the line with
-    /// the face's exact surface, by the intersection the booleans use. A chord across a curved
+    /// the face's exact surface, found by [`ray_meetings`]. A chord across a curved
     /// face shallower than the mesh resolves is two crossings, as any other chord is.
     pub(crate) fn crossings(&self, o: Point3, d: Vec3, range: (f64, f64)) -> Vec<Hit> {
         let near = self.cells_along(o, d, range);
@@ -678,7 +678,6 @@ impl<'a> Rays<'a> {
                 .or_default()
                 .push((lo.max(s0), hi.min(s1)));
         }
-        let line = Curve::Line(Line { origin: o, dir: d });
         let mut hits: Vec<Hit> = Vec::new();
         for (f, mut spans) in stretches {
             spans.sort_by(|x, y| x.0.total_cmp(&y.0));
@@ -693,7 +692,7 @@ impl<'a> Rays<'a> {
             let s = &face.surface;
             for span in merged {
                 // A ray that runs in the surface crosses it nowhere.
-                let found = curve_surface(&line, span, s);
+                let found = ray_meetings(o, d, span, s);
                 for t in found.ts {
                     if t < t0 - ON || t > t1 + ON {
                         continue;

@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+A ray that grazes the outer rim of a torus within the tolerance always
+touches it there, so a drawing no longer shows scraps of an edge that lies
+behind a ring or a round, on the line of its outline (#1070).
+
 Sweeping a body with free-form faces along a motion whose velocity changes
 on the body no longer refuses a spline face as possibly singular, or runs
 without end, where its grazing curves fold: the grazing set is read in
