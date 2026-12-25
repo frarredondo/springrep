@@ -128,12 +128,35 @@ impl StrokeCurve {
     }
 
     fn d1(&self, t: f64) -> (Point3, Vec3) {
+        let mut hint = None;
+        self.d1_cached(t, &mut hint)
+    }
+
+    fn d1_cached<'a>(
+        &'a self,
+        t: f64,
+        hint: &mut Option<crate::geom::NurbsSpanHint<'a>>,
+    ) -> (Point3, Vec3) {
         match self {
             StrokeCurve::Kernel(c) => c.d1(t),
             StrokeCurve::TorusOutline(o) => o.d1(t),
             StrokeCurve::RevolutionOutline(o) => o.d1(t),
             StrokeCurve::RuledOutline(o) => o.d1(t),
-            StrokeCurve::SplineOutline(o) => o.d1(t),
+            StrokeCurve::SplineOutline(o) => o.d1_cached(t, hint),
+        }
+    }
+
+    /// Position, tangent, and (for parameter-traced outlines) surface UV in one evaluation.
+    fn d1_uv(&self, t: f64) -> (Point3, Vec3, Option<Vec2>) {
+        match self {
+            StrokeCurve::SplineOutline(o) => {
+                let (p, d, uv) = o.d1_uv(t);
+                (p, d, Some(uv))
+            }
+            _ => {
+                let (p, d) = self.d1(t);
+                (p, d, self.uv(t))
+            }
         }
     }
 
@@ -1237,8 +1260,8 @@ fn face_outlines(
     for (curve, t0, t1) in curves {
         let first = out.len();
         let on = |t: f64| {
-            let (p, along) = curve.d1(t);
-            let on_face = match curve.uv(t) {
+            let (p, along, maybe_uv) = curve.d1_uv(t);
+            let on_face = match maybe_uv {
                 // A face's seam or edge lies on its loops, where the winding is moot.
                 Some(uv) => [(0.0, 0.0), (1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)]
                     .into_iter()
@@ -1422,8 +1445,8 @@ fn end_on_edge(
     t: f64,
 ) -> Option<(f64, EdgeId, f64)> {
     let s = &b.face(f).surface;
-    let (p, along) = outline.d1(t);
-    let uv = outline.uv(t).unwrap_or_else(|| face_params(b, f, p));
+    let (p, along, maybe_uv) = outline.d1_uv(t);
+    let uv = maybe_uv.unwrap_or_else(|| face_params(b, f, p));
     let wrap = |d: f64, period: Option<f64>| period.map_or(d, |turn| d - (d / turn).round() * turn);
     let on_side = |a: Vec2, z: Vec2| {
         let to = uv - a;
@@ -2384,10 +2407,16 @@ fn settle(
     flat: &dyn Fn(Point3) -> Vec2,
 ) -> Option<(f64, f64)> {
     let flat_d = |v: Vec3| flat(v + Point3::ZERO) - flat(Point3::ZERO);
+    let mut hint_a = None;
+    let mut hint_b = None;
     for _ in 0..50 {
-        let (pa, da) = a.d1(ta);
-        let (pb, db) = b.d1(tb);
-        let r = flat(pa) - flat(pb);
+        let (pa, da) = a.d1_cached(ta, &mut hint_a);
+        let (pb, db) = b.d1_cached(tb, &mut hint_b);
+        let qa = flat(pa);
+        let qb = flat(pb);
+        let r = qa - qb;
+        let gap = r.norm();
+        let scale = 1.0 + qa.norm();
         let (ja, jb) = (flat_d(da), -flat_d(db));
         let det = ja.cross(jb);
         if det.abs() <= 1e-300 {
@@ -2397,12 +2426,19 @@ fn settle(
         let (x, y) = ((-r).cross(jb) / det, ja.cross(-r) / det);
         ta += x;
         tb += y;
+        if !ta.is_finite() || !tb.is_finite() {
+            return None;
+        }
         if x.abs() <= 1e-15 * (1.0 + ta.abs()) && y.abs() <= 1e-15 * (1.0 + tb.abs()) {
+            if gap <= 1e-12 * scale {
+                return Some((ta, tb));
+            }
             break;
         }
     }
-    let gap = flat(a.eval(ta)).dist(flat(b.eval(tb)));
-    (gap <= 1e-9 * (1.0 + flat(a.eval(ta)).norm())).then_some((ta, tb))
+    let qa = flat(a.eval(ta));
+    let gap = qa.dist(flat(b.eval(tb)));
+    (gap <= 1e-9 * (1.0 + qa.norm())).then_some((ta, tb))
 }
 
 #[derive(Clone, Copy)]

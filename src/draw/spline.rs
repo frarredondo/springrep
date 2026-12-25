@@ -50,15 +50,41 @@ pub(super) struct SplineOutline {
 
 impl SplineOutline {
     pub(super) fn eval(&self, t: f64) -> Point3 {
-        self.at_with_d1(t).2
+        let mut hint = None;
+        self.at_with_d1_cached(t, &mut hint).2
     }
 
     pub(super) fn uv(&self, t: f64) -> Vec2 {
-        self.at_with_d1(t).0
+        let mut hint = None;
+        self.at_with_d1_cached(t, &mut hint).0
     }
 
+    #[cfg(test)]
     pub(super) fn d1(&self, t: f64) -> (Point3, Vec3) {
-        let (_, along, p, su, sv, g_u, g_v) = self.at_with_d1(t);
+        let mut hint = None;
+        self.d1_cached(t, &mut hint)
+    }
+
+    pub(super) fn d1_uv(&self, t: f64) -> (Point3, Vec3, Vec2) {
+        let mut hint = None;
+        self.d1_uv_cached(t, &mut hint)
+    }
+
+    pub(super) fn d1_cached<'a>(
+        &'a self,
+        t: f64,
+        hint: &mut Option<crate::geom::NurbsSpanHint<'a>>,
+    ) -> (Point3, Vec3) {
+        let (p, d, _) = self.d1_uv_cached(t, hint);
+        (p, d)
+    }
+
+    fn d1_uv_cached<'a>(
+        &'a self,
+        t: f64,
+        hint: &mut Option<crate::geom::NurbsSpanHint<'a>>,
+    ) -> (Point3, Vec3, Vec2) {
+        let (uv, along, p, su, sv, g_u, g_v) = self.at_with_d1_cached(t, hint);
         let square = Vec2::new(-g_v, g_u);
         let rate = match square.norm() {
             _ if self.crease => along,
@@ -66,12 +92,17 @@ impl SplineOutline {
             norm if square.dot(along) < 0.0 => -square / norm,
             norm => square / norm,
         };
-        (p, su * rate.x + sv * rate.y)
+        (p, su * rate.x + sv * rate.y, uv)
     }
 
     /// The point at `t`, the polyline's direction there, and the surface point, first partials,
-    /// and grazing gradient at that exact point, sharing every surface evaluation.
-    fn at_with_d1(&self, t: f64) -> (Vec2, Vec2, Point3, Vec3, Vec3, f64, f64) {
+    /// and grazing gradient at that exact point, sharing every surface evaluation and reusing
+    /// `hint` across Newton steps.
+    fn at_with_d1_cached<'a>(
+        &'a self,
+        t: f64,
+        hint: &mut Option<crate::geom::NurbsSpanHint<'a>>,
+    ) -> (Vec2, Vec2, Point3, Vec3, Vec3, f64, f64) {
         let k = self
             .lengths
             .partition_point(|&l| l <= t)
@@ -83,9 +114,8 @@ impl SplineOutline {
             let (p, su, sv) = self.surface.d1(start.x, start.y);
             return (start, along, p, su, sv, 0.0, 0.0);
         }
-        let mut hint = None;
         let (mut p, mut su, mut sv, mut g, mut g_u, mut g_v) =
-            grazing_with_d1_cached(&self.surface, self.view, start.x, start.y, &mut hint);
+            grazing_with_d1_cached(&self.surface, self.view, start.x, start.y, hint);
         let normal = Vec2::new(g_u, g_v);
         let mut q = start;
         let mut reach = 0.0;
@@ -95,13 +125,13 @@ impl SplineOutline {
                 break;
             }
             let step = g / slope;
-            reach -= step;
-            q = start + normal * reach;
-            (p, su, sv, g, g_u, g_v) =
-                grazing_with_d1_cached(&self.surface, self.view, q.x, q.y, &mut hint);
             if (normal * step).norm() <= 1e-15 * (1.0 + q.norm()) {
                 break;
             }
+            reach -= step;
+            q = start + normal * reach;
+            (p, su, sv, g, g_u, g_v) =
+                grazing_with_d1_cached(&self.surface, self.view, q.x, q.y, hint);
         }
         (q, along, p, su, sv, g_u, g_v)
     }
@@ -383,13 +413,6 @@ impl Search {
         if !self.reaches(lo, hi) {
             return Ok(());
         }
-        // A slope across the piece's own unit square shrinks with the piece, and so does its margin.
-        let (from, to) = self.patch;
-        let margins = [
-            self.negligible * (hi.x - lo.x) / (to.x - from.x),
-            self.negligible * (hi.y - lo.y) / (to.y - from.y),
-        ];
-        let slopes = [net.derivative_range(true), net.derivative_range(false)];
         let range = net.range();
         self.pieces += 1;
         if clear(range, self.negligible) {
@@ -400,10 +423,17 @@ impl Search {
             self.grazed(&net, lo, hi);
             return Ok(());
         }
+        // A slope across the piece's own unit square shrinks with the piece, and so does its margin.
+        let (from, to) = self.patch;
+        let margins = [
+            self.negligible * (hi.x - lo.x) / (to.x - from.x),
+            self.negligible * (hi.y - lo.y) / (to.y - from.y),
+        ];
         for along_u in [true, false] {
             let across = usize::from(along_u);
-            if clear(slopes[across], margins[across]) {
-                self.crossed(&net, lo, hi, along_u, slopes[across].0 > 0.0);
+            let slope = net.derivative_range(across == 0);
+            if clear(slope, margins[across]) {
+                self.crossed(&net, lo, hi, along_u, slope.0 > 0.0);
                 return Ok(());
             }
         }
@@ -575,11 +605,6 @@ impl Search {
             (net.cols, net.rows)
         };
         let at = |i: usize, j: usize| if along_u { net.at(i, j) } else { net.at(j, i) };
-        let value = |s: f64, t: f64| {
-            let (u, v) = if along_u { (s, t) } else { (t, s) };
-            net.eval(u, v)
-        };
-        let positive = |s: f64, t: f64| value(s, t) >= 0.0;
         let side0: Vec<f64> = (0..count).map(|i| at(i, 0)).collect();
         let side1: Vec<f64> = (0..count).map(|i| at(i, depth - 1)).collect();
         let mut cuts = vec![0.0, 1.0];
@@ -609,27 +634,25 @@ impl Search {
                 _ => spans.push((w[0], w[1])),
             }
         }
-        // Where the sides agree in sign, at an end, the zero is on the side nearer it.
+        // Collapse the 2D net along fixed `s` into a 1D Bernstein slice before solving across `t`.
         let mut slice = Vec::with_capacity(depth);
-        let mut across_at = |s: f64| {
+        let mut across_eval = |s: f64| {
             let a = scalar_casteljau(&side0, s);
             let z = scalar_casteljau(&side1, s);
             if (a < 0.0) != (z < 0.0) && a != 0.0 && z != 0.0 {
                 net.slice_along(along_u, s, &mut slice);
-                bisect(&mut |t| scalar_casteljau(&slice, t), 0.0, 1.0)
+                monotone_bernstein_root(&slice)
             } else if a.abs() <= z.abs() {
                 0.0
             } else {
                 1.0
             }
         };
-        let end_roots = [across_at(0.0), across_at(1.0)];
-        let mut across = |s: f64| match s {
-            0.0 => end_roots[0],
-            1.0 => end_roots[1],
-            _ => across_at(s),
-        };
-        for (s, above, end) in [(0.0, true, lo), (1.0, false, hi)] {
+        let end_roots = [across_eval(0.0), across_eval(1.0)];
+        for (above, end, end_root, end_idx) in [
+            (true, lo, end_roots[0], 0),
+            (false, hi, end_roots[1], count - 1),
+        ] {
             if !self.on_knot_line(along_u, if along_u { end.x } else { end.y }) {
                 continue;
             }
@@ -638,18 +661,25 @@ impl Search {
                 true if above => Zero::Arc,
                 true => Zero::Yes,
             };
-            let ends = [0.0, 1.0].map(|t| positive(s, t));
-            let root = if ends[0] == ends[1] { 1.0 } else { across(s) };
+            let ends = [at(end_idx, 0) >= 0.0, at(end_idx, depth - 1) >= 0.0];
+            let root = if ends[0] == ends[1] { 1.0 } else { end_root };
             for (from, to, positive) in [(0.0, root, ends[0]), (root, 1.0, ends[1])] {
                 self.side((lo, hi), (along_u, above), (from, to), (positive, zero));
             }
         }
         for (s0, s1) in spans {
-            let arc = (0..=STEPS).map(|k| {
-                let s = s0 + (s1 - s0) * k as f64 / STEPS as f64;
-                place(s, across(s))
-            });
-            self.arcs.push((self.pieces, arc.collect()));
+            let arc: Vec<Vec2> = (0..=STEPS)
+                .map(|k| {
+                    let s = s0 + (s1 - s0) * k as f64 / STEPS as f64;
+                    let t = match s {
+                        0.0 => end_roots[0],
+                        1.0 => end_roots[1],
+                        _ => across_eval(s),
+                    };
+                    place(s, t)
+                })
+                .collect();
+            self.arcs.push((self.pieces, arc));
         }
     }
 
@@ -792,6 +822,75 @@ fn side_of(net: &Net, along_v: bool, above: bool) -> Vec<f64> {
 fn zero_along(net: &Net, along_v: bool, above: bool, negligible: f64) -> bool {
     let side = side_of(net, along_v, above);
     side.iter().all(|g| g.abs() <= negligible)
+}
+
+/// Root of a monotone 1D Bernstein polynomial over `[0, 1]` whose endpoints have opposite signs,
+/// found via safeguarded Illinois secant iteration (Dowell and Jarratt, "A modified regula falsi
+/// method for computing the root of an equation", BIT 11, 1971) with bisection fallback.
+fn monotone_bernstein_root(c: &[f64]) -> f64 {
+    monotone_bernstein_root_with(c, &mut scalar_casteljau)
+}
+
+fn monotone_bernstein_root_with(c: &[f64], eval: &mut impl FnMut(&[f64], f64) -> f64) -> f64 {
+    let n = c.len();
+    if n < 2 {
+        return 0.5;
+    }
+    let mut lo = 0.0f64;
+    let mut hi = 1.0f64;
+    let f_lo = c[0];
+    let f_hi = c[n - 1];
+    if f_lo == 0.0 {
+        return 0.0;
+    }
+    if f_hi == 0.0 {
+        return 1.0;
+    }
+    let lo_neg = f_lo < 0.0;
+    if lo_neg == (f_hi < 0.0) {
+        return bisect(&mut |t| eval(c, t), 0.0, 1.0);
+    }
+    let mut w_lo = f_lo;
+    let mut w_hi = f_hi;
+    let mut last_side = 0i8;
+    for iter in 0..64 {
+        let width = hi - lo;
+        if width <= 1e-15 * (1.0 + lo.abs().max(hi.abs())) {
+            return 0.5 * (lo + hi);
+        }
+        let denom = w_hi - w_lo;
+        let mut m = if denom != 0.0 && iter % 4 != 3 {
+            (lo * w_hi - hi * w_lo) / denom
+        } else {
+            0.5 * (lo + hi)
+        };
+        if !(m > lo && m < hi) {
+            m = 0.5 * (lo + hi);
+        }
+        let fm = eval(c, m);
+        if fm == 0.0 {
+            return m;
+        }
+        if (fm < 0.0) == lo_neg {
+            lo = m;
+            w_lo = fm;
+            if last_side == -1 {
+                w_hi *= 0.5;
+            }
+            last_side = -1;
+        } else {
+            hi = m;
+            w_hi = fm;
+            if last_side == 1 {
+                w_lo *= 0.5;
+            }
+            last_side = 1;
+        }
+    }
+    if hi - lo > 1e-15 * (1.0 + lo.abs().max(hi.abs())) {
+        return bisect(&mut |t| eval(c, t), lo, hi);
+    }
+    0.5 * (lo + hi)
 }
 
 /// The arcs joined end to end where their ends lie within `near` of each other, but not where the
@@ -970,5 +1069,100 @@ mod tests {
             checked >= 20,
             "expected >=20 spline outline checks, got {checked}"
         );
+    }
+
+    #[test]
+    fn monotone_bernstein_root_matches_bisect_on_monotone_polynomials() {
+        let smooth_cases: &[&[f64]] = &[
+            &[-1.0, 3.0],
+            &[-0.001, 0.2, 5.0],
+            &[-10.0, -4.0, 0.5, 2.0],
+            &[-3.0, -1.0, 0.2, 1.5, 4.0],
+            &[-4.0, -1.5, -0.2, 0.6, 2.5, 6.0],
+            &[8.0, 5.0, 2.0, 0.1, -0.2, -3.0, -9.0],
+        ];
+        for &c in smooth_cases {
+            let mut bisect_evals = 0usize;
+            let expected = bisect(
+                &mut |t| {
+                    bisect_evals += 1;
+                    scalar_casteljau(c, t)
+                },
+                0.0,
+                1.0,
+            );
+            let mut illinois_evals = 0usize;
+            let got = monotone_bernstein_root_with(c, &mut |coeffs, t| {
+                illinois_evals += 1;
+                scalar_casteljau(coeffs, t)
+            });
+            assert!(
+                (got - expected).abs() <= 1e-14,
+                "root mismatch: got={got}, expected={expected}, coeffs={c:?}"
+            );
+            assert!(
+                illinois_evals * 2 < bisect_evals,
+                "expected Illinois secant ({illinois_evals}) to use fewer than half of bisect evals ({bisect_evals}) on {c:?}"
+            );
+        }
+
+        // Steep endpoint roots (up to 1e24 slope ratio) fall back to `bisect` to keep full precision.
+        let steep_cases: &[&[f64]] = &[
+            &[-1e-9, 1e-4, 0.5, 2.0, 10.0, 50.0],
+            &[-1e-12, 1.0, 1e6, 1e9, 1e12],
+            &[1e12, 1e9, 1e6, 1.0, -1e-12],
+        ];
+        for &c in steep_cases {
+            let expected = bisect(&mut |t| scalar_casteljau(c, t), 0.0, 1.0);
+            let got = monotone_bernstein_root(c);
+            assert!(
+                (got - expected).abs() <= 1e-14,
+                "steep root mismatch: got={got}, expected={expected}, coeffs={c:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn spline_outline_d1_uv_and_d1_cached_match_eval_uv_and_d1() {
+        use std::f64::consts::TAU;
+
+        let wire = crate::profile::Profile::circle(Vec2::new(6.0, 0.0), 2.0);
+        let screw = crate::sweep::Helix {
+            origin: Point3::ZERO,
+            axis: Vec3::Z,
+            rise: 5.0 / TAU,
+            sign: 1.0,
+        };
+        let frame = crate::math::Frame::new(Point3::ZERO, Vec3::Y, Vec3::X).unwrap();
+        let spring = crate::sweep::helix(&wire, &frame, &screw, 2.0 * TAU, "spring").unwrap();
+        let d = Vec3::new(0.3, -0.4, -0.86).unit().unwrap();
+        let mut checked = 0usize;
+        for f in spring.face_ids() {
+            let s = &spring.face(f).surface;
+            let Surface::Nurbs(ns) = s else { continue };
+            let polys = crate::measure::uv_polygons(&spring, f);
+            for (curve, t0, t1) in outlines(&Ctx::NONE, s, ns, &polys, d).unwrap() {
+                let StrokeCurve::SplineOutline(o) = curve else {
+                    continue;
+                };
+                let mut hint = None;
+                // Visit monotonically forward, then jump backwards across spans to test cache miss.
+                let fracs = [0.05, 0.15, 0.25, 0.5, 0.75, 0.9, 0.2, 0.85, 0.1];
+                for frac in fracs {
+                    let t = t0 + (t1 - t0) * frac;
+                    let (p_uv, d_uv, uv) = o.d1_uv(t);
+                    let (p_c, d_c) = o.d1_cached(t, &mut hint);
+                    let (p_ref, d_ref) = o.d1(t);
+                    assert!(p_uv.dist(p_ref) <= 1e-12);
+                    assert!(d_uv.dist(d_ref) <= 1e-12);
+                    assert!(p_c.dist(p_ref) <= 1e-12);
+                    assert!(d_c.dist(d_ref) <= 1e-12);
+                    assert!(uv.dist(o.uv(t)) <= 1e-12);
+                    assert!(p_uv.dist(o.eval(t)) <= 1e-12);
+                    checked += 1;
+                }
+            }
+        }
+        assert!(checked >= 18, "expected >=18 cached checks, got {checked}");
     }
 }

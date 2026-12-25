@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+Drawing scenes with curved spline faces traces and trims their outlines faster
+while keeping outline chains deterministic (#1070).
+
 Drawing a scene now runs stroke extraction, face outline tracing, ray setup, and
 visibility checks across available threads while keeping identical output (#1070).
 
