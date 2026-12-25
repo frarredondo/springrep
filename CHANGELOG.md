@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+Drawings look for the edges near each edge in a tree of boxes instead of
+trying all of them, so a scene of thousands of small parts no longer spends
+its time on pairs that lie apart (#1070).
+
 Sweeping a body with free-form faces along a motion whose velocity changes
 on the body no longer refuses a spline face as possibly singular, or runs
 without end, where its grazing curves fold: the grazing set is read in

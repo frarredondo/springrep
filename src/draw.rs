@@ -12,11 +12,13 @@
 //! cuts is then seen or hidden throughout, and the exact ray caster decides which at its middle, far
 //! from where the line of sight grazes anything.
 
+mod near;
 mod rational;
 mod spline;
 
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
+use near::NearStrokes;
 use spline::SplineOutline;
 
 use crate::{
@@ -464,6 +466,8 @@ fn draw(
     // Where each stroke is cut: crossings with the others' projections, and their ends on it.
     let mut cuts: Vec<Vec<f64>> = strokes.iter().map(|s| s.met.clone()).collect();
     let smallest = near.max(16.0 * f64::EPSILON * scene_reach);
+    let neighbors = NearStrokes::new(&boxes);
+    let mut others = Vec::new();
     for i in 0..strokes.len() {
         ctx.poll()?;
         let spline = match &strokes[i].curve {
@@ -487,10 +491,8 @@ fn draw(
             (smallest, tolerance),
             &flat,
         )?;
-        for j in 0..strokes.len() {
-            if i == j || boxes[i].zip(boxes[j]).is_some_and(|(a, b)| !a.meets(b)) {
-                continue;
-            }
+        neighbors.of(i, &mut others);
+        for &j in &others {
             ctx.poll()?;
             let (a, b) = (&strokes[i], &strokes[j]);
             let ends = outline_ends(a, b);
@@ -1800,13 +1802,6 @@ impl Box2 {
             min: Vec2::new(self.min.x - pad, self.min.y - pad),
             max: Vec2::new(self.max.x + pad, self.max.y + pad),
         }
-    }
-
-    fn meets(self, other: Self) -> bool {
-        self.min.x <= other.max.x
-            && other.min.x <= self.max.x
-            && self.min.y <= other.max.y
-            && other.min.y <= self.max.y
     }
 
     fn contains(self, p: Vec2) -> bool {
