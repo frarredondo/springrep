@@ -6496,8 +6496,8 @@ fn over_strip(
                 face_label(body, wall)
             ));
         }
-        // An edge that bends the other way nearer than that is where something stands in the
-        // round's way, or opens under it.
+        // An edge of the wall nearer than that breaks it off under the ball. As for one edge's own
+        // strip ([`check_width`]), a convex round is made on over an opening inside the wall.
         let (pk, s) = (&picked[o.edges[n]], &sections[o.edges[n]]);
         let picks = body.edge(pk.edge);
         let ends = [picks.start, picks.end];
@@ -6507,18 +6507,23 @@ fn over_strip(
             let Some(curve) = &edge.curve else {
                 return false;
             };
-            run::convex(body, c) != Some(convex)
-                && !ends.contains(&edge.start)
+            let (t0, t1) = edge.range;
+            let samples = (0..=16).map(|i| t0 + (t1 - t0) * f64::from(i) / 16.0);
+            !ends.contains(&edge.start)
                 && !ends.contains(&edge.end)
                 && !picked.iter().any(|pk| pk.edge == id)
-                && (0..=16).any(|i| {
-                    let t = edge.range.0 + (edge.range.1 - edge.range.0) * f64::from(i) / 16.0;
+                && samples.chain(curve.extremes(along, t0, t1)).any(|t| {
                     let q = curve.eval(t);
                     in_section(s, q).1 && (q - p).dot(along) < reach(n) - tol::LINEAR
                 })
         };
-        let loops = body.face(wall).loops.iter();
-        if loops.flat_map(|&l| &body.lp(l).coedges).any(crossed) {
+        let broken = body.face(wall).loops.iter().enumerate().any(|(i, &l)| {
+            let coedges = &body.lp(l).coedges;
+            let bends = |&c: &CoedgeId| run::convex(body, c) == Some(true);
+            let opening = convex && i > 0 && coedges.iter().all(bends);
+            !opening && coedges.iter().any(crossed)
+        });
+        if broken {
             let wall = face_label(body, wall);
             return Err(unbuilt(
                 pk,
