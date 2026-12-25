@@ -298,6 +298,34 @@ fn a_step_is_rounded_with_an_inside_corner_elsewhere() {
     );
 }
 
+/// A shelf two high over a floor, its edge cut off at 45° by 0.3. One round goes over the cut face,
+/// and a little past half the shelf's height it reaches the one along the floor. The outside ball
+/// still touches the wall between them, and the inside one touches the floor and the outside round.
+#[test]
+fn one_round_over_a_face_meets_the_round_of_an_inside_corner() {
+    let cut = 0.3;
+    let edges = [(0.0, -2.0), (0.0, -cut), (-cut, 0.0)];
+    let mut points = vec![(-8.0, 0.0), (-8.0, -4.0), (8.0, -4.0), (8.0, -2.0)];
+    points.extend(edges);
+    let body = bar(&points);
+    let edges = edges.map(|(x, y)| edge(&body, x, y, 5.0));
+    for r in [0.9, 1.005, 1.2_f64] {
+        // Past half the height the balls touch each other, their centres 2r apart.
+        let x = if r < 1.0 {
+            r
+        } else {
+            (4.0 * r * r - (2.0 * r - 2.0).powi(2)).sqrt() - r
+        };
+        let arc = |t: f64| (t * (r * r - t * t).sqrt() + r * r * (t / r).asin()) / 2.0;
+        let meet = (x - r) / 2.0;
+        let shelf = (2.0 - r) * (meet + r) + arc(meet + r);
+        let floor = r * (x - meet) + arc(meet - x);
+        let before = 2.0 * r - cut * cut / 2.0;
+        let want = LENGTH * (shelf + floor - before);
+        adds(&body, &fillet_edges(&body, &edges, r, "f").unwrap(), want);
+    }
+}
+
 /// A bar six wide whose foot has a notch one deep across it. The balls of the two outside corners
 /// roll on over the inside round, and past half the bar's width they would pass each other there.
 #[test]
