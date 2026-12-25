@@ -1329,4 +1329,91 @@ mod tests {
             "the bore's first crossing enters the nut"
         );
     }
+
+    #[test]
+    fn crossings_keeps_grazing_spline_hits_separate_across_intervening_face() {
+        // Lofted quadratic NURBS wall y(x) = -1e-4 * x^2 + 5e-10 on x in [-5, 5], z in [0, 10]:
+        // a ray along +X at y = 0 crosses the NURBS wall at x = +/-sqrt(5e-6) ~= +/-0.002236 with
+        // |normal.dot(X)| ~= 4.47e-7, while at x = 0 the wall lies 5e-10 (< ON = 1e-9) from the
+        // ray. Alone, `touches` collapses the hits into one tangent touch with
+        // |normal.dot(X)| < 1e-10; with an intervening thin block spanning x in [-0.0005, 0.0005],
+        // global `touches` sees the intervening faces and keeps both outer grazing hits separate.
+        use crate::geom::BSpline;
+        use crate::loft::{Section, loft};
+        use crate::profile::{NamedSegment, Profile, ProfileLoop, Segment};
+
+        let y_end = -1e-4 * 25.0 + 5e-10;
+        let wall = BSpline::new(
+            2,
+            vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            vec![
+                Point3::new(-5.0, y_end, 0.0),
+                Point3::new(0.0, 0.0025 + 5e-10, 0.0),
+                Point3::new(5.0, y_end, 0.0),
+            ],
+        )
+        .unwrap();
+        let profile = Profile {
+            loops: vec![ProfileLoop {
+                segments: vec![
+                    NamedSegment::line(Vec2::new(-5.0, -4.0), Vec2::new(5.0, -4.0), "bot"),
+                    NamedSegment::line(Vec2::new(5.0, -4.0), Vec2::new(5.0, y_end), "r"),
+                    NamedSegment::new(
+                        Segment::Spline {
+                            curve: wall,
+                            reversed: true,
+                        },
+                        "wall",
+                    ),
+                    NamedSegment::line(Vec2::new(-5.0, y_end), Vec2::new(-5.0, -4.0), "l"),
+                ],
+            }],
+        };
+        let slab = loft(
+            &[
+                Section::new(profile.clone(), Frame::WORLD),
+                Section::new(profile, Frame::WORLD.translated(Vec3::Z * 10.0)),
+            ],
+            false,
+            "slab",
+        )
+        .unwrap();
+        let wall_face = slab
+            .face_ids()
+            .find(|&f| matches!(slab.face(f).surface, Surface::Nurbs(_)))
+            .unwrap();
+        let o = Point3::new(-10.0, 0.0, 5.0);
+        let d = Vec3::X;
+        // Sanity check: alone, `touches` merges the grazing NURBS wall hits into 1 tangent hit.
+        let alone = Rays::new(&slab).unwrap();
+        let merged = alone.crossings(o, d, (0.0, 20.0));
+        let merged_wall: Vec<_> = merged.iter().filter(|h| h.face == wall_face).collect();
+        assert_eq!(
+            merged_wall.len(),
+            1,
+            "uninterrupted grazing should merge to 1 touch: {merged:?}"
+        );
+        assert!(merged_wall[0].normal.dot(d).abs() < 1e-10);
+
+        // Add an intervening block crossing the ray at x = +/-0.0005, strictly between +/-0.002236.
+        let fin = primitive::block(
+            &Frame::WORLD.translated(Vec3::new(-0.0005, -0.5, 2.0)),
+            Vec3::new(0.001, 1.0, 6.0),
+            "fin",
+        )
+        .unwrap();
+        let mut combined = slab.clone();
+        combined.append(&fin);
+        let rays = Rays::new(&combined).unwrap();
+        let cross = rays.crossings(o, d, (0.0, 20.0));
+        let outer_wall_hits: Vec<_> = cross
+            .iter()
+            .filter(|h| h.face == wall_face && h.normal.dot(d).abs() > 1e-7)
+            .collect();
+        assert_eq!(
+            outer_wall_hits.len(),
+            2,
+            "intervening faces must keep both grazing wall hits separate: {cross:?}"
+        );
+    }
 }
