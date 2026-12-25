@@ -438,6 +438,48 @@ fn a_round_over_a_ridge_leaves_what_stands_lower_past_its_end() {
     unsupported(&body, &both(&body), 4.5, "in one round over face p.s5");
 }
 
+/// What stands beside the ridge or over it, clear of the ball and of where its walls would meet,
+/// keeps its shape as well: a canopy on two pillars, and a low fin along each wall.
+#[test]
+fn a_round_over_a_ridge_leaves_what_stands_beside_and_over_it() {
+    let turn = 60.0_f64.to_radians();
+    let block = |x: (f64, f64), y: (f64, f64)| {
+        let at = Frame::WORLD.translated(Vec3::new(x.0, y.0, 0.0));
+        primitive::block(&at, Vec3::new(x.1 - x.0, y.1 - y.0, LENGTH), "b").unwrap()
+    };
+    let with = |blocks: &[Brep]| {
+        let ridge = ridge(60.0, 60.0);
+        let both = |a: Brep, b: &Brep| boolean::union(&a, b).unwrap();
+        blocks.iter().fold(ridge, both)
+    };
+    let canopy = |inner: f64, y: (f64, f64)| {
+        let (near, far) = (inner, inner + 1.0);
+        with(&[
+            block((-far, -near), (-9.0, y.1)),
+            block((near, far), (-9.0, y.1)),
+            block((-far, far), y),
+        ])
+    };
+    let fins = with(&[
+        block((-4.0, -3.6), (-9.0, -0.5)),
+        block((3.6, 4.0), (-9.0, -0.5)),
+    ]);
+    let bodies = [
+        (canopy(4.0, (2.0, 3.0)), vec![2.5, 3.0, 4.0]),
+        (canopy(3.0, (2.0, 3.0)), vec![2.5, 3.0]),
+        (canopy(4.0, (1.8, 2.8)), vec![3.5]),
+        (canopy(4.0, (2.0, 2.5)), vec![3.0]),
+        (fins, vec![2.5, 3.0]),
+    ];
+    for (body, radii) in bodies {
+        assert_eq!(check(&body), []);
+        for r in radii {
+            let out = fillet_edges(&body, &both(&body), r, "f").unwrap();
+            adds(&body, &out, -LENGTH * one_round(r, turn, turn));
+        }
+    }
+}
+
 /// A ledge along half of each wall, and the mouth of a pocket in a valley's wall: the round is
 /// right while its ball touches the wall short of them, and refused where it would touch past.
 #[test]

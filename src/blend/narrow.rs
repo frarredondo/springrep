@@ -366,8 +366,14 @@ impl Narrow<'_> {
             };
             in_section(s, q).1 || w.tips.iter().all(short)
         };
+        // Where the wall ends on the strip and on the faces past its ends, at the picked edge.
         let picks = body.edge(pk.edge);
-        let ends = [picks.start, picks.end];
+        let ends = |id: EdgeId| {
+            let on = |f: FaceId| f == w.strip || w.tips.iter().any(|t| t.face == f);
+            let at = |v: VertexId| v == picks.start || v == picks.end;
+            (at(body.edge(id).start) || at(body.edge(id).end))
+                && body.edge_uses(id).iter().any(|&c| on(body.coedge_face(c)))
+        };
         let crossed = |&c: &CoedgeId| {
             let id = body.coedge(c).edge;
             let edge = body.edge(id);
@@ -376,8 +382,7 @@ impl Narrow<'_> {
             };
             let (t0, t1) = edge.range;
             let samples = (0..=16).map(|i| t0 + (t1 - t0) * f64::from(i) / 16.0);
-            !ends.contains(&edge.start)
-                && !ends.contains(&edge.end)
+            !ends(id)
                 && !self.picked.iter().any(|pk| pk.edge == id)
                 && samples.chain(curve.extremes(along, t0, t1)).any(|t| {
                     let q = curve.eval(t);
@@ -417,31 +422,31 @@ impl Narrow<'_> {
         })
     }
 
-    /// Whether the round can be cut straight through the body. The cut runs on over the strip and
-    /// past its ends, between the walls down to where the ball touches them, so nothing of the body
-    /// may be there.
+    /// Whether the round can be cut straight through the body. The tool of
+    /// [`shaped::fillet_faces`] runs through all of it, from where the ball touches the walls to the
+    /// ball's radius out from them and past the corner they meet in. Nothing of the body may be
+    /// there but what the round takes: what is between the walls, under the strip and its ends.
     fn clear(&self, w: &Walls) -> bool {
-        let (body, sides) = (self.body, &w.sides);
-        let touch = [0, 1].map(|n| sides[n].0 + sides[n].1 * w.reach[n]);
-        let across = touch[1] - touch[0];
-        let down = sides[0].1 - across * (sides[0].1.dot(across) / across.dot(across));
-        let beside = [
-            (sides[0].0, -sides[0].2),
-            (sides[1].0, -sides[1].2),
-            (touch[0], down),
-        ];
-        let top = (sides[0].0, outward(body, w.strip, sides[0].0));
-        // The corner the walls meet in, which with the two contacts bounds what is cut.
-        let ((p, along, _), (q, _, other)) = (sides[0], sides[1]);
+        let (body, r) = (self.body, self.radius);
+        let [(p, along, own), (q, _, other)] = w.sides;
+        let [a, b] = [0, 1].map(|n| w.sides[n].0 + w.sides[n].1 * w.reach[n]);
         let corner = p + along * (other.dot(q - p) / along.dot(other));
+        let tool = [a, a - own * r, corner - (own + other) * r, b - other * r, b];
         let axis = self.sections[self.o.edges[0]].path.frame().z;
-        // A plane along the round that keeps all of it on one side.
+        // Each side of the tool, and the way out of the tool from it.
+        let middle = (a + b + corner) / 3.0;
+        let out = [0, 1, 2, 3, 4].map(|i| {
+            let n = (tool[(i + 1) % 5] - tool[i]).cross(axis);
+            let n = n / n.norm();
+            (tool[i], if n.dot(middle - tool[i]) > 0.0 { -n } else { n })
+        });
+        // A plane along the round that keeps all of the tool on one side.
         let misses = |f: FaceId| {
             let Surface::Plane(plane) = &body.face(f).surface else {
                 return false;
             };
             let (at, normal) = (plane.frame.origin, plane.frame.z);
-            let off = [corner, touch[0], touch[1]].map(|v| (v - at).dot(normal));
+            let off = tool.map(|v| (v - at).dot(normal));
             normal.dot(axis).abs() <= tol::ANGULAR
                 && (off.iter().all(|&d| d <= tol::LINEAR) || off.iter().all(|&d| d >= -tol::LINEAR))
         };
@@ -450,11 +455,13 @@ impl Narrow<'_> {
             let flat = matches!(body.face(f).surface, Surface::Plane(_));
             flat && w.tips.iter().any(|t| t.face == f && t.falls == Some(true))
         };
+        let within: Vec<(Point3, Vec3)> = (w.tips.iter().map(|t| (t.at, t.normal)))
+            .chain([(p, outward(body, w.strip, p)), (p, -own), (q, -other)])
+            .collect();
         let clear = |f: FaceId| {
-            let span = |(at, d): (Point3, Vec3)| span_along(body, f, at, d);
-            let mut past = w.tips.iter().map(|t| (t.at, t.normal)).chain([top]);
-            past.all(|p| span(p).1 <= tol::LINEAR)
-                || beside.iter().any(|&p| span(p).0 >= -tol::LINEAR)
+            let span = |&(at, d): &(Point3, Vec3)| span_along(body, f, at, d);
+            within.iter().all(|p| span(p).1 <= tol::LINEAR)
+                || out.iter().any(|p| span(p).0 >= -tol::LINEAR)
                 || misses(f)
                 || bounds(f)
         };
