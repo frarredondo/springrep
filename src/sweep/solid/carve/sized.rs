@@ -72,7 +72,13 @@ pub(super) fn begun(
 /// how its cells are sized and what is proved of the solid. All that is out of the method's
 /// reach is refused, naming why ([`crate::Error::Unsupported`]).
 pub(crate) fn sweep(run: &Run, body: &Brep, motion: &Motion, name: &str) -> Result<Brep> {
-    sweep_told(run, body, motion, name, &mut Report::default(), false)
+    tried(run, body, motion, name).and_then(|got| got)
+}
+
+/// [`sweep`], telling a body or a motion the method does not take, the outer error, found before
+/// any cell is parted, from a sweep it took and refused, the inner one.
+pub(crate) fn tried(run: &Run, body: &Brep, motion: &Motion, name: &str) -> Result<Result<Brep>> {
+    told(run, body, motion, name, &mut Report::default(), false)
 }
 
 /// [`sweep`], saying in `rep` what it found: of a sweep built in two ([`joined`]), of the last part,
@@ -86,6 +92,18 @@ pub(crate) fn sweep_told(
     rep: &mut Report,
     once: bool,
 ) -> Result<Brep> {
+    told(run, body, motion, name, rep, once).and_then(|got| got)
+}
+
+/// [`tried`], saying in `rep` what it found, as [`sweep_told`] does.
+fn told(
+    run: &Run,
+    body: &Brep,
+    motion: &Motion,
+    name: &str,
+    rep: &mut Report,
+    once: bool,
+) -> Result<Result<Brep>> {
     let spans = spans(body);
     let mut split = None;
     // The cells' size that the solid is taken by, and what is read of the edges too narrow for them.
@@ -115,27 +133,27 @@ pub(crate) fn sweep_told(
         if got.as_ref().is_err_and(|e| *e != Error::Canceled) {
             split = stock.split();
         }
-        got
-    });
+        Ok(got)
+    })?;
     let (Err(why), Some(split)) = (&got, split) else {
-        return got;
+        return Ok(got);
     };
-    let told = |e| match e {
+    let whole = joined::sweep(run, (body, motion), split, name, rep, once).and_then(|whole| {
+        #[cfg(test)]
+        rep.sheets.clear();
+        // Each part agrees with its own carve. What the two make together is held against one of
+        // the whole body and motion, in cells as wide as the second carve of a solid built in one.
+        moved(run, body, motion, &mut |stock| {
+            let mut stock = stock.clone();
+            stock.tracks = held.1.clone();
+            stock.hold(&whole, held.0, rep)
+        })?;
+        Ok(whole)
+    });
+    Ok(whole.map_err(|e| match e {
         Error::Canceled => e,
         e => Error::Unsupported(format!("{why}; and in two parts: {e}")),
-    };
-    let whole = joined::sweep(run, (body, motion), split, name, rep, once).map_err(told)?;
-    #[cfg(test)]
-    rep.sheets.clear();
-    // Each part agrees with its own carve. What the two make together is held against one of the
-    // whole body and motion, in cells as wide as the second carve of a solid built in one.
-    moved(run, body, motion, &mut |stock| {
-        let mut stock = stock.clone();
-        stock.tracks = held.1.clone();
-        stock.hold(&whole, held.0, rep)
-    })
-    .map_err(told)?;
-    Ok(whole)
+    }))
 }
 
 /// The solid two carves in a row lead to, the first `begun`, in cells no larger than `first`.

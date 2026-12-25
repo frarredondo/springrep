@@ -33,6 +33,11 @@ corner standing within the tolerance off its sheet is drawn on its face
 no nearer the sheet than its ends are, so the face's border no longer
 turns back across itself there, and a seam round a near miss is taken
 where it runs as one edge with no crease.
+`sweep::solid` refuses a sweep of a body that is not convex, moved by two
+turns at once or along a path, as soon as carving it has failed. It went on to
+unite what each face sweeps, which took minutes and built none of the sweeps
+known to fail so. A body or a motion carving does not take is still built that
+way.
 
 A shallow cylinder cut can be fitted where both parameter lines of
 a spline patch run nearly along the cut (#1043).

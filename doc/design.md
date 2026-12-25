@@ -2784,7 +2784,9 @@ in its plane than it is long is refused rather than fitted across.
 
 Where the constructions above refuse a sweep, and before what each face sweeps is united where the
 body is found not to be convex and its velocity changes, the sweep is carved
-([`carve.rs`](../src/sweep/solid/carve.rs)). An octree parts the box the body passes through into
+([`carve.rs`](../src/sweep/solid/carve.rs)); such a body's sweep is refused where
+the carve takes it and fails, and built from its faces where the carve does not take it.
+An octree parts the box the body passes through into
 cells that lie wholly inside the sweep, wholly outside, or on its wall, by how deep the body comes
 to hold each cell's center (Ilieş and Shapiro 1999; Sullivan, Erdim, Perry and Frisken 2012), and
 each wall cell is labeled by the face or edge of the body that forms the wall there. The labels say
