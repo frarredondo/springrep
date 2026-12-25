@@ -269,6 +269,69 @@ fn a_step_that_cannot_be_built_is_not_invalid() {
     no_room(&body, &[inside, outside, toe], 1.5, "");
 }
 
+/// Another inside corner rounded in the same call as a step, far enough off that neither changes
+/// the other. The step's inside round just passes the end of its riser, and making it makes the
+/// outside round as well.
+#[test]
+fn a_step_is_rounded_with_an_inside_corner_elsewhere() {
+    let points = [
+        (-1.5, 6.3),
+        (-3.9, 0.5),
+        (-6.8, -1.3),
+        (-2.9, -1.0),
+        (-6.3, -4.8),
+        (0.0, -6.5),
+    ];
+    let body = bar(&points);
+    let [far, inside, outside] =
+        [1, 3, 4].map(|i: usize| edge(&body, points[i].0, points[i].1, 5.0));
+    let r = 1.6;
+    let added = |edges: &[EdgeId]| {
+        let out = fillet_edges(&body, edges, r, "f").unwrap();
+        volume(&out) - volume(&body)
+    };
+    let want = added(&[far]) + added(&[inside, outside]);
+    adds(
+        &body,
+        &fillet_edges(&body, &[far, inside, outside], r, "f").unwrap(),
+        want,
+    );
+}
+
+/// A bar six wide whose foot has a notch one deep across it. The balls of the two outside corners
+/// roll on over the inside round, and past half the bar's width they would pass each other there.
+#[test]
+fn two_outside_rounds_do_not_pass_each_other_over_an_inside_one() {
+    let body = bar(&[
+        (-3.0, 0.0),
+        (0.0, 1.0),
+        (3.0, 0.0),
+        (3.0, 12.0),
+        (-3.0, 12.0),
+    ]);
+    let edges = [(-3.0, 0.0), (0.0, 1.0), (3.0, 0.0)].map(|(x, y)| edge(&body, x, y, 5.0));
+    let r: f64 = 2.5;
+    // The inside round's centre is on the middle line, r below both sides of the notch. An outside
+    // one's is r from its wall and 2r from that.
+    let c = 1.0 - r * 10.0_f64.sqrt() / 3.0;
+    let x = r - 3.0;
+    let d = c + (4.0 * r * r - x * x).sqrt();
+    let arc = |t: f64| (t * (r * r - t * t).sqrt() + r * r * (t / r).asin()) / 2.0;
+    let meet = x / 2.0;
+    let outside = d * (meet + 3.0) - (arc(meet - x) - arc(-r));
+    let inside = c * -meet - arc(meet);
+    let notch = 1.5;
+    let took = 2.0 * (outside + inside - notch);
+    adds(
+        &body,
+        &fillet_edges(&body, &edges, r, "f").unwrap(),
+        -LENGTH * took,
+    );
+    for r in [3.05, 3.5] {
+        unsupported(&body, &edges, r, "p.s0");
+    }
+}
+
 #[test]
 fn one_round_takes_a_ridge_until_the_ball_passes_its_walls() {
     for (a, b) in [(60.0, 60.0), (45.0, 80.0)] {
