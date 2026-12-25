@@ -1761,7 +1761,12 @@ What the region form cannot reach comes back as `Error::Unsupported`, never as a
 - a blend wider than a face it sits on, including one whose strip would cross onto the next face
   along its edge, such as where its edge runs on, tangent, as a curve other than a line or circle;
 - a chamfer swept along a curved chain whose bevel reaches past the chain's centre of curvature,
-  where it would fold over itself.
+  where it would fold over itself;
+- a fillet beside an opening its ball would drop into and come to rest on the rim of, as a
+  pocket's by a boss's foot, where the round that rides the rim does not come out: run straight on,
+  the fillet would roof over the opening, or cut under a post beside a rounded rim. The round is
+  still run on where the ball's contact stays on the face, and where the rim turns more tightly
+  than the ball (the default `fallback`).
 
 `FilletOptions` and `ChamferOptions` distinguish two ways a sharp edge can lie between two
 blends. Both default to a miter, the corner users more commonly expect: blending the edges
