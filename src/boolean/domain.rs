@@ -733,6 +733,134 @@ fn chord_mids<R: Run>(s: &Surface, tr: &R, samples: &[Vec2]) -> Vec<Vec2> {
         .collect()
 }
 
+/// Whether a loop's sampled parameter-plane polylines form a finite closed chain.
+fn loop_closed(samples_l: &[Vec<Vec2>]) -> bool {
+    if samples_l.is_empty()
+        || samples_l
+            .iter()
+            .any(|pl| pl.len() < 2 || pl.iter().any(|p| !p.x.is_finite() || !p.y.is_finite()))
+    {
+        return false;
+    }
+    let n = samples_l.len();
+    for k in 0..n {
+        let end = samples_l[k][samples_l[k].len() - 1];
+        let next = samples_l[(k + 1) % n][0];
+        let scale = 1.0 + end.norm().max(next.norm());
+        if (end - next).norm() > 1e-9 * scale {
+            return false;
+        }
+    }
+    true
+}
+
+/// Signed horizontal-ray crossing update for chord `a -> b` against `q` (Hormann & Agathos,
+/// *The point in polygon problem for arbitrary polygons*, Computational Geometry 20(3), 2001, §3);
+/// returns `false` when `q` lies on a vertex or within rounding of the chord so the caller can
+/// fall back to `atan2`.
+#[inline]
+fn chord_crossing(q: Vec2, a: Vec2, b: Vec2, wn: &mut i64) -> bool {
+    if a == b {
+        return true;
+    }
+    let scale_pt = 1.0 + q.norm().max(a.norm()).max(b.norm());
+    let eps_pt = 1e-12 * scale_pt;
+    let da = a - q;
+    let db = b - q;
+    if da.dot(da) <= eps_pt * eps_pt || db.dot(db) <= eps_pt * eps_pt {
+        return false;
+    }
+    if a.y <= q.y {
+        if b.y > q.y {
+            let ab = b - a;
+            let aq = q - a;
+            let c = ab.cross(aq);
+            let tol = 1e-12 * ab.norm() * aq.norm().max(1.0);
+            if c.abs() <= tol {
+                return false;
+            }
+            if c > 0.0 {
+                *wn += 1;
+            }
+        } else if a.y == q.y
+            && b.y == q.y
+            && q.x >= a.x.min(b.x) - eps_pt
+            && q.x <= a.x.max(b.x) + eps_pt
+        {
+            return false;
+        }
+    } else if b.y <= q.y {
+        let ab = b - a;
+        let aq = q - a;
+        let c = ab.cross(aq);
+        let tol = 1e-12 * ab.norm() * aq.norm().max(1.0);
+        if c.abs() <= tol {
+            return false;
+        }
+        if c < 0.0 {
+            *wn -= 1;
+        }
+    }
+    true
+}
+
+/// Exact horizontal-ray crossing count for one trim's arc, subdividing any chord whose deviation
+/// could swing past `q` (same criterion as [`trim_angle_clear`]); returns `false` if ambiguous.
+fn trim_crossing<R: Run>(
+    s: &Surface,
+    tr: &R,
+    samples: &[Vec2],
+    mids: &[Vec2],
+    q: Vec2,
+    wn: &mut i64,
+) -> bool {
+    #[allow(clippy::too_many_arguments)]
+    fn rec<R: Run>(
+        s: &Surface,
+        tr: &R,
+        q: Vec2,
+        (ta, a): (f64, Vec2),
+        (tb, b): (f64, Vec2),
+        m: Vec2,
+        depth: u32,
+        wn: &mut i64,
+    ) -> bool {
+        let mid = (a + b) * 0.5;
+        let dev = m.dist(mid);
+        if depth >= 48
+            || dev <= 1e-15 * (1.0 + mid.norm())
+            || 16.0 * dev * dev < segment_distance_squared(q, a, b)
+        {
+            return chord_crossing(q, a, b, wn);
+        }
+        let tm = 0.5 * (ta + tb);
+        let mut half = |(t0, p0): (f64, Vec2), (t1, p1): (f64, Vec2)| {
+            let through = tr.uv(s, 0.5 * (t0 + t1), (p0 + p1) * 0.5);
+            rec(s, tr, q, (t0, p0), (t1, p1), through, depth + 1, wn)
+        };
+        half((ta, a), (tm, m)) && half((tm, m), (tb, b))
+    }
+    let n = samples.len() - 1;
+    debug_assert_eq!(n, mids.len());
+    for i in 0..n {
+        let ta = tr.param(i as f64 / n as f64);
+        let tb = tr.param((i + 1) as f64 / n as f64);
+        if !rec(
+            s,
+            tr,
+            q,
+            (ta, samples[i]),
+            (tb, samples[i + 1]),
+            mids[i],
+            0,
+            wn,
+        ) {
+            return false;
+        }
+    }
+    true
+}
+
 /// The angle the trim sweeps as seen from `q`, exactly: each chord stands in for its arc only once
 /// the arc lies well clear of `q`. `samples` is the trim's [`Trim::steps`]-step polyline, and
 /// `mids` its [`chord_mids`].
@@ -1160,9 +1288,144 @@ impl<T: Run, C: Cells> DomainOf<T, C> {
         })
     }
 
+    /// Each loop's conservative parameter-plane reach box, infinite for any loop not closed in UV.
+    fn reach_boxes(&self) -> &[(Vec2, Vec2)] {
+        self.reach.get_or_init(|| {
+            self.samples
+                .iter()
+                .map(|l| {
+                    if !loop_closed(l) {
+                        return (
+                            Vec2::new(f64::NEG_INFINITY, f64::NEG_INFINITY),
+                            Vec2::new(f64::INFINITY, f64::INFINITY),
+                        );
+                    }
+                    let (mut lo, mut hi) = (
+                        Vec2::new(f64::INFINITY, f64::INFINITY),
+                        Vec2::new(f64::NEG_INFINITY, f64::NEG_INFINITY),
+                    );
+                    for &p in l.iter().flatten() {
+                        lo = Vec2::new(lo.x.min(p.x), lo.y.min(p.y));
+                        hi = Vec2::new(hi.x.max(p.x), hi.y.max(p.y));
+                    }
+                    let floor = 1e-6 * (1.0 + lo.norm().max(hi.norm()));
+                    let pad = Vec2::new(hi.x - lo.x + floor, hi.y - lo.y + floor);
+                    (
+                        Vec2::new(lo.x - pad.x, lo.y - pad.y),
+                        Vec2::new(hi.x + pad.x, hi.y + pad.y),
+                    )
+                })
+                .collect()
+        })
+    }
+
+    /// A box hierarchy over [`DomainOf::reach_boxes`] when there are many finite loops.
+    fn reach_bvh(&self) -> Option<&Bvh> {
+        let reach = self.reach_boxes();
+        self.reach_tree
+            .get_or_init(|| {
+                let flat = |(lo, hi): &(Vec2, Vec2)| Aabb {
+                    min: Vec3::new(lo.x, lo.y, 0.0),
+                    max: Vec3::new(hi.x, hi.y, 0.0),
+                };
+                let finite = |(lo, hi): &(Vec2, Vec2)| {
+                    [lo.x, lo.y, hi.x, hi.y].iter().all(|x| x.is_finite())
+                };
+                (reach.len() > 16 && reach.iter().all(finite))
+                    .then(|| Bvh::of_boxes(reach.iter().map(flat).collect()))
+            })
+            .as_ref()
+    }
+
+    /// Exact winding number of closed loop `l` around `q`, using horizontal-ray crossing counts
+    /// and falling back to `atan2` angle sums when `q` is nearly collinear with a crossing chord.
+    fn closed_loop_winding(&self, l: usize, q: Vec2) -> i64 {
+        let mut wn = 0i64;
+        let trims = &self.loops[l];
+        let samples = &self.samples[l];
+        let mut ok = true;
+        let mut prev_end: Option<Vec2> = None;
+        let mut first_start: Option<Vec2> = None;
+        for (k, (tr, pl)) in trims.iter().zip(samples).enumerate() {
+            let (start, end) = if let Some([a, b]) = tr.straight() {
+                if !chord_crossing(q, a, b, &mut wn) {
+                    ok = false;
+                    break;
+                }
+                (a, b)
+            } else {
+                let mids = &self.mids()[l][k];
+                if !trim_crossing(&self.surface, tr, pl, mids, q, &mut wn) {
+                    ok = false;
+                    break;
+                }
+                (pl[0], pl[pl.len() - 1])
+            };
+            if let Some(prev) = prev_end
+                && prev != start
+                && !chord_crossing(q, prev, start, &mut wn)
+            {
+                ok = false;
+                break;
+            }
+            if first_start.is_none() {
+                first_start = Some(start);
+            }
+            prev_end = Some(end);
+        }
+        if ok
+            && let (Some(prev), Some(first)) = (prev_end, first_start)
+            && prev != first
+            && !chord_crossing(q, prev, first, &mut wn)
+        {
+            ok = false;
+        }
+        if ok {
+            return wn;
+        }
+        let total: f64 = trims
+            .iter()
+            .zip(samples)
+            .zip(&self.mids()[l])
+            .map(|((tr, pl), mids)| trim_angle(&self.surface, tr, pl, mids, q))
+            .sum();
+        (total / TAU).round() as i64
+    }
+
     /// The winding number of the loops about `uv`.
     pub(crate) fn winding(&self, uv: Vec2) -> i64 {
-        self.winding_clear(uv).0
+        if !uv.x.is_finite() || !uv.y.is_finite() {
+            return self.winding_clear(uv).0;
+        }
+        let reach = self.reach_boxes();
+        let mut closed_wn = 0i64;
+        let mut open_angle = 0.0f64;
+        let mut visit = |l: usize| {
+            let (lo, hi) = reach[l];
+            if !lo.x.is_finite() {
+                open_angle += self.loops[l]
+                    .iter()
+                    .zip(&self.samples[l])
+                    .zip(&self.mids()[l])
+                    .map(|((tr, pl), mids)| trim_angle(&self.surface, tr, pl, mids, uv))
+                    .sum::<f64>();
+            } else if uv.x >= lo.x && uv.x <= hi.x && uv.y >= lo.y && uv.y <= hi.y {
+                closed_wn += self.closed_loop_winding(l, uv);
+            }
+        };
+        if let Some(tree) = self.reach_bvh() {
+            let at = Vec3::new(uv.x, uv.y, 0.0);
+            let mut found = Vec::new();
+            tree.query(&Aabb { min: at, max: at }, &mut found);
+            for l in found {
+                visit(l);
+            }
+        } else {
+            for l in 0..self.loops.len() {
+                visit(l);
+            }
+        }
+        closed_wn + (open_angle / TAU).round() as i64
     }
 
     /// [`Domain::winding`], and a radius about `uv`, in the parameters, within which no trim
@@ -1541,38 +1804,8 @@ impl Domain {
     /// bound. A loop whose sampled box, widened by its own size, misses the point cannot wind
     /// round it.
     pub(crate) fn inside_without(&self, uv: Vec2, skip: usize) -> bool {
-        let reach = self.reach.get_or_init(|| {
-            self.samples
-                .iter()
-                .map(|l| {
-                    let (mut lo, mut hi) = (
-                        Vec2::new(f64::INFINITY, f64::INFINITY),
-                        Vec2::new(f64::NEG_INFINITY, f64::NEG_INFINITY),
-                    );
-                    for &p in l.iter().flatten() {
-                        lo = Vec2::new(lo.x.min(p.x), lo.y.min(p.y));
-                        hi = Vec2::new(hi.x.max(p.x), hi.y.max(p.y));
-                    }
-                    let pad = Vec2::new(hi.x - lo.x, hi.y - lo.y);
-                    (
-                        Vec2::new(lo.x - pad.x, lo.y - pad.y),
-                        Vec2::new(hi.x + pad.x, hi.y + pad.y),
-                    )
-                })
-                .collect()
-        });
-        // The loops whose boxes hold a point, in order: for many loops, those the tree finds,
-        // which are every box that holds it.
-        let tree = self.reach_tree.get_or_init(|| {
-            let flat = |(lo, hi): &(Vec2, Vec2)| Aabb {
-                min: Vec3::new(lo.x, lo.y, 0.0),
-                max: Vec3::new(hi.x, hi.y, 0.0),
-            };
-            let finite =
-                |(lo, hi): &&(Vec2, Vec2)| [lo.x, lo.y, hi.x, hi.y].iter().all(|x| x.is_finite());
-            (reach.len() > 32 && reach.iter().all(|r| finite(&r)))
-                .then(|| Bvh::of_boxes(reach.iter().map(flat).collect()))
-        });
+        let reach = self.reach_boxes();
+        let tree = self.reach_bvh();
         let mut found = Vec::new();
         self.images(uv).into_iter().any(|q| {
             let holding: &mut dyn Iterator<Item = usize> = match tree {

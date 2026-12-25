@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+Asking whether a point lies inside a face with many holes looks only at the
+loops around it. A drawing of plates full of holes takes about a quarter of the
+time (#1070).
+
 Sweeping a body with free-form faces along a motion whose velocity changes
 on the body no longer refuses a spline face as possibly singular, or runs
 without end, where its grazing curves fold: the grazing set is read in
