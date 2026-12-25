@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+Drawings find where lines, circles and ellipses cross from their equations,
+not from their chords. A short stretch of an edge that a curved edge just
+covers is no longer drawn as visible, and many concentric rims seen face on
+are drawn more than 100 times faster (#1070).
+
 Sweeping a body with free-form faces along a motion whose velocity changes
 on the body no longer refuses a spline face as possibly singular, or runs
 without end, where its grazing curves fold: the grazing set is read in
