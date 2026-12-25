@@ -80,12 +80,31 @@ impl Narrow<'_> {
     }
 
     fn concave_first(&self) -> Result<Brep> {
+        if let Some([a, b]) = self.passing() {
+            let [c, d] = self.picked[b].faces.map(|f| self.label(f));
+            let why = format!(
+                " whose ball passes that of the edge between faces {c} and {d} on a concave round \
+                 between them"
+            );
+            return Err(self.unbuilt(&self.picked[a], &why));
+        }
         let (outer, inner): (Vec<_>, Vec<_>) =
             (self.picked.iter().zip(self.sections)).partition(|(_, s)| s.convex);
         let out = self.make(self.body, inner.iter().map(|&(pk, _)| pk.clone()).collect())?;
-        let covered = outer
-            .iter()
-            .find(|(pk, _)| carried(self.body, pk.edge, &out).is_none());
+        // Making them can make the others as well, whose edges are then gone too.
+        let kind = Kind::Fillet {
+            radius: self.radius,
+        };
+        let has = |body: &Brep, pk: &Picked| {
+            let names: Vec<FaceName> = (pk.pairs.iter())
+                .map(|&i| kind.face_name(self.feature, i))
+                .collect();
+            (body.face_ids()).any(|f| body.face(f).names.iter().any(|n| names.contains(n)))
+        };
+        let covered = outer.iter().find(|(pk, _)| {
+            let made = has(&out, pk) && !has(self.body, pk);
+            !made && carried(self.body, pk.edge, &out).is_none()
+        });
         if let Some((pk, _)) = covered {
             return Err(self.unbuilt(pk, " that a concave round made with it covers or shortens"));
         }
@@ -119,26 +138,79 @@ impl Narrow<'_> {
     }
 
     /// Whether the ball of the convex edge `n` of the two, rolling on over the concave one's round,
-    /// touches the wall past its end. The balls touch each other, so their centres are two radii
-    /// apart.
+    /// touches the wall past its end.
     fn passes_wall(&self, n: usize) -> bool {
-        let (o, r) = (self.o, self.radius);
-        let side = |n: usize, k: usize| {
-            let s = &self.sections[o.edges[n]];
-            let frame = s.path.frame();
-            let (m, p) = (s.m[k], s.path.place_along(s.p, 0.5));
-            (p, frame.x * m.x + frame.y * m.y, frame.z)
-        };
-        let strip = self.picked[o.edges[0]].faces[o.sides[0]];
-        let wall = self.picked[o.edges[n]].faces[1 - o.sides[n]];
-        let (p, along, axis) = side(n, 1 - o.sides[n]);
-        let (q, inward, _) = side(1 - n, o.sides[1 - n]);
-        let inner = q + inward * o.widths[1 - n] + outward(self.body, strip, q) * r;
-        let from = p - outward(self.body, wall, p) * r - inner;
+        let (o, k) = (self.o, 1 - self.o.sides[n]);
+        let (inner, over) = (o.edges[1 - n], o.edges[n]);
+        let (p, along) = self.leaves(over, k);
+        let wall = self.picked[over].faces[k];
+        let past = span_along(self.body, wall, p, along).1 + tol::LINEAR;
+        self.over_round(inner, o.sides[1 - n], over, k)
+            .is_some_and(|(touch, _)| touch > past)
+    }
+
+    /// The point midway along picked edge `i`, and the way its face `k` leaves it there.
+    fn leaves(&self, i: usize, k: usize) -> (Point3, Vec3) {
+        let s = &self.sections[i];
+        let (frame, m) = (s.path.frame(), s.m[k]);
+        (s.path.place_along(s.p, 0.5), frame.x * m.x + frame.y * m.y)
+    }
+
+    /// How the ball of the convex edge `over` rolls on over the round of the concave edge `inner`,
+    /// which leaves it on its face `side`: how far along the convex edge's face `k` the ball
+    /// touches that, and the way from the round's axis to the ball's centre. The two balls touch
+    /// each other, so their centres are two radii apart.
+    fn over_round(&self, inner: usize, side: usize, over: usize, k: usize) -> Option<(f64, Vec3)> {
+        let r = self.radius;
+        let (q, inward) = self.leaves(inner, side);
+        let (p, along) = self.leaves(over, k);
+        let up = outward(self.body, self.picked[inner].faces[side], q);
+        let out = outward(self.body, self.picked[over].faces[k], p);
+        let from = p - out * r - (q + inward * self.outlines[inner].reach[side].1 + up * r);
+        let axis = self.sections[inner].path.frame().z;
         let from = from - axis * from.dot(axis);
         let off = from.dot(along);
-        let touch = (off * off - from.dot(from) + 4.0 * r * r).sqrt() - off;
-        touch > span_along(self.body, wall, p, along).1 + tol::LINEAR
+        let square = off * off - from.dot(from) + 4.0 * r * r;
+        (square >= 0.0).then(|| {
+            let touch = square.sqrt() - off;
+            (touch, from + along * touch)
+        })
+    }
+
+    /// Two convex edges on either side of a concave one whose balls both roll on over its round and
+    /// pass each other there. Each would cut away what the other rolls on.
+    fn passing(&self) -> Option<[usize; 2]> {
+        let straight = |i: usize| matches!(self.sections[i].path, Path::Prism { .. });
+        let flat = |f: FaceId| matches!(self.body.face(f).surface, Surface::Plane(_));
+        // The convex edge past face `side` of the concave edge `inner` whose strip meets its own.
+        let beside = |inner: usize, side: usize| {
+            let strip = self.picked[inner].faces[side];
+            let runs = self.sections[inner].path.frame().z;
+            let (q, inward) = self.leaves(inner, side);
+            (0..self.picked.len()).find_map(|over| {
+                let l = self.picked[over].faces.iter().position(|&f| f == strip)?;
+                let s = &self.sections[over];
+                let near = straight(over)
+                    && s.convex
+                    && flat(self.picked[over].faces[1 - l])
+                    && parallel(s.path.frame().z, runs);
+                let apart = (self.leaves(over, l).0 - q).dot(inward);
+                let strips = self.outlines[inner].reach[side].1 + self.outlines[over].reach[l].1;
+                let (_, way) = (near && apart < strips - tol::LINEAR)
+                    .then(|| self.over_round(inner, side, over, 1 - l))??;
+                Some((over, way))
+            })
+        };
+        (0..self.picked.len()).find_map(|inner| {
+            let faces = self.picked[inner].faces;
+            if self.sections[inner].convex || !straight(inner) || !faces.into_iter().all(flat) {
+                return None;
+            }
+            let ((a, to_a), (b, to_b)) = (beside(inner, 0)?, beside(inner, 1)?);
+            let q = self.leaves(inner, 0).0;
+            let [up, on] = faces.map(|f| outward(self.body, f, q));
+            (to_a.cross(to_b).dot(up.cross(on)) <= 0.0).then_some([a, b])
+        })
     }
 
     /// A ball too large for the strip rolls on the walls past the edges and the strip goes, as if
