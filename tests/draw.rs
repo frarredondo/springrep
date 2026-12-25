@@ -623,6 +623,23 @@ fn a_ring_torus_seen_along_its_axis_draws_its_outer_and_inner_rims() {
 }
 
 #[test]
+fn a_rim_behind_a_ring_on_the_line_of_its_outline_is_hidden_all_the_way_round() {
+    // Every sightline from the disc's rims touches the ring's outer rim, whichever way the disc
+    // is turned about the axis they share.
+    let (major, minor) = (10.0, 2.0);
+    let ring = torus(&Frame::WORLD, major, minor, "ring").unwrap();
+    for degrees in [0.0f64, 35.0, 160.0] {
+        let x = Frame::WORLD.radial(degrees.to_radians());
+        let at = Frame::new(Vec3::new(0.0, 0.0, -9.0), Vec3::Z, x).unwrap();
+        let disc = cylinder(&at, major + minor, 1.0, "disc").unwrap();
+        let pieces = scene(&[&ring, &disc], -Vec3::Z, CHORD, false).unwrap();
+        let shown = pieces.iter().filter(|p| p.body == 1 && p.visible).count();
+        assert_eq!(shown, 0, "disc turned {degrees} degrees");
+        assert!(pieces.iter().any(|p| p.body == 1));
+    }
+}
+
+#[test]
 fn a_ring_torus_seen_square_to_its_axis_hides_the_inner_halves_of_its_tube() {
     assert_seen_square_to_its_axis(&Frame::WORLD, 10.0, 2.0, Vec3::X);
     assert_seen_square_to_its_axis(&Frame::WORLD, 10.0, 2.0, Frame::WORLD.radial(0.3));
