@@ -3439,4 +3439,114 @@ mod tests {
             ts.len() - 1
         );
     }
+
+    #[test]
+    fn scene_cancellation_stops_multi_body_and_multi_face_drawings_early() {
+        let b0 = primitive::block(&Frame::WORLD, Vec3::new(12.0, 8.0, 6.0), "b").unwrap();
+        let edges: Vec<_> = b0.edge_ids().collect();
+        let filleted = crate::blend::fillet_edges(&b0, &edges, 1.5, "f").unwrap();
+        let mut bodies = vec![filleted.clone()];
+        for i in 1..6 {
+            let mut c = filleted.clone();
+            let rot = Transform::rotation(
+                Point3::ZERO,
+                Vec3::new(0.3, 0.5, 0.8).unit().unwrap(),
+                0.4 * i as f64,
+            )
+            .then(&Transform::translation(Vec3::new(
+                18.0 * (i % 3) as f64,
+                14.0 * (i / 3) as f64,
+                -3.0 * i as f64,
+            )));
+            c.transform(&rot);
+            bodies.push(c);
+        }
+        let dir = Vec3::new(0.25, -0.35, -0.9).unit().unwrap();
+
+        // Single multi-face curved body.
+        let single_full = {
+            let ctx = Ctx::canceling_at(u64::MAX);
+            assert!(
+                !scene_in(&ctx, &[&filleted], dir, 0.05, false)
+                    .unwrap()
+                    .is_empty()
+            );
+            ctx.polls()
+        };
+        assert!(single_full > 20, "expected >20 polls, got {single_full}");
+        let ctx = Ctx::canceling_at((single_full / 4).max(1));
+        assert!(matches!(
+            scene_in(&ctx, &[&filleted], dir, 0.05, false),
+            Err(Error::Canceled)
+        ));
+        assert!(ctx.polls() < single_full);
+
+        // Multi-body scene.
+        let refs: Vec<&Brep> = bodies.iter().collect();
+        let multi_full = {
+            let ctx = Ctx::canceling_at(u64::MAX);
+            assert!(!scene_in(&ctx, &refs, dir, 0.05, false).unwrap().is_empty());
+            ctx.polls()
+        };
+        assert!(multi_full > 100, "expected >100 polls, got {multi_full}");
+        let ctx = Ctx::canceling_at((multi_full / 4).max(1));
+        assert!(matches!(
+            scene_in(&ctx, &refs, dir, 0.05, false),
+            Err(Error::Canceled)
+        ));
+        assert!(ctx.polls() < multi_full);
+    }
+
+    #[test]
+    fn scene_output_is_deterministic_across_repeated_calls_on_mixed_bodies() {
+        let b0 = primitive::block(&Frame::WORLD, Vec3::new(10.0, 6.0, 4.0), "b0").unwrap();
+        let edges: Vec<_> = b0.edge_ids().collect();
+        let filleted = crate::blend::fillet_edges(&b0, &edges, 1.0, "f").unwrap();
+        let mut moved = filleted.clone();
+        moved.transform(&Transform::translation(Vec3::new(14.0, 2.0, -2.0)));
+        let mut rotated = filleted.clone();
+        rotated.transform(
+            &Transform::rotation(
+                Point3::ZERO,
+                Vec3::new(0.4, -0.3, 0.85).unit().unwrap(),
+                0.9,
+            )
+            .then(&Transform::translation(Vec3::new(-14.0, 4.0, 1.0))),
+        );
+        let mut mirrored = filleted.clone();
+        mirrored
+            .transform_similar(
+                [[-1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+                Vec3::new(0.0, -14.0, 0.0),
+            )
+            .unwrap();
+        let cyl = primitive::cylinder(
+            &Frame::WORLD.translated(Vec3::new(5.0, 12.0, -3.0)),
+            2.5,
+            7.0,
+            "c",
+        )
+        .unwrap();
+        let bodies = [&filleted, &moved, &rotated, &mirrored, &cyl];
+        let dir = Vec3::new(0.3, -0.4, -0.86).unit().unwrap();
+        let first = scene(&bodies, dir, 0.05, true).unwrap();
+        let second = scene(&bodies, dir, 0.05, true).unwrap();
+        assert_eq!(first.len(), second.len());
+        for (a, b) in first.iter().zip(&second) {
+            assert_eq!(a.body, b.body);
+            assert_eq!(a.source, b.source);
+            assert_eq!(a.kind, b.kind);
+            assert_eq!(a.visible, b.visible);
+            assert_eq!(a.points.len(), b.points.len());
+            for (pa, pb) in a.points.iter().zip(&b.points) {
+                assert_eq!(pa.x.to_bits(), pb.x.to_bits());
+                assert_eq!(pa.y.to_bits(), pb.y.to_bits());
+                assert_eq!(pa.z.to_bits(), pb.z.to_bits());
+            }
+            assert_eq!(
+                a.curve.as_ref().map(|(_, s, e)| (s.to_bits(), e.to_bits())),
+                b.curve.as_ref().map(|(_, s, e)| (s.to_bits(), e.to_bits()))
+            );
+        }
+    }
 }
