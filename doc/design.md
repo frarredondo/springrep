@@ -1244,7 +1244,9 @@ A cut that ends on a pole splits the pole's degenerate edge where it arrives in 
 Merging faces maps each one's parameters onto the first's (planes in any frame; surfaces of
 revolution about one axis, whose angles and heights differ by sign and offset) and moves it by whole
 periods to meet its neighbours: a shared edge at one place becomes interior, and one shared a period
-apart becomes the merged face's seam.
+apart becomes the merged face's seam. An extrusion of an open spline is read only as far as the spline
+goes, so where the other faces lie past its ends, its end spans' polynomials are run on to cover them;
+faces whose curve would then need a weight that is not positive stay apart.
 
 ## Blends
 

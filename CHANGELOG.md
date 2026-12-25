@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+Walls extruded from pieces of one spline and merged by `unify` or a boolean
+are swept from a curve as long as the merged face, so the body can be cut,
+offset and written to STEP again. Such a body was refused, or as a tool could
+cut nothing (#1068).
+
 Sweeping a body with free-form faces along a motion whose velocity changes
 on the body no longer refuses a spline face as possibly singular, or runs
 without end, where its grazing curves fold: the grazing set is read in

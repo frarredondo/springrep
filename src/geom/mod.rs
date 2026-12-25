@@ -26,6 +26,7 @@ pub(crate) use nurbs::MAX_DEGREE as MAX_NURBS_DEGREE;
 pub(crate) use nurbs::basis_derivatives;
 pub(crate) use nurbs::bezier_runs;
 pub(crate) use nurbs::piece as spline_piece;
+pub(crate) use nurbs::polynomial_ends;
 pub use nurbs::{IsoLine, NurbsCurve, NurbsSurface, Patch};
 #[cfg(test)]
 pub(crate) use plane_cut::control_values;

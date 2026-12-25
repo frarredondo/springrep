@@ -2,7 +2,7 @@
 
 use std::f64::consts::{PI, TAU};
 
-use super::{BSpline, IntersectionCurve, NurbsCurve};
+use super::{BSpline, IntersectionCurve, NurbsCurve, polynomial_ends};
 use crate::math::{Aabb, Frame, Point3, Transform, Vec3};
 
 /// `origin + t·dir`, with `dir` a unit vector, so `t` is arc length.
@@ -160,6 +160,33 @@ impl Curve {
             Curve::Intersection(c) => c.approx.domain(),
             Curve::Nurbs(c) => c.domain(),
         }
+    }
+
+    /// A spline that does not close, over the wider parameters from `lo` to `hi`: the same curve,
+    /// its end spans' polynomials run on. `None` where that takes a weight that is not positive,
+    /// and for any other curve.
+    pub(crate) fn run_on(&self, lo: f64, hi: f64) -> Option<Curve> {
+        if self.period().is_some() {
+            return None;
+        }
+        if let Curve::Nurbs(c) = self {
+            let (knots, net) = polynomial_ends(c.degree(), c.knots(), &c.homogeneous(), lo, hi)?;
+            let weights = c.weights().map(|_| net.iter().map(|q| q[3]).collect());
+            let ctrl = (net.iter())
+                .map(|q| Vec3::new(q[0], q[1], q[2]) / q[3])
+                .collect();
+            let wide = NurbsCurve::restore(c.degree(), knots, ctrl, weights, None).ok()?;
+            return Some(Curve::Nurbs(Box::new(wide)));
+        }
+        let s = self.spline()?;
+        let net: Vec<[f64; 4]> = (s.control_points().iter())
+            .map(|q| [q.x, q.y, q.z, 1.0])
+            .collect();
+        let (knots, net) = polynomial_ends(s.degree(), s.knots(), &net, lo, hi)?;
+        let ctrl = net.iter().map(|q| Vec3::new(q[0], q[1], q[2])).collect();
+        BSpline::new(s.degree(), knots, ctrl)
+            .ok()
+            .map(Curve::BSpline)
     }
 
     /// Parameters strictly inside (t0, t1) where the curve may lose smoothness; quadrature and
