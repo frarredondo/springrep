@@ -3290,4 +3290,60 @@ mod tests {
             "shelled box volume: {got_sh} vs {want_sh}"
         );
     }
+
+    #[test]
+    fn line_spline_uv_finds_curved_hits_and_rejects_separating_axis_misses() {
+        // Multi-span curved rational NURBS patches tilted diagonally across degrees (2,2), (3,3),
+        // and (5,5) (the last exceeding the 25-entry stack buffer): 2D hull separating-axis culling
+        // must reject diagonal near-miss rays inside the 3D AABB while keeping true crossings.
+        for deg in [2usize, 3, 5] {
+            let n = deg + 2;
+            let mut knots = vec![0.0; deg + 1];
+            knots.push(0.5);
+            knots.extend(std::iter::repeat_n(1.0, deg + 1));
+            let mut ctrl = Vec::with_capacity(n * n);
+            let mut weights = Vec::with_capacity(n * n);
+            for i in 0..n {
+                for j in 0..n {
+                    let u = i as f64 / (n - 1) as f64;
+                    let v = j as f64 / (n - 1) as f64;
+                    let x = 10.0 * u + 4.0 * v;
+                    let y = 10.0 * u - 4.0 * v;
+                    let z = 2.0 * (u * std::f64::consts::PI).sin() + 1.5 * (v - 0.5).powi(2);
+                    ctrl.push(Point3::new(x, y, z));
+                    weights.push(1.0 + 0.15 * ((i + j) % 3) as f64);
+                }
+            }
+            let ns = crate::geom::NurbsSurface::new(
+                (deg, deg),
+                (knots.clone(), knots),
+                (n, n),
+                ctrl,
+                Some(weights),
+            )
+            .unwrap();
+            let surf = Surface::Nurbs(Box::new(ns.clone()));
+            for &(u, v) in &[(0.2, 0.3), (0.55, 0.65), (0.85, 0.15)] {
+                let p = ns.eval(u, v);
+                let dir = Vec3::new(0.2, -0.3, 1.0).unit().unwrap();
+                let o = p - dir * 5.0;
+                let got = line_spline_uv(o, dir, &surf, &ns, (0.0, 12.0)).unwrap();
+                assert!(
+                    got.iter().any(|&(t, uv)| {
+                        (t - 5.0).abs() <= 1e-5
+                            && uv.is_some_and(|uv| ns.eval(uv.x, uv.y).dist(p) <= 1e-5)
+                    }),
+                    "deg={deg} missed hit at ({u}, {v}): got {got:?}"
+                );
+            }
+            for &(x, y) in &[(0.5, 5.5), (13.5, -5.5), (1.0, -5.0)] {
+                let got = line_spline_uv(Point3::new(x, y, -5.0), Vec3::Z, &surf, &ns, (0.0, 15.0))
+                    .unwrap();
+                assert!(
+                    got.is_empty(),
+                    "deg={deg} expected miss at ({x}, {y}), got {got:?}"
+                );
+            }
+        }
+    }
 }
