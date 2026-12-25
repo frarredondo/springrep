@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+Preparing rays on a body with both analytic and curved faces now meshes only the
+curved faces while bounding each analytic face with a single box, and prunes
+seed triangles in the plane across the ray before distance checks (#1070).
+
 Drawing a scene stops looking along a line of sight at the first face that
 hides the point, so scenes of stacked bodies are drawn sooner (#1070).
 
