@@ -1329,4 +1329,41 @@ mod tests {
             "the bore's first crossing enters the nut"
         );
     }
+
+    #[test]
+    fn spline_ray_crossings_match_closed_form_ellipsoid() {
+        let f = frame([0.5, -0.25, 1.0], [0.3, 0.2, 0.9], [1.0, 0.0, 0.0]);
+        let radii = Vec3::new(3.0, 1.0, 1.5);
+        let ellipsoid = primitive::ellipsoid(&f, radii, "e").unwrap();
+        let rays = Rays::new(&ellipsoid).unwrap();
+        let scaled = |v: Vec3| Vec3::new(v.x / radii.x, v.y / radii.y, v.z / radii.z);
+        for (o, dir) in [
+            (Point3::new(-5.0, -0.25, 1.0), Vec3::X),
+            (Point3::new(0.5, -5.0, 1.0), Vec3::Y),
+            (Point3::new(0.5, -0.25, -5.0), Vec3::Z),
+            (Point3::new(-3.0, -3.0, -2.0), Vec3::new(1.0, 0.8, 0.7)),
+        ] {
+            let d = dir.unit().unwrap();
+            let lo = scaled(f.to_local(o));
+            let ld = scaled(f.dir_to_local(d));
+            let qa = ld.norm2();
+            let qb = 2.0 * lo.dot(ld);
+            let qc = lo.norm2() - 1.0;
+            let disc = (qb * qb - 4.0 * qa * qc).sqrt();
+            let want = [(-qb - disc) / (2.0 * qa), (-qb + disc) / (2.0 * qa)];
+            let hits = rays.cast(o, d, (0.0, 20.0)).unwrap();
+            assert_eq!(hits.len(), 2, "from {o:?}: {hits:?}");
+            for (h, &t) in hits.iter().zip(&want) {
+                assert!((h.t - t).abs() <= tol::LINEAR, "{} vs {t}", h.t);
+                let lp = f.to_local(h.point);
+                let g = Vec3::new(
+                    lp.x / (radii.x * radii.x),
+                    lp.y / (radii.y * radii.y),
+                    lp.z / (radii.z * radii.z),
+                );
+                let want_n = f.dir_to_world(g).unit().unwrap();
+                assert!(h.normal.dot(want_n) > 1.0 - 1e-9);
+            }
+        }
+    }
 }
