@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+Drawings look for the crossings of two curves only where the two come near
+each other. Many concentric rims are drawn 50 to 200 times faster, and other
+long curves at fine tolerances up to 50 times faster (#1070).
+
 Sweeping a body with free-form faces along a motion whose velocity changes
 on the body no longer refuses a spline face as possibly singular, or runs
 without end, where its grazing curves fold: the grazing set is read in
