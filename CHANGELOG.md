@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+Drawing a scene with repeated congruent bodies now builds ray structures once
+per unique shape, prunes visibility queries through a view-space box tree of
+bodies, and avoids cloning bodies into a combined solid (#1070).
+
 Projecting a point onto a NURBS curve of many spans, and asking whether a point
 lies on a face's boundary, skip the spans that lie too far away to matter. Rays
 cast at a helical spring take about a third of the time (#1070).

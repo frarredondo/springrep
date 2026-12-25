@@ -12,6 +12,7 @@
 //! cuts is then seen or hidden throughout, and the exact ray caster decides which at its middle, far
 //! from where the line of sight grazes anything.
 
+mod dedup;
 mod rational;
 mod spline;
 
@@ -27,10 +28,12 @@ use crate::{
         bernstein::{bernstein_roots, binomial},
         spline_crossing::{Spline, Stretch, one_way, own_crossings},
     },
-    math::{Frame, Point3, Transform, Vec2, Vec3},
+    math::{Aabb, Frame, Point3, Transform, Vec2, Vec3},
     measure::{
-        bbox, face_params, in_face, in_face_in_bounds, uv_bounds, uv_polygon_side, uv_polygons,
+        face_params, in_face, in_face_in_bounds, loose_bbox, uv_bounds, uv_polygon_side,
+        uv_polygons,
     },
+    mesh::bvh::Bvh,
     numeric::{bisect, solve_dense},
     rays::Rays,
     tol,
@@ -86,6 +89,7 @@ pub struct Piece {
 /// One curve of the drawing over `[t0, t1]`, and the faces it lies on: an edge's two, or the one
 /// an outline grazes.
 struct Stroke {
+    body: usize,
     curve: StrokeCurve,
     t0: f64,
     t1: f64,
@@ -324,12 +328,13 @@ pub fn hidden_lines(b: &Brep, direction: Vec3, tolerance: f64) -> Result<Drawing
     if b.solid_ids().next().is_none() {
         return Ok(out);
     }
-    draw(
+    draw_bodies(
         &Ctx::NONE,
-        b,
+        &[b],
         d,
         tolerance,
-        None,
+        false,
+        false,
         |_, visible, _, _, points| {
             if visible {
                 out.visible.push(points);
@@ -369,32 +374,18 @@ pub(crate) fn scene_in(
             "a drawing's tolerance must be finite and above 0".into(),
         ));
     }
-    let mut all = Brep::new();
-    let mut scene = Scene {
-        edges: Vec::new(),
-        faces: Vec::new(),
-        scales: Vec::new(),
-        smooth,
-    };
-    for (i, b) in bodies.iter().enumerate() {
-        ctx.poll()?;
-        all.append(b);
-        scene.edges.extend(b.edge_ids().map(|e| (i, e)));
-        scene.faces.extend(b.face_ids().map(|f| (i, f)));
-        scene.scales.push(bbox(b).diagonal().max(1.0));
-    }
     let mut out = Vec::new();
-    draw(
+    draw_bodies(
         ctx,
-        &all,
+        bodies,
         d,
         tolerance,
-        Some(&scene),
+        smooth,
+        true,
         |s, visible, a, z, points| {
-            let (body, source) = scene.source(s.source);
             out.push(Piece {
-                body,
-                source,
+                body: s.body,
+                source: s.source,
                 kind: s.kind,
                 visible,
                 points,
@@ -408,96 +399,144 @@ pub(crate) fn scene_in(
     Ok(out)
 }
 
-struct Scene {
-    edges: Vec<(usize, EdgeId)>,
-    faces: Vec<(usize, FaceId)>,
-    scales: Vec<f64>,
-    smooth: bool,
+struct BodyStrokes {
+    body: usize,
+    strokes: Vec<Stroke>,
+    samples: Vec<Vec<f64>>,
+    flats: Vec<Vec<Vec2>>,
+    self_cuts: Vec<Vec<f64>>,
 }
 
-impl Scene {
-    fn source(&self, source: Source) -> (usize, Source) {
-        match source {
-            Source::Edge(edge) => {
-                let (body, edge) = self.edges[edge.index()];
-                (body, Source::Edge(edge))
-            }
-            Source::Outline(face) => {
-                let (body, face) = self.faces[face.index()];
-                (body, Source::Outline(face))
-            }
-        }
+struct SceneContext<'a> {
+    bodies: &'a [&'a Brep],
+    protos: &'a [usize],
+    instances: &'a [dedup::BodyInstance],
+    proto_scales: &'a [f64],
+    proto_has_sheets: &'a [bool],
+    body_view_boxes: &'a [Aabb],
+    scene_bvh: &'a Bvh,
+    view: &'a Frame,
+    d: Vec3,
+    scale: f64,
+    pad: f64,
+    far: f64,
+    is_scene: bool,
+}
+
+fn on_sheet(b: &Brep, f: FaceId) -> bool {
+    b.face(f).shell.is_none_or(|sh| b.shell(sh).solid.is_none())
+}
+
+fn body_view_box(
+    bb: &Aabb,
+    to_world: &Transform,
+    is_identity: bool,
+    view: &Frame,
+    pad: f64,
+) -> Aabb {
+    if bb.is_empty() {
+        return Aabb::EMPTY;
+    }
+    let mut out = Aabb::EMPTY;
+    for k in 0..8 {
+        let corner = Point3::new(
+            if k & 1 == 0 { bb.min.x } else { bb.max.x },
+            if k & 2 == 0 { bb.min.y } else { bb.max.y },
+            if k & 4 == 0 { bb.min.z } else { bb.max.z },
+        );
+        let world = if is_identity {
+            corner
+        } else {
+            to_world.point(corner)
+        };
+        out.add(view.to_local(world));
+    }
+    Aabb {
+        min: out.min - Vec3::new(pad, pad, pad),
+        max: out.max + Vec3::new(pad, pad, pad),
     }
 }
 
-fn draw(
+fn world_aabb(bb: &Aabb, to_world: &Transform, is_identity: bool) -> Aabb {
+    if bb.is_empty() || is_identity {
+        return *bb;
+    }
+    let mut out = Aabb::EMPTY;
+    for k in 0..8 {
+        let corner = Point3::new(
+            if k & 1 == 0 { bb.min.x } else { bb.max.x },
+            if k & 2 == 0 { bb.min.y } else { bb.max.y },
+            if k & 4 == 0 { bb.min.z } else { bb.max.z },
+        );
+        out.add(to_world.point(corner));
+    }
+    out
+}
+
+fn extract_body_strokes(
     ctx: &Ctx,
-    b: &Brep,
+    body_idx: usize,
+    body: &Brep,
     d: Vec3,
     tolerance: f64,
-    scene: Option<&Scene>,
-    mut emit: impl FnMut(&Stroke, bool, f64, f64, Vec<Point3>),
-) -> Result<()> {
-    if b.face_count() == 0 {
-        return Ok(());
-    }
-    let bounds = bbox(b);
-    let scale = bounds.diagonal().max(1.0);
-    let scene_reach = bounds.min.max_abs().max(bounds.max.max_abs()).max(1.0);
-    let view = Frame::new(Point3::ZERO, d, d.any_perpendicular())?;
+    all_smooth: bool,
+    view: &Frame,
+) -> Result<BodyStrokes> {
     let flat = |p: Point3| {
         let l = view.to_local(p);
         Vec2::new(l.x, l.y)
     };
-    let strokes = strokes(
-        ctx,
-        b,
-        d,
-        tolerance,
-        scene.is_some_and(|scene| scene.smooth),
-    )?;
-
-    let near = 1e-9 * scale;
-    let pad = near + tol::LINEAR;
-    // An outline and the edge it ends on are tangent there in projection. Two curves that touch
-    // and bend no more gently than the scene is wide stay within `near` of each other this far
-    // from the touch, so a crossing found that close is the end again, found less exactly.
-    let blur = (2.0 * near * scale).sqrt().min(tolerance);
-
-    // Each stroke's samples, close enough for the tolerance, and their projections.
-    let mut samples = Vec::with_capacity(strokes.len());
-    let mut flats: Vec<Vec<Vec2>> = Vec::with_capacity(strokes.len());
-    let mut boxes: Vec<Option<Box2>> = Vec::with_capacity(strokes.len());
-    for s in &strokes {
+    let mut raw = strokes(ctx, body, d, tolerance, all_smooth)?;
+    let mut body_samples = Vec::with_capacity(raw.len());
+    let mut body_flats = Vec::with_capacity(raw.len());
+    let mut body_self_cuts = Vec::with_capacity(raw.len());
+    for s in &mut raw {
         ctx.poll()?;
-        let mut ts = Vec::new();
-        sample(&|t| s.curve.eval(t), s.t0, s.t1, tolerance, 0, &mut ts);
-        ts.push(s.t1);
-        let projected: Vec<Vec2> = ts.iter().map(|&t| flat(s.curve.eval(t))).collect();
-        let bb = stroke_box(s, &projected, &view, &flat, pad, scene_reach, tolerance);
-        boxes.push(bb);
-        flats.push(projected);
-        samples.push(ts);
+        s.body = body_idx;
+        let ts = sample_stroke(&s.curve, s.t0, s.t1, tolerance);
+        let qs: Vec<Vec2> = ts.iter().map(|&t| flat(s.curve.eval(t))).collect();
+        let spline = match &s.curve {
+            StrokeCurve::Kernel(c) => projected_spline(c, (s.t0, s.t1), view),
+            _ => None,
+        };
+        let own = behind_itself(ctx, s, spline.as_ref(), &ts, &qs, view, &flat)?;
+        body_samples.push(ts);
+        body_flats.push(qs);
+        body_self_cuts.push(own);
     }
+    Ok(BodyStrokes {
+        body: body_idx,
+        strokes: raw,
+        samples: body_samples,
+        flats: body_flats,
+        self_cuts: body_self_cuts,
+    })
+}
 
-    // Where each stroke is cut: crossings with the others' projections, and their ends on it.
-    let mut cuts: Vec<Vec<f64>> = strokes.iter().map(|s| s.met.clone()).collect();
-    let smallest = near.max(16.0 * f64::EPSILON * scene_reach);
+#[allow(clippy::too_many_arguments)]
+fn collect_cuts(
+    ctx: &Ctx,
+    strokes: &[Stroke],
+    samples: &[Vec<f64>],
+    flats: &[Vec<Vec2>],
+    boxes: &[Option<Box2>],
+    view: &Frame,
+    near: f64,
+    blur: f64,
+    smallest: f64,
+    tolerance: f64,
+    cuts: &mut [Vec<f64>],
+) -> Result<()> {
+    let flat = |p: Point3| {
+        let l = view.to_local(p);
+        Vec2::new(l.x, l.y)
+    };
     for i in 0..strokes.len() {
         ctx.poll()?;
         let spline = match &strokes[i].curve {
-            StrokeCurve::Kernel(c) => projected_spline(c, (strokes[i].t0, strokes[i].t1), &view),
+            StrokeCurve::Kernel(c) => projected_spline(c, (strokes[i].t0, strokes[i].t1), view),
             _ => None,
         };
-        cuts[i].extend(behind_itself(
-            ctx,
-            &strokes[i],
-            spline.as_ref(),
-            &samples[i],
-            &flats[i],
-            &view,
-            &flat,
-        )?);
         let parts = one_way_parts(
             ctx,
             &strokes[i],
@@ -517,12 +556,12 @@ fn draw(
                 let p = a.curve.eval(t);
                 ends.iter().any(|q| q.dist(p) <= blur)
             };
-            if let Some(crossings) = circle_line_crossings(a, b, &view) {
+            if let Some(crossings) = circle_line_crossings(a, b, view) {
                 for (circle, line) in crossings {
                     cuts[i].push(circle);
                     cuts[j].push(line);
                 }
-            } else if let Some(crossings) = parallel_circle_crossings(a, b, &view) {
+            } else if let Some(crossings) = parallel_circle_crossings(a, b, view) {
                 cuts[i].extend(crossings);
             }
             for (k, w) in flats[i].windows(2).enumerate() {
@@ -548,93 +587,217 @@ fn draw(
             }
         }
     }
+    Ok(())
+}
 
-    let rays = Rays::new(b)?;
-    let far = 1e3 * scale;
-    let on_sheet = |f: FaceId| b.face(f).shell.is_none_or(|sh| b.shell(sh).solid.is_none());
-    let hidden = |s: &Stroke, p: Point3| {
-        let body = scene.map_or(0, |scene| scene.source(s.source).0);
-        let eps = 1e-9 * scene.map_or(scale, |scene| scene.scales[body]);
-        let advance = 100.0 * eps;
+fn classify_stroke(
+    ctx: &Ctx,
+    sc: &SceneContext<'_>,
+    proto_rays: &[Option<Rays<'_>>],
+    cands: &mut Vec<usize>,
+    s: &Stroke,
+    ts: &[f64],
+) -> Result<Vec<(bool, f64, f64)>> {
+    let bi = s.body;
+    let pi = sc.instances[bi];
+    let proto_b = sc.bodies[sc.protos[pi.proto]];
+    let body_scale = if sc.is_scene {
+        sc.proto_scales[pi.proto]
+    } else {
+        sc.scale
+    };
+    let eps = 1e-9 * body_scale;
+    let advance = 100.0 * eps;
+    let d_local = if pi.is_identity {
+        sc.d
+    } else {
+        pi.to_local.vector(sc.d)
+    };
+    let neg_d_local = -d_local;
+
+    let mut hidden_at = |p: Point3| -> Option<bool> {
+        let p_local = if pi.is_identity {
+            p
+        } else {
+            pi.to_local.point(p)
+        };
         // Seen from behind all its faces, an edge looks out through the solid they bound.
         let into_solid = s.kind != Kind::Outline
             && !s.faces.is_empty()
-            && s.faces
-                .iter()
-                .all(|&f| !on_sheet(f) && outward(b, f, p).dot(d) > tol::TANGENT);
+            && s.faces.iter().all(|&f| {
+                !on_sheet(proto_b, f) && outward(proto_b, f, p_local).dot(d_local) > tol::TANGENT
+            });
         if into_solid {
             return Some(true);
         }
-        let off = s
+        let off_local = s
             .faces
             .iter()
-            .filter(|&&f| scene.is_none() || !on_sheet(f))
-            .map(|&f| outward(b, f, p))
+            .filter(|&&f| !sc.is_scene || !on_sheet(proto_b, f))
+            .map(|&f| outward(proto_b, f, p_local))
             .fold(Vec3::ZERO, |a, n| a + n)
             .unit_or_zero();
-        let origin = p + (off - d) * advance;
-        let Some(scene) = scene else {
+        let origin_local = p_local + (off_local - d_local) * advance;
+        if !sc.is_scene {
+            let own_ray = proto_rays[pi.proto].as_ref()?;
             return Some(
-                rays.cast(origin, -d, (0.0, far))
-                    .is_ok_and(|hits| hits.iter().any(|h| h.normal.dot(-d) > 1e-9)),
+                own_ray
+                    .cast(origin_local, neg_d_local, (0.0, sc.far))
+                    .is_ok_and(|hits| hits.iter().any(|h| h.normal.dot(neg_d_local) > 1e-9)),
             );
-        };
-
-        let own_body = |f: FaceId| scene.faces[f.index()].0 == body;
-        // Solid exits are found beside the stroke. Sheets and other bodies use its sightline.
-        let own_exit = rays.any_crossing(origin, -d, (0.0, far), |h| {
-            own_body(h.face) && !on_sheet(h.face) && h.normal.dot(-d) > 1e-9
-        });
-        if own_exit {
-            return Some(true);
         }
-        let mut grazes = false;
-        let blocked = rays.any_crossing(p, -d, (tol::LINEAR, far), |h| {
-            if own_body(h.face) && (!on_sheet(h.face) || h.t < advance) {
-                return false;
+
+        // Solid exits are found beside the stroke. Sheets and other bodies use its sightline.
+        if let Some(own_ray) = &proto_rays[pi.proto] {
+            let own_exit = own_ray.any_crossing(origin_local, neg_d_local, (0.0, sc.far), |h| {
+                !on_sheet(proto_b, h.face) && h.normal.dot(neg_d_local) > 1e-9
+            });
+            if own_exit {
+                return Some(true);
             }
-            if h.normal.dot(d).abs() > tol::TANGENT {
-                return true;
-            }
-            grazes = true;
-            false
+        }
+
+        let local_p = sc.view.to_local(p);
+        sc.scene_bvh
+            .along(local_p, -Vec3::Z, (0.0, sc.far), sc.pad, cands);
+        // Visit frontmost bodies first so outer housings occlude immediately.
+        cands.sort_unstable_by(|&a, &b| {
+            sc.body_view_boxes[a]
+                .min
+                .z
+                .total_cmp(&sc.body_view_boxes[b].min.z)
+                .then_with(|| a.cmp(&b))
         });
-        if blocked {
-            return Some(true);
+        let mut grazes = false;
+        for &bj in cands.iter() {
+            let pj = sc.instances[bj];
+            let Some(ray_j) = &proto_rays[pj.proto] else {
+                continue;
+            };
+            if bj == bi {
+                if !sc.proto_has_sheets[pj.proto] {
+                    continue;
+                }
+                let blocked =
+                    ray_j.any_crossing(p_local, neg_d_local, (tol::LINEAR, sc.far), |h| {
+                        if !on_sheet(proto_b, h.face) || h.t < advance {
+                            return false;
+                        }
+                        if h.normal.dot(d_local).abs() > tol::TANGENT {
+                            return true;
+                        }
+                        grazes = true;
+                        false
+                    });
+                if blocked {
+                    return Some(true);
+                }
+            } else {
+                let (o_j, dir_j) = if pj.is_identity {
+                    (p, -sc.d)
+                } else {
+                    (pj.to_local.point(p), pj.to_local.vector(-sc.d))
+                };
+                let blocked = ray_j.any_crossing(o_j, dir_j, (tol::LINEAR, sc.far), |h| {
+                    if h.normal.dot(dir_j).abs() > tol::TANGENT {
+                        return true;
+                    }
+                    grazes = true;
+                    false
+                });
+                if blocked {
+                    return Some(true);
+                }
+            }
         }
         (!grazes).then_some(false)
     };
 
-    for (i, s) in strokes.iter().enumerate() {
+    let mut runs: Vec<(bool, f64, f64)> = Vec::new();
+    for w in ts.windows(2) {
         ctx.poll()?;
-        let span = s.t1 - s.t0;
-        let mut ts: Vec<f64> = cuts[i]
-            .iter()
-            .copied()
-            .filter(|&t| (t - s.t0) * span.signum() > 1e-9 * span.abs())
-            .filter(|&t| (s.t1 - t) * span.signum() > 1e-9 * span.abs())
-            .collect();
-        ts.push(s.t0);
-        ts.push(s.t1);
-        ts.sort_by(|x, y| ((x - s.t0) / span).total_cmp(&((y - s.t0) / span)));
-        ts.dedup_by(|x, y| (*x - *y).abs() <= 1e-12 * span.abs().max(1.0));
-        // Consecutive pieces of one visibility join.
-        let mut runs: Vec<(bool, f64, f64)> = Vec::new();
-        for w in ts.windows(2) {
-            ctx.poll()?;
-            let mid = s.curve.eval(0.5 * (w[0] + w[1]));
-            // A ray through an isolated projected touch does not hide the span around it.
-            let h = hidden(s, mid).unwrap_or_else(|| {
-                [0.25, 0.75].into_iter().all(|u| {
-                    let p = s.curve.eval(w[0] + u * (w[1] - w[0]));
-                    hidden(s, p).unwrap_or(true)
-                })
-            });
-            match runs.last_mut() {
-                Some(last) if last.0 == h => last.2 = w[1],
-                _ => runs.push((h, w[0], w[1])),
-            }
+        let mid = s.curve.eval(0.5 * (w[0] + w[1]));
+        // A ray through an isolated projected touch does not hide the span around it.
+        let h = hidden_at(mid).unwrap_or_else(|| {
+            [0.25, 0.75].into_iter().all(|u| {
+                let p = s.curve.eval(w[0] + u * (w[1] - w[0]));
+                hidden_at(p).unwrap_or(true)
+            })
+        });
+        match runs.last_mut() {
+            Some(last) if last.0 == h => last.2 = w[1],
+            _ => runs.push((h, w[0], w[1])),
         }
+    }
+    Ok(runs)
+}
+
+struct SceneStrokes {
+    strokes: Vec<Stroke>,
+    samples: Vec<Vec<f64>>,
+    flats: Vec<Vec<Vec2>>,
+    cuts: Vec<Vec<f64>>,
+}
+
+fn merge_body_strokes(body_results: Vec<BodyStrokes>) -> SceneStrokes {
+    let total: usize = body_results.iter().map(|bs| bs.strokes.len()).sum();
+    let mut strokes = Vec::with_capacity(total);
+    let mut samples = Vec::with_capacity(total);
+    let mut flats = Vec::with_capacity(total);
+    let mut cuts = Vec::with_capacity(total);
+    for bs in body_results {
+        debug_assert!(bs.strokes.iter().all(|s| s.body == bs.body));
+        for (((s, ts), qs), own) in bs
+            .strokes
+            .into_iter()
+            .zip(bs.samples)
+            .zip(bs.flats)
+            .zip(bs.self_cuts)
+        {
+            let mut stroke_cuts = Vec::with_capacity(s.met.len() + own.len());
+            stroke_cuts.extend_from_slice(&s.met);
+            stroke_cuts.extend(own);
+            strokes.push(s);
+            samples.push(ts);
+            flats.push(qs);
+            cuts.push(stroke_cuts);
+        }
+    }
+    SceneStrokes {
+        strokes,
+        samples,
+        flats,
+        cuts,
+    }
+}
+
+fn build_proto_rays<'a>(
+    ctx: &Ctx,
+    bodies: &'a [&Brep],
+    protos: &[usize],
+) -> Result<Vec<Option<Rays<'a>>>> {
+    let mut proto_rays = Vec::with_capacity(protos.len());
+    for &p in protos {
+        ctx.poll()?;
+        let b = bodies[p];
+        proto_rays.push(if b.face_count() > 0 {
+            Some(Rays::new(b)?)
+        } else {
+            None
+        });
+    }
+    Ok(proto_rays)
+}
+
+fn emit_stroke_runs(
+    ctx: &Ctx,
+    strokes: &[Stroke],
+    samples: &[Vec<f64>],
+    all_runs: Vec<Vec<(bool, f64, f64)>>,
+    mut emit: impl FnMut(&Stroke, bool, f64, f64, Vec<Point3>),
+) -> Result<()> {
+    for ((i, s), runs) in strokes.iter().enumerate().zip(all_runs) {
+        let span = s.t1 - s.t0;
         for (h, a, z) in runs {
             ctx.poll()?;
             let mut pts: Vec<f64> = samples[i]
@@ -650,9 +813,171 @@ fn draw(
     Ok(())
 }
 
+fn draw_bodies(
+    ctx: &Ctx,
+    bodies: &[&Brep],
+    d: Vec3,
+    tolerance: f64,
+    all_smooth: bool,
+    is_scene: bool,
+    emit: impl FnMut(&Stroke, bool, f64, f64, Vec<Point3>),
+) -> Result<()> {
+    ctx.poll()?;
+    if bodies.iter().all(|b| b.face_count() == 0) {
+        return Ok(());
+    }
+
+    let (protos, instances) = dedup::dedup_bodies(bodies);
+    let view = Frame::new(Point3::ZERO, d, d.any_perpendicular())?;
+    let flat = |p: Point3| {
+        let l = view.to_local(p);
+        Vec2::new(l.x, l.y)
+    };
+
+    let proto_loose: Vec<Aabb> = protos.iter().map(|&p| loose_bbox(bodies[p])).collect();
+    let proto_scales: Vec<f64> = proto_loose
+        .iter()
+        .map(|bb| {
+            let diag = bb.diagonal();
+            if diag.is_finite() { diag.max(1.0) } else { 1.0 }
+        })
+        .collect();
+    let proto_has_sheets: Vec<bool> = protos
+        .iter()
+        .map(|&p| {
+            let b = bodies[p];
+            b.face_ids().any(|f| on_sheet(b, f))
+        })
+        .collect();
+
+    let mut scene_bounds = Aabb::EMPTY;
+    for inst in &instances {
+        let wb = world_aabb(&proto_loose[inst.proto], &inst.to_world, inst.is_identity);
+        scene_bounds.union(&wb);
+    }
+    let scale = if scene_bounds.is_empty() {
+        1.0
+    } else {
+        scene_bounds.diagonal().max(1.0)
+    };
+    let scene_reach = if scene_bounds.is_empty() {
+        1.0
+    } else {
+        scene_bounds
+            .min
+            .max_abs()
+            .max(scene_bounds.max.max_abs())
+            .max(1.0)
+    };
+    let near = 1e-9 * scale;
+    let pad = near + tol::LINEAR;
+    // An outline and the edge it ends on are tangent there in projection. Two curves that touch
+    // and bend no more gently than the scene is wide stay within `near` of each other this far
+    // from the touch, so a crossing found that close is the end again, found less exactly.
+    let blur = (2.0 * near * scale).sqrt().min(tolerance);
+
+    // Extract each non-empty body's strokes directly in its own world coordinates so rigid-motion
+    // rounding never perturbs seam-aligned outlines or mating edges.
+    let active_bodies: Vec<usize> = bodies
+        .iter()
+        .enumerate()
+        .filter_map(|(i, b)| (b.face_count() > 0).then_some(i))
+        .collect();
+    let body_results: Vec<BodyStrokes> = active_bodies
+        .iter()
+        .map(|&i| extract_body_strokes(ctx, i, bodies[i], d, tolerance, all_smooth, &view))
+        .collect::<Result<Vec<_>>>()?;
+    let mut ss = merge_body_strokes(body_results);
+
+    let mut boxes: Vec<Option<Box2>> = Vec::with_capacity(ss.strokes.len());
+    for (s, projected) in ss.strokes.iter().zip(&ss.flats) {
+        ctx.poll()?;
+        boxes.push(stroke_box(
+            s,
+            projected,
+            &view,
+            &flat,
+            pad,
+            scene_reach,
+            tolerance,
+        ));
+    }
+
+    let smallest = near.max(16.0 * f64::EPSILON * scene_reach);
+    collect_cuts(
+        ctx,
+        &ss.strokes,
+        &ss.samples,
+        &ss.flats,
+        &boxes,
+        &view,
+        near,
+        blur,
+        smallest,
+        tolerance,
+        &mut ss.cuts,
+    )?;
+
+    // Build Rays once per unique rigid prototype.
+    let proto_rays = build_proto_rays(ctx, bodies, &protos)?;
+    let body_view_boxes: Vec<Aabb> = instances
+        .iter()
+        .map(|inst| {
+            let b_pad = pad + 1e-3 * proto_scales[inst.proto];
+            body_view_box(
+                &proto_loose[inst.proto],
+                &inst.to_world,
+                inst.is_identity,
+                &view,
+                b_pad,
+            )
+        })
+        .collect();
+    let scene_bvh = Bvh::of_boxes(body_view_boxes.clone());
+    let far = 1e3 * scale;
+    let sc = SceneContext {
+        bodies,
+        protos: &protos,
+        instances: &instances,
+        proto_scales: &proto_scales,
+        proto_has_sheets: &proto_has_sheets,
+        body_view_boxes: &body_view_boxes,
+        scene_bvh: &scene_bvh,
+        view: &view,
+        d,
+        scale,
+        pad,
+        far,
+        is_scene,
+    };
+
+    let sorted_cuts: Vec<Vec<f64>> = ss
+        .strokes
+        .iter()
+        .zip(ss.cuts)
+        .map(|(s, stroke_cuts)| canonical_cuts(s.t0, s.t1, stroke_cuts))
+        .collect();
+
+    let mut cands = Vec::new();
+    let all_runs: Vec<Vec<(bool, f64, f64)>> = ss
+        .strokes
+        .iter()
+        .zip(&sorted_cuts)
+        .map(|(s, ts)| {
+            ctx.poll()?;
+            classify_stroke(ctx, &sc, &proto_rays, &mut cands, s, ts)
+        })
+        .collect::<Result<Vec<_>>>()?;
+
+    emit_stroke_runs(ctx, &ss.strokes, &ss.samples, all_runs, emit)
+}
+
 /// Where outlines of a face end on an edge of it, one of `a` and `b` the edge and the other an
-/// outline of that face.
+/// outline of that face on the same body.
 fn outline_ends(a: &Stroke, b: &Stroke) -> Vec<Point3> {
+    if a.body != b.body {
+        return Vec::new();
+    }
     let (edge, face) = match (a.source, b.source) {
         (Source::Edge(_), Source::Outline(f)) => (a, f),
         (Source::Outline(f), Source::Edge(_)) => (b, f),
@@ -664,19 +989,133 @@ fn outline_ends(a: &Stroke, b: &Stroke) -> Vec<Point3> {
     edge.met.iter().map(|&t| edge.curve.eval(t)).collect()
 }
 
+/// Whether face `f` may produce any outlines when viewed along `d`, before building `uv_polygons`.
+fn face_may_have_outlines(s: &Surface, d: Vec3) -> bool {
+    match s {
+        Surface::Plane(_) => false,
+        Surface::Torus(t) => t.major > t.minor,
+        Surface::Cylinder(c) => grazing_angles(c.frame.dir_to_local(d), 0.0).is_some(),
+        Surface::Cone(c) => grazing_angles(c.frame.dir_to_local(d), c.half_angle).is_some(),
+        _ => true,
+    }
+}
+
+type FaceOutlines = (Vec<Stroke>, Vec<(EdgeId, f64)>);
+
+fn face_outlines(
+    ctx: &Ctx,
+    b: &Brep,
+    f: FaceId,
+    d: Vec3,
+    tolerance: f64,
+    edges: &[Stroke],
+    face_edge_ids: &[usize],
+) -> Result<FaceOutlines> {
+    ctx.poll()?;
+    let s = &b.face(f).surface;
+    let polys = uv_polygons(b, f);
+    let curves = outlines(ctx, b, f, &polys, d)?;
+    if curves.is_empty() {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    let face_edges: Vec<&Stroke> = face_edge_ids.iter().map(|&idx| &edges[idx]).collect();
+    let bounds = uv_bounds(&polys);
+    let mut out = Vec::new();
+    let mut met = Vec::new();
+    for (curve, t0, t1) in curves {
+        let first = out.len();
+        let on = |t: f64| {
+            let (p, along) = curve.d1(t);
+            let on_face = match curve.uv(t) {
+                // A face's seam or edge lies on its loops, where the winding is moot.
+                Some(uv) => [(0.0, 0.0), (1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)]
+                    .into_iter()
+                    .any(|(x, y)| {
+                        let nudge = Vec2::new(x, y) * tol::ANGULAR;
+                        in_face_in_bounds(s, &polys, bounds, uv + nudge).is_some()
+                    }),
+                None => {
+                    matches!(s, Surface::Revolution(_))
+                        || in_face_in_bounds(s, &polys, bounds, s.project(p)).is_some()
+                }
+            };
+            on_face && !runs_along(p, along, &face_edges)
+        };
+        let mut ts = Vec::new();
+        sample(&|t| curve.eval(t), t0, t1, tolerance, 0, &mut ts);
+        ts.push(t1);
+        let inside: Vec<bool> = ts.iter().map(|&t| on(t)).collect();
+        // Each change of membership pinned by bisection.
+        let pin = |mut a: f64, mut z: f64, la: bool| {
+            for _ in 0..80 {
+                let m = 0.5 * (a + z);
+                if on(m) == la {
+                    a = m;
+                } else {
+                    z = m;
+                }
+            }
+            0.5 * (a + z)
+        };
+        let mut start = inside[0].then_some(ts[0]);
+        for k in 0..ts.len() - 1 {
+            if inside[k] != inside[k + 1] {
+                let t = pin(ts[k], ts[k + 1], inside[k]);
+                match start.take() {
+                    Some(a) => out.push(Stroke {
+                        body: 0,
+                        curve: curve.clone(),
+                        t0: a,
+                        t1: t,
+                        faces: vec![f],
+                        source: Source::Outline(f),
+                        kind: Kind::Outline,
+                        met: Vec::new(),
+                    }),
+                    None => start = Some(t),
+                }
+            }
+        }
+        if let Some(a) = start {
+            out.push(Stroke {
+                body: 0,
+                curve: curve.clone(),
+                t0: a,
+                t1: ts[ts.len() - 1],
+                faces: vec![f],
+                source: Source::Outline(f),
+                kind: Kind::Outline,
+                met: Vec::new(),
+            });
+        }
+        // A traced outline is not followed past its range, where another takes over.
+        let (lo, hi) = match &curve {
+            StrokeCurve::Kernel(_) => (f64::NEG_INFINITY, f64::INFINITY),
+            _ => (t0.min(t1), t0.max(t1)),
+        };
+        for stroke in &mut out[first..] {
+            for end in [&mut stroke.t0, &mut stroke.t1] {
+                if let Some((t, e, on_edge)) = end_on_edge(b, f, &polys, &curve, *end) {
+                    *end = t.clamp(lo, hi);
+                    met.push((e, on_edge));
+                }
+            }
+        }
+    }
+    Ok((out, met))
+}
+
 /// Edges other than seams and unrequested smooth edges, and the outlines that lie on each face
 /// between the edges already drawn there.
 fn strokes(ctx: &Ctx, b: &Brep, d: Vec3, tolerance: f64, all_smooth: bool) -> Result<Vec<Stroke>> {
     let mut edges = Vec::new();
+    let mut edge_index: Vec<Option<usize>> = vec![None; b.edge_ids().count()];
+    let mut face_edge_ids: Vec<Vec<usize>> = vec![Vec::new(); b.face_count()];
     for e in b.edge_ids() {
         ctx.poll()?;
         let edge = b.edge(e);
         let Some(c) = &edge.curve else { continue };
-        let faces: Vec<FaceId> = b
-            .coedge_ids()
-            .filter(|&co| b.coedge(co).edge == e)
-            .map(|co| b.coedge_face(co))
-            .collect();
+        let faces: Vec<FaceId> = b.edge_uses(e).iter().map(|&co| b.coedge_face(co)).collect();
         if faces.len() == 2 && faces[0] == faces[1] {
             continue;
         }
@@ -688,7 +1127,13 @@ fn strokes(ctx: &Ctx, b: &Brep, d: Vec3, tolerance: f64, all_smooth: bool) -> Re
         if is_smooth && !grazed && !all_smooth {
             continue;
         }
+        let idx = edges.len();
+        edge_index[e.index()] = Some(idx);
+        for &f in &faces {
+            face_edge_ids[f.index()].push(idx);
+        }
         edges.push(Stroke {
+            body: 0,
             curve: StrokeCurve::Kernel(c.clone()),
             t0,
             t1,
@@ -703,99 +1148,18 @@ fn strokes(ctx: &Ctx, b: &Brep, d: Vec3, tolerance: f64, all_smooth: bool) -> Re
         });
     }
     let mut out: Vec<Stroke> = Vec::new();
-    let mut met = Vec::new();
+    let mut met: Vec<(EdgeId, f64)> = Vec::new();
     for f in b.face_ids() {
-        ctx.poll()?;
-        let s = &b.face(f).surface;
-        let polys = uv_polygons(b, f);
-        let face_edges: Vec<&Stroke> = edges.iter().filter(|e| e.faces.contains(&f)).collect();
-        let curves = outlines(ctx, b, f, &polys, d)?;
-        if curves.is_empty() {
+        if !face_may_have_outlines(&b.face(f).surface, d) {
             continue;
         }
-        let bounds = uv_bounds(&polys);
-        for (curve, t0, t1) in curves {
-            let first = out.len();
-            let on = |t: f64| {
-                let (p, along) = curve.d1(t);
-                let on_face = match curve.uv(t) {
-                    // A face's seam or edge lies on its loops, where the winding is moot.
-                    Some(uv) => [(0.0, 0.0), (1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)]
-                        .into_iter()
-                        .any(|(x, y)| {
-                            let nudge = Vec2::new(x, y) * tol::ANGULAR;
-                            in_face_in_bounds(s, &polys, bounds, uv + nudge).is_some()
-                        }),
-                    None => {
-                        matches!(s, Surface::Revolution(_))
-                            || in_face_in_bounds(s, &polys, bounds, s.project(p)).is_some()
-                    }
-                };
-                on_face && !runs_along(p, along, &face_edges)
-            };
-            let mut ts = Vec::new();
-            sample(&|t| curve.eval(t), t0, t1, tolerance, 0, &mut ts);
-            ts.push(t1);
-            let inside: Vec<bool> = ts.iter().map(|&t| on(t)).collect();
-            // Each change of membership pinned by bisection.
-            let pin = |mut a: f64, mut z: f64, la: bool| {
-                for _ in 0..80 {
-                    let m = 0.5 * (a + z);
-                    if on(m) == la {
-                        a = m;
-                    } else {
-                        z = m;
-                    }
-                }
-                0.5 * (a + z)
-            };
-            let mut start = inside[0].then_some(ts[0]);
-            for k in 0..ts.len() - 1 {
-                if inside[k] != inside[k + 1] {
-                    let t = pin(ts[k], ts[k + 1], inside[k]);
-                    match start.take() {
-                        Some(a) => out.push(Stroke {
-                            curve: curve.clone(),
-                            t0: a,
-                            t1: t,
-                            faces: vec![f],
-                            source: Source::Outline(f),
-                            kind: Kind::Outline,
-                            met: Vec::new(),
-                        }),
-                        None => start = Some(t),
-                    }
-                }
-            }
-            if let Some(a) = start {
-                out.push(Stroke {
-                    curve: curve.clone(),
-                    t0: a,
-                    t1: ts[ts.len() - 1],
-                    faces: vec![f],
-                    source: Source::Outline(f),
-                    kind: Kind::Outline,
-                    met: Vec::new(),
-                });
-            }
-            // A traced outline is not followed past its range, where another takes over.
-            let (lo, hi) = match &curve {
-                StrokeCurve::Kernel(_) => (f64::NEG_INFINITY, f64::INFINITY),
-                _ => (t0.min(t1), t0.max(t1)),
-            };
-            for stroke in &mut out[first..] {
-                for end in [&mut stroke.t0, &mut stroke.t1] {
-                    if let Some((t, e, on_edge)) = end_on_edge(b, f, &polys, &curve, *end) {
-                        *end = t.clamp(lo, hi);
-                        met.push((e, on_edge));
-                    }
-                }
-            }
-        }
+        let (fo, fm) = face_outlines(ctx, b, f, d, tolerance, &edges, &face_edge_ids[f.index()])?;
+        out.extend(fo);
+        met.extend(fm);
     }
     for (e, t) in met {
-        if let Some(edge) = edges.iter_mut().find(|s| s.source == Source::Edge(e)) {
-            edge.met.push(t);
+        if let Some(idx) = edge_index[e.index()] {
+            edges[idx].met.push(t);
         }
     }
     edges.extend(out);
@@ -1853,8 +2217,8 @@ fn stroke_box(
 ) -> Option<Box2> {
     let curve = match &s.curve {
         StrokeCurve::Kernel(curve) => curve,
-        StrokeCurve::TorusOutline(_) => return None,
-        StrokeCurve::RevolutionOutline(_)
+        StrokeCurve::TorusOutline(_)
+        | StrokeCurve::RevolutionOutline(_)
         | StrokeCurve::RuledOutline(_)
         | StrokeCurve::SplineOutline(_) => {
             let mut bb = Box2::EMPTY;
@@ -2148,6 +2512,63 @@ fn foot(
     t
 }
 
+/// Samples `curve` over `[t0, t1]` to within half `tolerance`, using exact closed-form step
+/// counts for lines, circles, and ellipses.
+fn sample_stroke(curve: &StrokeCurve, t0: f64, t1: f64, tolerance: f64) -> Vec<f64> {
+    match curve {
+        StrokeCurve::Kernel(Curve::Line(_)) => vec![t0, t1],
+        StrokeCurve::Kernel(Curve::Circle(c)) => conic_samples(t0, t1, c.radius, tolerance),
+        StrokeCurve::Kernel(Curve::Ellipse(e)) => {
+            conic_samples(t0, t1, e.major.max(e.minor), tolerance)
+        }
+        _ => {
+            let mut ts = Vec::new();
+            sample(&|t| curve.eval(t), t0, t1, tolerance, 0, &mut ts);
+            ts.push(t1);
+            ts
+        }
+    }
+}
+
+/// Orders and deduplicates raw cut parameters along `[t0, t1]` deterministically regardless of
+/// input order. Comparing `t` directly (reversed when `t1 < t0`) avoids lossy `(t - t0) / span`
+/// rounding collisions that would otherwise preserve arrival order across `dedup_by`.
+fn canonical_cuts(t0: f64, t1: f64, stroke_cuts: Vec<f64>) -> Vec<f64> {
+    let span = t1 - t0;
+    let mut ts: Vec<f64> = stroke_cuts
+        .into_iter()
+        .filter(|&t| (t - t0) * span.signum() > 1e-9 * span.abs())
+        .filter(|&t| (t1 - t) * span.signum() > 1e-9 * span.abs())
+        .collect();
+    ts.push(t0);
+    ts.push(t1);
+    if span >= 0.0 {
+        ts.sort_by(f64::total_cmp);
+    } else {
+        ts.sort_by(|x, y| y.total_cmp(x));
+    }
+    ts.dedup_by(|x, y| (*x - *y).abs() <= 1e-12 * span.abs().max(1.0));
+    ts
+}
+
+fn conic_samples(t0: f64, t1: f64, radius: f64, tolerance: f64) -> Vec<f64> {
+    let span = (t1 - t0).abs();
+    let max_step = if tolerance > 0.0 && radius > 0.5 * tolerance {
+        // Exact half-angle sagitta bound `r * (1 - cos(dtheta / 2)) <= 0.5 * tolerance` via
+        // `sin(dtheta / 4) = sqrt(0.25 * tolerance / r)` to avoid cancellation at large radii.
+        let sin_q = (0.25 * tolerance / radius).sqrt().min(1.0);
+        4.0 * sin_q.asin()
+    } else {
+        FRAC_PI_2
+    };
+    let cap = 1usize << 24;
+    let raw = ((span / max_step).ceil().min(cap as f64) as usize).max(16);
+    let n = raw.next_power_of_two().min(cap);
+    (0..=n)
+        .map(|i| t0 + (t1 - t0) * i as f64 / n as f64)
+        .collect()
+}
+
 /// Parameters from `t0` toward `t1`, `t1` left out, close enough that each chord's middle and
 /// quarter points lie within half the tolerance of it; at least sixteen.
 fn sample(
@@ -2433,6 +2854,7 @@ mod tests {
         // One way round and the other.
         for (t0, t1) in [range, (range.1, range.0)] {
             let s = Stroke {
+                body: 0,
                 curve: StrokeCurve::Kernel(curve.clone()),
                 t0,
                 t1,
@@ -2540,6 +2962,7 @@ mod tests {
         let curve = BSpline::new(1, vec![0.0, 0.0, 1.0, 2.0, 2.0], ctrl).unwrap();
         let block = primitive::block(&Frame::WORLD, Vec3::new(1.0, 1.0, 1.0), "block").unwrap();
         let s = Stroke {
+            body: 0,
             curve: StrokeCurve::Kernel(Curve::BSpline(curve)),
             t0: 0.0,
             t1: 2.0,
@@ -2970,6 +3393,50 @@ mod tests {
         assert!(
             has_rays(&mirrored),
             "mirrored body is not congruent by proper rigid motion and needs its own Rays"
+        );
+    }
+
+    #[test]
+    fn canonical_cuts_is_invariant_to_input_order_for_colliding_ulps() {
+        // Two 1-ULP-apart cuts whose `(t - t0) / span` values collide in f64.
+        let a = 0.7227342478134264_f64;
+        let b = f64::from_bits(a.to_bits() + 1);
+        let span_neg = (PI, 0.0);
+        assert_eq!(
+            (a - span_neg.0) / (span_neg.1 - span_neg.0),
+            (b - span_neg.0) / (span_neg.1 - span_neg.0)
+        );
+        let fwd = canonical_cuts(span_neg.0, span_neg.1, vec![a, b]);
+        let rev = canonical_cuts(span_neg.0, span_neg.1, vec![b, a]);
+        assert_eq!(fwd.len(), 3);
+        assert_eq!(
+            fwd.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+            rev.iter().map(|x| x.to_bits()).collect::<Vec<_>>()
+        );
+
+        let c = 13.52081528017132_f64;
+        let d = 13.520815280171348_f64;
+        let fwd_wide = canonical_cuts(-190.0, 190.0, vec![c, d]);
+        let rev_wide = canonical_cuts(-190.0, 190.0, vec![d, c]);
+        assert_eq!(fwd_wide.len(), 3);
+        assert_eq!(
+            fwd_wide.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+            rev_wide.iter().map(|x| x.to_bits()).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn conic_samples_honors_tolerance_at_large_radius() {
+        let r = 1e7_f64;
+        let tol = 0.01_f64;
+        let ts = conic_samples(0.0, TAU, r, tol);
+        let dtheta = ts[1] - ts[0];
+        let chord_err = 2.0 * r * (0.25 * dtheta).sin().powi(2);
+        assert!(
+            chord_err <= 0.5 * tol,
+            "chord error {chord_err} exceeded half tolerance {} (n={})",
+            0.5 * tol,
+            ts.len() - 1
         );
     }
 }
