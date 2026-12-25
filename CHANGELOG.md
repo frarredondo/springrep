@@ -18,6 +18,14 @@ its wider features, its narrower edges are read along the motion, and the
 solid has to hold what is read of them. A carve stops at its limit on cells
 while they are made.
 
+Filleting both edges of a narrow face with a ball too large for two
+rounds side by side no longer overflows the stack or returns a wrong
+solid. Two inside corners become one round, a step's outside round runs
+on over its inside one, and a ball that does not fit is refused. One
+round over a ridge no longer cuts into what stands at its end, and an
+edge picked along the end of the face it replaces is refused rather than
+dropped (#1053).
+
 Sweeping a body by carving takes the smooth edges of rounds as they are
 built: tangent to within the tolerance directions along surfaces are
 told apart by, no longer to rounding, and along an ellipse or a spline

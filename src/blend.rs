@@ -2102,6 +2102,27 @@ fn blend_settled(
                     .iter()
                     .all(|&i| swept(&picked[i]) && slides(&picked[i]).is_none())
         });
+        // Two of its rounds past contact on a face between them are one all the same.
+        if rolled.is_some()
+            && let Kind::Fillet { radius } = kind
+            && let Some((sections, outlines)) = (picked.iter())
+                .map(|pk| {
+                    let s = section(body, pk).ok()?;
+                    let o = outline(&s, kind).ok()?;
+                    Some((s, o))
+                })
+                .collect::<Option<(Vec<Section>, Vec<Outline>)>>()
+            && let Some(o) = overlap(body, &picked, &sections, &outlines)
+            && sections[o.edges[0]].convex == sections[o.edges[1]].convex
+            && swallowed_strip(body, &picked, &o)
+        {
+            if let Some(why) = unfit_between(body, &picked, &o, radius) {
+                return invalid(&why);
+            }
+            return over_strip(
+                ctx, body, pairs, skip, &picked, &sections, &outlines, &o, radius, feature, spines,
+            );
+        }
         if let Some(group) = rolled {
             // Edges that are no one chain, three meeting at a vertex: the corners there first,
             // then the rest, run on round them ([`mixed`]).
@@ -2387,15 +2408,11 @@ fn blend_settled(
     }
     if let Kind::Fillet { radius } = kind
         && let Some(o) = overlap(body, &picked, &sections, &outlines)
-        && let Some((a, b)) = swallowed_strip(body, &picked, &o)
+        && swallowed_strip(body, &picked, &o)
     {
-        let out = shaped::fillet_faces(body, a, b, radius, feature)?;
-        let rest = pick(&out, pairs, skip, false)?;
-        return if rest.is_empty() {
-            Ok(out)
-        } else {
-            blend_picked(ctx, &out, pairs, skip, rest, kind, feature, spines)
-        };
+        return over_strip(
+            ctx, body, pairs, skip, &picked, &sections, &outlines, &o, radius, feature, spines,
+        );
     }
     check_apart(body, &picked, &sections, &outlines)?;
 
@@ -6355,11 +6372,10 @@ fn unfit_between(body: &Brep, picked: &[Picked], o: &Overlap, radius: f64) -> Op
     })
 }
 
-/// Where two fillets' strips overlap on a planar strip between them, the faces beyond, if the
-/// round goes there instead: the strip a plane bounded by the two edges and two others, the faces
-/// past the edges planes. A ball too large for the strip rolls on those faces and the strip goes,
-/// as if it had never been cut.
-fn swallowed_strip(body: &Brep, picked: &[Picked], o: &Overlap) -> Option<(FaceId, FaceId)> {
+/// Whether two fillets' strips overlap on a planar strip between them that a round can go over
+/// ([`over_strip`]): the strip a plane bounded by the two edges and two others, the faces past the
+/// edges planes.
+fn swallowed_strip(body: &Brep, picked: &[Picked], o: &Overlap) -> bool {
     let [i, j] = o.edges;
     let [k, l] = o.sides;
     let strip = picked[i].faces[k];
@@ -6367,7 +6383,240 @@ fn swallowed_strip(body: &Brep, picked: &[Picked], o: &Overlap) -> Option<(FaceI
     let plane = |f: FaceId| matches!(body.face(f).surface, Surface::Plane(_));
     let loops = &body.face(strip).loops;
     let bounded = loops.len() == 1 && body.lp(loops[0]).coedges.len() == 4;
-    (a != b && plane(a) && plane(b) && plane(strip) && bounded).then_some((a, b))
+    a != b && plane(a) && plane(b) && plane(strip) && bounded
+}
+
+/// The fillet of the `picked` edges, the strips of two of which overlap on the face between them
+/// ([`swallowed_strip`]). Where one is concave and the other convex the concave one is made first,
+/// and the convex one's ball rolls on over its round, as where such edges meet at a corner. Two of
+/// one convexity are one round: a ball too large for the strip rolls on the walls past the edges
+/// and the strip goes, as if it had never been cut. Where the walls close in on the side the ball
+/// is on, no such ball fits between them.
+#[allow(clippy::too_many_arguments)]
+fn over_strip(
+    ctx: &Ctx,
+    body: &Brep,
+    pairs: Pairs,
+    skip: &Skip,
+    picked: &[Picked],
+    sections: &[Section],
+    outlines: &[Outline],
+    o: &Overlap,
+    radius: f64,
+    feature: &str,
+    spines: &[Spine],
+) -> Result<Brep> {
+    let kind = Kind::Fillet { radius };
+    let make = |body: &Brep, picked: Vec<Picked>| {
+        if picked.is_empty() {
+            Ok(body.clone())
+        } else {
+            blend_picked(ctx, body, pairs, skip, picked, kind, feature, spines)
+        }
+    };
+    let unbuilt = |pk: &Picked, why: &str| {
+        let [a, b] = pk.faces.map(|f| face_label(body, f));
+        Error::Unsupported(format!(
+            "a fillet of the edge between faces {a} and {b} {why}"
+        ))
+    };
+    let [first, second] = o.edges.map(|i| &picked[i]);
+    let convex = sections[o.edges[0]].convex;
+    if convex != sections[o.edges[1]].convex {
+        let (outer, inner): (Vec<_>, Vec<_>) =
+            picked.iter().zip(sections).partition(|(_, s)| s.convex);
+        let out = make(body, inner.iter().map(|&(pk, _)| pk.clone()).collect())?;
+        let covered = outer
+            .iter()
+            .find(|(pk, _)| carried(body, pk.edge, &out).is_none());
+        if let Some((pk, _)) = covered {
+            return Err(unbuilt(pk, "that a concave round made with it covers"));
+        }
+        let rest = pick(&out, pairs, skip, false)?;
+        let over = if convex { first } else { second };
+        return make(&out, rest).map_err(|e| match e {
+            Error::Canceled => e,
+            e => unbuilt(over, &format!("run on over a concave round: {e}")),
+        });
+    }
+
+    let strip = first.faces[o.sides[0]];
+    let under = face_label(body, strip);
+    let walls = [first.faces[1 - o.sides[0]], second.faces[1 - o.sides[1]]];
+    // Midway along each edge, the way its wall leaves the strip and the wall's normal toward the
+    // ball.
+    let sides = [0, 1].map(|n| {
+        let (s, k) = (&sections[o.edges[n]], 1 - o.sides[n]);
+        let frame = s.path.frame();
+        let world = |v: Vec2| frame.x * v.x + frame.y * v.y;
+        let toward = if s.convex { -1.0 } else { 1.0 };
+        (
+            s.path.place_along(s.p, 0.5),
+            world(s.m[k]),
+            world(s.n[k]) * toward,
+        )
+    });
+    if sides[0].1.dot(sides[1].2) <= tol::TANGENT {
+        return invalid(format!(
+            "a fillet of radius {radius} whose ball does not fit between faces {} and {}, which \
+             close in away from face {under} between them",
+            face_label(body, walls[0]),
+            face_label(body, walls[1])
+        ));
+    }
+    // How far along wall `n` from its edge a ball that touches both walls touches it.
+    let reach = |n: usize| {
+        let ((p, along, own), (q, _, other)) = (sides[n], sides[1 - n]);
+        (radius * (1.0 - own.dot(other)) + other.dot(q - p)) / along.dot(other)
+    };
+    // Whether the round is to be made with another picked edge, beside it on wall `n`: a convex one
+    // where it runs on into that edge's strip, and a concave one always, since that edge may be
+    // one of two that make a wider round.
+    let crowded = [0, 1].map(|n| {
+        let (p, along, _) = sides[n];
+        let beside = |i: usize| {
+            let s = &sections[i];
+            let runs = sections[o.edges[n]].path.frame().z;
+            let off = (s.path.place_along(s.p, 0.5) - p).dot(along);
+            !o.edges.contains(&i)
+                && matches!(s.path, Path::Prism { .. })
+                && parallel(s.path.frame().z, runs)
+                && (picked[i].faces.iter().zip(&outlines[i].reach)).any(|(&f, &(_, width))| {
+                    f == walls[n] && (!convex || off - width < reach(n) - tol::LINEAR)
+                })
+        };
+        (0..picked.len()).any(beside)
+    });
+    for (n, &wall) in walls.iter().enumerate() {
+        let (p, along, _) = sides[n];
+        if !crowded[n] && reach(n) > span_along(body, wall, p, along).1 + tol::LINEAR {
+            return invalid(format!(
+                "a fillet of radius {radius} whose ball rolls over face {under} and past the end of \
+                 face {}",
+                face_label(body, wall)
+            ));
+        }
+        // An edge that bends the other way nearer than that is where something stands in the
+        // round's way, or opens under it.
+        let (pk, s) = (&picked[o.edges[n]], &sections[o.edges[n]]);
+        let picks = body.edge(pk.edge);
+        let ends = [picks.start, picks.end];
+        let crossed = |&c: &CoedgeId| {
+            let id = body.coedge(c).edge;
+            let edge = body.edge(id);
+            let Some(curve) = &edge.curve else {
+                return false;
+            };
+            run::convex(body, c) != Some(convex)
+                && !ends.contains(&edge.start)
+                && !ends.contains(&edge.end)
+                && !picked.iter().any(|pk| pk.edge == id)
+                && (0..=16).any(|i| {
+                    let t = edge.range.0 + (edge.range.1 - edge.range.0) * f64::from(i) / 16.0;
+                    let q = curve.eval(t);
+                    in_section(s, q).1 && (q - p).dot(along) < reach(n) - tol::LINEAR
+                })
+        };
+        let loops = body.face(wall).loops.iter();
+        if loops.flat_map(|&l| &body.lp(l).coedges).any(crossed) {
+            let wall = face_label(body, wall);
+            return Err(unbuilt(
+                pk,
+                &format!("in one round over face {under} that runs over an edge of face {wall}"),
+            ));
+        }
+    }
+    let crowded = crowded.contains(&true);
+
+    // An edge picked along an end of the strip goes with it. The round has an edge there instead,
+    // which is rounded only as one that runs on from a picked edge between that end and a wall.
+    let asked = pick(body, pairs, skip, false)?;
+    let left = asked.iter().find(|pk| {
+        let end = pk.faces[usize::from(pk.faces[0] == strip)];
+        let beside =
+            |q: &Picked| q.faces.contains(&end) && walls.iter().any(|w| q.faces.contains(w));
+        pk.faces.contains(&strip) && !walls.contains(&end) && !asked.iter().any(beside)
+    });
+    if let Some(pk) = left {
+        return Err(unbuilt(
+            pk,
+            &format!("where one round takes face {under} away"),
+        ));
+    }
+
+    // Cut straight through the body, the round is right where nothing stands at the strip's ends
+    // and the cut makes that one face: any other is a cut into what lies past the strip or a wall.
+    let open = body.lp(body.face(strip).loops[0]).coedges.iter().all(|&c| {
+        let edge = body.coedge(c).edge;
+        edge == first.edge || edge == second.edge || run::convex(body, c) == Some(true)
+    });
+    let made = |b: &Brep| {
+        let ours = |&f: &FaceId| b.face(f).names.iter().any(|n| n.feature == feature);
+        b.face_ids().filter(ours).count()
+    };
+    let cut = (convex && open && !crowded)
+        .then(|| shaped::fillet_faces(body, walls[0], walls[1], radius, feature))
+        .and_then(Result::ok)
+        .filter(|out| made(out) == made(body) + 1);
+    let out = match cut {
+        Some(out) => out,
+        // Otherwise the strip is taken out, and the round is the fillet of the edge the walls
+        // meet in.
+        None => {
+            let failed =
+                |why: &str| unbuilt(first, &format!("in one round over face {under}: {why}"));
+            let bare =
+                crate::edit::twins::delete_faces(ctx, body, &[strip]).map_err(|e| match e {
+                    Error::Canceled => e,
+                    e => failed(&e.to_string()),
+                })?;
+            let between = |&e: &EdgeId| {
+                let on = |c: CoedgeId, wall: FaceId| {
+                    let surface = &bare.face(bare.coedge_face(c)).surface;
+                    boolean::same_domain(surface, &body.face(wall).surface)
+                };
+                matches!(*bare.edge_uses(e), [c, d]
+                    if on(c, walls[0]) && on(d, walls[1]) || on(c, walls[1]) && on(d, walls[0]))
+            };
+            let meet: Vec<EdgeId> = bare.edge_ids().filter(between).collect();
+            if meet.len() != 1 || bare.face_count() + 1 != body.face_count() {
+                return Err(failed("the faces beside it do not meet over it alone"));
+            }
+            let beside = asked
+                .iter()
+                .filter(|pk| crowded && !pk.faces.contains(&strip));
+            let beside: Vec<&Picked> = beside.collect();
+            let mut edges = meet;
+            for pk in &beside {
+                let left = remains(body, pk.edge, &bare)
+                    .and_then(|at| crate::measure::edge_at(&bare, at))
+                    .ok_or_else(|| unbuilt(pk, &format!("beside one round over face {under}")))?;
+                edges.push(left.0);
+            }
+            let own = format!("{feature}.over");
+            let how = (pairs.2, pairs.3);
+            let mut out = blend_edges(ctx, &bare, &edges, pairs.1, how, kind, &own)?;
+            out.rename_faces(|n| {
+                if n.feature != own {
+                    return vec![n.clone()];
+                }
+                match (0..edges.len()).find(|&i| *n == kind.face_name(&own, i)) {
+                    None => vec![FaceName::new(feature, n.face.clone())],
+                    Some(0) => vec![FaceName::new(feature, "round")],
+                    Some(i) => {
+                        let names = beside[i - 1].pairs.iter();
+                        names.map(|&i| kind.face_name(feature, i)).collect()
+                    }
+                }
+            });
+            if crowded {
+                return Ok(out);
+            }
+            out
+        }
+    };
+    let rest = pick(&out, pairs, skip, false)?;
+    make(&out, rest)
 }
 
 fn face_label(body: &Brep, f: FaceId) -> String {
