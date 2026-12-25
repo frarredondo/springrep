@@ -251,6 +251,24 @@ fn a_step_whose_falling_wall_is_too_short_is_invalid() {
     no_room(&body, &both(&body), 1.5, "p.s1 and p.s2 run on");
 }
 
+/// Just past contact the step has its two rounds, which cannot be built yet: that is no fault of
+/// the input. Another edge too long for its ball beside the same step is.
+#[test]
+fn a_step_that_cannot_be_built_is_not_invalid() {
+    let body = step(45.0, 90.0);
+    let r = 1.0001 * contact(45.0, 90.0);
+    unsupported(&body, &both(&body), r, "p.s1 and p.s2 run on");
+
+    let at = Frame::WORLD.translated(Vec3::new(-29.0, -14.0, 2.0));
+    let foot = primitive::block(&at, Vec3::new(40.0, 1.0, 1.0), "foot").unwrap();
+    let body = boolean::union(&body, &foot).unwrap();
+    assert_eq!(check(&body), []);
+    let [inside, outside] = both(&body);
+    let (toe, off) = edge_at(&body, Vec3::new(11.0, -13.0, 2.5)).unwrap();
+    assert!(off < 1e-9);
+    no_room(&body, &[inside, outside, toe], 1.5, "");
+}
+
 #[test]
 fn one_round_takes_a_ridge_until_the_ball_passes_its_walls() {
     for (a, b) in [(60.0, 60.0), (45.0, 80.0)] {
