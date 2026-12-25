@@ -3210,3 +3210,42 @@ fn a_disc_that_ends_where_an_edge_on_rim_turns_back_leaves_it_whole() {
         }
     }
 }
+
+#[test]
+fn a_bar_over_one_row_of_many_blocks_hides_its_width_of_each_block_there() {
+    let block_at = |x: f64, y: f64, z: f64, size: Vec3| {
+        block(&Frame::WORLD.translated(Vec3::new(x, y, z)), size, "b").unwrap()
+    };
+    let (side, row) = (12, 5);
+    let mut bodies: Vec<Brep> = (0..side * side)
+        .map(|k| {
+            let (x, y) = ((k % side) as f64 * 4.0, (k / side) as f64 * 4.0);
+            block_at(x, y, 0.0, Vec3::new(2.0, 2.0, 1.0))
+        })
+        .collect();
+    let y = row as f64 * 4.0;
+    bodies.push(block_at(-1.0, y + 0.5, 5.0, Vec3::new(48.0, 1.0, 1.0)));
+
+    let seen: Vec<&Brep> = bodies.iter().collect();
+    let pieces = scene(&seen, -Vec3::Z, 0.05, false).unwrap();
+    // Along x, y and z, hidden and visible, of each body's edges.
+    let mut lengths = vec![[[0.0; 2]; 3]; bodies.len()];
+    for piece in &pieces {
+        let along = piece.points[piece.points.len() - 1] - piece.points[0];
+        for axis in 0..3 {
+            lengths[piece.body][axis][usize::from(piece.visible)] += along[axis].abs();
+        }
+    }
+    for (k, [along_x, along_y, _]) in lengths[..side * side].iter().enumerate() {
+        // Each block has four edges along either, two above and two below.
+        let hidden = if k / side == row { 4.0 } else { 0.0 };
+        for (found, expected) in [(along_x, [0.0, 8.0]), (along_y, [hidden, 8.0 - hidden])] {
+            for (f, e) in found.iter().zip(expected) {
+                assert!(
+                    (f - e).abs() <= 1e-6,
+                    "block {k}: {found:?}, not {expected:?}"
+                );
+            }
+        }
+    }
+}
