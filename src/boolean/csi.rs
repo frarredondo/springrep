@@ -3290,4 +3290,107 @@ mod tests {
             "shelled box volume: {got_sh} vs {want_sh}"
         );
     }
+
+    #[test]
+    fn curve_surface_range_pruned_planar_spline_extrusion_is_not_on_surface() {
+        let ctrl = vec![
+            Point3::new(0.0, 0.0, 0.0),
+            Point3::new(5.0, 0.0, 0.0),
+            Point3::new(10.0, 0.0, 0.0),
+        ];
+        let knots = vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+        let bsp = crate::geom::BSpline::new(2, knots.clone(), ctrl.clone()).unwrap();
+        // Same straight segment split into two spans to check knot-insertion invariance.
+        let bsp_two = crate::geom::BSpline::new(
+            2,
+            vec![0.0, 0.0, 0.0, 0.5, 1.0, 1.0, 1.0],
+            vec![
+                Point3::new(0.0, 0.0, 0.0),
+                Point3::new(2.5, 0.0, 0.0),
+                Point3::new(7.5, 0.0, 0.0),
+                Point3::new(10.0, 0.0, 0.0),
+            ],
+        )
+        .unwrap();
+        let nurbs =
+            crate::geom::NurbsCurve::new(2, knots, ctrl, Some(vec![1.0, 1.2, 1.0])).unwrap();
+        let line = Curve::Line(Line {
+            origin: Point3::ZERO,
+            dir: Vec3::X,
+        });
+        for curve in [
+            Curve::BSpline(bsp),
+            Curve::BSpline(bsp_two),
+            Curve::Nurbs(Box::new(nurbs)),
+        ] {
+            let surf = Surface::Extrusion(Box::new(Extrusion {
+                curve,
+                dir: Vec3::Z,
+            }));
+            let out_of_range = curve_surface(&line, (20.0, 30.0), &surf);
+            assert!(
+                !out_of_range.on_surface && out_of_range.ts.is_empty(),
+                "out-of-range coplanar spline extrusion must not report on_surface: {out_of_range:?}"
+            );
+            let in_range = curve_surface(&line, (0.0, 10.0), &surf);
+            assert!(
+                in_range.on_surface,
+                "in-range coplanar spline extrusion must report on_surface: {in_range:?}"
+            );
+            let sub_in_range = curve_surface(&line, (1.0, 4.0), &surf);
+            assert!(
+                sub_in_range.on_surface,
+                "sub-range on flat spline extrusion must report on_surface: {sub_in_range:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn line_extrusion_subrange_matches_full_range_on_wavy_bspline_and_nurbs() {
+        let pts = vec![
+            Point3::new(0.0, 0.0, 0.0),
+            Point3::new(1.0, 2.0, 0.0),
+            Point3::new(2.0, -1.5, 0.0),
+            Point3::new(3.0, 2.5, 0.0),
+            Point3::new(4.0, -1.0, 0.0),
+            Point3::new(5.0, 1.5, 0.0),
+        ];
+        let bsp = crate::geom::BSpline::interpolate(&pts).unwrap();
+        let mut weights = vec![1.0; bsp.control_points().len()];
+        for (i, w) in weights.iter_mut().enumerate() {
+            *w = 1.0 + 0.25 * (i % 3) as f64;
+        }
+        let nurbs = crate::geom::NurbsCurve::new(
+            bsp.degree(),
+            bsp.knots().to_vec(),
+            bsp.control_points().to_vec(),
+            Some(weights),
+        )
+        .unwrap();
+        let o = Point3::new(-1.0, 0.4, 2.5);
+        let d = Vec3::new(1.0, 0.1, 0.2).unit().unwrap();
+        let line = Curve::Line(Line { origin: o, dir: d });
+        for curve in [Curve::BSpline(bsp), Curve::Nurbs(Box::new(nurbs))] {
+            let surf = Surface::Extrusion(Box::new(Extrusion {
+                curve,
+                dir: Vec3::Z,
+            }));
+            let full = curve_surface(&line, (0.0, 10.0), &surf);
+            assert!(!full.on_surface && full.ts.len() >= 4, "{full:?}");
+            for sub in [(0.0, 3.0), (2.5, 5.5), (5.0, 10.0), (12.0, 20.0)] {
+                let got = curve_surface(&line, sub, &surf);
+                let want: Vec<f64> = full
+                    .ts
+                    .iter()
+                    .copied()
+                    .filter(|&t| t >= sub.0 - tol::LINEAR && t <= sub.1 + tol::LINEAR)
+                    .collect();
+                assert!(!got.on_surface);
+                assert_eq!(got.ts.len(), want.len(), "sub={sub:?}: {got:?} vs {want:?}");
+                for (a, b) in got.ts.iter().zip(&want) {
+                    assert!((a - b).abs() <= tol::LINEAR, "sub={sub:?}: {a} vs {b}");
+                }
+            }
+        }
+    }
 }
