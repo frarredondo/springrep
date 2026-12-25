@@ -237,6 +237,20 @@ fn a_step_rounds_its_inside_corner_first_where_the_outside_round_passes_the_trea
     }
 }
 
+/// The outside ball would touch the falling wall past its end: the input's fault, and said so.
+#[test]
+fn a_step_whose_falling_wall_is_too_short_is_invalid() {
+    let body = bar(&[
+        (-9.0, -1.0),
+        (1.0, -1.0),
+        (1.0, 0.0),
+        (-1.0, 0.0),
+        (-5.0, 4.0),
+        (-9.0, 4.0),
+    ]);
+    no_room(&body, &both(&body), 1.5, "p.s1 and p.s2 run on");
+}
+
 #[test]
 fn one_round_takes_a_ridge_until_the_ball_passes_its_walls() {
     for (a, b) in [(60.0, 60.0), (45.0, 80.0)] {
