@@ -6544,20 +6544,36 @@ fn over_strip(
         ));
     }
 
-    // Cut straight through the body, the round is right where nothing stands at the strip's ends
-    // and the cut makes that one face: any other is a cut into what lies past the strip or a wall.
-    let open = body.lp(body.face(strip).loops[0]).coedges.iter().all(|&c| {
+    // The straight cut runs on over the strip and past its ends, between the walls down to where
+    // the ball touches them. It is right where nothing of the body is there.
+    let touch = [0, 1].map(|n| sides[n].0 + sides[n].1 * reach(n));
+    let across = touch[1] - touch[0];
+    let down = sides[0].1 - across * (sides[0].1.dot(across) / across.dot(across));
+    let beside = [
+        (sides[0].0, -sides[0].2),
+        (sides[1].0, -sides[1].2),
+        (touch[0], down),
+    ];
+    let mut past = vec![(sides[0].0, outward(body, strip, sides[0].0))];
+    for &c in &body.lp(body.face(strip).loops[0]).coedges {
         let edge = body.coedge(c).edge;
-        edge == first.edge || edge == second.edge || run::convex(body, c) == Some(true)
-    });
-    let made = |b: &Brep| {
-        let ours = |&f: &FaceId| b.face(f).names.iter().any(|n| n.feature == feature);
-        b.face_ids().filter(ours).count()
+        if edge != first.edge && edge != second.edge {
+            let at = body.vertex(body.edge(edge).start).point;
+            let end = body.edge_uses(edge).iter().map(|&c| body.coedge_face(c));
+            past.extend(
+                end.filter(|&f| f != strip)
+                    .map(|f| (at, outward(body, f, at))),
+            );
+        }
+    }
+    let clear = |f: FaceId| {
+        let span = |(at, d): (Point3, Vec3)| span_along(body, f, at, d);
+        past.iter().all(|&p| span(p).1 <= tol::LINEAR)
+            || beside.iter().any(|&p| span(p).0 >= -tol::LINEAR)
     };
-    let cut = (convex && open && !crowded)
+    let cut = (convex && !crowded && body.face_ids().all(|f| f == strip || clear(f)))
         .then(|| shaped::fillet_faces(body, walls[0], walls[1], radius, feature))
-        .and_then(Result::ok)
-        .filter(|out| made(out) == made(body) + 1);
+        .and_then(Result::ok);
     let out = match cut {
         Some(out) => out,
         // Otherwise the strip is taken out, and the round is the fillet of the edge the walls
