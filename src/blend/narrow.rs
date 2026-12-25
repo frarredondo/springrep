@@ -366,14 +366,8 @@ impl Narrow<'_> {
             };
             in_section(s, q).1 || w.tips.iter().all(short)
         };
-        // Where the wall ends on the strip and on the faces past its ends, at the picked edge.
         let picks = body.edge(pk.edge);
-        let ends = |id: EdgeId| {
-            let on = |f: FaceId| f == w.strip || w.tips.iter().any(|t| t.face == f);
-            let at = |v: VertexId| v == picks.start || v == picks.end;
-            (at(body.edge(id).start) || at(body.edge(id).end))
-                && body.edge_uses(id).iter().any(|&c| on(body.coedge_face(c)))
-        };
+        let ends = [picks.start, picks.end];
         let crossed = |&c: &CoedgeId| {
             let id = body.coedge(c).edge;
             let edge = body.edge(id);
@@ -382,7 +376,8 @@ impl Narrow<'_> {
             };
             let (t0, t1) = edge.range;
             let samples = (0..=16).map(|i| t0 + (t1 - t0) * f64::from(i) / 16.0);
-            !ends(id)
+            !ends.contains(&edge.start)
+                && !ends.contains(&edge.end)
                 && !self.picked.iter().any(|pk| pk.edge == id)
                 && samples.chain(curve.extremes(along, t0, t1)).any(|t| {
                     let q = curve.eval(t);
