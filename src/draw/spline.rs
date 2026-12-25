@@ -13,7 +13,7 @@ use std::{
     rc::Rc,
 };
 
-use super::{StrokeCurve, grazing, parameter_line_on_face};
+use super::{StrokeCurve, grazing_with_d1_cached, parameter_line_on_face};
 use crate::{
     ctx::Ctx,
     error::{Error, Result},
@@ -49,17 +49,16 @@ pub(super) struct SplineOutline {
 }
 
 impl SplineOutline {
-    pub(super) fn surface(&self) -> &Surface {
-        &self.surface
+    pub(super) fn eval(&self, t: f64) -> Point3 {
+        self.at_with_d1(t).2
     }
 
     pub(super) fn uv(&self, t: f64) -> Vec2 {
-        self.at(t).0
+        self.at_with_d1(t).0
     }
 
     pub(super) fn d1(&self, t: f64) -> (Point3, Vec3) {
-        let (uv, along) = self.at(t);
-        let (_, g_u, g_v) = grazing(&self.surface, self.view, uv.x, uv.y);
+        let (_, along, p, su, sv, g_u, g_v) = self.at_with_d1(t);
         let square = Vec2::new(-g_v, g_u);
         let rate = match square.norm() {
             _ if self.crease => along,
@@ -67,12 +66,12 @@ impl SplineOutline {
             norm if square.dot(along) < 0.0 => -square / norm,
             norm => square / norm,
         };
-        let (p, su, sv) = self.surface.d1(uv.x, uv.y);
         (p, su * rate.x + sv * rate.y)
     }
 
-    /// The point at `t` and the polyline's direction there.
-    fn at(&self, t: f64) -> (Vec2, Vec2) {
+    /// The point at `t`, the polyline's direction there, and the surface point, first partials,
+    /// and grazing gradient at that exact point, sharing every surface evaluation.
+    fn at_with_d1(&self, t: f64) -> (Vec2, Vec2, Point3, Vec3, Vec3, f64, f64) {
         let k = self
             .lengths
             .partition_point(|&l| l <= t)
@@ -81,25 +80,30 @@ impl SplineOutline {
         let along = (b - a) / (self.lengths[k] - self.lengths[k - 1]);
         let start = a + along * (t - self.lengths[k - 1]);
         if self.crease {
-            return (start, along);
+            let (p, su, sv) = self.surface.d1(start.x, start.y);
+            return (start, along, p, su, sv, 0.0, 0.0);
         }
-        let (_, g_u, g_v) = grazing(&self.surface, self.view, start.x, start.y);
+        let mut hint = None;
+        let (mut p, mut su, mut sv, mut g, mut g_u, mut g_v) =
+            grazing_with_d1_cached(&self.surface, self.view, start.x, start.y, &mut hint);
         let normal = Vec2::new(g_u, g_v);
+        let mut q = start;
         let mut reach = 0.0;
         for _ in 0..8 {
-            let q = start + normal * reach;
-            let (g, g_u, g_v) = grazing(&self.surface, self.view, q.x, q.y);
             let slope = Vec2::new(g_u, g_v).dot(normal);
             if slope == 0.0 {
                 break;
             }
             let step = g / slope;
             reach -= step;
+            q = start + normal * reach;
+            (p, su, sv, g, g_u, g_v) =
+                grazing_with_d1_cached(&self.surface, self.view, q.x, q.y, &mut hint);
             if (normal * step).norm() <= 1e-15 * (1.0 + q.norm()) {
                 break;
             }
         }
-        (start + normal * reach, along)
+        (q, along, p, su, sv, g_u, g_v)
     }
 }
 
@@ -576,16 +580,19 @@ impl Search {
             net.eval(u, v)
         };
         let positive = |s: f64, t: f64| value(s, t) >= 0.0;
+        let side0: Vec<f64> = (0..count).map(|i| at(i, 0)).collect();
+        let side1: Vec<f64> = (0..count).map(|i| at(i, depth - 1)).collect();
         let mut cuts = vec![0.0, 1.0];
-        for j in [0, depth - 1] {
-            let side: Vec<f64> = (0..count).map(|i| at(i, j)).collect();
-            bernstein_roots(&side, 0.0, 1.0, 32, &mut cuts);
-        }
+        bernstein_roots(&side0, 0.0, 1.0, 32, &mut cuts);
+        bernstein_roots(&side1, 0.0, 1.0, 32, &mut cuts);
         cuts.sort_by(f64::total_cmp);
         cuts.dedup();
         let mut spans: Vec<(f64, f64)> = Vec::new();
         for w in cuts.windows(2) {
-            let ends = [0.0, 1.0].map(|t| sign_between(w[0], w[1], |s| value(s, t)) > 0.0);
+            let ends = [
+                sign_between(w[0], w[1], |s| scalar_casteljau(&side0, s)) > 0.0,
+                sign_between(w[0], w[1], |s| scalar_casteljau(&side1, s)) > 0.0,
+            ];
             for (above, positive) in [(true, ends[0]), (false, ends[1])] {
                 self.side(
                     (lo, hi),
@@ -603,21 +610,24 @@ impl Search {
             }
         }
         // Where the sides agree in sign, at an end, the zero is on the side nearer it.
-        let across = |s: f64| {
-            let (a, z) = (value(s, 0.0), value(s, 1.0));
+        let mut slice = Vec::with_capacity(depth);
+        let mut across_at = |s: f64| {
+            let a = scalar_casteljau(&side0, s);
+            let z = scalar_casteljau(&side1, s);
             if (a < 0.0) != (z < 0.0) && a != 0.0 && z != 0.0 {
-                bisect(&mut |t| value(s, t), 0.0, 1.0)
+                net.slice_along(along_u, s, &mut slice);
+                bisect(&mut |t| scalar_casteljau(&slice, t), 0.0, 1.0)
             } else if a.abs() <= z.abs() {
                 0.0
             } else {
                 1.0
             }
         };
-        let end_roots = [across(0.0), across(1.0)];
-        let across = |s: f64| match s {
+        let end_roots = [across_at(0.0), across_at(1.0)];
+        let mut across = |s: f64| match s {
             0.0 => end_roots[0],
             1.0 => end_roots[1],
-            _ => across(s),
+            _ => across_at(s),
         };
         for (s, above, end) in [(0.0, true, lo), (1.0, false, hi)] {
             if !self.on_knot_line(along_u, if along_u { end.x } else { end.y }) {

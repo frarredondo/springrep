@@ -99,6 +99,9 @@ impl Basis {
         let (a, b) = self.domain();
         match period {
             Some(p) => {
+                if t >= a && t < b && (t - a) < p {
+                    return t;
+                }
                 let w = a + (t - a).rem_euclid(p);
                 if w >= b { a } else { w }
             }
@@ -533,6 +536,128 @@ pub(crate) fn span_series<const N: usize>(
         scale *= width / (k + 1) as f64;
     }
     out
+}
+
+/// Cached knot span and half-span monomial polynomial slice for repeated evaluations on one
+/// [`NurbsSurface`].
+#[derive(Clone, Copy)]
+pub(crate) struct NurbsSpanHint<'a> {
+    iu: usize,
+    iv: usize,
+    eu: usize,
+    ev: usize,
+    u0: f64,
+    u1: f64,
+    v0: f64,
+    v1: f64,
+    hu: f64,
+    hv: f64,
+    cell: &'a [[f64; 4]],
+}
+
+#[inline(always)]
+fn add4(a: [f64; 4], b: [f64; 4], k: f64) -> [f64; 4] {
+    [
+        a[0] * k + b[0],
+        a[1] * k + b[1],
+        a[2] * k + b[2],
+        a[3] * k + b[3],
+    ]
+}
+
+#[inline(always)]
+fn scale4(x: [f64; 4], k: f64) -> [f64; 4] {
+    [x[0] * k, x[1] * k, x[2] * k, x[3] * k]
+}
+
+#[inline(always)]
+fn eval_poly_row<const ORDER: usize>(
+    row: &[[f64; 4]],
+    pv: usize,
+    t: f64,
+) -> ([f64; 4], [f64; 4], [f64; 4]) {
+    let mut p0 = row[pv];
+    let mut p1 = [0.0; 4];
+    let mut p2 = [0.0; 4];
+    let mut l = pv;
+    while l > 0 {
+        l -= 1;
+        if ORDER >= 2 {
+            p2 = add4(p2, p1, t);
+        }
+        if ORDER >= 1 {
+            p1 = add4(p1, p0, t);
+        }
+        p0 = add4(p0, row[l], t);
+    }
+    if ORDER >= 2 {
+        p2 = scale4(p2, 2.0);
+    }
+    (p0, p1, p2)
+}
+
+#[inline(always)]
+fn assemble_poly_ders<const ORDER: usize>(
+    [a, a_s, a_t, a_ss, a_st, a_tt]: [[f64; 4]; 6],
+    (hu, hv): (f64, f64),
+) -> ([[f64; 4]; 6], usize) {
+    let mut out = [[0.0; 4]; 6];
+    out[0] = a;
+    if ORDER == 0 {
+        return (out, 1);
+    }
+    out[1] = scale4(a_s, 1.0 / hu);
+    out[2] = scale4(a_t, 1.0 / hv);
+    if ORDER == 1 {
+        return (out, 3);
+    }
+    out[3] = scale4(scale4(a_ss, 2.0), 1.0 / (hu * hu));
+    out[4] = scale4(a_st, 1.0 / (hu * hv));
+    out[5] = scale4(a_tt, 1.0 / (hv * hv));
+    (out, 6)
+}
+
+#[inline(always)]
+fn eval_poly_ders_loop<const ORDER: usize>(
+    c: &[[f64; 4]],
+    pu: usize,
+    pv: usize,
+    s: f64,
+    t: f64,
+    hu: f64,
+    hv: f64,
+) -> ([[f64; 4]; 6], usize) {
+    let stride = pv + 1;
+    let (mut a, mut a_t, mut a_tt) =
+        eval_poly_row::<ORDER>(&c[pu * stride..(pu + 1) * stride], pv, t);
+    let (mut a_s, mut a_ss, mut a_st) = ([0.0; 4], [0.0; 4], [0.0; 4]);
+    let mut k = pu;
+    while k > 0 {
+        k -= 1;
+        let (p0, p1, p2) = eval_poly_row::<ORDER>(&c[k * stride..(k + 1) * stride], pv, t);
+        if ORDER >= 2 {
+            a_ss = add4(a_ss, a_s, s);
+            a_st = add4(a_st, a_t, s);
+            a_tt = add4(a_tt, p2, s);
+        }
+        if ORDER >= 1 {
+            a_s = add4(a_s, a, s);
+            a_t = add4(a_t, p1, s);
+        }
+        a = add4(a, p0, s);
+    }
+    assemble_poly_ders::<ORDER>([a, a_s, a_t, a_ss, a_st, a_tt], (hu, hv))
+}
+
+#[inline(always)]
+fn eval_poly_ders_fixed<const ORDER: usize, const PU: usize, const PV: usize>(
+    c: &[[f64; 4]],
+    s: f64,
+    t: f64,
+    hu: f64,
+    hv: f64,
+) -> ([[f64; 4]; 6], usize) {
+    eval_poly_ders_loop::<ORDER>(c, PU, PV, s, t, hu, hv)
 }
 
 /// The point and its derivatives on a rational surface from the homogeneous ones `h`, the first
@@ -1855,7 +1980,7 @@ impl NurbsSurface {
         if !self.by_polys() {
             return self.d1(u, v);
         }
-        let (h, n) = self.poly_ders(u, v, 1);
+        let (h, n) = self.poly_ders_order::<1>(u, v, None);
         let [s, su, sv, ..] = rational(&h, n);
         (s, su, sv)
     }
@@ -2894,7 +3019,26 @@ impl NurbsSurface {
                 self.d2_n::<M>(u, v)
             };
         }
-        let (h, n) = self.poly_ders(u, v, 2);
+        let (h, n) = self.poly_ders_order::<2>(u, v, None);
+        rational(&h, n)
+    }
+
+    /// [`NurbsSurface::d2`], reusing the span and polynomial cell cached in `hint` when
+    /// `(u, v)` stays in the same knot span.
+    pub(crate) fn d2_cached<'a>(
+        &'a self,
+        u: f64,
+        v: f64,
+        hint: &mut Option<NurbsSpanHint<'a>>,
+    ) -> [Vec3; 6] {
+        if !self.by_polys() {
+            return if self.bu.degree.max(self.bv.degree) < 8 {
+                self.d2_n::<8>(u, v)
+            } else {
+                self.d2_n::<M>(u, v)
+            };
+        }
+        let (h, n) = self.poly_ders_order::<2>(u, v, Some(hint));
         rational(&h, n)
     }
 
@@ -2993,65 +3137,83 @@ impl NurbsSurface {
         })
     }
 
-    /// The homogeneous point and its derivatives up to `order` (at most 2), in the order
+    /// The homogeneous point and its derivatives up to `ORDER` (at most 2), in the order
     /// `(0,0), (1,0), (0,1), (2,0), (1,1), (0,2)`, and how many of them are filled.
-    fn poly_ders(&self, u: f64, v: f64, order: usize) -> ([[f64; 4]; 6], usize) {
+    fn poly_ders_order<'a, const ORDER: usize>(
+        &'a self,
+        u: f64,
+        v: f64,
+        hint: Option<&mut Option<NurbsSpanHint<'a>>>,
+    ) -> ([[f64; 4]; 6], usize) {
         let u = self.bu.wrap(u, self.u_period);
         let v = self.bv.wrap(v, self.v_period);
         let (pu, pv) = (self.bu.degree, self.bv.degree);
-        let (iu, iv) = (self.bu.span(u), self.bv.span(v));
-        let (ku, kv) = (&self.bu.knots, &self.bv.knots);
-        let (hu, hv) = (ku[iu + 1] - ku[iu], kv[iv + 1] - kv[iv]);
-        // The series about the nearer end of each span: exact at both ends, and |s| ≤ ½.
-        let local = |x: f64| if x > 0.5 { (x - 1.0, 1) } else { (x, 0) };
-        let ((s, eu), (t, ev)) = (local((u - ku[iu]) / hu), local((v - kv[iv]) / hv));
-        let c = self.cell(iu, iv, eu, ev);
-        let add = |a: [f64; 4], b: [f64; 4], k: f64| std::array::from_fn(|i| a[i] * k + b[i]);
-        // Evaluate rows from pu down to 0 and fold them in s directly, avoiding a zeroed scratch array.
-        let eval_row = |k: usize| {
-            let row = &c[k * (pv + 1)..(k + 1) * (pv + 1)];
-            let (mut p0, mut p1, mut p2) = (row[pv], [0.0; 4], [0.0; 4]);
-            for l in (0..pv).rev() {
-                if order >= 2 {
-                    p2 = add(p2, p1, t);
+        let (s, t, hu, hv, c) = if let Some(hint_slot) = hint {
+            if let Some(h) = *hint_slot
+                && u >= h.u0
+                && u < h.u1
+                && v >= h.v0
+                && v < h.v1
+            {
+                let xu = (u - h.u0) / h.hu;
+                let (s, eu) = if xu > 0.5 { (xu - 1.0, 1) } else { (xu, 0) };
+                let xv = (v - h.v0) / h.hv;
+                let (t, ev) = if xv > 0.5 { (xv - 1.0, 1) } else { (xv, 0) };
+                if eu == h.eu && ev == h.ev {
+                    (s, t, h.hu, h.hv, h.cell)
+                } else {
+                    let cell = self.cell(h.iu, h.iv, eu, ev);
+                    *hint_slot = Some(NurbsSpanHint { eu, ev, cell, ..h });
+                    (s, t, h.hu, h.hv, cell)
                 }
-                if order >= 1 {
-                    p1 = add(p1, p0, t);
-                }
-                p0 = add(p0, row[l], t);
+            } else {
+                let (iu, iv) = (self.bu.span(u), self.bv.span(v));
+                let (ku, kv) = (&self.bu.knots, &self.bv.knots);
+                let (u0, u1) = (ku[iu], ku[iu + 1]);
+                let (v0, v1) = (kv[iv], kv[iv + 1]);
+                let (hu, hv) = (u1 - u0, v1 - v0);
+                let xu = (u - u0) / hu;
+                let (s, eu) = if xu > 0.5 { (xu - 1.0, 1) } else { (xu, 0) };
+                let xv = (v - v0) / hv;
+                let (t, ev) = if xv > 0.5 { (xv - 1.0, 1) } else { (xv, 0) };
+                let cell = self.cell(iu, iv, eu, ev);
+                *hint_slot = Some(NurbsSpanHint {
+                    iu,
+                    iv,
+                    eu,
+                    ev,
+                    u0,
+                    u1,
+                    v0,
+                    v1,
+                    hu,
+                    hv,
+                    cell,
+                });
+                (s, t, hu, hv, cell)
             }
-            (p0, p1, std::array::from_fn(|i| 2.0 * p2[i]))
+        } else {
+            let (iu, iv) = (self.bu.span(u), self.bv.span(v));
+            let (ku, kv) = (&self.bu.knots, &self.bv.knots);
+            let (hu, hv) = (ku[iu + 1] - ku[iu], kv[iv + 1] - kv[iv]);
+            let xu = (u - ku[iu]) / hu;
+            let (s, eu) = if xu > 0.5 { (xu - 1.0, 1) } else { (xu, 0) };
+            let xv = (v - kv[iv]) / hv;
+            let (t, ev) = if xv > 0.5 { (xv - 1.0, 1) } else { (xv, 0) };
+            (s, t, hu, hv, self.cell(iu, iv, eu, ev))
         };
-        let (mut a, mut a_t, mut a_tt) = eval_row(pu);
-        let (mut a_s, mut a_ss, mut a_st) = ([0.0; 4], [0.0; 4], [0.0; 4]);
-        for k in (0..pu).rev() {
-            let (p0, p1, p2) = eval_row(k);
-            if order >= 2 {
-                a_ss = add(a_ss, a_s, s);
-                a_st = add(a_st, a_t, s);
-                a_tt = add(a_tt, p2, s);
-            }
-            if order >= 1 {
-                a_s = add(a_s, a, s);
-                a_t = add(a_t, p1, s);
-            }
-            a = add(a, p0, s);
+        match (pu, pv) {
+            (1, 1) => eval_poly_ders_fixed::<ORDER, 1, 1>(c, s, t, hu, hv),
+            (1, 2) => eval_poly_ders_fixed::<ORDER, 1, 2>(c, s, t, hu, hv),
+            (1, 3) => eval_poly_ders_fixed::<ORDER, 1, 3>(c, s, t, hu, hv),
+            (2, 1) => eval_poly_ders_fixed::<ORDER, 2, 1>(c, s, t, hu, hv),
+            (2, 2) => eval_poly_ders_fixed::<ORDER, 2, 2>(c, s, t, hu, hv),
+            (2, 3) => eval_poly_ders_fixed::<ORDER, 2, 3>(c, s, t, hu, hv),
+            (3, 1) => eval_poly_ders_fixed::<ORDER, 3, 1>(c, s, t, hu, hv),
+            (3, 2) => eval_poly_ders_fixed::<ORDER, 3, 2>(c, s, t, hu, hv),
+            (3, 3) => eval_poly_ders_fixed::<ORDER, 3, 3>(c, s, t, hu, hv),
+            _ => eval_poly_ders_loop::<ORDER>(c, pu, pv, s, t, hu, hv),
         }
-        let scale = |x: [f64; 4], k: f64| std::array::from_fn(|i| x[i] * k);
-        let mut out = [[0.0; 4]; 6];
-        out[0] = a;
-        if order == 0 {
-            return (out, 1);
-        }
-        out[1] = scale(a_s, 1.0 / hu);
-        out[2] = scale(a_t, 1.0 / hv);
-        if order == 1 {
-            return (out, 3);
-        }
-        out[3] = scale(std::array::from_fn(|i| 2.0 * a_ss[i]), 1.0 / (hu * hu));
-        out[4] = scale(a_st, 1.0 / (hu * hv));
-        out[5] = scale(a_tt, 1.0 / (hv * hv));
-        (out, 6)
     }
 
     #[allow(clippy::needless_range_loop)]
@@ -5998,6 +6160,73 @@ pub(crate) mod tests {
                 assert!(d2[3].dist(uu_fd) <= 1e-5 * (1.0 + uu_fd.norm()));
                 assert!(d2[4].dist(uv_fd) <= 1e-5 * (1.0 + uv_fd.norm()));
                 assert!(d2[5].dist(vv_fd) <= 1e-5 * (1.0 + vv_fd.norm()));
+            }
+        }
+    }
+
+    #[test]
+    fn eval_poly_ders_fixed_and_dyn_match_d2_across_degrees() {
+        for (pu, pv) in [
+            (1, 1),
+            (2, 1),
+            (1, 2),
+            (2, 2),
+            (3, 2),
+            (2, 3),
+            (3, 3),
+            (4, 4),
+        ] {
+            let nu = pu + 2;
+            let nv = pv + 2;
+            let make_knots = |p: usize, n: usize| {
+                let mut k = vec![0.0; p + 1];
+                let interior = n - p - 1;
+                for m in 1..=interior {
+                    k.push(m as f64 / (interior + 1) as f64);
+                }
+                k.extend(std::iter::repeat_n(1.0, p + 1));
+                k
+            };
+            let ku = make_knots(pu, nu);
+            let kv = make_knots(pv, nv);
+            let mut ctrl = Vec::with_capacity(nu * nv);
+            let mut weights = Vec::with_capacity(nu * nv);
+            for i in 0..nu {
+                for j in 0..nv {
+                    let x = i as f64;
+                    let y = j as f64;
+                    let z = 0.25 * (x * 0.7).sin() + 0.3 * (y * 0.5).cos();
+                    ctrl.push(Point3::new(x, y, z));
+                    weights.push(1.0 + 0.1 * ((i + 2 * j) % 4) as f64);
+                }
+            }
+            let surf =
+                NurbsSurface::new((pu, pv), (ku, kv), (nu, nv), ctrl, Some(weights)).unwrap();
+            let mut hint = None;
+            // Visit same half-span, opposite half-span in the same knot span, and another span.
+            for &(u, v) in &[(0.12, 0.15), (0.18, 0.2), (0.38, 0.42), (0.65, 0.75)] {
+                let want = surf.d2(u, v);
+                let (p1, su1, sv1) = surf.d1_by_polys(u, v);
+                assert!(p1.dist(want[0]) <= 1e-11, "({pu},{pv}) pos");
+                assert!(su1.dist(want[1]) <= 1e-10, "({pu},{pv}) su");
+                assert!(sv1.dist(want[2]) <= 1e-10, "({pu},{pv}) sv");
+                let got_cached = surf.d2_cached(u, v, &mut hint);
+                let (h2, n2) = surf.poly_ders_order::<2>(u, v, Some(&mut hint));
+                let got2 = rational(&h2, n2);
+                for k in 0..6 {
+                    assert!(
+                        got_cached[k].dist(want[k]) <= 1e-9,
+                        "({pu},{pv}) d2_cached {k}: {:?} vs {:?}",
+                        got_cached[k],
+                        want[k]
+                    );
+                    assert!(
+                        got2[k].dist(want[k]) <= 1e-9,
+                        "({pu},{pv}) poly_ders_order {k}: {:?} vs {:?}",
+                        got2[k],
+                        want[k]
+                    );
+                }
             }
         }
     }

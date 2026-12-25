@@ -182,6 +182,38 @@ impl Net {
         }
         scalar_casteljau(&along[..self.rows], s)
     }
+
+    /// Evaluates the 2D polynomial along a fixed parameter `s` (`u = s` when `along_u`, `v = s`
+    /// otherwise), writing the resulting 1D Bernstein coefficients in the other parameter into `out`.
+    pub(crate) fn slice_along(&self, along_u: bool, s: f64, out: &mut Vec<f64>) {
+        out.clear();
+        if along_u {
+            let mut col = [0.0; SMALL];
+            let mut col_large = Vec::new();
+            out.reserve(self.cols);
+            for j in 0..self.cols {
+                let buf: &mut [f64] = if self.rows <= SMALL {
+                    for (i, slot) in col.iter_mut().enumerate().take(self.rows) {
+                        *slot = self.at(i, j);
+                    }
+                    &mut col[..self.rows]
+                } else {
+                    col_large.clear();
+                    col_large.extend((0..self.rows).map(|i| self.at(i, j)));
+                    &mut col_large
+                };
+                out.push(scalar_casteljau(buf, s));
+            }
+        } else {
+            out.reserve(self.rows);
+            for i in 0..self.rows {
+                out.push(scalar_casteljau(
+                    &self.c[i * self.cols..(i + 1) * self.cols],
+                    s,
+                ));
+            }
+        }
+    }
 }
 
 /// The longest run of control values worked on in place, without an allocation.
@@ -342,4 +374,40 @@ fn both_roots_on_halving_cuts_are_kept_once() {
     let mut roots = Vec::new();
     bernstein_roots(&[63.0, -42.0, 21.0], 0.0, 1.0, 32, &mut roots);
     assert_eq!(roots, vec![0.5, 0.75]);
+}
+
+#[test]
+fn slice_along_matches_net_eval_on_both_axes() {
+    for (rows, cols) in [(4usize, 5usize), (SMALL + 2, 3)] {
+        let net = Net {
+            rows,
+            cols,
+            c: (0..rows * cols)
+                .map(|k| ((k * 7 + 3) % 13) as f64 - 5.5)
+                .collect(),
+        };
+        let mut slice = Vec::new();
+        for &s in &[0.0, 0.25, 0.5, 0.83, 1.0] {
+            net.slice_along(true, s, &mut slice);
+            assert_eq!(slice.len(), net.cols);
+            for &t in &[0.0, 0.3, 0.7, 1.0] {
+                let got = scalar_casteljau(&slice, t);
+                let want = net.eval(s, t);
+                assert!(
+                    (got - want).abs() <= 1e-11 * (1.0 + want.abs()),
+                    "({rows},{cols}) u={s}, v={t}: {got} vs {want}"
+                );
+            }
+            net.slice_along(false, s, &mut slice);
+            assert_eq!(slice.len(), net.rows);
+            for &u in &[0.0, 0.3, 0.7, 1.0] {
+                let got = scalar_casteljau(&slice, u);
+                let want = net.eval(u, s);
+                assert!(
+                    (got - want).abs() <= 1e-11 * (1.0 + want.abs()),
+                    "({rows},{cols}) u={u}, v={s}: {got} vs {want}"
+                );
+            }
+        }
+    }
 }

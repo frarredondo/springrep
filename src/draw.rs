@@ -119,7 +119,7 @@ impl StrokeCurve {
             StrokeCurve::TorusOutline(o) => o.d1(t).0,
             StrokeCurve::RevolutionOutline(o) => at(&o.revolution, o.uv(t)),
             StrokeCurve::RuledOutline(o) => at(&o.ruled, o.uv(t)),
-            StrokeCurve::SplineOutline(o) => at(o.surface(), o.uv(t)),
+            StrokeCurve::SplineOutline(o) => o.eval(t),
         }
     }
 
@@ -285,10 +285,29 @@ fn at(s: &Surface, uv: Vec2) -> Point3 {
 }
 
 /// `(S_u × S_v)·d` at `(u, v)`, zero where the line of sight along `d` grazes `s`, and its rates
+/// in `u` and in `v`, together with `(p, S_u, S_v)` from one cached derivative evaluation.
+fn grazing_with_d1_cached<'a>(
+    s: &'a Surface,
+    d: Vec3,
+    u: f64,
+    v: f64,
+    hint: &mut Option<crate::geom::NurbsSpanHint<'a>>,
+) -> (Point3, Vec3, Vec3, f64, f64, f64) {
+    let (p, su, sv, suu, suv, svv) = s.d1_d2_cached(u, v, hint);
+    (
+        p,
+        su,
+        sv,
+        su.cross(sv).dot(d),
+        (suu.cross(sv) + su.cross(suv)).dot(d),
+        (suv.cross(sv) + su.cross(svv)).dot(d),
+    )
+}
+
+/// `(S_u × S_v)·d` at `(u, v)`, zero where the line of sight along `d` grazes `s`, and its rates
 /// in `u` and in `v`.
 fn grazing(s: &Surface, d: Vec3, u: f64, v: f64) -> (f64, f64, f64) {
-    let (_, su, sv) = s.d1(u, v);
-    let (suu, suv, svv) = s.d2(u, v);
+    let (_, su, sv, suu, suv, svv) = s.d1_d2(u, v);
     (
         su.cross(sv).dot(d),
         (suu.cross(sv) + su.cross(suv)).dot(d),

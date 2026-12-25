@@ -23,6 +23,7 @@ pub(crate) use intersection::{
 };
 pub(crate) use nurbs::Bezier;
 pub(crate) use nurbs::MAX_DEGREE as MAX_NURBS_DEGREE;
+pub(crate) use nurbs::NurbsSpanHint;
 pub(crate) use nurbs::basis_derivatives;
 pub(crate) use nurbs::bezier_runs;
 pub(crate) use nurbs::piece as spline_piece;
