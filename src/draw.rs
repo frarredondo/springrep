@@ -563,22 +563,25 @@ fn draw(
 
         let own_body = |f: FaceId| scene.faces[f.index()].0 == body;
         // Solid exits are found beside the stroke. Sheets and other bodies use its sightline.
-        let own_exit = rays
-            .crossings(origin, -d, (0.0, far))
-            .into_iter()
-            .any(|h| own_body(h.face) && !on_sheet(h.face) && h.normal.dot(-d) > 1e-9);
+        let own_exit = rays.any_crossing(origin, -d, (0.0, far), |h| {
+            own_body(h.face) && !on_sheet(h.face) && h.normal.dot(-d) > 1e-9
+        });
         if own_exit {
             return Some(true);
         }
         let mut grazes = false;
-        for h in rays.crossings(p, -d, (tol::LINEAR, far)) {
+        let blocked = rays.any_crossing(p, -d, (tol::LINEAR, far), |h| {
             if own_body(h.face) && (!on_sheet(h.face) || h.t < advance) {
-                continue;
+                return false;
             }
             if h.normal.dot(d).abs() > tol::TANGENT {
-                return Some(true);
+                return true;
             }
             grazes = true;
+            false
+        });
+        if blocked {
+            return Some(true);
         }
         (!grazes).then_some(false)
     };
@@ -2729,6 +2732,55 @@ mod tests {
         assert!(
             both <= 3 * single,
             "expected cross-body pruning: single={single} polls, both={both} polls"
+        );
+    }
+
+    #[test]
+    fn stacked_blocks_visibility_matches_closed_form() {
+        // Five 6x6x2 blocks stacked along Z behind a 10x10x2 front block, viewed obliquely along
+        // (0.05, 0.05, -1). Every rear block lies completely behind the front block (0 visible
+        // length), while the front block exposes 9 of its 12 edges (6 edges of length 10 and 3
+        // edges of length 2 = 66 mm total visible length).
+        let mut bodies = Vec::new();
+        for i in 0..5 {
+            bodies.push(
+                primitive::block(
+                    &Frame::WORLD.translated(Vec3::new(2.0, 2.0, i as f64 * 5.0)),
+                    Vec3::new(6.0, 6.0, 2.0),
+                    &format!("b{i}"),
+                )
+                .unwrap(),
+            );
+        }
+        bodies.push(
+            primitive::block(
+                &Frame::WORLD.translated(Vec3::new(0.0, 0.0, 25.0)),
+                Vec3::new(10.0, 10.0, 2.0),
+                "front",
+            )
+            .unwrap(),
+        );
+        let refs: Vec<&Brep> = bodies.iter().collect();
+        let dir = Vec3::new(0.05, 0.05, -1.0).unit().unwrap();
+        let pieces = scene(&refs, dir, 0.05, false).unwrap();
+        let vis_len = |body_idx: usize| -> f64 {
+            pieces
+                .iter()
+                .filter(|p| p.body == body_idx && p.visible)
+                .map(|p| p.points.windows(2).map(|w| w[0].dist(w[1])).sum::<f64>())
+                .sum()
+        };
+        for i in 0..5 {
+            assert!(
+                vis_len(i) < 1e-6,
+                "rear body {i} should be fully hidden, got visible length {}",
+                vis_len(i)
+            );
+        }
+        assert!(
+            (vis_len(5) - 66.0).abs() < 1e-6,
+            "front body visible={}",
+            vis_len(5)
         );
     }
 }
