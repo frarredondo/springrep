@@ -1304,6 +1304,37 @@ impl<T: Run, C: Cells> DomainOf<T, C> {
             .map_or(Where::Outside, Where::Inside)
     }
 
+    /// Like [`DomainOf::locate`], returning `(uv, on_edge)` when `p` lies in the face or on its
+    /// boundary, using `uv_hint` directly when it already places `p` on the surface within
+    /// [`tol::LINEAR`] to avoid a global surface projection.
+    pub(crate) fn locate_uv(&self, p: Point3, uv_hint: Option<Vec2>) -> Option<(Vec2, bool)> {
+        let (uv, off) = match uv_hint {
+            Some(hint) => {
+                let d = self.surface.eval(hint.x, hint.y).dist(p);
+                if d <= tol::LINEAR {
+                    (hint, d)
+                } else {
+                    let uv = self.surface.project(p);
+                    (uv, self.surface.eval(uv.x, uv.y).dist(p))
+                }
+            }
+            None => {
+                let uv = self.surface.project(p);
+                (uv, self.surface.eval(uv.x, uv.y).dist(p))
+            }
+        };
+        if off > self.widest() {
+            return None;
+        }
+        if self.on_boundary(p) {
+            return Some((uv, true));
+        }
+        if off > tol::LINEAR {
+            return None;
+        }
+        self.inside_point(p, uv).map(|inside| (inside, false))
+    }
+
     /// The image the loops enclose of `p`, a point of the surface that projects to `uv`: of `uv`
     /// moved by whole periods, or on a surface of revolution whose meridian crosses its axis, of
     /// any pair of parameters the surface gives the point. Such a surface covers a point twice,
@@ -2697,6 +2728,83 @@ mod tests {
         assert!(
             wide >= 400,
             "{wide} of 450 discs a fifth of the way to the outline"
+        );
+    }
+
+    #[test]
+    fn locate_uv_uses_valid_hint_and_falls_back_on_stale_hint() {
+        let cyl = crate::primitive::cylinder(&Frame::WORLD, 4.0, 6.0, "c").unwrap();
+        let face = cyl
+            .face_ids()
+            .find(|&f| matches!(cyl.face(f).surface, Surface::Cylinder(_)))
+            .unwrap();
+        let dom = crate::boolean::face_domain(&cyl, face);
+        let s = &cyl.face(face).surface;
+
+        // Interior point: valid hint, shifted periodic hint, stale hint, and None all agree.
+        let p_in = s.eval(0.7, 3.0);
+        for hint in [
+            Some(Vec2::new(0.7, 3.0)),
+            Some(Vec2::new(0.7 + TAU, 3.0)),
+            Some(Vec2::new(2.5, 1.0)),
+            None,
+        ] {
+            let (uv, on_edge) = dom.locate_uv(p_in, hint).expect("interior point is inside");
+            assert!(!on_edge);
+            assert!(s.eval(uv.x, uv.y).dist(p_in) <= tol::LINEAR);
+        }
+
+        // Boundary point on the top rim (z = 6.0).
+        let p_edge = s.eval(1.2, 6.0);
+        for hint in [Some(Vec2::new(1.2, 6.0)), Some(Vec2::new(0.0, 0.0)), None] {
+            let (uv, on_edge) = dom.locate_uv(p_edge, hint).expect("rim point is on edge");
+            assert!(on_edge);
+            assert!(s.eval(uv.x, uv.y).dist(p_edge) <= tol::LINEAR);
+        }
+
+        // Point outside the cylinder face (above z = 6.0 and off the surface).
+        assert!(
+            dom.locate_uv(s.eval(1.2, 8.0), Some(Vec2::new(1.2, 8.0)))
+                .is_none()
+        );
+        assert!(
+            dom.locate_uv(Vec3::new(10.0, 0.0, 3.0), Some(Vec2::new(0.0, 3.0)))
+                .is_none()
+        );
+
+        // Rational NURBS face (ellipsoid): valid hint, stale hint, None, and off-surface point.
+        let ell =
+            crate::primitive::ellipsoid(&Frame::WORLD, Vec3::new(3.0, 2.0, 1.5), "e").unwrap();
+        let nface = ell
+            .face_ids()
+            .find(|&f| matches!(ell.face(f).surface, Surface::Nurbs(_)))
+            .unwrap();
+        let ndom = crate::boolean::face_domain(&ell, nface);
+        let ns = &ell.face(nface).surface;
+        let Surface::Nurbs(nurbs) = ns else {
+            unreachable!();
+        };
+        let ((u0, u1), (v0, v1)) = nurbs.domain();
+        let u_mid = 0.5 * (u0 + u1);
+        let v_mid = 0.5 * (v0 + v1);
+        let p_nurbs = ns.eval(u_mid, v_mid);
+        for hint in [
+            Some(Vec2::new(u_mid, v_mid)),
+            Some(Vec2::new(u0 + 0.1 * (u1 - u0), v0 + 0.1 * (v1 - v0))),
+            None,
+        ] {
+            let (uv, on_edge) = ndom
+                .locate_uv(p_nurbs, hint)
+                .expect("NURBS interior point is inside");
+            assert!(!on_edge);
+            assert!(ns.eval(uv.x, uv.y).dist(p_nurbs) <= tol::LINEAR);
+        }
+        assert!(
+            ndom.locate_uv(
+                p_nurbs + Vec3::new(5.0, 0.0, 0.0),
+                Some(Vec2::new(u_mid, v_mid))
+            )
+            .is_none()
         );
     }
 }

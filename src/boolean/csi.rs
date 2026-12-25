@@ -1188,6 +1188,46 @@ fn line_spline(
     ns: &NurbsSurface,
     range: (f64, f64),
 ) -> Option<Hits> {
+    let hits = line_spline_uv(o, d, s, ns, range)?;
+    Some(Hits {
+        ts: hits.into_iter().map(|(t, _)| t).collect(),
+        on_surface: false,
+    })
+}
+
+/// [`line_spline_uv`], falling back directly to [`numeric_hits`] without repeating the patch
+/// subdivision when the line runs on the surface or exceeds [`SPLINE_PATCHES`].
+pub(crate) fn line_nurbs_uv(
+    o: Point3,
+    d: Vec3,
+    s: &Surface,
+    ns: &NurbsSurface,
+    range: (f64, f64),
+) -> Vec<(f64, Option<Vec2>)> {
+    if let Some(hits) = line_spline_uv(o, d, s, ns, range) {
+        return hits;
+    }
+    let line = Curve::Line(Line { origin: o, dir: d });
+    let mut boxes = CurveBoxes::default();
+    let found = numeric_hits(&line, range, s, &mut boxes);
+    if found.on_surface {
+        return Vec::new();
+    }
+    found.ts.into_iter().map(|t| (t, None)).collect()
+}
+
+/// [`line_spline`], returning each crossing's parameter along the line together with its surface
+/// parameters `(u, v)` when known directly from the solved Bézier patch.
+pub(crate) fn line_spline_uv(
+    o: Point3,
+    d: Vec3,
+    s: &Surface,
+    ns: &NurbsSurface,
+    range: (f64, f64),
+) -> Option<Vec<(f64, Option<Vec2>)>> {
+    if range.0 > range.1 {
+        return Some(Vec::new());
+    }
     // Two directions square to the line and to each other.
     let side = if d.x.abs() < 0.9 { Vec3::X } else { Vec3::Y };
     let e1 = d.cross(side).unit()?;
@@ -1208,14 +1248,15 @@ fn line_spline(
         }) || beyond(&|q| q[2] - (range.1 + tol::LINEAR) * q[3])
             || beyond(&|q| (range.0 - tol::LINEAR) * q[3] - q[2])
     };
-    let mut open: Vec<Bezier> = ns
-        .beziers()
-        .iter()
-        .filter(|b| line_passes(o, d, &b.bbox(), range))
-        .map(|b| b.mapped(own))
+    let mut near = Vec::new();
+    ns.bezier_tree().along(o, d, range, tol::LINEAR, &mut near);
+    let beziers = ns.beziers();
+    let mut open: Vec<Bezier> = near
+        .into_iter()
+        .map(|i| beziers[i].mapped(own))
         .filter(|b| !clear(b))
         .collect();
-    let mut ts: Vec<f64> = Vec::new();
+    let mut hits: Vec<(f64, Option<Vec2>)> = Vec::new();
     // Each patch of the tolerance's size the line passes: its stretch of the line, and where on
     // the surface it lies.
     let mut small: Vec<(f64, f64, Vec2)> = Vec::new();
@@ -1226,9 +1267,9 @@ fn line_spline(
         if opened > SPLINE_PATCHES {
             return None;
         }
-        if let Some(t) = only_crossing(&patch) {
+        if let Some((t, uv)) = only_crossing(&patch) {
             if t >= range.0 - tol::LINEAR && t <= range.1 + tol::LINEAR {
-                ts.push(t);
+                hits.push((t, Some(uv)));
             }
             continue;
         }
@@ -1277,44 +1318,29 @@ fn line_spline(
             (b + tol::LINEAR).min(range.1),
         );
         let steps = (((b - a) / tol::LINEAR).ceil() as usize).clamp(2, 32);
-        ts.extend(sampled_roots(&mut height, &[a, b], steps).0);
+        hits.extend(
+            sampled_roots(&mut height, &[a, b], steps)
+                .0
+                .into_iter()
+                .map(|t| (t, None)),
+        );
     }
     // A crossing on the side two patches share is found from both, a rounding apart.
-    ts.sort_by(f64::total_cmp);
-    ts.dedup_by(|a, b| (*a - *b).abs() <= 1e-3 * tol::LINEAR);
-    Some(Hits {
-        ts,
-        on_surface: false,
-    })
-}
-
-/// Whether the line `o + t·d` passes within the tolerance of the box for some `t` in the range.
-fn line_passes(o: Point3, d: Vec3, bb: &Aabb, range: (f64, f64)) -> bool {
-    let (mut lo, mut hi) = range;
-    for k in 0..3 {
-        let (mn, mx) = (bb.min[k] - tol::LINEAR, bb.max[k] + tol::LINEAR);
-        if d[k].abs() < 1e-300 {
-            if o[k] < mn || o[k] > mx {
-                return false;
-            }
-            continue;
-        }
-        let (a, b) = ((mn - o[k]) / d[k], (mx - o[k]) / d[k]);
-        lo = lo.max(a.min(b));
-        hi = hi.min(a.max(b));
-    }
-    hi >= lo
+    hits.sort_by(|a, b| a.0.total_cmp(&b.0));
+    hits.dedup_by(|a, b| (a.0 - b.0).abs() <= 1e-3 * tol::LINEAR);
+    Some(hits)
 }
 
 /// Where the line crosses a patch read in the line's coordinates (its distances from two planes
 /// through the line, its place along the line, its weight), when the patch can hold one crossing
-/// at most and holds one. `None` where it may hold more, or holds none.
+/// at most and holds one, together with its surface parameters `(u, v)`. `None` where it may hold
+/// more, or holds none.
 ///
 /// The two distances, as functions of the patch's parameters, cannot both vanish twice where that
 /// map is one to one, and it is where its matrix of slopes, turned by a fixed matrix, keeps a
 /// positive definite symmetric part: then two points of the patch always map apart. The slopes
 /// are bounded by the steps between control points, so the bound holds all over the patch.
-fn only_crossing(patch: &Bezier) -> Option<f64> {
+fn only_crossing(patch: &Bezier) -> Option<(f64, Vec2)> {
     let slopes = [patch.slopes(0), patch.slopes(1)];
     let mid = |r: (f64, f64)| 0.5 * (r.0 + r.1);
     // The slopes at their middle, and the turn that makes them the identity there.
@@ -1361,10 +1387,16 @@ fn only_crossing(patch: &Bezier) -> Option<f64> {
     if !inside(s) || !inside(t) {
         return None;
     }
-    let [q, ..] = patch.at(s.clamp(0.0, 1.0), t.clamp(0.0, 1.0));
+    let (sc, tc) = (s.clamp(0.0, 1.0), t.clamp(0.0, 1.0));
+    let [q, ..] = patch.at(sc, tc);
     // On the line within rounding, or the search settled short of it.
     let off = q[0].hypot(q[1]) / q[3];
-    (off <= 1e-3 * tol::LINEAR * (1.0 + (q[2] / q[3]).abs())).then_some(q[2] / q[3])
+    let hit_t = q[2] / q[3];
+    let uv = Vec2::new(
+        patch.lo.x + sc * (patch.hi.x - patch.lo.x),
+        patch.lo.y + tc * (patch.hi.y - patch.lo.y),
+    );
+    (off <= 1e-3 * tol::LINEAR * (1.0 + hit_t.abs())).then_some((hit_t, uv))
 }
 
 /// A line against a torus: the torus is the zero set of the quartic
