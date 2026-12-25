@@ -30,7 +30,7 @@ the pocket or cuts under the post (#1049).
 
 Chamfers that close a corner flat are built where one of the edges there is
 too short for the corner's plane to meet it, as beside a slight kink, as long
-as the points where their bevels cross on the corner's faces lie on the body
+as the points where their bevels cross on the corner's faces lie on those faces
 (#1066).
 
 A short edge of a carved sweep that runs from a swallowtail's tip to a

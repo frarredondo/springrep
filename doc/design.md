@@ -1532,7 +1532,7 @@ its own edge does not meet, is refused: the face's boundary would cross itself.
   one with a tool trimmed to the pocket's planes. Three points always span it; four or more must
   lie in it (an octahedron's apex), and a corner whose crossings do not (a pyramid's apex on a
   rectangle) is refused. The plane may meet an edge past the edge's end, as it does by a short
-  edge or beside a slight kink, so long as the crossings themselves lie on the body: the corner's
+  edge or beside a slight kink, so long as each crossing lies on its own face: the corner's
   face goes no further than they do. The tool is then only what the bevels leave past the plane,
   and a bevel that would run past the end of another one's edge stops at the plane through the
   corner and the line where the two cross.

@@ -3,20 +3,20 @@
 //! the corner is closed flat by the plane through those points. The chamfers miter at the corner
 //! as they do one after another ([`super::corner_trims`]), and the corner plane then takes off what
 //! lies past it, or at a concave corner fills what lies short of it. The plane may run past the end
-//! of an edge, so long as the points lie on the body: the corner's face goes no further than they
-//! do.
+//! of an edge, so long as each point lies on its own face: the corner's face goes no further than
+//! they do.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::{Clip, Outline, Picked, Section, end_index, faces_at, leaving, outward, run};
 use crate::{
-    Error, Result, boolean,
+    Error, Result,
+    boolean::{self, domain::Where},
     geom::Surface,
     math::{Frame, Point3, Vec2, Vec3},
-    measure,
     profile::Profile,
     sweep, tol,
-    topo::{Brep, FaceName, VertexId},
+    topo::{Brep, FaceId, FaceName, VertexId},
 };
 
 /// The plane that closes a chamfered corner: a point on it, and its normal pointing to the corner.
@@ -121,7 +121,8 @@ pub(super) fn find(
         let s = (bb * r.dot(da) - ab * r.dot(db)) / det;
         points.push(a + da * s);
     }
-    let crossings: BTreeMap<_, _> = faces.iter().zip(points.iter().copied()).collect();
+    let crossings: BTreeMap<FaceId, Point3> =
+        faces.iter().copied().zip(points.iter().copied()).collect();
     let centre = points.iter().fold(Point3::ZERO, |acc, &p| acc + p) * (1.0 / points.len() as f64);
     let inward = edges_at
         .iter()
@@ -182,9 +183,10 @@ pub(super) fn find(
         let across = d.cross(p - q);
         planes.push(across * (1.0 / across.dot(p)));
     }
-    let on_body =
-        |&p: &Point3| measure::face_at(body, p).is_some_and(|(_, off)| off <= tol::LINEAR);
-    if past_end && !points.iter().all(on_body) {
+    let on_face = |(&f, &p): (&FaceId, &Point3)| {
+        !matches!(boolean::face_domain(body, f).locate(p), Where::Outside)
+    };
+    if past_end && !(planes.iter().all(|n| n.norm().is_finite()) && crossings.iter().all(on_face)) {
         return past_the_end();
     }
     // Bevel `n` meets the edge along `d` at `1 / n·d`.
@@ -227,6 +229,8 @@ pub(super) fn find(
 /// Close the mitered chamfers with flat corner faces named `<feature>.corner`.
 pub(super) fn finish(out: Brep, flats: &[Flat], feature: &str) -> Result<Brep> {
     let mut out = out;
+    // One such corner bounds every tool of the call, which was refused whole before: a box on
+    // another corner's plane may reach a wall near it.
     let past_end = flats.iter().any(|flat| flat.past_end);
     for flat in flats {
         let frame = Frame::new(flat.centre, flat.normal, flat.normal.any_perpendicular())?;
