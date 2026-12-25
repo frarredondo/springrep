@@ -21,6 +21,10 @@ seed triangles in the plane across the ray before distance checks (#1070).
 Drawing a scene stops looking along a line of sight at the first face that
 hides the point, so scenes of stacked bodies are drawn sooner (#1070).
 
+Intersecting a ray with a spline face now queries the surface's Bézier patch
+tree directly and reuses the solved surface parameters instead of projecting
+each crossing point back onto the surface (#1070).
+
 Sweeping a body with free-form faces along a motion whose velocity changes
 on the body no longer refuses a spline face as possibly singular, or runs
 without end, where its grazing curves fold: the grazing set is read in
