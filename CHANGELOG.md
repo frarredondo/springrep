@@ -58,15 +58,15 @@ Drawings look for the edges near each edge in a tree of boxes instead of
 trying all of them, so a scene of thousands of small parts no longer spends
 its time on pairs that lie apart (#1070).
 
-Walls extruded from pieces of one spline and merged by `unify` or a boolean
-are swept from a curve as long as the merged face, so the body can be cut,
-offset and written to STEP again. Such a body was refused, or as a tool could
-cut nothing (#1068).
-
 Drawings find where lines, circles and ellipses cross from their equations,
 not from their chords. A short stretch of an edge that a curved edge just
 covers is no longer drawn as visible, and many concentric rims seen face on
 are drawn more than 100 times faster (#1070).
+
+Walls extruded from pieces of one spline and merged by `unify` or a boolean
+are swept from a curve as long as the merged face, so the body can be cut,
+offset and written to STEP again. Such a body was refused, or as a tool could
+cut nothing (#1068).
 
 Sweeping a body with free-form faces along a motion whose velocity changes
 on the body no longer refuses a spline face as possibly singular, or runs
@@ -125,6 +125,15 @@ Imprinting again pairs two rational spline faces of one cylinder written
 from different angles, whose parameters follow each other by a Möbius
 map, and no longer widens the guard of a projected trim past its ends
 where the trim's parameter runs unevenly across the face (#1039).
+
+`boolean::imprint_within` imprints parts modelled separately whose faces meant
+to touch lie up to a contact tolerance apart, each a fit of its own. A face
+within the tolerance of its mate's surface is laid on it, its edges keeping
+their distance from it as local tolerances. The distance is bounded over the
+whole face, and a face not shown to lie within the tolerance is refused. Faces
+that touch through one another take one surface. A face spanning two faces of
+its mate, or staggered from its mate, is first cut along its mate's outline.
+`Glue::Off` is refused with a tolerance (#999).
 
 Rounding a leaning rod's foot across a wall and a cylindrical deck
 keeps the round's contact with the deck as the radius varies (#1045).

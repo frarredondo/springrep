@@ -5,7 +5,7 @@ use std::{collections::BTreeSet, sync::Arc};
 use super::{Brep, Coedge, CoedgeId, EdgeId, FaceId, Loop, LoopId, PCurve, VertexId};
 use crate::{
     check,
-    geom::Curve,
+    geom::{Curve, Surface},
     hash::HashSet,
     math::{Frame, Transform, Vec2},
     tol,
@@ -333,12 +333,9 @@ impl Brep {
     }
 
     /// Face `f`, of one loop, cut in two along a new edge on `curve` over `range` from vertex `a`
-    /// at `range.0` to vertex `b` at `range.1`, both on its loop. The face keeps its loop from `a`
-    /// to `b` and the new edge back from `b` to `a`, with pcurve `kept` on the new edge; a new face
-    /// on the same surface, the same way out and with the same names, in the same shell after
-    /// it, takes the loop on from `b` to `a` and the new edge from `a` to `b`, with pcurve
-    /// `taken`. Returns the new face, or `None` where `f` has more than one loop or `a` and `b` do
-    /// not both start coedges of it.
+    /// at `range.0` to vertex `b` at `range.1`, both on its loop, with pcurve `kept` on the new
+    /// edge in the face's own loop and `taken` in the new face's: [`Brep::split_face_along`] a
+    /// chain of one edge.
     pub(crate) fn split_face(
         &mut self,
         f: FaceId,
@@ -346,6 +343,91 @@ impl Brep {
         (curve, range): (Curve, (f64, f64)),
         (kept, taken): (PCurve, PCurve),
     ) -> Option<FaceId> {
+        let link = Link {
+            curve,
+            range,
+            forward: true,
+            kept,
+            taken,
+        };
+        self.split_face_along(f, &[a, b], vec![link])
+            .map(|(g, _)| g)
+    }
+
+    /// Whether [`Brep::resurface`] can lay face `f` on another surface: it uses no edge twice, as
+    /// a seam, and has no pole.
+    pub(crate) fn can_resurface(&self, f: FaceId) -> bool {
+        let mut seen = BTreeSet::new();
+        self.face(f)
+            .loops
+            .iter()
+            .flat_map(|&lp| &self.lp(lp).coedges)
+            .all(|&c| {
+                let e = self.coedge(c).edge;
+                !self.edge(e).is_degenerate() && seen.insert(e)
+            })
+    }
+
+    /// Lay face `f` on `surface`, its outward normal the surface's own, or its opposite when
+    /// `reversed`. Each of its coedges takes its edge's projection onto the surface, from where the
+    /// coedge's start projects. The edges stay where they are, so the caller gives each the
+    /// tolerance its distance from the surface needs. A face that uses an edge twice, as a seam,
+    /// or that has a pole is left as it is, and `false` returned.
+    pub(crate) fn resurface(&mut self, f: FaceId, surface: Surface, reversed: bool) -> bool {
+        if !self.can_resurface(f) {
+            return false;
+        }
+        self.changed();
+        let face = &mut self.faces[f.index()];
+        face.surface = surface.clone();
+        face.reversed = reversed;
+        // Each coedge starts where the one before it in its loop ends, found by walking along that
+        // one's edge, so that a periodic parameter does not jump a period between them: a half
+        // turn's end projects as readily to one side of the period as to the other.
+        const WALK: usize = 32;
+        for lp in self.face(f).loops.clone() {
+            let mut at: Option<Vec2> = None;
+            for c in self.lp(lp).coedges.clone() {
+                let start = self.vertex(self.coedge_start(c)).point;
+                let seed = match at {
+                    Some(uv) => surface.project_near(start, uv),
+                    None => surface.project(start),
+                };
+                let edge = self.edge(self.coedge(c).edge);
+                let (t0, t1) = if self.coedge(c).reversed {
+                    (edge.range.1, edge.range.0)
+                } else {
+                    edge.range
+                };
+                let mut uv = seed;
+                if let Some(curve) = &edge.curve {
+                    for k in 1..=WALK {
+                        let t = t0 + (t1 - t0) * k as f64 / WALK as f64;
+                        uv = surface.project_near(curve.eval(t), uv);
+                    }
+                }
+                at = Some(uv);
+                self.set_pcurve(c, PCurve::Projected { seed });
+            }
+        }
+        true
+    }
+
+    /// Face `f`, of one loop, cut in two along a chain of new edges through `through`: its first
+    /// and last vertices, `a` and `b`, are on the face's loop, the others are not, and `links[k]`
+    /// joins `through[k]` to `through[k + 1]`. The face keeps its loop from `a` to `b` and the
+    /// chain back from `b` to `a`; a new face on the same surface, the same way out and with the
+    /// same names, in the same shell after it, takes the loop on from `b` to `a` and the chain
+    /// from `a` to `b`. Returns the new face and the new edges, in the chain's order, or `None`
+    /// where `f` has more than one loop or `a` and `b` do not both start coedges of it.
+    pub(crate) fn split_face_along(
+        &mut self,
+        f: FaceId,
+        through: &[VertexId],
+        links: Vec<Link>,
+    ) -> Option<(FaceId, Vec<EdgeId>)> {
+        debug_assert_eq!(through.len(), links.len() + 1);
+        let (a, b) = (*through.first()?, *through.last()?);
         let face = self.faces[f.index()].clone();
         let [lp] = face.loops[..] else { return None };
         let coedges = self.loops[lp.index()].coedges.clone();
@@ -358,28 +440,35 @@ impl Brep {
         let path = |s: usize, e: usize| -> Vec<CoedgeId> {
             (0..(e + n - s) % n).map(|k| coedges[(s + k) % n]).collect()
         };
-        let (here, there) = (path(i, j), path(j, i));
-        let across = self.add_edge(curve, range, a, b);
+        let (mut mine, mut theirs) = (path(i, j), path(j, i));
         let g = self.add_face(face.surface.clone(), face.reversed, face.names.clone());
         self.changed();
         let other = LoopId::at(self.loops.len());
-        let add = |brep: &mut Brep, reversed: bool, pcurve: PCurve, lp: LoopId| {
+        let add = |brep: &mut Brep, edge: EdgeId, reversed: bool, pcurve: PCurve, lp: LoopId| {
             brep.coedges.push(Coedge {
-                edge: across,
+                edge,
                 reversed,
                 pcurve,
                 lp,
             });
             let id = CoedgeId::at(brep.coedges.len() - 1);
-            brep.uses[across.index()].push(id);
+            brep.uses[edge.index()].push(id);
             id
         };
-        let back = add(self, true, kept, lp);
-        let forth = add(self, false, taken, other);
-        let mut mine = here;
-        mine.push(back);
-        let mut theirs = there;
-        theirs.push(forth);
+        let mut made = Vec::with_capacity(links.len());
+        let mut back = Vec::with_capacity(links.len());
+        for (link, ends) in links.into_iter().zip(through.windows(2)) {
+            let (start, end) = if link.forward {
+                (ends[0], ends[1])
+            } else {
+                (ends[1], ends[0])
+            };
+            let e = self.add_edge(link.curve, link.range, start, end);
+            back.push(add(self, e, link.forward, link.kept, lp));
+            theirs.push(add(self, e, !link.forward, link.taken, other));
+            made.push(e);
+        }
+        mine.extend(back.into_iter().rev());
         for &c in &theirs {
             self.coedges[c.index()].lp = other;
         }
@@ -397,8 +486,19 @@ impl Brep {
         }
         self.memos.0[f.index()] = Arc::default();
         self.memos.0[g.index()] = Arc::default();
-        Some(g)
+        Some((g, made))
     }
+}
+
+/// One edge of a chain a face is cut along ([`Brep::split_face_along`]): its curve and range,
+/// whether the chain runs along the curve or against it, and its pcurves in the loop of the face
+/// that is cut, which runs against the chain, and of the new face, which runs along it.
+pub(crate) struct Link {
+    pub(crate) curve: Curve,
+    pub(crate) range: (f64, f64),
+    pub(crate) forward: bool,
+    pub(crate) kept: PCurve,
+    pub(crate) taken: PCurve,
 }
 
 #[cfg(test)]
