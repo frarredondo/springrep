@@ -14,12 +14,14 @@
 
 mod chords;
 mod dedup;
+mod near;
 mod rational;
 mod spline;
 
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
 use chords::ChordTree;
+use near::NearStrokes;
 use spline::SplineOutline;
 
 use crate::{
@@ -576,6 +578,8 @@ fn collect_cuts(
     };
     let chords: Vec<ChordTree> = flats.iter().map(|qs| ChordTree::new(qs)).collect();
     let mut near_chords = Vec::new();
+    let neighbors = NearStrokes::new(boxes);
+    let mut others = Vec::new();
     for i in 0..strokes.len() {
         ctx.poll()?;
         let spline = match &strokes[i].curve {
@@ -590,10 +594,8 @@ fn collect_cuts(
             (smallest, tolerance),
             &flat,
         )?;
-        for j in 0..strokes.len() {
-            if i == j || boxes[i].zip(boxes[j]).is_some_and(|(a, b)| !a.meets(b)) {
-                continue;
-            }
+        neighbors.of(i, &mut others);
+        for &j in &others {
             ctx.poll()?;
             let (a, b) = (&strokes[i], &strokes[j]);
             let ends = outline_ends(a, b);
