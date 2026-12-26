@@ -2,18 +2,21 @@
 //! edge there picked: on each face at the corner the contact lines of its two chamfers cross, and
 //! the corner is closed flat by the plane through those points. The chamfers miter at the corner
 //! as they do one after another ([`super::corner_trims`]), and the corner plane then takes off what
-//! lies past it, or at a concave corner fills what lies short of it.
+//! lies past it, or at a concave corner fills what lies short of it. The plane may run past the end
+//! of an edge, so long as each point lies on its own face: the corner's face goes no further than
+//! they do.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
-use super::{Outline, Picked, Section, end_index, faces_at, leaving, outward, run};
+use super::{Clip, Outline, Picked, Section, end_index, faces_at, leaving, outward, run};
 use crate::{
-    Error, Result, boolean,
+    Error, Result,
+    boolean::{self, domain::Where},
     geom::Surface,
     math::{Frame, Point3, Vec2, Vec3},
     profile::Profile,
     sweep, tol,
-    topo::{Brep, FaceName, VertexId},
+    topo::{Brep, FaceId, FaceName, VertexId},
 };
 
 /// The plane that closes a chamfered corner: a point on it, and its normal pointing to the corner.
@@ -26,6 +29,14 @@ pub(super) struct Flat {
     /// How far the corner stands off the plane.
     height: f64,
     finish: Finish,
+    /// Whether the plane runs past the end of an edge.
+    past_end: bool,
+    /// Each bevel's plane, in the order its edges were given: a point on it, and its normal away
+    /// from the corner.
+    bevels: Vec<(Point3, Vec3)>,
+    /// The planes each bevel stops at beside those whose edges end before it runs out: through the
+    /// corner and the line where the two cross, past which the other takes all that it would.
+    pub(super) miters: Vec<Vec<Clip>>,
 }
 
 #[derive(Debug)]
@@ -110,6 +121,8 @@ pub(super) fn find(
         let s = (bb * r.dot(da) - ab * r.dot(db)) / det;
         points.push(a + da * s);
     }
+    let crossings: BTreeMap<FaceId, Point3> =
+        faces.iter().copied().zip(points.iter().copied()).collect();
     let centre = points.iter().fold(Point3::ZERO, |acc, &p| acc + p) * (1.0 / points.len() as f64);
     let inward = edges_at
         .iter()
@@ -145,21 +158,51 @@ pub(super) fn find(
     if height <= tol::LINEAR {
         return unsupported("a corner the plane of its contact points does not stand clear of");
     }
+    let past_the_end = || unsupported("a corner whose plane runs past the end of one of its edges");
     let mut reach = 0.0f64;
-    for &e in &edges_at {
-        let d = leaving(body, e, v)
+    let mut past_end = false;
+    let mut edges = Vec::new();
+    // Each bevel's plane as the points `x` from the corner with `n·x = 1`.
+    let mut planes: Vec<Vec3> = Vec::new();
+    for &i in at {
+        let d = leaving(body, picked[i].edge, v)
             .ok_or_else(|| Error::Numerical("an edge with no tangent".into()))?;
         let along = -height / normal.dot(d);
-        let edge = body.edge(e);
+        let edge = body.edge(picked[i].edge);
         let length = body
             .vertex(edge.start)
             .point
             .dist(body.vertex(edge.end).point);
-        if !(along > 0.0 && along < length - tol::LINEAR) {
-            return unsupported("a corner whose plane runs past the end of one of its edges");
+        if !(along > 0.0 && along.is_finite()) {
+            return past_the_end();
         }
+        past_end |= along >= length - tol::LINEAR;
         reach = reach.max((corner + d * along).dist(centre));
+        edges.push((d, length));
+        let [p, q] = picked[i].faces.map(|f| crossings[&f] - corner);
+        let across = d.cross(p - q);
+        planes.push(across * (1.0 / across.dot(p)));
     }
+    let on_face = |(&f, &p): (&FaceId, &Point3)| {
+        !matches!(boolean::face_domain(body, f).locate(p), Where::Outside)
+    };
+    if past_end && !(planes.iter().all(|n| n.norm().is_finite()) && crossings.iter().all(on_face)) {
+        return past_the_end();
+    }
+    // Bevel `n` meets the edge along `d` at `1 / n·d`.
+    let miters = |(k, &n): (usize, &Vec3)| {
+        let others = planes.iter().zip(&edges).enumerate();
+        others
+            .filter(|&(j, _)| past_end && j != k)
+            .filter(|&(_, (_, &(d, length)))| n.dot(d) * (length - tol::LINEAR) < 1.0)
+            .filter_map(|(_, (&m, _))| (m - n).unit())
+            .map(|keep| Clip::Plane {
+                origin: corner,
+                keep,
+            })
+            .collect()
+    };
+    let miters = planes.iter().enumerate().map(miters).collect();
     let finish = if concave {
         Finish::Fill {
             corner,
@@ -174,18 +217,34 @@ pub(super) fn find(
         reach,
         height,
         finish,
+        past_end,
+        bevels: planes
+            .iter()
+            .map(|&n| (corner + n * (1.0 / n.norm2()), n))
+            .collect(),
+        miters,
     }))
 }
 
 /// Close the mitered chamfers with flat corner faces named `<feature>.corner`.
 pub(super) fn finish(out: Brep, flats: &[Flat], feature: &str) -> Result<Brep> {
     let mut out = out;
+    // One such corner bounds every tool of the call, which was refused whole before: a box on
+    // another corner's plane may reach a wall near it.
+    let past_end = flats.iter().any(|flat| flat.past_end);
     for flat in flats {
         let frame = Frame::new(flat.centre, flat.normal, flat.normal.any_perpendicular())?;
         let side = 2.0 * flat.reach * 1.25;
         let profile = Profile::rect(Vec2::ZERO, side, side);
         let mut tool = sweep::extrude(&profile, &frame, 2.0 * flat.height, feature)?;
-        if let Finish::Fill { corner, walls } = &flat.finish {
+        if past_end {
+            // Past the end of an edge the plane may run into the rest of the body, so the tool is
+            // only what the bevels leave past it.
+            for &(at, away) in &flat.bevels {
+                let left = boolean::half_space(&tool, at, away)?;
+                tool = boolean::intersection(&tool, &left)?;
+            }
+        } else if let Finish::Fill { corner, walls } = &flat.finish {
             // The tool overhangs the pocket, through a thin floor or past the stock.
             for &wall in walls {
                 let inside = boolean::half_space(&tool, *corner, wall)?;
