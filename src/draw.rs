@@ -12,12 +12,14 @@
 //! cuts is then seen or hidden throughout, and the exact ray caster decides which at its middle, far
 //! from where the line of sight grazes anything.
 
+mod chords;
 mod dedup;
 mod rational;
 mod spline;
 
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
+use chords::ChordTree;
 use spline::SplineOutline;
 
 use crate::{
@@ -572,6 +574,8 @@ fn collect_cuts(
         let l = view.to_local(p);
         Vec2::new(l.x, l.y)
     };
+    let chords: Vec<ChordTree> = flats.iter().map(|qs| ChordTree::new(qs)).collect();
+    let mut near_chords = Vec::new();
     for i in 0..strokes.len() {
         ctx.poll()?;
         let spline = match &strokes[i].curve {
@@ -605,17 +609,17 @@ fn collect_cuts(
             } else if let Some(crossings) = parallel_circle_crossings(a, b, view) {
                 cuts[i].extend(crossings);
             }
-            for (k, w) in flats[i].windows(2).enumerate() {
+            chords[i].meeting(&chords[j], &mut near_chords);
+            for &(k, l) in &near_chords {
                 ctx.poll()?;
-                for (l, x) in flats[j].windows(2).enumerate() {
-                    if let Some((sa, _)) = chords_cross(w[0], w[1], x[0], x[1]) {
-                        let ta = samples[i][k] + (samples[i][k + 1] - samples[i][k]) * sa;
-                        let tb = samples[j][l] + (samples[j][l + 1] - samples[j][l]) * 0.5;
-                        if let Some(t) = pin_crossing(&strokes[i], &strokes[j], ta, tb, &flat)
-                            && !is_end(t)
-                        {
-                            cuts[i].push(t);
-                        }
+                let (w, x) = (&flats[i][k..], &flats[j][l..]);
+                if let Some((sa, _)) = chords_cross(w[0], w[1], x[0], x[1]) {
+                    let ta = samples[i][k] + (samples[i][k + 1] - samples[i][k]) * sa;
+                    let tb = samples[j][l] + (samples[j][l + 1] - samples[j][l]) * 0.5;
+                    if let Some(t) = pin_crossing(&strokes[i], &strokes[j], ta, tb, &flat)
+                        && !is_end(t)
+                    {
+                        cuts[i].push(t);
                     }
                 }
             }
@@ -2271,15 +2275,15 @@ fn projected_spline(c: &Curve, range: (f64, f64), view: &Frame) -> Option<(Splin
 /// The parameters where the chords between the samples `ts`, projected to `qs`, cross each other.
 fn own_chords_cross(ctx: &Ctx, ts: &[f64], qs: &[Vec2]) -> Result<Vec<(f64, f64)>> {
     let mut out = Vec::new();
-    for (k, w) in qs.windows(2).enumerate() {
+    let (chords, mut near) = (ChordTree::new(qs), Vec::new());
+    chords.meeting(&chords, &mut near);
+    for (k, l) in near.into_iter().filter(|&(k, l)| l >= k + 2) {
         ctx.poll()?;
-        for (l, x) in qs.windows(2).enumerate().skip(k + 2) {
-            if let Some((sa, sb)) = chords_cross(w[0], w[1], x[0], x[1]) {
-                out.push((
-                    ts[k] + (ts[k + 1] - ts[k]) * sa,
-                    ts[l] + (ts[l + 1] - ts[l]) * sb,
-                ));
-            }
+        if let Some((sa, sb)) = chords_cross(qs[k], qs[k + 1], qs[l], qs[l + 1]) {
+            out.push((
+                ts[k] + (ts[k + 1] - ts[k]) * sa,
+                ts[l] + (ts[l + 1] - ts[l]) * sb,
+            ));
         }
     }
     Ok(out)
@@ -3106,7 +3110,7 @@ mod tests {
         let across = Frame::new(Vec3::new(-40.0, 0.0, 0.0), Vec3::X, Vec3::Y).unwrap();
         let cope = primitive::cylinder(&across, 20.0, 80.0, "cope").unwrap();
         let coped = crate::boolean::difference(&post, &cope).unwrap();
-        // The rest of the drawing polls about 1400 times.
+        // The rest of the drawing polls about 90 times.
         let ctx = Ctx::canceling_at(2000);
         let drawn = crate::ctx::draw::scene(&ctx, &[&coped], Vec3::Y, 0.01, false);
         assert!(matches!(drawn, Err(Error::Canceled)));
@@ -3984,5 +3988,39 @@ mod tests {
                 ctx.polls()
             );
         }
+    }
+
+    /// `n` discs on each other from 300 mm in radius down by 1 mm each, so that seen from above
+    /// their rims are concentric circles.
+    fn terrace(n: usize) -> Vec<Brep> {
+        let disc = |i: usize| {
+            let frame = Frame::WORLD.translated(Vec3::Z * i as f64);
+            primitive::cylinder(&frame, 300.0 - i as f64, 1.0, "disc").unwrap()
+        };
+        (0..n).map(disc).collect()
+    }
+
+    #[test]
+    fn concentric_rims_do_not_compare_all_their_chords() {
+        let work = |n: usize| {
+            let discs = terrace(n);
+            let ctx = Ctx::canceling_at(u64::MAX);
+            let seen = Vec::from_iter(&discs);
+            let pieces = scene_in(&ctx, &seen, -Vec3::Z, 0.01, false).unwrap();
+            // Of each disc the lower rim lies just behind the upper one, and nothing covers them.
+            assert_eq!(pieces.len(), 2 * n);
+            for piece in &pieces {
+                let around: f64 = piece.points.windows(2).map(|w| w[0].dist(w[1])).sum();
+                let circle = TAU * (300.0 - piece.body as f64);
+                assert!((around - circle).abs() <= 0.1, "{around} of {circle} mm");
+                assert!(piece.visible);
+            }
+            ctx.polls()
+        };
+        let [few, many] = [8, 16].map(work);
+        assert!(
+            2 * many <= 5 * few,
+            "8 discs take {few} polls and 16 take {many}"
+        );
     }
 }
