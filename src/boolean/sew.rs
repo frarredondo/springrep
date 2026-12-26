@@ -17,10 +17,12 @@ use super::{
 use crate::{
     Error, Result, check,
     ctx::Ctx,
-    geom::{Curve, Surface},
+    geom::{Curve, Extrusion, Surface},
     math::{Aabb, Point3, Vec2, Vec3},
     measure, tol,
-    topo::{Brep, CoedgeId, CoedgeSpec, EdgeId, FaceMemo, FaceName, VertexId, radial},
+    topo::{
+        Brep, CoedgeId, CoedgeSpec, EdgeId, FaceMemo, FaceName, VertexId, pcurve::extent, radial,
+    },
 };
 
 /// An edge piece's geometry, by piece id.
@@ -421,6 +423,68 @@ pub(super) fn uv_affine(base: &Surface, m: &Surface) -> Option<UvAffine> {
         .then_some(map)
 }
 
+/// The surface of the first face of `group`, reaching over all of them, each face's parameters taken
+/// onto the first's by its map in `maps`. An extrusion is read only as far as its curve goes, so
+/// where another face lies past an end of an open spline, the spline's end is run on to it. `None`
+/// where the spline has no such form.
+fn reaching(faces: &[OutFace], group: &[usize], maps: &[UvAffine]) -> Option<Surface> {
+    let base = &faces[group[0]].surface;
+    let Surface::Extrusion(e) = base else {
+        return Some(base.clone());
+    };
+    if e.curve.period().is_some() {
+        return Some(base.clone());
+    }
+    let (a, b) = e.curve.domain();
+    let (mut from, mut to) = (a, b);
+    for (&m, map) in group.iter().zip(maps) {
+        if faces[m].surface == *base {
+            continue;
+        }
+        let (lo, hi) = param_box(&faces[m]);
+        for q in [lo, hi, Vec2::new(lo.x, hi.y), Vec2::new(hi.x, lo.y)] {
+            let u = map.point(q).x;
+            (from, to) = (from.min(u), to.max(u));
+        }
+    }
+    let rounding = 1e-9 * (b - a);
+    if from >= a - rounding && to <= b + rounding {
+        return Some(base.clone());
+    }
+    Some(Surface::Extrusion(Box::new(Extrusion {
+        curve: e.curve.run_on(from, to)?,
+        dir: e.dir,
+    })))
+}
+
+/// The box of `face` in its surface's parameters: of points along its trims, grown by a tenth for
+/// what a curved trim does between them, and held to the surface's own parameters, which the face
+/// does not leave.
+fn param_box(face: &OutFace) -> (Vec2, Vec2) {
+    let s = &face.surface;
+    let (mut lo, mut hi) = (
+        Vec2::new(f64::INFINITY, f64::INFINITY),
+        Vec2::new(f64::NEG_INFINITY, f64::NEG_INFINITY),
+    );
+    for q in (face.loops.iter().flatten()).flat_map(|t| t.polyline(s, t.steps())) {
+        lo = Vec2::new(lo.x.min(q.x), lo.y.min(q.y));
+        hi = Vec2::new(hi.x.max(q.x), hi.y.max(q.y));
+    }
+    let grow = (hi - lo) * 0.1;
+    let (lo, hi) = (lo - grow, hi + grow);
+    let (from, to) = match s {
+        Surface::Extrusion(e) if e.curve.period().is_none() => {
+            let (a, b) = e.curve.domain();
+            (Vec2::new(a, lo.y), Vec2::new(b, hi.y))
+        }
+        _ => extent(s).unwrap_or((lo, hi)),
+    };
+    (
+        Vec2::new(lo.x.max(from.x), lo.y.max(from.y)),
+        Vec2::new(hi.x.min(to.x), hi.y.min(to.y)),
+    )
+}
+
 /// The faces of `group` as one face on the first's surface, or `None` when they do not make one
 /// face with closed parameter-plane loops and a single outer loop. Each member is mapped onto the
 /// first's parameters and moved by whole periods to meet its neighbours; an edge two members share
@@ -440,19 +504,18 @@ pub(super) fn merge_group(
     // its tolerance.
     let gap = |v: usize| vtol.get(v).map_or(1e-5, |&t| (2.0 * t).max(1e-5));
     let base = &faces[group[0]];
-    let s = &base.surface;
-    let mut members: Vec<Vec<Trim>> = Vec::new();
-    for &m in group {
-        let map = uv_affine(s, &faces[m].surface)?;
-        members.push(
-            faces[m]
-                .loops
-                .iter()
-                .flatten()
+    let maps: Vec<UvAffine> = (group.iter())
+        .map(|&m| uv_affine(&base.surface, &faces[m].surface))
+        .collect::<Option<_>>()?;
+    let surface = reaching(faces, group, &maps)?;
+    let s = &surface;
+    let members: Vec<Vec<Trim>> = (group.iter().zip(&maps))
+        .map(|(&m, map)| {
+            (faces[m].loops.iter().flatten())
                 .map(|t| map.trim(t))
-                .collect(),
-        );
-    }
+                .collect()
+        })
+        .collect();
     let mut uses: HashMap<usize, Vec<(usize, usize)>> = HashMap::default();
     for (k, ts) in members.iter().enumerate() {
         for (i, t) in ts.iter().enumerate() {
@@ -481,7 +544,7 @@ pub(super) fn merge_group(
     let mut moved: Vec<bool> = Vec::new();
     for (k, ts) in members.iter().enumerate() {
         let d = shift[k]?;
-        let other = faces[group[k]].surface != *s;
+        let other = faces[group[k]].surface != base.surface;
         for t in ts {
             let mut t = t.clone();
             t.uv0 = t.uv0 + d;
@@ -565,7 +628,7 @@ pub(super) fn merge_group(
         .side
         .filter(|&k| group.iter().all(|&m| faces[m].side == Some(k)));
     Some(OutFace {
-        surface: s.clone(),
+        surface,
         reversed: base.reversed,
         names,
         loops: ordered,

@@ -53,7 +53,7 @@ use crate::{
     boolean::domain::Where,
     check,
     ctx::Ctx,
-    geom::{Curve, Cylinder, NurbsSurface, Surface},
+    geom::{Curve, Cylinder, NurbsSurface, Surface, polynomial_ends},
     hash::HashMap,
     math::{Aabb, Point3, Vec3},
     measure,
@@ -185,6 +185,11 @@ fn carried_on(s: &NurbsSurface, p: Point3, reach: f64) -> Option<NurbsSurface> {
     }
     let (pu, pv) = s.degrees();
     let (nu, nv) = s.counts();
+    // A wall of several spans whose control points answer to both its ends is refused.
+    let short = |p: usize, n: usize| n > p + 1 && n < 2 * p;
+    if short(pu, nu) || short(pv, nv) {
+        return None;
+    }
     let (ku, kv) = s.knots();
     let w = s.weights();
     let mut net: Vec<[f64; 4]> = s
@@ -243,57 +248,6 @@ fn carried_on(s: &NurbsSurface, p: Point3, reach: f64) -> Option<NurbsSurface> {
         .collect();
     let weights = w.map(|_| net.iter().map(|q| q[3]).collect());
     NurbsSurface::new((pu, pv), (ku_new, kv_new), (nu, nv), ctrl, weights).ok()
-}
-
-/// The clamped spline of degree `p` on `knots` with the homogeneous control points `pts`, over
-/// the wider parameters from `lo` to `hi`: its knots with their ends moved there, and the
-/// control points of the same curve on them, its first and last spans' polynomials run on. Each
-/// is the span's polar form at its new knots (Ramshaw, Blossoming: a connect-the-dots approach
-/// to splines, 1987), taken by de Boor's steps with a knot of its own at each. None where the
-/// spline has more than one span and fewer than twice its degree in control points, a control
-/// point then answering to both ends' spans.
-fn polynomial_ends(
-    p: usize,
-    knots: &[f64],
-    pts: &[[f64; 4]],
-    lo: f64,
-    hi: f64,
-) -> Option<(Vec<f64>, Vec<[f64; 4]>)> {
-    let n = pts.len();
-    if n < p + 1 || knots.len() != n + p + 1 || (n > p + 1 && n < 2 * p) {
-        return None;
-    }
-    let mut wide = knots.to_vec();
-    for k in wide.iter_mut().take(p + 1) {
-        *k = lo;
-    }
-    for k in wide.iter_mut().skip(n) {
-        *k = hi;
-    }
-    // The polar form of span `k`'s polynomial at `args`.
-    let polar = |k: usize, args: &[f64]| -> Option<[f64; 4]> {
-        let mut d: Vec<[f64; 4]> = pts[k - p..=k].to_vec();
-        for r in 1..=p {
-            for j in (r..=p).rev() {
-                let i = k - p + j;
-                let width = knots[i + p - r + 1] - knots[i];
-                if width <= 0.0 {
-                    return None;
-                }
-                let a = (args[r - 1] - knots[i]) / width;
-                let (lo, hi) = (d[j - 1], d[j]);
-                d[j] = std::array::from_fn(|c| lo[c] * (1.0 - a) + hi[c] * a);
-            }
-        }
-        Some(d[p])
-    };
-    let mut out = pts.to_vec();
-    for i in (0..p.min(n)).chain(n.saturating_sub(p)..n) {
-        let span = if i < p && n >= 2 * p { p } else { n - 1 };
-        let span = if n == p + 1 { p } else { span };
-        out[i] = polar(span, &wide[i + 1..=i + p])?;
-    }
-    Some((wide, out))
 }
 
 /// The solid beside the spline surface `wall` away from `keep`, a unit vector at the wall's
@@ -1413,66 +1367,8 @@ pub(super) fn circumcentre(a: Point3, b: Point3, c: Point3) -> Option<Point3> {
 mod tests {
     use std::f64::consts::PI;
 
-    use super::{carried_on, polynomial_ends};
+    use super::carried_on;
     use crate::geom::NurbsSurface;
-
-    #[test]
-    fn a_spline_s_ends_run_on_are_the_same_polynomials_over_wider_parameters() {
-        // A cubic of three spans, rational: its points at parameters within it are the wider
-        // spline's too, and past its ends the wider spline is its end spans' own cubics.
-        let knots = [0.0, 0.0, 0.0, 0.0, 1.0, 2.0, 3.0, 3.0, 3.0, 3.0];
-        let pts: Vec<[f64; 4]> = [
-            (0.0, 0.0, 1.0),
-            (1.0, 2.0, 0.8),
-            (2.5, 2.5, 1.2),
-            (4.0, 1.0, 1.0),
-            (5.0, -1.0, 0.9),
-            (6.0, 0.5, 1.0),
-        ]
-        .iter()
-        .map(|&(x, y, w)| [x * w, y * w, 0.3 * x * w, w])
-        .collect();
-        // A point of the spline of degree 3 on `knots` at `t`, by de Boor's steps, `t` taken in
-        // the span `k` whichever span it lies in: that span's polynomial there.
-        let at = |knots: &[f64], pts: &[[f64; 4]], k: usize, t: f64| {
-            let mut d: Vec<[f64; 4]> = pts[k - 3..=k].to_vec();
-            for r in 1..=3 {
-                for j in (r..=3).rev() {
-                    let i = k - 3 + j;
-                    let a = (t - knots[i]) / (knots[i + 3 - r + 1] - knots[i]);
-                    let (lo, hi) = (d[j - 1], d[j]);
-                    d[j] = std::array::from_fn(|c| lo[c] * (1.0 - a) + hi[c] * a);
-                }
-            }
-            [d[3][0] / d[3][3], d[3][1] / d[3][3], d[3][2] / d[3][3]]
-        };
-        let (wide, moved) = polynomial_ends(3, &knots, &pts, -0.7, 3.4).expect("run on");
-        assert_eq!(wide[..4], [-0.7; 4]);
-        assert_eq!(wide[6..], [3.4; 4]);
-        for (span, t) in [
-            (3, -0.7),
-            (3, -0.2),
-            (3, 0.5),
-            (4, 1.5),
-            (5, 2.5),
-            (5, 3.2),
-            (5, 3.4),
-        ] {
-            let (a, b) = (at(&knots, &pts, span, t), at(&wide, &moved, span, t));
-            for c in 0..3 {
-                assert!((a[c] - b[c]).abs() < 1e-12, "{t}: {a:?} {b:?}");
-            }
-        }
-        // One span alone, a Bézier, answers to both its ends at once.
-        let bezier = [0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
-        let (wide, moved) = polynomial_ends(3, &bezier, &pts[..4], -0.5, 1.5).expect("run on");
-        for t in [-0.5, 0.0, 0.3, 1.0, 1.5] {
-            let (a, b) = (at(&bezier, &pts[..4], 3, t), at(&wide, &moved, 3, t));
-            for c in 0..3 {
-                assert!((a[c] - b[c]).abs() < 1e-12, "{t}: {a:?} {b:?}");
-            }
-        }
-    }
 
     #[test]
     fn a_surface_is_carried_on_only_past_the_edges_near_the_point() {
