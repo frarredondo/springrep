@@ -679,9 +679,9 @@ fn held_points_on_edges(b: &Brep, faces: &[FaceId], samples: &mut [Vec<(f64, u32
 /// one's chords there separates them. A chord whose curve is bound to keep within the tolerance of
 /// it ([`sag_bound`]) is the curve as far as the kernel can tell, and is not halved: so edges whose images overlap, which
 /// halving never parts, stop being halved once their chords lie on them, after a few rounds and
-/// none at all for a straight edge, and the work is bounded by the boundary's own sag. Segments
-/// that still cross after the rounds are left for the face to refuse. Returns
-/// whether any was halved.
+/// none at all for a straight edge, and the work is bounded by the boundary's own sag. Chords that
+/// still cross then are given ends side by side ([`pair_ends`]), and what crosses after that is
+/// left for the face to refuse. Returns whether any was split.
 fn uncross(
     threads: usize,
     b: &Brep,
@@ -696,7 +696,8 @@ fn uncross(
         let found = threads::map(threads, faces.len(), |i| {
             crossing_segments(b, faces[i], samples)
         });
-        let split: HashSet<(usize, usize)> = found.into_iter().flatten().collect();
+        let crossed: Vec<[Chord; 2]> = found.iter().flat_map(|f| f.1.iter().copied()).collect();
+        let split: HashSet<Chord> = found.into_iter().flat_map(|f| f.0).collect();
         if split.is_empty() {
             return round > 0;
         }
@@ -730,13 +731,57 @@ fn uncross(
             }
             samples[e] = new;
         }
-        // Every crossing left is between chords that lie on their curves: the next round would
-        // find the same.
+        // Every crossing left is between chords that lie on their curves: with no end to pair, the
+        // next round would find the same.
+        if count(samples) == before {
+            pair_ends(b, &edges, &crossed, samples, positions);
+        }
         if count(samples) == before {
             return round > 0;
         }
     }
     true
+}
+
+/// Gives each chord of a crossing pair a sample beside each end of the other: the nearest point of
+/// its own curve. Two curves that part at a tiny angle run closer together than their chords sag
+/// for a long way, and there chords cross where one's end faces the other's middle, however well
+/// both lie on their curves. Between ends that face each other, the gap goes evenly from one pair
+/// to the next, so the chords cross only if the curves change sides. An end that already has a
+/// sample of the other curve beside it, to the tolerance, gets no second one.
+fn pair_ends(
+    b: &Brep,
+    edges: &[EdgeId],
+    crossed: &[[Chord; 2]],
+    samples: &mut [Vec<(f64, u32)>],
+    positions: &mut Vec<Point3>,
+) {
+    let mut feet = Vec::new();
+    for &[one, other] in crossed {
+        for ((e, k), (on, j)) in [(one, other), (other, one)] {
+            let Some(curve) = &b.edge(edges[on]).curve else {
+                continue;
+            };
+            let (t0, t1) = (samples[on][j].0, samples[on][j + 1].0);
+            for (_, g) in [samples[e][k], samples[e][k + 1]] {
+                feet.push((on, curve, curve.project(positions[g as usize], t0, t1)));
+            }
+        }
+    }
+    for (on, curve, t) in feet {
+        let within = b.edge_tolerance(edges[on]).max(crate::tol::LINEAR);
+        let s = &mut samples[on];
+        let k = s.partition_point(|x| x.0 < t);
+        let p = curve.eval(t);
+        if [k.wrapping_sub(1), k]
+            .iter()
+            .any(|&i| s.get(i).is_none_or(|x| curve.eval(x.0).dist(p) <= within))
+        {
+            continue;
+        }
+        positions.push(p);
+        s.insert(k, (t, (positions.len() - 1) as u32));
+    }
 }
 
 /// Drops the samples of an imported edge with a local tolerance that one of its faces sees at the
@@ -918,15 +963,23 @@ pub(super) fn snap_repeats(pts: &mut [(Vec2, u32)]) {
     }
 }
 
+/// A chord of an edge: the edge's index, and the chord's among the edge's samples.
+type Chord = (usize, usize);
+
 /// The (edge, segment) pairs of a face's boundary segments that cross or touch another of its
 /// segments other than at a shared end, every segment of a loop too short to bound an area, and
 /// every curved segment with another loop point between it and its curve, which a coarse
 /// deflection leaves on the wrong side of the chord.
-fn crossing_segments(b: &Brep, f: FaceId, samples: &[Vec<(f64, u32)>]) -> Vec<(usize, usize)> {
+fn crossing_segments(
+    b: &Brep,
+    f: FaceId,
+    samples: &[Vec<(f64, u32)>],
+) -> (Vec<Chord>, Vec<[Chord; 2]>) {
     // Each loop's points as the face mesher takes them: every coedge's samples but its last.
     let mut segs: Vec<(Vec2, Vec2, usize, usize)> = Vec::new();
     let mut neighbours: Vec<(usize, usize)> = Vec::new();
     let mut out = Vec::new();
+    let mut crossed = Vec::new();
     let mut loops: Vec<Vec<(Vec2, usize, usize)>> = Vec::new();
     let mut points: Vec<(Vec2, u32)> = Vec::new();
     let mut mids: Vec<Option<Vec2>> = Vec::new();
@@ -1031,6 +1084,9 @@ fn crossing_segments(b: &Brep, f: FaceId, samples: &[Vec<(f64, u32)>]) -> Vec<(u
             if o1 * o2 <= 0.0 && o3 * o4 <= 0.0 {
                 out.push((segs[i].2, segs[i].3));
                 out.push((segs[j].2, segs[j].3));
+                if o1 * o2 < 0.0 && o3 * o4 < 0.0 {
+                    crossed.push([(segs[i].2, segs[i].3), (segs[j].2, segs[j].3)]);
+                }
             }
         }
     }
@@ -1058,7 +1114,7 @@ fn crossing_segments(b: &Brep, f: FaceId, samples: &[Vec<(f64, u32)>]) -> Vec<(u
             out.push((e, k));
         }
     }
-    out
+    (out, crossed)
 }
 
 /// Adds samples to an edge until, on each face that uses it, the surface over the parameter-plane
