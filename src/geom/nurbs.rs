@@ -6518,78 +6518,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn bezier_slice_helpers_match_bernstein_and_de_casteljau_across_degrees() {
-        for (rows, cols) in [(2, 2), (3, 2), (3, 3), (4, 4), (6, 5), (M + 1, 3)] {
-            let mut net = Vec::with_capacity(rows * cols);
-            for i in 0..rows {
-                for j in 0..cols {
-                    let u = i as f64 / (rows - 1) as f64;
-                    let v = j as f64 / (cols - 1) as f64;
-                    let w = 1.0 + 0.1 * ((i + 2 * j) % 4) as f64;
-                    let x = (2.0 * u + 0.5 * v) * w;
-                    let y = (0.3 * u * u - 1.5 * v + 0.2 * u * v) * w;
-                    let z = (u - v).powi(2) * w;
-                    net.push([x, y, z, w]);
-                }
-            }
-            let (s, t) = (0.37, 0.62);
-            let full = Bezier::at_slice(rows, cols, &net, s, t);
-            let xy = Bezier::at_xy_slice(rows, cols, &net, s, t);
-            let pt = Bezier::at_point_slice(rows, cols, &net, s, t);
-            for c in 0..4 {
-                assert!((pt[c] - full[0][c]).abs() <= 1e-12);
-            }
-            for k in 0..3 {
-                assert!((xy[k][0] - full[k][0]).abs() <= 1e-12);
-                assert!((xy[k][1] - full[k][1]).abs() <= 1e-12);
-            }
-            // Check derivatives against central finite differences and slope bounds.
-            let h = 1e-6;
-            let fp_u = Bezier::at_point_slice(rows, cols, &net, s + h, t);
-            let fm_u = Bezier::at_point_slice(rows, cols, &net, s - h, t);
-            let fp_v = Bezier::at_point_slice(rows, cols, &net, s, t + h);
-            let fm_v = Bezier::at_point_slice(rows, cols, &net, s, t - h);
-            let slopes = Bezier::slopes_xy_slice(rows, cols, &net);
-            for c in 0..2 {
-                let du_fd = (fp_u[c] - fm_u[c]) / (2.0 * h);
-                let dv_fd = (fp_v[c] - fm_v[c]) / (2.0 * h);
-                assert!((xy[1][c] - du_fd).abs() <= 1e-6 * (1.0 + du_fd.abs()));
-                assert!((xy[2][c] - dv_fd).abs() <= 1e-6 * (1.0 + dv_fd.abs()));
-                assert!(xy[1][c] >= slopes[c][0].0 - 1e-10 && xy[1][c] <= slopes[c][0].1 + 1e-10);
-                assert!(xy[2][c] >= slopes[c][1].0 - 1e-10 && xy[2][c] <= slopes[c][1].1 + 1e-10);
-            }
-            // Check halves_into reproduces the parent patch at corresponding local parameters.
-            let mut first = vec![[0.0; 4]; net.len()];
-            let mut second = vec![[0.0; 4]; net.len()];
-            for across_u in [true, false] {
-                Bezier::halves_into(rows, cols, &net, across_u, &mut first, &mut second);
-                let (s0, t0) = if across_u { (0.25, 0.6) } else { (0.6, 0.25) };
-                let (s1, t1) = if across_u { (0.75, 0.6) } else { (0.6, 0.75) };
-                let p0 = Bezier::at_point_slice(rows, cols, &net, s0, t0);
-                let p1 = Bezier::at_point_slice(rows, cols, &net, s1, t1);
-                let q0 = Bezier::at_point_slice(
-                    rows,
-                    cols,
-                    &first,
-                    if across_u { 0.5 } else { 0.6 },
-                    if across_u { 0.6 } else { 0.5 },
-                );
-                let q1 = Bezier::at_point_slice(
-                    rows,
-                    cols,
-                    &second,
-                    if across_u { 0.5 } else { 0.6 },
-                    if across_u { 0.6 } else { 0.5 },
-                );
-                for c in 0..4 {
-                    assert!((p0[c] - q0[c]).abs() <= 1e-11);
-                    assert!((p1[c] - q1[c]).abs() <= 1e-11);
-                }
-            }
-        }
-    }
-
-    #[test]
     fn nurbs_d1_by_polys_and_d2_match_finite_differences_across_degrees() {
         for (pu, pv) in [
             (1, 1),
@@ -6722,6 +6650,78 @@ pub(crate) mod tests {
                         got2[k],
                         want[k]
                     );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn bezier_slice_helpers_match_bernstein_and_de_casteljau_across_degrees() {
+        for (rows, cols) in [(2, 2), (3, 2), (3, 3), (4, 4), (6, 5), (M + 1, 3)] {
+            let mut net = Vec::with_capacity(rows * cols);
+            for i in 0..rows {
+                for j in 0..cols {
+                    let u = i as f64 / (rows - 1) as f64;
+                    let v = j as f64 / (cols - 1) as f64;
+                    let w = 1.0 + 0.1 * ((i + 2 * j) % 4) as f64;
+                    let x = (2.0 * u + 0.5 * v) * w;
+                    let y = (0.3 * u * u - 1.5 * v + 0.2 * u * v) * w;
+                    let z = (u - v).powi(2) * w;
+                    net.push([x, y, z, w]);
+                }
+            }
+            let (s, t) = (0.37, 0.62);
+            let full = Bezier::at_slice(rows, cols, &net, s, t);
+            let xy = Bezier::at_xy_slice(rows, cols, &net, s, t);
+            let pt = Bezier::at_point_slice(rows, cols, &net, s, t);
+            for c in 0..4 {
+                assert!((pt[c] - full[0][c]).abs() <= 1e-12);
+            }
+            for k in 0..3 {
+                assert!((xy[k][0] - full[k][0]).abs() <= 1e-12);
+                assert!((xy[k][1] - full[k][1]).abs() <= 1e-12);
+            }
+            // Check derivatives against central finite differences and slope bounds.
+            let h = 1e-6;
+            let fp_u = Bezier::at_point_slice(rows, cols, &net, s + h, t);
+            let fm_u = Bezier::at_point_slice(rows, cols, &net, s - h, t);
+            let fp_v = Bezier::at_point_slice(rows, cols, &net, s, t + h);
+            let fm_v = Bezier::at_point_slice(rows, cols, &net, s, t - h);
+            let slopes = Bezier::slopes_xy_slice(rows, cols, &net);
+            for c in 0..2 {
+                let du_fd = (fp_u[c] - fm_u[c]) / (2.0 * h);
+                let dv_fd = (fp_v[c] - fm_v[c]) / (2.0 * h);
+                assert!((xy[1][c] - du_fd).abs() <= 1e-6 * (1.0 + du_fd.abs()));
+                assert!((xy[2][c] - dv_fd).abs() <= 1e-6 * (1.0 + dv_fd.abs()));
+                assert!(xy[1][c] >= slopes[c][0].0 - 1e-10 && xy[1][c] <= slopes[c][0].1 + 1e-10);
+                assert!(xy[2][c] >= slopes[c][1].0 - 1e-10 && xy[2][c] <= slopes[c][1].1 + 1e-10);
+            }
+            // Check halves_into reproduces the parent patch at corresponding local parameters.
+            let mut first = vec![[0.0; 4]; net.len()];
+            let mut second = vec![[0.0; 4]; net.len()];
+            for across_u in [true, false] {
+                Bezier::halves_into(rows, cols, &net, across_u, &mut first, &mut second);
+                let (s0, t0) = if across_u { (0.25, 0.6) } else { (0.6, 0.25) };
+                let (s1, t1) = if across_u { (0.75, 0.6) } else { (0.6, 0.75) };
+                let p0 = Bezier::at_point_slice(rows, cols, &net, s0, t0);
+                let p1 = Bezier::at_point_slice(rows, cols, &net, s1, t1);
+                let q0 = Bezier::at_point_slice(
+                    rows,
+                    cols,
+                    &first,
+                    if across_u { 0.5 } else { 0.6 },
+                    if across_u { 0.6 } else { 0.5 },
+                );
+                let q1 = Bezier::at_point_slice(
+                    rows,
+                    cols,
+                    &second,
+                    if across_u { 0.5 } else { 0.6 },
+                    if across_u { 0.6 } else { 0.5 },
+                );
+                for c in 0..4 {
+                    assert!((p0[c] - q0[c]).abs() <= 1e-11);
+                    assert!((p1[c] - q1[c]).abs() <= 1e-11);
                 }
             }
         }

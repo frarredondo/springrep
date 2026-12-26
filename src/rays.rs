@@ -1874,6 +1874,84 @@ mod tests {
     }
 
     #[test]
+    fn spline_ray_crossings_match_closed_form_ellipsoid() {
+        let f = frame([0.5, -0.25, 1.0], [0.3, 0.2, 0.9], [1.0, 0.0, 0.0]);
+        let radii = Vec3::new(3.0, 1.0, 1.5);
+        let ellipsoid = primitive::ellipsoid(&f, radii, "e").unwrap();
+        let rays = Rays::new(&ellipsoid).unwrap();
+        let scaled = |v: Vec3| Vec3::new(v.x / radii.x, v.y / radii.y, v.z / radii.z);
+        for (o, dir) in [
+            (Point3::new(-5.0, -0.25, 1.0), Vec3::X),
+            (Point3::new(0.5, -5.0, 1.0), Vec3::Y),
+            (Point3::new(0.5, -0.25, -5.0), Vec3::Z),
+            (Point3::new(-3.0, -3.0, -2.0), Vec3::new(1.0, 0.8, 0.7)),
+        ] {
+            let d = dir.unit().unwrap();
+            let lo = scaled(f.to_local(o));
+            let ld = scaled(f.dir_to_local(d));
+            let qa = ld.norm2();
+            let qb = 2.0 * lo.dot(ld);
+            let qc = lo.norm2() - 1.0;
+            let disc = (qb * qb - 4.0 * qa * qc).sqrt();
+            let want = [(-qb - disc) / (2.0 * qa), (-qb + disc) / (2.0 * qa)];
+            let hits = rays.cast(o, d, (0.0, 20.0)).unwrap();
+            assert_eq!(hits.len(), 2, "from {o:?}: {hits:?}");
+            for (h, &t) in hits.iter().zip(&want) {
+                assert!((h.t - t).abs() <= tol::LINEAR, "{} vs {t}", h.t);
+                let lp = f.to_local(h.point);
+                let g = Vec3::new(
+                    lp.x / (radii.x * radii.x),
+                    lp.y / (radii.y * radii.y),
+                    lp.z / (radii.z * radii.z),
+                );
+                let want_n = f.dir_to_world(g).unit().unwrap();
+                assert!(h.normal.dot(want_n) > 1.0 - 1e-9);
+            }
+        }
+    }
+
+    #[test]
+    fn line_spline_uv_hits_match_surface_and_ray_crossings() {
+        let ellipsoid = primitive::ellipsoid(
+            &frame([0.5, -0.25, 1.0], [0.3, 0.2, 0.9], [1.0, 0.0, 0.0]),
+            Vec3::new(3.0, 1.0, 1.5),
+            "e",
+        )
+        .unwrap();
+        let rays = Rays::new(&ellipsoid).unwrap();
+        let f = ellipsoid
+            .face_ids()
+            .find(|&f| matches!(ellipsoid.face(f).surface, Surface::Nurbs(_)))
+            .unwrap();
+        let s = &ellipsoid.face(f).surface;
+        let Surface::Nurbs(ns) = s else {
+            unreachable!()
+        };
+        let mut tested = 0;
+        for (o, dir) in [
+            (Point3::new(-5.0, -0.25, 1.0), Vec3::X),
+            (Point3::new(0.5, -5.0, 1.0), Vec3::Y),
+            (Point3::new(0.5, -0.25, -5.0), Vec3::Z),
+            (Point3::new(-3.0, -3.0, -2.0), Vec3::new(1.0, 0.8, 0.7)),
+        ] {
+            let d = dir.unit().unwrap();
+            let uv_hits = crate::boolean::csi::line_spline_uv(o, d, s, ns, (0.0, 20.0)).unwrap();
+            assert_eq!(uv_hits.len(), 2);
+            for (t, uv) in &uv_hits {
+                let uv = uv.expect("ellipsoid crossing gives uv");
+                assert!(s.eval(uv.x, uv.y).dist(o + d * *t) <= tol::LINEAR);
+                tested += 1;
+            }
+            let cast = rays.cast(o, d, (0.0, 20.0)).unwrap();
+            assert_eq!(cast.len(), 2);
+            for (h, (t, _)) in cast.iter().zip(&uv_hits) {
+                assert!((h.t - *t).abs() <= tol::LINEAR);
+            }
+        }
+        assert_eq!(tested, 8);
+    }
+
+    #[test]
     fn hybrid_seeds_box_analytic_faces_and_match_meshed_on_mixed_solid() {
         let block = primitive::block(&Frame::WORLD, Vec3::new(10.0, 8.0, 6.0), "b").unwrap();
         let ellipsoid = primitive::ellipsoid(
@@ -2012,84 +2090,6 @@ mod tests {
             let any = mixed_rays.any_crossing(o, d, (0.0, 30.0), |_| true);
             assert_eq!(any, !hits.is_empty(), "mixed tolerant mismatch at dy={dy}");
         }
-    }
-
-    #[test]
-    fn spline_ray_crossings_match_closed_form_ellipsoid() {
-        let f = frame([0.5, -0.25, 1.0], [0.3, 0.2, 0.9], [1.0, 0.0, 0.0]);
-        let radii = Vec3::new(3.0, 1.0, 1.5);
-        let ellipsoid = primitive::ellipsoid(&f, radii, "e").unwrap();
-        let rays = Rays::new(&ellipsoid).unwrap();
-        let scaled = |v: Vec3| Vec3::new(v.x / radii.x, v.y / radii.y, v.z / radii.z);
-        for (o, dir) in [
-            (Point3::new(-5.0, -0.25, 1.0), Vec3::X),
-            (Point3::new(0.5, -5.0, 1.0), Vec3::Y),
-            (Point3::new(0.5, -0.25, -5.0), Vec3::Z),
-            (Point3::new(-3.0, -3.0, -2.0), Vec3::new(1.0, 0.8, 0.7)),
-        ] {
-            let d = dir.unit().unwrap();
-            let lo = scaled(f.to_local(o));
-            let ld = scaled(f.dir_to_local(d));
-            let qa = ld.norm2();
-            let qb = 2.0 * lo.dot(ld);
-            let qc = lo.norm2() - 1.0;
-            let disc = (qb * qb - 4.0 * qa * qc).sqrt();
-            let want = [(-qb - disc) / (2.0 * qa), (-qb + disc) / (2.0 * qa)];
-            let hits = rays.cast(o, d, (0.0, 20.0)).unwrap();
-            assert_eq!(hits.len(), 2, "from {o:?}: {hits:?}");
-            for (h, &t) in hits.iter().zip(&want) {
-                assert!((h.t - t).abs() <= tol::LINEAR, "{} vs {t}", h.t);
-                let lp = f.to_local(h.point);
-                let g = Vec3::new(
-                    lp.x / (radii.x * radii.x),
-                    lp.y / (radii.y * radii.y),
-                    lp.z / (radii.z * radii.z),
-                );
-                let want_n = f.dir_to_world(g).unit().unwrap();
-                assert!(h.normal.dot(want_n) > 1.0 - 1e-9);
-            }
-        }
-    }
-
-    #[test]
-    fn line_spline_uv_hits_match_surface_and_ray_crossings() {
-        let ellipsoid = primitive::ellipsoid(
-            &frame([0.5, -0.25, 1.0], [0.3, 0.2, 0.9], [1.0, 0.0, 0.0]),
-            Vec3::new(3.0, 1.0, 1.5),
-            "e",
-        )
-        .unwrap();
-        let rays = Rays::new(&ellipsoid).unwrap();
-        let f = ellipsoid
-            .face_ids()
-            .find(|&f| matches!(ellipsoid.face(f).surface, Surface::Nurbs(_)))
-            .unwrap();
-        let s = &ellipsoid.face(f).surface;
-        let Surface::Nurbs(ns) = s else {
-            unreachable!()
-        };
-        let mut tested = 0;
-        for (o, dir) in [
-            (Point3::new(-5.0, -0.25, 1.0), Vec3::X),
-            (Point3::new(0.5, -5.0, 1.0), Vec3::Y),
-            (Point3::new(0.5, -0.25, -5.0), Vec3::Z),
-            (Point3::new(-3.0, -3.0, -2.0), Vec3::new(1.0, 0.8, 0.7)),
-        ] {
-            let d = dir.unit().unwrap();
-            let uv_hits = crate::boolean::csi::line_spline_uv(o, d, s, ns, (0.0, 20.0)).unwrap();
-            assert_eq!(uv_hits.len(), 2);
-            for (t, uv) in &uv_hits {
-                let uv = uv.expect("ellipsoid crossing gives uv");
-                assert!(s.eval(uv.x, uv.y).dist(o + d * *t) <= tol::LINEAR);
-                tested += 1;
-            }
-            let cast = rays.cast(o, d, (0.0, 20.0)).unwrap();
-            assert_eq!(cast.len(), 2);
-            for (h, (t, _)) in cast.iter().zip(&uv_hits) {
-                assert!((h.t - *t).abs() <= tol::LINEAR);
-            }
-        }
-        assert_eq!(tested, 8);
     }
 
     #[test]

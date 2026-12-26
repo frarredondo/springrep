@@ -2,67 +2,6 @@
 
 ## Unreleased
 
-Drawing a scene now looks for the places where its edges and outlines cross on
-all available threads. With ten cores, a drawing of many plates, blocks or
-housings takes between a half and a sixth of the time (#1070).
-
-Drawing scenes with curved spline faces traces and trims their outlines faster
-while keeping outline chains deterministic (#1070).
-
-Drawing a scene now runs stroke extraction, face outline tracing, ray setup, and
-visibility checks across available threads while keeping identical output (#1070).
-
-Drawing a scene with repeated congruent bodies now builds ray structures once
-per unique shape, prunes visibility queries through a view-space box tree of
-bodies, and avoids cloning bodies into a combined solid (#1070).
-
-Projecting a point onto a NURBS curve of many spans, and asking whether a point
-lies on a face's boundary, skip the spans that lie too far away to matter. Rays
-cast at a helical spring take about a third of the time (#1070).
-
-Asking whether a point lies inside a face with many holes looks only at the
-loops around it. A drawing of plates full of holes takes about a quarter of the
-time (#1070).
-
-A ray that grazes the outer rim of a torus within the tolerance always
-touches it there, so a drawing no longer shows scraps of an edge that lies
-behind a ring or a round, on the line of its outline (#1070).
-
-Preparing rays on a body with both analytic and curved faces now meshes only the
-curved faces while bounding each analytic face with a single box, and prunes
-seed triangles in the plane across the ray before distance checks (#1070).
-
-Drawing a scene stops looking along a line of sight at the first face that
-hides the point, so scenes of stacked bodies are drawn sooner (#1070).
-
-Intersecting a ray with a spline face is faster and allocates less, speeding up
-scene drawing and ray casting on curved bodies (#1070).
-
-Intersecting a line or ray with an extruded spline face now skips profile spans
-outside the plane or ray range, reuses the profile crossing's surface
-parameters, and no longer reports a coplanar ray segment past the profile as
-lying on the surface (#1070).
-
-Intersecting a ray with a spline face now queries the surface's Bézier patch
-tree directly and reuses the solved surface parameters instead of projecting
-each crossing point back onto the surface (#1070).
-
-Drawing outlines and evaluating surface derivatives on NURBS and other curved
-faces is faster (#1070).
-
-Drawings look for the crossings of two curves only where the two come near
-each other. Many concentric rims are drawn 50 to 200 times faster, and other
-long curves at fine tolerances up to 50 times faster (#1070).
-
-Drawings look for the edges near each edge in a tree of boxes instead of
-trying all of them, so a scene of thousands of small parts no longer spends
-its time on pairs that lie apart (#1070).
-
-Drawings find where lines, circles and ellipses cross from their equations,
-not from their chords. A short stretch of an edge that a curved edge just
-covers is no longer drawn as visible, and many concentric rims seen face on
-are drawn more than 100 times faster (#1070).
-
 Walls extruded from pieces of one spline and merged by `unify` or a boolean
 are swept from a curve as long as the merged face, so the body can be cut,
 offset and written to STEP again. Such a body was refused, or as a tool could
@@ -141,12 +80,24 @@ keeps the round's contact with the deck as the radius varies (#1045).
 Uniting a thin pushed ring with a stepped shaft keeps the seam and
 rim of the inner wall separate where they nearly touch (#1041).
 
+Projecting a point onto a NURBS curve of many spans, and asking whether a point
+lies on a face's boundary, skip the spans that lie too far away to matter. Rays
+cast at a helical spring take about a third of the time (#1070).
+
 Intersecting a torus with a swept spline wall can find their tangent
 parallel even when the starting points lie on other branches (#1034).
 
 Short steps along a spline edge on a cylinder, or another surface with an axis,
 skip the exact angle test, as those along a line or a conic do. Drilling 36
 cross holes in a rod takes about 60% of the work (#1033).
+
+Asking whether a point lies inside a face with many holes looks only at the
+loops around it. A drawing of plates full of holes takes about a quarter of the
+time (#1070).
+
+A ray that grazes the outer rim of a torus within the tolerance always
+touches it there, so a drawing no longer shows scraps of an edge that lies
+behind a ring or a round, on the line of its outline (#1070).
 
 Two spline surfaces meeting along separate curves near a saddle no
 longer join those curves where the gap is smallest (#1029).
@@ -157,10 +108,17 @@ patch in either operand order (#1022).
 Fitting a cylinder cut can follow the curved branch when the first
 point lies just beyond a saddle on a spline patch (#1026).
 
+Intersecting a ray with a spline face now queries the surface's Bézier patch
+tree directly and reuses the solved surface parameters instead of projecting
+each crossing point back onto the surface (#1070).
+
 `overlap` and `meeting` find a solid whole inside another wherever it lies. A
 ray out through an edge or a corner of the outer one's mesh was counted twice, so
 some were called apart, and some in a void were called held. For the same reason
 `swept_contact` could pass over a wall when its ray touched an edge (#1024).
+
+Drawing a scene stops looking along a line of sight at the first face that
+hides the point, so scenes of stacked bodies are drawn sooner (#1070).
 
 Imprinting crosses the edges of each pair of contact faces, where one edge is a
 spline, and locates the pieces that may cut a face across where the face's
@@ -179,25 +137,67 @@ by one (#982).
 Fitting the intersection of two spline patches checks for drift across
 the curve where the patches cross at a shallow angle (#1021).
 
+Drawing outlines and evaluating surface derivatives on NURBS and other curved
+faces is faster (#1070).
+
+Drawings find where lines, circles and ellipses cross from their equations,
+not from their chords. A short stretch of an edge that a curved edge just
+covers is no longer drawn as visible, and many concentric rims seen face on
+are drawn more than 100 times faster (#1070).
+
+Drawings look for the edges near each edge in a tree of boxes instead of
+trying all of them, so a scene of thousands of small parts no longer spends
+its time on pairs that lie apart (#1070).
+
+Preparing rays on a body with both analytic and curved faces now meshes only the
+curved faces while bounding each analytic face with a single box, and prunes
+seed triangles in the plane across the ray before distance checks (#1070).
+
 `face_area` and `volume` keep a trim loop closed when a short edge runs
 close to a side of a spline patch but ends off it in parameters (#978).
+
+Intersecting a ray with a spline face is faster and allocates less, speeding up
+scene drawing and ray casting on curved bodies (#1070).
 
 `face_area` and `volume` close the gap from a spline trim to its vertex
 near a fold when the whole step stays within the linear tolerance, even
 where it crosses a knot of the surface (#1014).
 
+Intersecting a line or ray with an extruded spline face now skips profile spans
+outside the plane or ray range, reuses the profile crossing's surface
+parameters, and no longer reports a coplanar ray segment past the profile as
+lying on the surface (#1070).
+
+Drawings look for the crossings of two curves only where the two come near
+each other. Many concentric rims are drawn 50 to 200 times faster, and other
+long curves at fine tolerances up to 50 times faster (#1070).
+
+Drawing a scene with repeated congruent bodies now builds ray structures once
+per unique shape, prunes visibility queries through a view-space box tree of
+bodies, and avoids cloning bodies into a combined solid (#1070).
+
 When a tolerant STEP read replaces an edge's curve between two faces,
 it no longer uses the old curve's pcurves with the new parameter (#993).
+
+Drawing a scene now runs stroke extraction, face outline tracing, ray setup, and
+visibility checks across available threads while keeping identical output (#1070).
 
 `draw::scene` and `draw::hidden_lines` draw the outline of a spline face where
 it runs along a crease in the face, as on a lofted tube seen square to its plane
 of symmetry or a loft over a spline with a corner in it. It was left out (#974).
+
+Drawing scenes with curved spline faces traces and trims their outlines faster
+while keeping outline chains deterministic (#1070).
 
 `boolean::split_faces` cuts chosen faces of a solid where a sheet or another
 solid meets them and leaves the solid whole, so a later operation can work on
 part of a face. Each piece keeps its face's names, and faces not listed are not
 cut. It returns `SplitFaces`: the solid, and the input face each of its faces
 comes from (#665).
+
+Drawing a scene now looks for the places where its edges and outlines cross on
+all available threads. With ten cores, a drawing of many plates, blocks or
+housings takes between a half and a sixth of the time (#1070).
 
 Face integrals account for a short stretch held to a spline side even
 when the end of the trim's parameter table rounds just inside it (#979).

@@ -3012,6 +3012,55 @@ mod tests {
     }
 
     #[test]
+    fn stacked_blocks_visibility_matches_closed_form() {
+        // Five 6x6x2 blocks stacked along Z behind a 10x10x2 front block, viewed obliquely along
+        // (0.05, 0.05, -1). Every rear block lies completely behind the front block (0 visible
+        // length), while the front block exposes 9 of its 12 edges (6 edges of length 10 and 3
+        // edges of length 2 = 66 mm total visible length).
+        let mut bodies = Vec::new();
+        for i in 0..5 {
+            bodies.push(
+                primitive::block(
+                    &Frame::WORLD.translated(Vec3::new(2.0, 2.0, i as f64 * 5.0)),
+                    Vec3::new(6.0, 6.0, 2.0),
+                    &format!("b{i}"),
+                )
+                .unwrap(),
+            );
+        }
+        bodies.push(
+            primitive::block(
+                &Frame::WORLD.translated(Vec3::new(0.0, 0.0, 25.0)),
+                Vec3::new(10.0, 10.0, 2.0),
+                "front",
+            )
+            .unwrap(),
+        );
+        let refs: Vec<&Brep> = bodies.iter().collect();
+        let dir = Vec3::new(0.05, 0.05, -1.0).unit().unwrap();
+        let pieces = scene(&refs, dir, 0.05, false).unwrap();
+        let vis_len = |body_idx: usize| -> f64 {
+            pieces
+                .iter()
+                .filter(|p| p.body == body_idx && p.visible)
+                .map(|p| p.points.windows(2).map(|w| w[0].dist(w[1])).sum::<f64>())
+                .sum()
+        };
+        for i in 0..5 {
+            assert!(
+                vis_len(i) < 1e-6,
+                "rear body {i} should be fully hidden, got visible length {}",
+                vis_len(i)
+            );
+        }
+        assert!(
+            (vis_len(5) - 66.0).abs() < 1e-6,
+            "front body visible={}",
+            vis_len(5)
+        );
+    }
+
+    #[test]
     fn a_scene_canceled_at_its_second_poll_is_canceled() {
         let cube = primitive::block(&Frame::WORLD, Vec3::new(10.0, 10.0, 10.0), "cube").unwrap();
         let drawn = crate::ctx::draw::scene(
@@ -3108,6 +3157,30 @@ mod tests {
                 assert!(agree, "{d:?} at {t}: {found:?}, not {expected:?}");
             }
         }
+    }
+
+    #[test]
+    fn a_finer_tolerance_does_not_add_work_to_where_circles_and_ellipses_cross() {
+        let disc = |x: f64, z: f64, tilt: f64| {
+            let axis = Vec3::new(tilt, 0.0, 1.0);
+            let frame = Frame::new(Point3::new(x, 0.0, z), axis, Vec3::Y).unwrap();
+            primitive::cylinder(&frame, 100.0, 1.0, "disc").unwrap()
+        };
+        // Seen from above, the first two rims are concentric, and the others cross both.
+        let discs = [
+            disc(0.0, 0.0, 0.0),
+            disc(0.0, 200.0, 0.7),
+            disc(60.0, 400.0, 0.0),
+            disc(90.0, 600.0, -0.4),
+        ];
+        let work = |tolerance: f64| {
+            let ctx = Ctx::canceling_at(u64::MAX);
+            let seen = Vec::from_iter(&discs);
+            let pieces = scene_in(&ctx, &seen, -Vec3::Z, tolerance, false).unwrap();
+            (pieces.len(), ctx.polls())
+        };
+        let [coarse, fine] = [0.1, 1e-4].map(work);
+        assert_eq!(coarse, fine, "pieces and polls");
     }
 
     #[test]
@@ -3400,52 +3473,38 @@ mod tests {
         );
     }
 
-    #[test]
-    fn stacked_blocks_visibility_matches_closed_form() {
-        // Five 6x6x2 blocks stacked along Z behind a 10x10x2 front block, viewed obliquely along
-        // (0.05, 0.05, -1). Every rear block lies completely behind the front block (0 visible
-        // length), while the front block exposes 9 of its 12 edges (6 edges of length 10 and 3
-        // edges of length 2 = 66 mm total visible length).
-        let mut bodies = Vec::new();
-        for i in 0..5 {
-            bodies.push(
-                primitive::block(
-                    &Frame::WORLD.translated(Vec3::new(2.0, 2.0, i as f64 * 5.0)),
-                    Vec3::new(6.0, 6.0, 2.0),
-                    &format!("b{i}"),
-                )
-                .unwrap(),
-            );
-        }
-        bodies.push(
-            primitive::block(
-                &Frame::WORLD.translated(Vec3::new(0.0, 0.0, 25.0)),
-                Vec3::new(10.0, 10.0, 2.0),
-                "front",
-            )
-            .unwrap(),
-        );
-        let refs: Vec<&Brep> = bodies.iter().collect();
-        let dir = Vec3::new(0.05, 0.05, -1.0).unit().unwrap();
-        let pieces = scene(&refs, dir, 0.05, false).unwrap();
-        let vis_len = |body_idx: usize| -> f64 {
-            pieces
-                .iter()
-                .filter(|p| p.body == body_idx && p.visible)
-                .map(|p| p.points.windows(2).map(|w| w[0].dist(w[1])).sum::<f64>())
-                .sum()
+    /// `n` discs on each other from 300 mm in radius down by 1 mm each, so that seen from above
+    /// their rims are concentric circles.
+    fn terrace(n: usize) -> Vec<Brep> {
+        let disc = |i: usize| {
+            let frame = Frame::WORLD.translated(Vec3::Z * i as f64);
+            primitive::cylinder(&frame, 300.0 - i as f64, 1.0, "disc").unwrap()
         };
-        for i in 0..5 {
-            assert!(
-                vis_len(i) < 1e-6,
-                "rear body {i} should be fully hidden, got visible length {}",
-                vis_len(i)
-            );
-        }
+        (0..n).map(disc).collect()
+    }
+
+    #[test]
+    fn concentric_rims_do_not_compare_all_their_chords() {
+        let work = |n: usize| {
+            let discs = terrace(n);
+            let ctx = Ctx::canceling_at(u64::MAX);
+            let seen = Vec::from_iter(&discs);
+            let pieces = scene_in(&ctx, &seen, -Vec3::Z, 0.01, false).unwrap();
+            // Of each disc the lower rim lies just behind the upper one, and nothing covers them.
+            assert_eq!(pieces.len(), 2 * n);
+            for piece in &pieces {
+                let around: f64 = piece.points.windows(2).map(|w| w[0].dist(w[1])).sum();
+                let circle = TAU * (300.0 - piece.body as f64);
+                assert!((around - circle).abs() <= 0.1, "{around} of {circle} mm");
+                assert!(piece.visible);
+            }
+            // Without the one for each rim against each other.
+            ctx.polls() - (2 * n * (2 * n - 1)) as u64
+        };
+        let [few, many] = [8, 16].map(work);
         assert!(
-            (vis_len(5) - 66.0).abs() < 1e-6,
-            "front body visible={}",
-            vis_len(5)
+            2 * many <= 5 * few,
+            "8 discs take {few} more polls than pairs and 16 take {many}"
         );
     }
 
@@ -4161,64 +4220,5 @@ mod tests {
                 ctx.polls()
             );
         }
-    }
-
-    /// `n` discs on each other from 300 mm in radius down by 1 mm each, so that seen from above
-    /// their rims are concentric circles.
-    fn terrace(n: usize) -> Vec<Brep> {
-        let disc = |i: usize| {
-            let frame = Frame::WORLD.translated(Vec3::Z * i as f64);
-            primitive::cylinder(&frame, 300.0 - i as f64, 1.0, "disc").unwrap()
-        };
-        (0..n).map(disc).collect()
-    }
-
-    #[test]
-    fn concentric_rims_do_not_compare_all_their_chords() {
-        let work = |n: usize| {
-            let discs = terrace(n);
-            let ctx = Ctx::canceling_at(u64::MAX);
-            let seen = Vec::from_iter(&discs);
-            let pieces = scene_in(&ctx, &seen, -Vec3::Z, 0.01, false).unwrap();
-            // Of each disc the lower rim lies just behind the upper one, and nothing covers them.
-            assert_eq!(pieces.len(), 2 * n);
-            for piece in &pieces {
-                let around: f64 = piece.points.windows(2).map(|w| w[0].dist(w[1])).sum();
-                let circle = TAU * (300.0 - piece.body as f64);
-                assert!((around - circle).abs() <= 0.1, "{around} of {circle} mm");
-                assert!(piece.visible);
-            }
-            // Without the one for each rim against each other.
-            ctx.polls() - (2 * n * (2 * n - 1)) as u64
-        };
-        let [few, many] = [8, 16].map(work);
-        assert!(
-            2 * many <= 5 * few,
-            "8 discs take {few} more polls than pairs and 16 take {many}"
-        );
-    }
-
-    #[test]
-    fn a_finer_tolerance_does_not_add_work_to_where_circles_and_ellipses_cross() {
-        let disc = |x: f64, z: f64, tilt: f64| {
-            let axis = Vec3::new(tilt, 0.0, 1.0);
-            let frame = Frame::new(Point3::new(x, 0.0, z), axis, Vec3::Y).unwrap();
-            primitive::cylinder(&frame, 100.0, 1.0, "disc").unwrap()
-        };
-        // Seen from above, the first two rims are concentric, and the others cross both.
-        let discs = [
-            disc(0.0, 0.0, 0.0),
-            disc(0.0, 200.0, 0.7),
-            disc(60.0, 400.0, 0.0),
-            disc(90.0, 600.0, -0.4),
-        ];
-        let work = |tolerance: f64| {
-            let ctx = Ctx::canceling_at(u64::MAX);
-            let seen = Vec::from_iter(&discs);
-            let pieces = scene_in(&ctx, &seen, -Vec3::Z, tolerance, false).unwrap();
-            (pieces.len(), ctx.polls())
-        };
-        let [coarse, fine] = [0.1, 1e-4].map(work);
-        assert_eq!(coarse, fine, "pieces and polls");
     }
 }

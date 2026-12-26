@@ -2322,6 +2322,155 @@ mod tests {
         }
     }
 
+    #[test]
+    fn on_boundary_pins_bspline_nurbs_and_intersection_edges() {
+        use crate::geom::{BSpline, Cylinder, IntersectionCurve, NurbsCurve, Plane};
+
+        // 1) Multi-span BSpline loop on the xy plane (circle of radius 10 interpolated by 40 pts).
+        let b_pts: Vec<Vec3> = (0..40)
+            .map(|i| {
+                let a = TAU * i as f64 / 40.0;
+                Vec3::new(10.0 * a.cos(), 10.0 * a.sin(), 0.0)
+            })
+            .collect();
+        let bspline = BSpline::interpolate_periodic(&b_pts).unwrap();
+        let (bt0, bt1) = bspline.domain();
+        let b_curve = Curve::BSpline(bspline);
+        let b_start = b_curve.eval(bt0);
+        let plane = Surface::Plane(Plane {
+            frame: Frame::WORLD,
+        });
+        let b_dom = Domain::new(
+            plane.clone(),
+            false,
+            vec![vec![Trim {
+                piece: 0,
+                forward: true,
+                curve: Some(Rc::new(b_curve.clone())),
+                pole: Vec3::ZERO,
+                t0: bt0,
+                t1: bt1,
+                map: UvMap::Projected,
+                uv0: Vec2::new(b_start.x, b_start.y),
+                uv1: Vec2::new(b_start.x, b_start.y),
+                v0: 0,
+                v1: 0,
+            }]],
+        );
+
+        // 2) Multi-span rational NURBS circle of radius 6 with 24 spans (> 16).
+        let arcs = 24usize;
+        let half = std::f64::consts::PI / arcs as f64;
+        let w = half.cos();
+        let r = 6.0;
+        let rm = r / w;
+        let mut ctrl = Vec::with_capacity(2 * arcs + 1);
+        let mut weights = Vec::with_capacity(2 * arcs + 1);
+        for i in 0..arcs {
+            let a0 = TAU * i as f64 / arcs as f64;
+            let am = a0 + half;
+            ctrl.push(Vec3::new(r * a0.cos(), r * a0.sin(), 0.0));
+            weights.push(1.0);
+            ctrl.push(Vec3::new(rm * am.cos(), rm * am.sin(), 0.0));
+            weights.push(w);
+        }
+        ctrl.push(Vec3::new(r, 0.0, 0.0));
+        weights.push(1.0);
+        let mut knots = vec![0.0, 0.0, 0.0];
+        for i in 1..arcs {
+            knots.push(i as f64);
+            knots.push(i as f64);
+        }
+        knots.extend([arcs as f64; 3]);
+        let nurbs = NurbsCurve::new(2, knots, ctrl, Some(weights)).unwrap();
+        let (nt0, nt1) = nurbs.domain();
+        let n_curve = Curve::Nurbs(Box::new(nurbs));
+        let n_start = n_curve.eval(nt0);
+        let n_dom = Domain::new(
+            plane,
+            false,
+            vec![vec![Trim {
+                piece: 0,
+                forward: true,
+                curve: Some(Rc::new(n_curve.clone())),
+                pole: Vec3::ZERO,
+                t0: nt0,
+                t1: nt1,
+                map: UvMap::Projected,
+                uv0: Vec2::new(n_start.x, n_start.y),
+                uv1: Vec2::new(n_start.x, n_start.y),
+                v0: 0,
+                v1: 0,
+            }]],
+        );
+
+        // 3) Real IntersectionCurve between two orthogonal cylinders (radius 5 along Z, radius 3 along X).
+        let cyl_z = Surface::Cylinder(Cylinder {
+            frame: Frame::WORLD,
+            radius: 5.0,
+        });
+        let cyl_x = Surface::Cylinder(Cylinder {
+            frame: Frame::new(Point3::ZERO, Vec3::X, Vec3::Y).unwrap(),
+            radius: 3.0,
+        });
+        let ic_pts: Vec<Vec3> = (0..40)
+            .map(|i| {
+                let a = TAU * i as f64 / 40.0;
+                let y = 3.0 * a.cos();
+                let z = 3.0 * a.sin();
+                let x = (25.0 - y * y).sqrt();
+                Vec3::new(x, y, z)
+            })
+            .collect();
+        let ic = IntersectionCurve::fit(&ic_pts, cyl_z.clone(), cyl_x, true).unwrap();
+        let (it0, it1) = ic.approx.domain();
+        let i_curve = Curve::Intersection(Box::new(ic));
+        let i_start = cyl_z.project(i_curve.eval(it0));
+        let i_dom = Domain::new(
+            cyl_z,
+            false,
+            vec![vec![Trim {
+                piece: 0,
+                forward: true,
+                curve: Some(Rc::new(i_curve.clone())),
+                pole: Vec3::ZERO,
+                t0: it0,
+                t1: it1,
+                map: UvMap::Projected,
+                uv0: i_start,
+                uv1: i_start,
+                v0: 0,
+                v1: 0,
+            }]],
+        );
+
+        for (name, dom, curve, t0, t1) in [
+            ("bspline", &b_dom, &b_curve, bt0, bt1),
+            ("nurbs", &n_dom, &n_curve, nt0, nt1),
+            ("intersection", &i_dom, &i_curve, it0, it1),
+        ] {
+            for k in 0..16 {
+                let t = t0 + (t1 - t0) * (k as f64 + 0.31) / 16.0;
+                let on = curve.eval(t);
+                let (_, tan) = curve.d1(t);
+                let perp = tan.any_perpendicular();
+                assert!(dom.on_boundary(on), "{name}: exact point at t={t}");
+                assert!(
+                    dom.on_boundary(on + perp * (0.4 * tol::LINEAR)),
+                    "{name}: inside tol at t={t}"
+                );
+                assert!(
+                    !dom.on_boundary(on + perp * (3.0 * tol::LINEAR)),
+                    "{name}: outside tol at t={t}"
+                );
+                assert!(
+                    !dom.on_boundary(on + perp * 0.5),
+                    "{name}: far point at t={t}"
+                );
+            }
+        }
+    }
+
     /// The grid's answer is the least distance over every segment, for points inside the
     /// segments' box, on it and well outside it.
     #[test]
@@ -2710,6 +2859,203 @@ mod tests {
         })
     }
 
+    #[test]
+    fn domain_winding_matches_closed_form_across_many_loops_vertices_and_flat_edges() {
+        use crate::profile::{NamedSegment as S, Profile, ProfileLoop};
+        use std::f64::consts::PI;
+
+        // Non-convex outer loop with a horizontal U-notch at y = 20 between x = 30 and x = 50,
+        // plus 52 interior holes (26 circular, 26 square) so there are 53 loops (> 16).
+        let outer = [
+            Vec2::new(0.0, 0.0),
+            Vec2::new(80.0, 0.0),
+            Vec2::new(80.0, 80.0),
+            Vec2::new(50.0, 80.0),
+            Vec2::new(50.0, 20.0),
+            Vec2::new(30.0, 20.0),
+            Vec2::new(30.0, 80.0),
+            Vec2::new(0.0, 80.0),
+        ];
+        let mut loops = Vec::with_capacity(53);
+        loops.push(ProfileLoop {
+            segments: (0..outer.len())
+                .map(|i| S::line(outer[i], outer[(i + 1) % outer.len()], &format!("o{i}")))
+                .collect(),
+        });
+        let mut circles = Vec::new();
+        let mut squares = Vec::new();
+        for iy in 0..8 {
+            for ix in 0..8 {
+                let c = Vec2::new(5.0 + ix as f64 * 10.0, 5.0 + iy as f64 * 10.0);
+                // Keep holes clear of the U-notch cutout [30, 50] x [20, 80].
+                if c.x >= 28.0 && c.x <= 52.0 && c.y >= 18.0 {
+                    continue;
+                }
+                if (ix + iy) % 2 == 0 {
+                    circles.push((c, 2.0));
+                    loops.push(ProfileLoop {
+                        segments: vec![
+                            S::arc(c, 2.0, 0.0, -PI, &format!("h_{ix}_{iy}_a")),
+                            S::arc(c, 2.0, -PI, -PI, &format!("h_{ix}_{iy}_b")),
+                        ],
+                    });
+                } else {
+                    let s = 1.5;
+                    squares.push((c, s));
+                    let q = [
+                        c + Vec2::new(-s, -s),
+                        c + Vec2::new(-s, s),
+                        c + Vec2::new(s, s),
+                        c + Vec2::new(s, -s),
+                    ];
+                    loops.push(ProfileLoop {
+                        segments: (0..4)
+                            .map(|i| S::line(q[i], q[(i + 1) % 4], &format!("r_{ix}_{iy}_{i}")))
+                            .collect(),
+                    });
+                }
+            }
+        }
+        assert!(loops.len() > 40);
+        let plate = crate::sweep::extrude(&Profile { loops }, &Frame::WORLD, 4.0, "plate").unwrap();
+        let face = plate
+            .face_ids()
+            .find(|&f| {
+                plate.face(f).loops.len() > 40
+                    && matches!(plate.face(f).surface, Surface::Plane(ref p) if p.frame.origin.z.abs() < 1e-6)
+            })
+            .unwrap();
+        let dom = crate::boolean::face_domain(&plate, face);
+
+        // Closed-form inside predicate for the bottom face (normal -Z, so outer loop is CW in
+        // plane UV or reversed by the face's orientation; magnitude of winding is 1 inside, 0 out).
+        let in_shape = |uv: Vec2| -> bool {
+            let in_outer = uv.x > 0.0
+                && uv.x < 80.0
+                && uv.y > 0.0
+                && uv.y < 80.0
+                && !(uv.x >= 30.0 && uv.x <= 50.0 && uv.y >= 20.0);
+            if !in_outer {
+                return false;
+            }
+            if circles.iter().any(|&(c, r)| uv.dist(c) <= r) {
+                return false;
+            }
+            if squares
+                .iter()
+                .any(|&(c, s)| (uv.x - c.x).abs() <= s && (uv.y - c.y).abs() <= s)
+            {
+                return false;
+            }
+            true
+        };
+
+        // Dense grid across the plate and outside it.
+        for iy in -2..=82 {
+            for ix in -2..=82 {
+                let uv = Vec2::new(ix as f64 + 0.13, iy as f64 + 0.29);
+                let w = dom.winding(uv);
+                assert_eq!(w, dom.winding_clear(uv).0, "grid mismatch at {uv:?}");
+                assert_eq!(w != 0, in_shape(uv), "closed-form mismatch at {uv:?}");
+            }
+        }
+
+        // Points collinear with horizontal edges (square hole tops/bottoms, outer top/bottom, and
+        // the reflex U-notch floor at y = 20) and level with convex/reflex vertices, plus +/-1e-13.
+        let levels = [
+            0.0,
+            3.5,
+            5.0,
+            6.5,
+            13.5,
+            15.0,
+            16.5,
+            20.0,
+            20.0 - 1e-13,
+            20.0 + 1e-13,
+            25.0,
+            75.0,
+            80.0,
+        ];
+        let xs = [
+            -5.0, 0.0, 2.0, 5.0, 10.0, 15.0, 25.0, 30.0, 40.0, 50.0, 55.0, 75.0, 80.0, 85.0,
+        ];
+        for &y in &levels {
+            for &x in &xs {
+                let uv = Vec2::new(x, y);
+                let p = dom.surface.eval(uv.x, uv.y);
+                if !dom.on_boundary(p) {
+                    let w = dom.winding(uv);
+                    assert_eq!(w, dom.winding_clear(uv).0, "level mismatch at {uv:?}");
+                }
+            }
+        }
+
+        // Open/seam loop on a periodic surface (cylinder wall) matches winding_clear too.
+        let cyl = crate::primitive::cylinder(&Frame::WORLD, 10.0, 12.0, "cyl").unwrap();
+        let wall = cyl
+            .face_ids()
+            .find(|&f| matches!(cyl.face(f).surface, Surface::Cylinder(_)))
+            .unwrap();
+        let cdom = crate::boolean::face_domain(&cyl, wall);
+        for iu in -1..=7 {
+            for iv in -1..=5 {
+                let uv = Vec2::new(iu as f64 * 1.1, iv as f64 * 3.0 + 0.5);
+                assert_eq!(
+                    cdom.winding(uv),
+                    cdom.winding_clear(uv).0,
+                    "cylinder mismatch at {uv:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn domain_winding_skips_far_curved_holes_without_building_chord_mids() {
+        use crate::profile::{NamedSegment as S, Profile, ProfileLoop};
+        use std::f64::consts::PI;
+
+        let mut loops = Vec::with_capacity(65);
+        let corners = [
+            Vec2::new(0.0, 0.0),
+            Vec2::new(80.0, 0.0),
+            Vec2::new(80.0, 80.0),
+            Vec2::new(0.0, 80.0),
+        ];
+        loops.push(ProfileLoop {
+            segments: (0..4)
+                .map(|i| S::line(corners[i], corners[(i + 1) % 4], &format!("e{i}")))
+                .collect(),
+        });
+        for iy in 0..8 {
+            for ix in 0..8 {
+                let c = Vec2::new(5.0 + ix as f64 * 10.0, 5.0 + iy as f64 * 10.0);
+                loops.push(ProfileLoop {
+                    segments: vec![
+                        S::arc(c, 1.5, 0.0, -PI, &format!("c_{ix}_{iy}_a")),
+                        S::arc(c, 1.5, -PI, -PI, &format!("c_{ix}_{iy}_b")),
+                    ],
+                });
+            }
+        }
+        let plate = crate::sweep::extrude(&Profile { loops }, &Frame::WORLD, 4.0, "plate").unwrap();
+        let face = plate
+            .face_ids()
+            .find(|&f| {
+                plate.face(f).loops.len() == 65
+                    && matches!(plate.face(f).surface, Surface::Plane(ref p) if (p.frame.origin.z - 4.0).abs() < 1e-6)
+            })
+            .unwrap();
+        let dom = crate::boolean::face_domain(&plate, face);
+        // Query points clear of every circular hole's reach box: inside (10, 10) and outside (-5, 40).
+        assert_eq!(dom.winding(Vec2::new(10.0, 10.0)), 1);
+        assert_eq!(dom.winding(Vec2::new(-5.0, 40.0)), 0);
+        assert!(
+            dom.mids.get().is_none(),
+            "pruned straight-loop winding should not build curved chord midpoints"
+        );
+    }
+
     /// The tree over a face of many loops' boxes finds what reading every box finds, to the bit
     /// of the sum: at each loop's own probe, at random points over the face and past it, and at
     /// points on the loops' boxes' edges, with each loop left out in turn.
@@ -2981,352 +3327,6 @@ mod tests {
         assert!(
             wide >= 400,
             "{wide} of 450 discs a fifth of the way to the outline"
-        );
-    }
-
-    #[test]
-    fn on_boundary_pins_bspline_nurbs_and_intersection_edges() {
-        use crate::geom::{BSpline, Cylinder, IntersectionCurve, NurbsCurve, Plane};
-
-        // 1) Multi-span BSpline loop on the xy plane (circle of radius 10 interpolated by 40 pts).
-        let b_pts: Vec<Vec3> = (0..40)
-            .map(|i| {
-                let a = TAU * i as f64 / 40.0;
-                Vec3::new(10.0 * a.cos(), 10.0 * a.sin(), 0.0)
-            })
-            .collect();
-        let bspline = BSpline::interpolate_periodic(&b_pts).unwrap();
-        let (bt0, bt1) = bspline.domain();
-        let b_curve = Curve::BSpline(bspline);
-        let b_start = b_curve.eval(bt0);
-        let plane = Surface::Plane(Plane {
-            frame: Frame::WORLD,
-        });
-        let b_dom = Domain::new(
-            plane.clone(),
-            false,
-            vec![vec![Trim {
-                piece: 0,
-                forward: true,
-                curve: Some(Rc::new(b_curve.clone())),
-                pole: Vec3::ZERO,
-                t0: bt0,
-                t1: bt1,
-                map: UvMap::Projected,
-                uv0: Vec2::new(b_start.x, b_start.y),
-                uv1: Vec2::new(b_start.x, b_start.y),
-                v0: 0,
-                v1: 0,
-            }]],
-        );
-
-        // 2) Multi-span rational NURBS circle of radius 6 with 24 spans (> 16).
-        let arcs = 24usize;
-        let half = std::f64::consts::PI / arcs as f64;
-        let w = half.cos();
-        let r = 6.0;
-        let rm = r / w;
-        let mut ctrl = Vec::with_capacity(2 * arcs + 1);
-        let mut weights = Vec::with_capacity(2 * arcs + 1);
-        for i in 0..arcs {
-            let a0 = TAU * i as f64 / arcs as f64;
-            let am = a0 + half;
-            ctrl.push(Vec3::new(r * a0.cos(), r * a0.sin(), 0.0));
-            weights.push(1.0);
-            ctrl.push(Vec3::new(rm * am.cos(), rm * am.sin(), 0.0));
-            weights.push(w);
-        }
-        ctrl.push(Vec3::new(r, 0.0, 0.0));
-        weights.push(1.0);
-        let mut knots = vec![0.0, 0.0, 0.0];
-        for i in 1..arcs {
-            knots.push(i as f64);
-            knots.push(i as f64);
-        }
-        knots.extend([arcs as f64; 3]);
-        let nurbs = NurbsCurve::new(2, knots, ctrl, Some(weights)).unwrap();
-        let (nt0, nt1) = nurbs.domain();
-        let n_curve = Curve::Nurbs(Box::new(nurbs));
-        let n_start = n_curve.eval(nt0);
-        let n_dom = Domain::new(
-            plane,
-            false,
-            vec![vec![Trim {
-                piece: 0,
-                forward: true,
-                curve: Some(Rc::new(n_curve.clone())),
-                pole: Vec3::ZERO,
-                t0: nt0,
-                t1: nt1,
-                map: UvMap::Projected,
-                uv0: Vec2::new(n_start.x, n_start.y),
-                uv1: Vec2::new(n_start.x, n_start.y),
-                v0: 0,
-                v1: 0,
-            }]],
-        );
-
-        // 3) Real IntersectionCurve between two orthogonal cylinders (radius 5 along Z, radius 3 along X).
-        let cyl_z = Surface::Cylinder(Cylinder {
-            frame: Frame::WORLD,
-            radius: 5.0,
-        });
-        let cyl_x = Surface::Cylinder(Cylinder {
-            frame: Frame::new(Point3::ZERO, Vec3::X, Vec3::Y).unwrap(),
-            radius: 3.0,
-        });
-        let ic_pts: Vec<Vec3> = (0..40)
-            .map(|i| {
-                let a = TAU * i as f64 / 40.0;
-                let y = 3.0 * a.cos();
-                let z = 3.0 * a.sin();
-                let x = (25.0 - y * y).sqrt();
-                Vec3::new(x, y, z)
-            })
-            .collect();
-        let ic = IntersectionCurve::fit(&ic_pts, cyl_z.clone(), cyl_x, true).unwrap();
-        let (it0, it1) = ic.approx.domain();
-        let i_curve = Curve::Intersection(Box::new(ic));
-        let i_start = cyl_z.project(i_curve.eval(it0));
-        let i_dom = Domain::new(
-            cyl_z,
-            false,
-            vec![vec![Trim {
-                piece: 0,
-                forward: true,
-                curve: Some(Rc::new(i_curve.clone())),
-                pole: Vec3::ZERO,
-                t0: it0,
-                t1: it1,
-                map: UvMap::Projected,
-                uv0: i_start,
-                uv1: i_start,
-                v0: 0,
-                v1: 0,
-            }]],
-        );
-
-        for (name, dom, curve, t0, t1) in [
-            ("bspline", &b_dom, &b_curve, bt0, bt1),
-            ("nurbs", &n_dom, &n_curve, nt0, nt1),
-            ("intersection", &i_dom, &i_curve, it0, it1),
-        ] {
-            for k in 0..16 {
-                let t = t0 + (t1 - t0) * (k as f64 + 0.31) / 16.0;
-                let on = curve.eval(t);
-                let (_, tan) = curve.d1(t);
-                let perp = tan.any_perpendicular();
-                assert!(dom.on_boundary(on), "{name}: exact point at t={t}");
-                assert!(
-                    dom.on_boundary(on + perp * (0.4 * tol::LINEAR)),
-                    "{name}: inside tol at t={t}"
-                );
-                assert!(
-                    !dom.on_boundary(on + perp * (3.0 * tol::LINEAR)),
-                    "{name}: outside tol at t={t}"
-                );
-                assert!(
-                    !dom.on_boundary(on + perp * 0.5),
-                    "{name}: far point at t={t}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn domain_winding_matches_closed_form_across_many_loops_vertices_and_flat_edges() {
-        use crate::profile::{NamedSegment as S, Profile, ProfileLoop};
-        use std::f64::consts::PI;
-
-        // Non-convex outer loop with a horizontal U-notch at y = 20 between x = 30 and x = 50,
-        // plus 52 interior holes (26 circular, 26 square) so there are 53 loops (> 16).
-        let outer = [
-            Vec2::new(0.0, 0.0),
-            Vec2::new(80.0, 0.0),
-            Vec2::new(80.0, 80.0),
-            Vec2::new(50.0, 80.0),
-            Vec2::new(50.0, 20.0),
-            Vec2::new(30.0, 20.0),
-            Vec2::new(30.0, 80.0),
-            Vec2::new(0.0, 80.0),
-        ];
-        let mut loops = Vec::with_capacity(53);
-        loops.push(ProfileLoop {
-            segments: (0..outer.len())
-                .map(|i| S::line(outer[i], outer[(i + 1) % outer.len()], &format!("o{i}")))
-                .collect(),
-        });
-        let mut circles = Vec::new();
-        let mut squares = Vec::new();
-        for iy in 0..8 {
-            for ix in 0..8 {
-                let c = Vec2::new(5.0 + ix as f64 * 10.0, 5.0 + iy as f64 * 10.0);
-                // Keep holes clear of the U-notch cutout [30, 50] x [20, 80].
-                if c.x >= 28.0 && c.x <= 52.0 && c.y >= 18.0 {
-                    continue;
-                }
-                if (ix + iy) % 2 == 0 {
-                    circles.push((c, 2.0));
-                    loops.push(ProfileLoop {
-                        segments: vec![
-                            S::arc(c, 2.0, 0.0, -PI, &format!("h_{ix}_{iy}_a")),
-                            S::arc(c, 2.0, -PI, -PI, &format!("h_{ix}_{iy}_b")),
-                        ],
-                    });
-                } else {
-                    let s = 1.5;
-                    squares.push((c, s));
-                    let q = [
-                        c + Vec2::new(-s, -s),
-                        c + Vec2::new(-s, s),
-                        c + Vec2::new(s, s),
-                        c + Vec2::new(s, -s),
-                    ];
-                    loops.push(ProfileLoop {
-                        segments: (0..4)
-                            .map(|i| S::line(q[i], q[(i + 1) % 4], &format!("r_{ix}_{iy}_{i}")))
-                            .collect(),
-                    });
-                }
-            }
-        }
-        assert!(loops.len() > 40);
-        let plate = crate::sweep::extrude(&Profile { loops }, &Frame::WORLD, 4.0, "plate").unwrap();
-        let face = plate
-            .face_ids()
-            .find(|&f| {
-                plate.face(f).loops.len() > 40
-                    && matches!(plate.face(f).surface, Surface::Plane(ref p) if p.frame.origin.z.abs() < 1e-6)
-            })
-            .unwrap();
-        let dom = crate::boolean::face_domain(&plate, face);
-
-        // Closed-form inside predicate for the bottom face (normal -Z, so outer loop is CW in
-        // plane UV or reversed by the face's orientation; magnitude of winding is 1 inside, 0 out).
-        let in_shape = |uv: Vec2| -> bool {
-            let in_outer = uv.x > 0.0
-                && uv.x < 80.0
-                && uv.y > 0.0
-                && uv.y < 80.0
-                && !(uv.x >= 30.0 && uv.x <= 50.0 && uv.y >= 20.0);
-            if !in_outer {
-                return false;
-            }
-            if circles.iter().any(|&(c, r)| uv.dist(c) <= r) {
-                return false;
-            }
-            if squares
-                .iter()
-                .any(|&(c, s)| (uv.x - c.x).abs() <= s && (uv.y - c.y).abs() <= s)
-            {
-                return false;
-            }
-            true
-        };
-
-        // Dense grid across the plate and outside it.
-        for iy in -2..=82 {
-            for ix in -2..=82 {
-                let uv = Vec2::new(ix as f64 + 0.13, iy as f64 + 0.29);
-                let w = dom.winding(uv);
-                assert_eq!(w, dom.winding_clear(uv).0, "grid mismatch at {uv:?}");
-                assert_eq!(w != 0, in_shape(uv), "closed-form mismatch at {uv:?}");
-            }
-        }
-
-        // Points collinear with horizontal edges (square hole tops/bottoms, outer top/bottom, and
-        // the reflex U-notch floor at y = 20) and level with convex/reflex vertices, plus +/-1e-13.
-        let levels = [
-            0.0,
-            3.5,
-            5.0,
-            6.5,
-            13.5,
-            15.0,
-            16.5,
-            20.0,
-            20.0 - 1e-13,
-            20.0 + 1e-13,
-            25.0,
-            75.0,
-            80.0,
-        ];
-        let xs = [
-            -5.0, 0.0, 2.0, 5.0, 10.0, 15.0, 25.0, 30.0, 40.0, 50.0, 55.0, 75.0, 80.0, 85.0,
-        ];
-        for &y in &levels {
-            for &x in &xs {
-                let uv = Vec2::new(x, y);
-                let p = dom.surface.eval(uv.x, uv.y);
-                if !dom.on_boundary(p) {
-                    let w = dom.winding(uv);
-                    assert_eq!(w, dom.winding_clear(uv).0, "level mismatch at {uv:?}");
-                }
-            }
-        }
-
-        // Open/seam loop on a periodic surface (cylinder wall) matches winding_clear too.
-        let cyl = crate::primitive::cylinder(&Frame::WORLD, 10.0, 12.0, "cyl").unwrap();
-        let wall = cyl
-            .face_ids()
-            .find(|&f| matches!(cyl.face(f).surface, Surface::Cylinder(_)))
-            .unwrap();
-        let cdom = crate::boolean::face_domain(&cyl, wall);
-        for iu in -1..=7 {
-            for iv in -1..=5 {
-                let uv = Vec2::new(iu as f64 * 1.1, iv as f64 * 3.0 + 0.5);
-                assert_eq!(
-                    cdom.winding(uv),
-                    cdom.winding_clear(uv).0,
-                    "cylinder mismatch at {uv:?}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn domain_winding_skips_far_curved_holes_without_building_chord_mids() {
-        use crate::profile::{NamedSegment as S, Profile, ProfileLoop};
-        use std::f64::consts::PI;
-
-        let mut loops = Vec::with_capacity(65);
-        let corners = [
-            Vec2::new(0.0, 0.0),
-            Vec2::new(80.0, 0.0),
-            Vec2::new(80.0, 80.0),
-            Vec2::new(0.0, 80.0),
-        ];
-        loops.push(ProfileLoop {
-            segments: (0..4)
-                .map(|i| S::line(corners[i], corners[(i + 1) % 4], &format!("e{i}")))
-                .collect(),
-        });
-        for iy in 0..8 {
-            for ix in 0..8 {
-                let c = Vec2::new(5.0 + ix as f64 * 10.0, 5.0 + iy as f64 * 10.0);
-                loops.push(ProfileLoop {
-                    segments: vec![
-                        S::arc(c, 1.5, 0.0, -PI, &format!("c_{ix}_{iy}_a")),
-                        S::arc(c, 1.5, -PI, -PI, &format!("c_{ix}_{iy}_b")),
-                    ],
-                });
-            }
-        }
-        let plate = crate::sweep::extrude(&Profile { loops }, &Frame::WORLD, 4.0, "plate").unwrap();
-        let face = plate
-            .face_ids()
-            .find(|&f| {
-                plate.face(f).loops.len() == 65
-                    && matches!(plate.face(f).surface, Surface::Plane(ref p) if (p.frame.origin.z - 4.0).abs() < 1e-6)
-            })
-            .unwrap();
-        let dom = crate::boolean::face_domain(&plate, face);
-        // Query points clear of every circular hole's reach box: inside (10, 10) and outside (-5, 40).
-        assert_eq!(dom.winding(Vec2::new(10.0, 10.0)), 1);
-        assert_eq!(dom.winding(Vec2::new(-5.0, 40.0)), 0);
-        assert!(
-            dom.mids.get().is_none(),
-            "pruned straight-loop winding should not build curved chord midpoints"
         );
     }
 
