@@ -3931,6 +3931,94 @@ mod tests {
             let got = scene_with_workers(&Ctx::NONE, &bodies, dir, 0.05, true, workers).unwrap();
             assert_same_pieces(&multi_1, &got, &format!("multi workers={workers}"));
         }
+
+        // Two layers of 12 bars across each other, a third that all but repeats the first, and
+        // discs over and under them: thousands of crossings, many of them equal or nearly so.
+        let bar = |k: usize, z: f64, along_x: bool, off: f64| {
+            let at = 3.0 * k as f64 + off;
+            let (origin, size) = if along_x {
+                (Vec3::new(-2.0, at, z), Vec3::new(38.0, 1.5, 1.0))
+            } else {
+                (Vec3::new(at, -2.0, z), Vec3::new(1.5, 38.0, 1.0))
+            };
+            primitive::block(&Frame::WORLD.translated(origin), size, "bar").unwrap()
+        };
+        let mut net: Vec<Brep> = (0..12)
+            .flat_map(|k| {
+                let off = 1e-11 * k as f64;
+                [
+                    bar(k, 0.0, true, 0.0),
+                    bar(k, 2.0, false, 0.0),
+                    bar(k, 4.0, true, off),
+                ]
+            })
+            .collect();
+        for (x, y, z, r) in [
+            (12.0, 14.0, 6.0, 9.0),
+            (22.0, 20.0, -3.0, 11.0),
+            (17.0, 17.0, 8.0, 9.0),
+        ] {
+            let frame = Frame::WORLD.translated(Vec3::new(x, y, z));
+            net.push(primitive::cylinder(&frame, r, 1.0, "disc").unwrap());
+        }
+        let refs: Vec<&Brep> = net.iter().collect();
+        for d in [-Vec3::Z, dir] {
+            let one = scene_with_workers(&Ctx::NONE, &refs, d, 0.05, true, 1).unwrap();
+            for workers in [2usize, 3, 8] {
+                let got = scene_with_workers(&Ctx::NONE, &refs, d, 0.05, true, workers).unwrap();
+                assert_same_pieces(&one, &got, &format!("net along {d:?} workers={workers}"));
+            }
+        }
+    }
+
+    #[test]
+    fn bars_between_two_discs_are_hidden_by_one_and_hide_the_rim_of_the_other() {
+        // Seen from above, 25 bars 0.5 wide run along x between a disc over them and one under.
+        let (over, under, half) = (20.0, 19.0, 0.25);
+        let rows: Vec<f64> = (-12..=12).map(|k| 1.5 * k as f64).collect();
+        let mut bodies: Vec<Brep> = rows
+            .iter()
+            .map(|y| {
+                let corner = Frame::WORLD.translated(Vec3::new(-50.0, y - half, 0.0));
+                primitive::block(&corner, Vec3::new(100.0, 2.0 * half, 1.0), "bar").unwrap()
+            })
+            .collect();
+        for (x, z, r) in [(-25.0, 2.0, over), (25.0, -2.0, under)] {
+            let frame = Frame::WORLD.translated(Vec3::new(x, 0.0, z));
+            bodies.push(primitive::cylinder(&frame, r, 1.0, "disc").unwrap());
+        }
+        let refs: Vec<&Brep> = bodies.iter().collect();
+        let pieces = scene(&refs, -Vec3::Z, 0.05, false).unwrap();
+        // The length seen of the curves of `body` that run at height `z` and at `y`, if given.
+        let seen = |body: usize, z: f64, y: Option<f64>| -> f64 {
+            let on =
+                |q: &Point3| (q.z - z).abs() < 1e-9 && y.is_none_or(|y| (q.y - y).abs() < 1e-9);
+            pieces
+                .iter()
+                .filter(|p| p.body == body && p.visible && p.points.iter().all(on))
+                .map(|p| match &p.curve {
+                    Some((Curve::Circle(c), a, b)) => c.radius * (b - a).abs(),
+                    _ => p.points.windows(2).map(|w| w[0].dist(w[1])).sum(),
+                })
+                .sum()
+        };
+        for (i, y) in rows.iter().enumerate() {
+            for side in [y - half, y + half] {
+                let expected = 100.0 - 2.0 * (over * over - side * side).sqrt();
+                let got = seen(i, 1.0, Some(side));
+                assert!(
+                    (got - expected).abs() < 1e-9,
+                    "bar {i}: {got}, not {expected}"
+                );
+            }
+        }
+        // Each bar hides the rim under it twice.
+        let hidden: f64 = rows
+            .iter()
+            .map(|y| 2.0 * under * (((y + half) / under).asin() - ((y - half) / under).asin()))
+            .sum();
+        let (got, expected) = (seen(rows.len() + 1, -1.0, None), TAU * under - hidden);
+        assert!((got - expected).abs() < 1e-9, "rim: {got}, not {expected}");
     }
 
     #[test]
