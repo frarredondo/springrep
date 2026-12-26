@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+Drawing a scene now looks for the places where its edges and outlines cross on
+all available threads. With ten cores, a drawing of many plates, blocks or
+housings takes between a half and a sixth of the time (#1070).
+
 Drawing scenes with curved spline faces traces and trims their outlines faster
 while keeping outline chains deterministic (#1070).
 

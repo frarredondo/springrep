@@ -572,6 +572,7 @@ fn collect_cuts(
     blur: f64,
     smallest: f64,
     tolerance: f64,
+    worker_cap: usize,
     cuts: &mut [Vec<f64>],
 ) -> Result<()> {
     let flat = |p: Point3| {
@@ -579,12 +580,14 @@ fn collect_cuts(
         Vec2::new(l.x, l.y)
     };
     let shapes: Vec<Option<Shape>> = strokes.iter().map(|s| Shape::of(s, view)).collect();
-    let mut crossed = Vec::new();
     let chords: Vec<ChordTree> = flats.iter().map(|qs| ChordTree::new(qs)).collect();
-    let mut near_chords = Vec::new();
     let neighbors = NearStrokes::new(boxes);
-    let mut others = Vec::new();
-    for i in 0..strokes.len() {
+    // The cuts others make on stroke `i`. It writes to no other stroke's, so any thread can do it.
+    let cuts_on = |i: usize| -> Result<Vec<f64>> {
+        let mut own = Vec::new();
+        let mut crossed = Vec::new();
+        let mut near_chords = Vec::new();
+        let mut others = Vec::new();
         ctx.poll()?;
         let spline = match &strokes[i].curve {
             StrokeCurve::Kernel(c) => projected_spline(c, (strokes[i].t0, strokes[i].t1), view),
@@ -610,7 +613,7 @@ fn collect_cuts(
             let shapes = shapes[i].as_ref().zip(shapes[j].as_ref());
             crossed.clear();
             if shapes.is_some_and(|(a, b)| a.crossings(b, view, near, &mut crossed)) {
-                cuts[i].extend(crossed.iter().copied().filter(|&t| !is_end(t)));
+                own.extend(crossed.iter().copied().filter(|&t| !is_end(t)));
             } else {
                 chords[i].meeting(&chords[j], &mut near_chords);
                 for &(k, l) in &near_chords {
@@ -622,7 +625,7 @@ fn collect_cuts(
                         if let Some(t) = pin_crossing(&strokes[i], &strokes[j], ta, tb, &flat)
                             && !is_end(t)
                         {
-                            cuts[i].push(t);
+                            own.push(t);
                         }
                     }
                 }
@@ -632,9 +635,22 @@ fn collect_cuts(
                     continue;
                 }
                 let passes = passes(&strokes[i], &parts, end, near, &flat);
-                cuts[i].extend(passes.into_iter().filter(|&t| !is_end(t)));
+                own.extend(passes.into_iter().filter(|&t| !is_end(t)));
             }
         }
+        Ok(own)
+    };
+    let points = flats.iter().map(Vec::len).sum();
+    // One stroke at a time: strokes that take long often come in a row.
+    let found = threads::spread_try_chunks(
+        cut_workers(points, worker_cap),
+        strokes.len(),
+        1,
+        || (),
+        |_, range| Ok((range.start, cuts_on(range.start)?)),
+    )?;
+    for (i, own) in found {
+        cuts[i].extend(own);
     }
     Ok(())
 }
@@ -872,6 +888,12 @@ fn stroke_worker_budget(active_bodies: usize, worker_cap: usize) -> (usize, usiz
     let body_workers = active_bodies.min(cap);
     let face_workers = (cap / body_workers).max(1);
     (body_workers, face_workers)
+}
+
+/// The threads that look for cuts on strokes of `points` sample points in all: one for a few plain
+/// bodies, whose cuts are found sooner than a second thread starts.
+fn cut_workers(points: usize, worker_cap: usize) -> usize {
+    (points / 96).clamp(1, worker_cap.max(1))
 }
 
 fn visibility_workers(total_intervals: usize, worker_cap: usize) -> usize {
@@ -1160,6 +1182,7 @@ fn draw_bodies_with_workers(
         blur,
         smallest,
         tolerance,
+        worker_cap,
         &mut ss.cuts,
     )?;
 
@@ -3852,6 +3875,96 @@ mod tests {
             let got = scene_with_workers(&Ctx::NONE, &bodies, dir, 0.05, true, workers).unwrap();
             assert_same_pieces(&multi_1, &got, &format!("multi workers={workers}"));
         }
+
+        // Two layers of 12 bars across each other, a third that all but repeats the first, and
+        // discs over and under them: thousands of crossings, many of them equal or nearly so.
+        let bar = |k: usize, z: f64, along_x: bool, off: f64| {
+            let at = 3.0 * k as f64 + off;
+            let (origin, size) = if along_x {
+                (Vec3::new(-2.0, at, z), Vec3::new(38.0, 1.5, 1.0))
+            } else {
+                (Vec3::new(at, -2.0, z), Vec3::new(1.5, 38.0, 1.0))
+            };
+            primitive::block(&Frame::WORLD.translated(origin), size, "bar").unwrap()
+        };
+        let mut net: Vec<Brep> = (0..12)
+            .flat_map(|k| {
+                let off = 1e-11 * k as f64;
+                [
+                    bar(k, 0.0, true, 0.0),
+                    bar(k, 2.0, false, 0.0),
+                    bar(k, 4.0, true, off),
+                ]
+            })
+            .collect();
+        for (x, y, z, r) in [
+            (12.0, 14.0, 6.0, 9.0),
+            (22.0, 20.0, -3.0, 11.0),
+            (17.0, 17.0, 8.0, 9.0),
+        ] {
+            let frame = Frame::WORLD.translated(Vec3::new(x, y, z));
+            net.push(primitive::cylinder(&frame, r, 1.0, "disc").unwrap());
+        }
+        // The 24 ends of each bar's edges alone are enough for 8 threads.
+        assert_eq!(cut_workers(36 * 24, 8), 8);
+        let refs: Vec<&Brep> = net.iter().collect();
+        for d in [-Vec3::Z, dir] {
+            let one = scene_with_workers(&Ctx::NONE, &refs, d, 0.05, true, 1).unwrap();
+            for workers in [2usize, 3, 8] {
+                let got = scene_with_workers(&Ctx::NONE, &refs, d, 0.05, true, workers).unwrap();
+                assert_same_pieces(&one, &got, &format!("net along {d:?} workers={workers}"));
+            }
+        }
+    }
+
+    #[test]
+    fn bars_between_two_discs_are_hidden_by_one_and_hide_the_rim_of_the_other() {
+        // Seen from above, 25 bars 0.5 wide run along x between a disc over them and one under.
+        let (over, under, half) = (20.0, 19.0, 0.25);
+        let rows: Vec<f64> = (-12..=12).map(|k| 1.5 * k as f64).collect();
+        let mut bodies: Vec<Brep> = rows
+            .iter()
+            .map(|y| {
+                let corner = Frame::WORLD.translated(Vec3::new(-50.0, y - half, 0.0));
+                primitive::block(&corner, Vec3::new(100.0, 2.0 * half, 1.0), "bar").unwrap()
+            })
+            .collect();
+        for (x, z, r) in [(-25.0, 2.0, over), (25.0, -2.0, under)] {
+            let frame = Frame::WORLD.translated(Vec3::new(x, 0.0, z));
+            bodies.push(primitive::cylinder(&frame, r, 1.0, "disc").unwrap());
+        }
+        let refs: Vec<&Brep> = bodies.iter().collect();
+        let pieces = scene(&refs, -Vec3::Z, 0.05, false).unwrap();
+        // The length seen of the curves of `body` that run at height `z` and at `y`, if given.
+        let seen = |body: usize, z: f64, y: Option<f64>| -> f64 {
+            let on =
+                |q: &Point3| (q.z - z).abs() < 1e-9 && y.is_none_or(|y| (q.y - y).abs() < 1e-9);
+            pieces
+                .iter()
+                .filter(|p| p.body == body && p.visible && p.points.iter().all(on))
+                .map(|p| match &p.curve {
+                    Some((Curve::Circle(c), a, b)) => c.radius * (b - a).abs(),
+                    _ => p.points.windows(2).map(|w| w[0].dist(w[1])).sum(),
+                })
+                .sum()
+        };
+        for (i, y) in rows.iter().enumerate() {
+            for side in [y - half, y + half] {
+                let expected = 100.0 - 2.0 * (over * over - side * side).sqrt();
+                let got = seen(i, 1.0, Some(side));
+                assert!(
+                    (got - expected).abs() < 1e-9,
+                    "bar {i}: {got}, not {expected}"
+                );
+            }
+        }
+        // Each bar hides the rim under it twice.
+        let hidden: f64 = rows
+            .iter()
+            .map(|y| 2.0 * under * (((y + half) / under).asin() - ((y - half) / under).asin()))
+            .sum();
+        let (got, expected) = (seen(rows.len() + 1, -1.0, None), TAU * under - hidden);
+        assert!((got - expected).abs() < 1e-9, "rim: {got}, not {expected}");
     }
 
     #[test]
@@ -3866,6 +3979,149 @@ mod tests {
                     "active_bodies={active_bodies}, worker_cap={worker_cap}: {body_w} * {face_w} > {worker_cap}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn few_strokes_are_cut_on_one_thread_and_many_on_no_more_than_the_cap() {
+        // A block's 12 edges, two blocks', and a disc's two rims, seam and outlines.
+        for points in [0, 24, 48, 134] {
+            assert_eq!(cut_workers(points, 8), 1, "{points} points");
+        }
+        for (points, worker_cap, expected) in [
+            (240, 8, 2),
+            (10_000, 8, 8),
+            (10_000, 3, 3),
+            (10_000, 1, 1),
+            (10_000, 0, 1),
+        ] {
+            assert_eq!(cut_workers(points, worker_cap), expected);
+        }
+    }
+
+    /// The cuts on 32 lines along x and 32 along y, 1 apart, on a circle across them, and on two
+    /// lines beside them that cross each other, found on at most `workers` threads. The last
+    /// stroke lacks its samples if `broken`.
+    fn lattice_cuts(ctx: &Ctx, workers: usize, broken: bool) -> Result<Vec<Vec<f64>>> {
+        let block = primitive::block(&Frame::WORLD, Vec3::X + Vec3::Y + Vec3::Z, "b").unwrap();
+        let edge = block.edge_ids().next().unwrap();
+        let line = |origin, dir| (Curve::Line(Line { origin, dir }), 33.0);
+        let mut curves: Vec<(Curve, f64)> = (0..32)
+            .flat_map(|k| {
+                let at = k as f64;
+                [
+                    line(Vec3::new(-1.0, at, 0.0), Vec3::X),
+                    line(Vec3::new(at, -1.0, 5.0), Vec3::Y),
+                ]
+            })
+            .collect();
+        let circle = Circle {
+            frame: Frame::WORLD.translated(Vec3::new(15.5, 15.5, 9.0)),
+            radius: 10.0,
+        };
+        curves.push((Curve::Circle(circle), TAU));
+        curves.push(line(Vec3::new(100.0, 100.0, 0.0), Vec3::X));
+        curves.push(line(Vec3::new(110.0, 90.0, 5.0), Vec3::Y));
+        let strokes: Vec<Stroke> = curves
+            .into_iter()
+            .map(|(curve, t1)| Stroke {
+                body: 0,
+                curve: StrokeCurve::Kernel(curve),
+                t0: 0.0,
+                t1,
+                faces: Vec::new(),
+                source: Source::Edge(edge),
+                kind: Kind::Sharp,
+                met: Vec::new(),
+            })
+            .collect();
+        let mut samples: Vec<Vec<f64>> = strokes
+            .iter()
+            .map(|s| sample_stroke(&s.curve, s.t0, s.t1, 1e-4))
+            .collect();
+        let view = Frame::WORLD;
+        let flat = |t: f64, s: &Stroke| {
+            let p = s.curve.eval(t);
+            Vec2::new(p.x, p.y)
+        };
+        let flats: Vec<Vec<Vec2>> = strokes
+            .iter()
+            .zip(&samples)
+            .map(|(s, ts)| ts.iter().map(|&t| flat(t, s)).collect())
+            .collect();
+        if broken {
+            samples.pop();
+        }
+        assert_eq!(
+            cut_workers(flats.iter().map(Vec::len).sum(), workers),
+            workers
+        );
+        let boxes = vec![None; strokes.len()];
+        let mut cuts = vec![Vec::new(); strokes.len()];
+        collect_cuts(
+            ctx, &strokes, &samples, &flats, &boxes, &view, 1e-8, 1e-6, 1e-8, 1e-4, workers,
+            &mut cuts,
+        )?;
+        Ok(cuts)
+    }
+
+    #[test]
+    fn crossing_lines_and_a_circle_are_cut_alike_on_any_number_of_threads() {
+        let cuts = lattice_cuts(&Ctx::NONE, 1, false).unwrap();
+        for (i, own) in cuts[..64].iter().enumerate() {
+            // The lines across lie at 1, 2, … 32 along each, and the circle 15.5 off its center.
+            let off = (i / 2) as f64 - 15.5;
+            let mut expected: Vec<f64> = (0..=33).map(f64::from).collect();
+            if off.abs() < 10.0 {
+                let half = (100.0 - off * off).sqrt();
+                expected.extend([16.5 - half, 16.5 + half]);
+                expected.sort_by(f64::total_cmp);
+            }
+            let found = canonical_cuts(0.0, 33.0, own.clone());
+            assert!(
+                found.len() == expected.len()
+                    && found
+                        .iter()
+                        .zip(&expected)
+                        .all(|(a, b)| (a - b).abs() < 1e-9),
+                "line {i}: {found:?}, not {expected:?}"
+            );
+        }
+        // 20 lines each way cross the circle, each twice.
+        assert_eq!(canonical_cuts(0.0, TAU, cuts[64].clone()).len(), 2 + 80);
+        assert_eq!(cuts[65..], [[10.0], [10.0]]);
+        let bits = |cuts: &[Vec<f64>]| -> Vec<Vec<u64>> {
+            let of = |own: &Vec<f64>| own.iter().map(|t| t.to_bits()).collect();
+            cuts.iter().map(of).collect()
+        };
+        for workers in [2, 3, 8] {
+            let got = lattice_cuts(&Ctx::NONE, workers, false).unwrap();
+            assert!(bits(&got) == bits(&cuts), "{workers} workers");
+        }
+    }
+
+    #[test]
+    fn a_cancel_stops_every_thread_that_looks_for_cuts_at_its_next_poll() {
+        let ctx = Ctx::canceling_at(u64::MAX);
+        lattice_cuts(&ctx, 8, false).unwrap();
+        let all = ctx.polls();
+        for at in [all / 4, all / 2] {
+            let ctx = Ctx::canceling_at(at);
+            let cuts = lattice_cuts(&ctx, 8, false);
+            assert!(matches!(cuts, Err(Error::Canceled)));
+            assert!(ctx.polls() < at + 8, "{} polls, not {at}", ctx.polls());
+        }
+    }
+
+    #[cfg(panic = "unwind")]
+    #[test]
+    fn a_panic_on_a_thread_that_looks_for_cuts_reaches_the_caller() {
+        // At most the last two strokes panic: in 20 runs a spawned thread takes one at least once.
+        for workers in [1].into_iter().chain([8; 20]) {
+            let caught = std::panic::catch_unwind(|| lattice_cuts(&Ctx::NONE, workers, true));
+            let panic = caught.expect_err("a stroke without samples");
+            let message = panic.downcast_ref::<String>().map_or("", |m| m);
+            assert!(message.starts_with("index out of bounds"), "{message}");
         }
     }
 
