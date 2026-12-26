@@ -108,6 +108,11 @@ patch in either operand order (#1022).
 Fitting a cylinder cut can follow the curved branch when the first
 point lies just beyond a saddle on a spline patch (#1026).
 
+Two round bars joined end to end a few nanometres to 0.1 µm out of line,
+such as a bent tube with an end run whose plane is rounded, can be meshed.
+The chords along the thin crescents between their ends no longer cross
+where the edges do not (#1090).
+
 Intersecting a ray with a spline face now queries the surface's Bézier patch
 tree directly and reuses the solved surface parameters instead of projecting
 each crossing point back onto the surface (#1070).

@@ -10,7 +10,7 @@ use std::f64::consts::PI;
 use springrep::{
     Error, blend, boolean, check,
     math::{Frame, Vec2, Vec3},
-    primitive,
+    mesh, primitive,
     profile::{NamedSegment, Profile, Segment},
     step::{self, ReadOptions},
     sweep::extrude,
@@ -115,6 +115,17 @@ fn the_check_names_the_face_the_edges_and_where_they_meet() {
                 m.ends_with("the solid passes through itself"),
                 "{name}: {m}"
             );
+        }
+    }
+}
+
+#[test]
+fn a_face_that_meets_itself_is_not_meshed() {
+    for (name, text, _) in crossings_by_hand() {
+        let b = step::read(text, "p").unwrap().brep;
+        for linear in [0.1, 1e-3] {
+            let r = mesh::tessellate(&b, &mesh::MeshOptions::within(linear));
+            assert!(matches!(r, Err(Error::Numerical(_))), "{name}: {r:?}");
         }
     }
 }

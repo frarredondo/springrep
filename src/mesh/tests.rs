@@ -833,6 +833,14 @@ fn a_face_a_neighbour_changes_is_changed_alone_too() {
     let slabs = slabs_with_crossing_holes();
     let opt = MeshOptions::new(0.2, 0.5);
     assert!(closed(&each_face_as_in_the_whole("slabs", &slabs, &opt)));
+    // Two bars 1e-5 out of line: a crescent's chords cross, and samples are added to both its edges.
+    let aside = Frame::new(Vec3::new(1e-5, 0.0, 3.0), Vec3::Z, Vec3::new(0.6, 0.8, 0.0)).unwrap();
+    let bars = union(
+        &cone(2.5, 2.5, 3.0),
+        &primitive::cylinder(&aside, 2.5, 3.0, "b").unwrap(),
+    );
+    let alone = each_face_as_in_the_whole("two bars", &bars.unwrap(), &MeshOptions::within(0.01));
+    assert!(closed(&alone));
 }
 
 #[test]
