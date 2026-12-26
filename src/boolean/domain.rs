@@ -294,13 +294,13 @@ impl Trim {
         }
     }
 
-    pub(crate) fn distance(&self, p: Point3) -> f64 {
+    pub(crate) fn within(&self, p: Point3, tol: f64) -> bool {
         match &self.curve {
             Some(c) => {
                 let (lo, hi) = (self.t0.min(self.t1), self.t0.max(self.t1));
-                c.eval(c.project(p, lo, hi)).dist(p)
+                c.within(p, lo, hi, tol)
             }
-            None => self.pole.dist(p),
+            None => self.pole.dist(p) <= tol,
         }
     }
 }
@@ -313,8 +313,8 @@ pub(crate) trait Run {
     fn param(&self, f: f64) -> f64;
     /// [`Trim::uv`].
     fn uv(&self, s: &Surface, t: f64, hint: Vec2) -> Vec2;
-    /// [`Trim::distance`].
-    fn distance(&self, p: Point3) -> f64;
+    /// Whether `p` lies within `tol` of the trim.
+    fn within(&self, p: Point3, tol: f64) -> bool;
     /// Its ends in the parameter plane where it is a line there; `None` otherwise.
     fn straight(&self) -> Option<[Vec2; 2]>;
 }
@@ -329,8 +329,8 @@ impl Run for Trim {
         Trim::uv(self, s, t, hint)
     }
     #[inline]
-    fn distance(&self, p: Point3) -> f64 {
-        Trim::distance(self, p)
+    fn within(&self, p: Point3, tol: f64) -> bool {
+        Trim::within(self, p, tol)
     }
     #[inline]
     fn straight(&self) -> Option<[Vec2; 2]> {
@@ -378,7 +378,7 @@ impl FrozenTrim {
     }
 }
 
-// The bodies of `Trim::param`, `Trim::uv` and `Trim::distance`, the map's and curve's holds aside.
+// The bodies of `Trim::param`, `Trim::uv` and `Trim::within`, the map's and curve's holds aside.
 impl Run for FrozenTrim {
     fn param(&self, f: f64) -> f64 {
         self.t0 + (self.t1 - self.t0) * f
@@ -401,13 +401,13 @@ impl Run for FrozenTrim {
             },
         }
     }
-    fn distance(&self, p: Point3) -> f64 {
+    fn within(&self, p: Point3, tol: f64) -> bool {
         match &self.curve {
             Some(c) => {
                 let (lo, hi) = (self.t0.min(self.t1), self.t0.max(self.t1));
-                c.eval(c.project(p, lo, hi)).dist(p)
+                c.within(p, lo, hi, tol)
             }
-            None => self.pole.dist(p),
+            None => self.pole.dist(p) <= tol,
         }
     }
     fn straight(&self) -> Option<[Vec2; 2]> {
@@ -731,6 +731,134 @@ fn chord_mids<R: Run>(s: &Surface, tr: &R, samples: &[Vec2]) -> Vec<Vec2> {
             tr.uv(s, 0.5 * (ta + tb), (pts[i] + pts[i + 1]) * 0.5)
         })
         .collect()
+}
+
+/// Whether a loop's sampled parameter-plane polylines form a finite closed chain.
+fn loop_closed(samples_l: &[Vec<Vec2>]) -> bool {
+    if samples_l.is_empty()
+        || samples_l
+            .iter()
+            .any(|pl| pl.len() < 2 || pl.iter().any(|p| !p.x.is_finite() || !p.y.is_finite()))
+    {
+        return false;
+    }
+    let n = samples_l.len();
+    for k in 0..n {
+        let end = samples_l[k][samples_l[k].len() - 1];
+        let next = samples_l[(k + 1) % n][0];
+        let scale = 1.0 + end.norm().max(next.norm());
+        if (end - next).norm() > 1e-9 * scale {
+            return false;
+        }
+    }
+    true
+}
+
+/// Signed horizontal-ray crossing update for chord `a -> b` against `q` (Hormann & Agathos,
+/// *The point in polygon problem for arbitrary polygons*, Computational Geometry 20(3), 2001, §3);
+/// returns `false` when `q` lies on a vertex or within rounding of the chord so the caller can
+/// fall back to `atan2`.
+#[inline]
+fn chord_crossing(q: Vec2, a: Vec2, b: Vec2, wn: &mut i64) -> bool {
+    if a == b {
+        return true;
+    }
+    let scale_pt = 1.0 + q.norm().max(a.norm()).max(b.norm());
+    let eps_pt = 1e-12 * scale_pt;
+    let da = a - q;
+    let db = b - q;
+    if da.dot(da) <= eps_pt * eps_pt || db.dot(db) <= eps_pt * eps_pt {
+        return false;
+    }
+    if a.y <= q.y {
+        if b.y > q.y {
+            let ab = b - a;
+            let aq = q - a;
+            let c = ab.cross(aq);
+            let tol = 1e-12 * ab.norm() * aq.norm().max(1.0);
+            if c.abs() <= tol {
+                return false;
+            }
+            if c > 0.0 {
+                *wn += 1;
+            }
+        } else if a.y == q.y
+            && b.y == q.y
+            && q.x >= a.x.min(b.x) - eps_pt
+            && q.x <= a.x.max(b.x) + eps_pt
+        {
+            return false;
+        }
+    } else if b.y <= q.y {
+        let ab = b - a;
+        let aq = q - a;
+        let c = ab.cross(aq);
+        let tol = 1e-12 * ab.norm() * aq.norm().max(1.0);
+        if c.abs() <= tol {
+            return false;
+        }
+        if c < 0.0 {
+            *wn -= 1;
+        }
+    }
+    true
+}
+
+/// Exact horizontal-ray crossing count for one trim's arc, subdividing any chord whose deviation
+/// could swing past `q` (same criterion as [`trim_angle_clear`]); returns `false` if ambiguous.
+fn trim_crossing<R: Run>(
+    s: &Surface,
+    tr: &R,
+    samples: &[Vec2],
+    mids: &[Vec2],
+    q: Vec2,
+    wn: &mut i64,
+) -> bool {
+    #[allow(clippy::too_many_arguments)]
+    fn rec<R: Run>(
+        s: &Surface,
+        tr: &R,
+        q: Vec2,
+        (ta, a): (f64, Vec2),
+        (tb, b): (f64, Vec2),
+        m: Vec2,
+        depth: u32,
+        wn: &mut i64,
+    ) -> bool {
+        let mid = (a + b) * 0.5;
+        let dev = m.dist(mid);
+        if depth >= 48
+            || dev <= 1e-15 * (1.0 + mid.norm())
+            || 16.0 * dev * dev < segment_distance_squared(q, a, b)
+        {
+            return chord_crossing(q, a, b, wn);
+        }
+        let tm = 0.5 * (ta + tb);
+        let mut half = |(t0, p0): (f64, Vec2), (t1, p1): (f64, Vec2)| {
+            let through = tr.uv(s, 0.5 * (t0 + t1), (p0 + p1) * 0.5);
+            rec(s, tr, q, (t0, p0), (t1, p1), through, depth + 1, wn)
+        };
+        half((ta, a), (tm, m)) && half((tm, m), (tb, b))
+    }
+    let n = samples.len() - 1;
+    debug_assert_eq!(n, mids.len());
+    for i in 0..n {
+        let ta = tr.param(i as f64 / n as f64);
+        let tb = tr.param((i + 1) as f64 / n as f64);
+        if !rec(
+            s,
+            tr,
+            q,
+            (ta, samples[i]),
+            (tb, samples[i + 1]),
+            mids[i],
+            0,
+            wn,
+        ) {
+            return false;
+        }
+    }
+    true
 }
 
 /// The angle the trim sweeps as seen from `q`, exactly: each chord stands in for its arc only once
@@ -1160,9 +1288,144 @@ impl<T: Run, C: Cells> DomainOf<T, C> {
         })
     }
 
+    /// Each loop's conservative parameter-plane reach box, infinite for any loop not closed in UV.
+    fn reach_boxes(&self) -> &[(Vec2, Vec2)] {
+        self.reach.get_or_init(|| {
+            self.samples
+                .iter()
+                .map(|l| {
+                    if !loop_closed(l) {
+                        return (
+                            Vec2::new(f64::NEG_INFINITY, f64::NEG_INFINITY),
+                            Vec2::new(f64::INFINITY, f64::INFINITY),
+                        );
+                    }
+                    let (mut lo, mut hi) = (
+                        Vec2::new(f64::INFINITY, f64::INFINITY),
+                        Vec2::new(f64::NEG_INFINITY, f64::NEG_INFINITY),
+                    );
+                    for &p in l.iter().flatten() {
+                        lo = Vec2::new(lo.x.min(p.x), lo.y.min(p.y));
+                        hi = Vec2::new(hi.x.max(p.x), hi.y.max(p.y));
+                    }
+                    let floor = 1e-6 * (1.0 + lo.norm().max(hi.norm()));
+                    let pad = Vec2::new(hi.x - lo.x + floor, hi.y - lo.y + floor);
+                    (
+                        Vec2::new(lo.x - pad.x, lo.y - pad.y),
+                        Vec2::new(hi.x + pad.x, hi.y + pad.y),
+                    )
+                })
+                .collect()
+        })
+    }
+
+    /// A box hierarchy over [`DomainOf::reach_boxes`] when there are many finite loops.
+    fn reach_bvh(&self) -> Option<&Bvh> {
+        let reach = self.reach_boxes();
+        self.reach_tree
+            .get_or_init(|| {
+                let flat = |(lo, hi): &(Vec2, Vec2)| Aabb {
+                    min: Vec3::new(lo.x, lo.y, 0.0),
+                    max: Vec3::new(hi.x, hi.y, 0.0),
+                };
+                let finite = |(lo, hi): &(Vec2, Vec2)| {
+                    [lo.x, lo.y, hi.x, hi.y].iter().all(|x| x.is_finite())
+                };
+                (reach.len() > 16 && reach.iter().all(finite))
+                    .then(|| Bvh::of_boxes(reach.iter().map(flat).collect()))
+            })
+            .as_ref()
+    }
+
+    /// Exact winding number of closed loop `l` around `q`, using horizontal-ray crossing counts
+    /// and falling back to `atan2` angle sums when `q` is nearly collinear with a crossing chord.
+    fn closed_loop_winding(&self, l: usize, q: Vec2) -> i64 {
+        let mut wn = 0i64;
+        let trims = &self.loops[l];
+        let samples = &self.samples[l];
+        let mut ok = true;
+        let mut prev_end: Option<Vec2> = None;
+        let mut first_start: Option<Vec2> = None;
+        for (k, (tr, pl)) in trims.iter().zip(samples).enumerate() {
+            let (start, end) = if let Some([a, b]) = tr.straight() {
+                if !chord_crossing(q, a, b, &mut wn) {
+                    ok = false;
+                    break;
+                }
+                (a, b)
+            } else {
+                let mids = &self.mids()[l][k];
+                if !trim_crossing(&self.surface, tr, pl, mids, q, &mut wn) {
+                    ok = false;
+                    break;
+                }
+                (pl[0], pl[pl.len() - 1])
+            };
+            if let Some(prev) = prev_end
+                && prev != start
+                && !chord_crossing(q, prev, start, &mut wn)
+            {
+                ok = false;
+                break;
+            }
+            if first_start.is_none() {
+                first_start = Some(start);
+            }
+            prev_end = Some(end);
+        }
+        if ok
+            && let (Some(prev), Some(first)) = (prev_end, first_start)
+            && prev != first
+            && !chord_crossing(q, prev, first, &mut wn)
+        {
+            ok = false;
+        }
+        if ok {
+            return wn;
+        }
+        let total: f64 = trims
+            .iter()
+            .zip(samples)
+            .zip(&self.mids()[l])
+            .map(|((tr, pl), mids)| trim_angle(&self.surface, tr, pl, mids, q))
+            .sum();
+        (total / TAU).round() as i64
+    }
+
     /// The winding number of the loops about `uv`.
     pub(crate) fn winding(&self, uv: Vec2) -> i64 {
-        self.winding_clear(uv).0
+        if !uv.x.is_finite() || !uv.y.is_finite() {
+            return self.winding_clear(uv).0;
+        }
+        let reach = self.reach_boxes();
+        let mut closed_wn = 0i64;
+        let mut open_angle = 0.0f64;
+        let mut visit = |l: usize| {
+            let (lo, hi) = reach[l];
+            if !lo.x.is_finite() {
+                open_angle += self.loops[l]
+                    .iter()
+                    .zip(&self.samples[l])
+                    .zip(&self.mids()[l])
+                    .map(|((tr, pl), mids)| trim_angle(&self.surface, tr, pl, mids, uv))
+                    .sum::<f64>();
+            } else if uv.x >= lo.x && uv.x <= hi.x && uv.y >= lo.y && uv.y <= hi.y {
+                closed_wn += self.closed_loop_winding(l, uv);
+            }
+        };
+        if let Some(tree) = self.reach_bvh() {
+            let at = Vec3::new(uv.x, uv.y, 0.0);
+            let mut found = Vec::new();
+            tree.query(&Aabb { min: at, max: at }, &mut found);
+            for l in found {
+                visit(l);
+            }
+        } else {
+            for l in 0..self.loops.len() {
+                visit(l);
+            }
+        }
+        closed_wn + (open_angle / TAU).round() as i64
     }
 
     /// [`Domain::winding`], and a radius about `uv`, in the parameters, within which no trim
@@ -1304,6 +1567,37 @@ impl<T: Run, C: Cells> DomainOf<T, C> {
             .map_or(Where::Outside, Where::Inside)
     }
 
+    /// Like [`DomainOf::locate`], returning `(uv, on_edge)` when `p` lies in the face or on its
+    /// boundary, using `uv_hint` directly when it already places `p` on the surface within
+    /// [`tol::LINEAR`] to avoid a global surface projection.
+    pub(crate) fn locate_uv(&self, p: Point3, uv_hint: Option<Vec2>) -> Option<(Vec2, bool)> {
+        let (uv, off) = match uv_hint {
+            Some(hint) => {
+                let d = self.surface.eval(hint.x, hint.y).dist(p);
+                if d <= tol::LINEAR {
+                    (hint, d)
+                } else {
+                    let uv = self.surface.project(p);
+                    (uv, self.surface.eval(uv.x, uv.y).dist(p))
+                }
+            }
+            None => {
+                let uv = self.surface.project(p);
+                (uv, self.surface.eval(uv.x, uv.y).dist(p))
+            }
+        };
+        if off > self.widest() {
+            return None;
+        }
+        if self.on_boundary(p) {
+            return Some((uv, true));
+        }
+        if off > tol::LINEAR {
+            return None;
+        }
+        self.inside_point(p, uv).map(|inside| (inside, false))
+    }
+
     /// The image the loops enclose of `p`, a point of the surface that projects to `uv`: of `uv`
     /// moved by whole periods, or on a surface of revolution whose meridian crosses its axis, of
     /// any pair of parameters the surface gives the point. Such a surface covers a point twice,
@@ -1375,7 +1669,7 @@ impl<T: Run, C: Cells> DomainOf<T, C> {
             for (k, (tr, bb)) in l.iter().zip(boxes).enumerate() {
                 let t = self.trim_tol(li, k);
                 let near = (0..3).all(|k| p[k] >= bb.min[k] - t && p[k] <= bb.max[k] + t);
-                if near && tr.distance(p) <= t {
+                if near && tr.within(p, t) {
                     return true;
                 }
             }
@@ -1541,38 +1835,8 @@ impl Domain {
     /// bound. A loop whose sampled box, widened by its own size, misses the point cannot wind
     /// round it.
     pub(crate) fn inside_without(&self, uv: Vec2, skip: usize) -> bool {
-        let reach = self.reach.get_or_init(|| {
-            self.samples
-                .iter()
-                .map(|l| {
-                    let (mut lo, mut hi) = (
-                        Vec2::new(f64::INFINITY, f64::INFINITY),
-                        Vec2::new(f64::NEG_INFINITY, f64::NEG_INFINITY),
-                    );
-                    for &p in l.iter().flatten() {
-                        lo = Vec2::new(lo.x.min(p.x), lo.y.min(p.y));
-                        hi = Vec2::new(hi.x.max(p.x), hi.y.max(p.y));
-                    }
-                    let pad = Vec2::new(hi.x - lo.x, hi.y - lo.y);
-                    (
-                        Vec2::new(lo.x - pad.x, lo.y - pad.y),
-                        Vec2::new(hi.x + pad.x, hi.y + pad.y),
-                    )
-                })
-                .collect()
-        });
-        // The loops whose boxes hold a point, in order: for many loops, those the tree finds,
-        // which are every box that holds it.
-        let tree = self.reach_tree.get_or_init(|| {
-            let flat = |(lo, hi): &(Vec2, Vec2)| Aabb {
-                min: Vec3::new(lo.x, lo.y, 0.0),
-                max: Vec3::new(hi.x, hi.y, 0.0),
-            };
-            let finite =
-                |(lo, hi): &&(Vec2, Vec2)| [lo.x, lo.y, hi.x, hi.y].iter().all(|x| x.is_finite());
-            (reach.len() > 32 && reach.iter().all(|r| finite(&r)))
-                .then(|| Bvh::of_boxes(reach.iter().map(flat).collect()))
-        });
+        let reach = self.reach_boxes();
+        let tree = self.reach_bvh();
         let mut found = Vec::new();
         self.images(uv).into_iter().any(|q| {
             let holding: &mut dyn Iterator<Item = usize> = match tree {
@@ -1622,7 +1886,7 @@ impl Domain {
                     let t = self.trim_tol(li, k);
                     pts.iter().all(|p| {
                         (0..3).all(|j| p[j] >= bb.min[j] - t && p[j] <= bb.max[j] + t)
-                            && tr.distance(*p) <= t
+                            && tr.within(*p, t)
                     })
                 })
             })
@@ -1636,7 +1900,7 @@ impl Domain {
             for (k, (tr, bb)) in l.iter().zip(boxes).enumerate() {
                 let t = self.trim_tol(li, k);
                 let near = (0..3).all(|k| p[k] >= bb.min[k] - t && p[k] <= bb.max[k] + t);
-                if !near || tr.distance(p) > t {
+                if !near || !tr.within(p, t) {
                     continue;
                 }
                 let Some(c) = tr.curve.as_ref() else {
@@ -2697,6 +2961,429 @@ mod tests {
         assert!(
             wide >= 400,
             "{wide} of 450 discs a fifth of the way to the outline"
+        );
+    }
+
+    #[test]
+    fn on_boundary_pins_bspline_nurbs_and_intersection_edges() {
+        use crate::geom::{BSpline, Cylinder, IntersectionCurve, NurbsCurve, Plane};
+
+        // 1) Multi-span BSpline loop on the xy plane (circle of radius 10 interpolated by 40 pts).
+        let b_pts: Vec<Vec3> = (0..40)
+            .map(|i| {
+                let a = TAU * i as f64 / 40.0;
+                Vec3::new(10.0 * a.cos(), 10.0 * a.sin(), 0.0)
+            })
+            .collect();
+        let bspline = BSpline::interpolate_periodic(&b_pts).unwrap();
+        let (bt0, bt1) = bspline.domain();
+        let b_curve = Curve::BSpline(bspline);
+        let b_start = b_curve.eval(bt0);
+        let plane = Surface::Plane(Plane {
+            frame: Frame::WORLD,
+        });
+        let b_dom = Domain::new(
+            plane.clone(),
+            false,
+            vec![vec![Trim {
+                piece: 0,
+                forward: true,
+                curve: Some(Rc::new(b_curve.clone())),
+                pole: Vec3::ZERO,
+                t0: bt0,
+                t1: bt1,
+                map: UvMap::Projected,
+                uv0: Vec2::new(b_start.x, b_start.y),
+                uv1: Vec2::new(b_start.x, b_start.y),
+                v0: 0,
+                v1: 0,
+            }]],
+        );
+
+        // 2) Multi-span rational NURBS circle of radius 6 with 24 spans (> 16).
+        let arcs = 24usize;
+        let half = std::f64::consts::PI / arcs as f64;
+        let w = half.cos();
+        let r = 6.0;
+        let rm = r / w;
+        let mut ctrl = Vec::with_capacity(2 * arcs + 1);
+        let mut weights = Vec::with_capacity(2 * arcs + 1);
+        for i in 0..arcs {
+            let a0 = TAU * i as f64 / arcs as f64;
+            let am = a0 + half;
+            ctrl.push(Vec3::new(r * a0.cos(), r * a0.sin(), 0.0));
+            weights.push(1.0);
+            ctrl.push(Vec3::new(rm * am.cos(), rm * am.sin(), 0.0));
+            weights.push(w);
+        }
+        ctrl.push(Vec3::new(r, 0.0, 0.0));
+        weights.push(1.0);
+        let mut knots = vec![0.0, 0.0, 0.0];
+        for i in 1..arcs {
+            knots.push(i as f64);
+            knots.push(i as f64);
+        }
+        knots.extend([arcs as f64; 3]);
+        let nurbs = NurbsCurve::new(2, knots, ctrl, Some(weights)).unwrap();
+        let (nt0, nt1) = nurbs.domain();
+        let n_curve = Curve::Nurbs(Box::new(nurbs));
+        let n_start = n_curve.eval(nt0);
+        let n_dom = Domain::new(
+            plane,
+            false,
+            vec![vec![Trim {
+                piece: 0,
+                forward: true,
+                curve: Some(Rc::new(n_curve.clone())),
+                pole: Vec3::ZERO,
+                t0: nt0,
+                t1: nt1,
+                map: UvMap::Projected,
+                uv0: Vec2::new(n_start.x, n_start.y),
+                uv1: Vec2::new(n_start.x, n_start.y),
+                v0: 0,
+                v1: 0,
+            }]],
+        );
+
+        // 3) Real IntersectionCurve between two orthogonal cylinders (radius 5 along Z, radius 3 along X).
+        let cyl_z = Surface::Cylinder(Cylinder {
+            frame: Frame::WORLD,
+            radius: 5.0,
+        });
+        let cyl_x = Surface::Cylinder(Cylinder {
+            frame: Frame::new(Point3::ZERO, Vec3::X, Vec3::Y).unwrap(),
+            radius: 3.0,
+        });
+        let ic_pts: Vec<Vec3> = (0..40)
+            .map(|i| {
+                let a = TAU * i as f64 / 40.0;
+                let y = 3.0 * a.cos();
+                let z = 3.0 * a.sin();
+                let x = (25.0 - y * y).sqrt();
+                Vec3::new(x, y, z)
+            })
+            .collect();
+        let ic = IntersectionCurve::fit(&ic_pts, cyl_z.clone(), cyl_x, true).unwrap();
+        let (it0, it1) = ic.approx.domain();
+        let i_curve = Curve::Intersection(Box::new(ic));
+        let i_start = cyl_z.project(i_curve.eval(it0));
+        let i_dom = Domain::new(
+            cyl_z,
+            false,
+            vec![vec![Trim {
+                piece: 0,
+                forward: true,
+                curve: Some(Rc::new(i_curve.clone())),
+                pole: Vec3::ZERO,
+                t0: it0,
+                t1: it1,
+                map: UvMap::Projected,
+                uv0: i_start,
+                uv1: i_start,
+                v0: 0,
+                v1: 0,
+            }]],
+        );
+
+        for (name, dom, curve, t0, t1) in [
+            ("bspline", &b_dom, &b_curve, bt0, bt1),
+            ("nurbs", &n_dom, &n_curve, nt0, nt1),
+            ("intersection", &i_dom, &i_curve, it0, it1),
+        ] {
+            for k in 0..16 {
+                let t = t0 + (t1 - t0) * (k as f64 + 0.31) / 16.0;
+                let on = curve.eval(t);
+                let (_, tan) = curve.d1(t);
+                let perp = tan.any_perpendicular();
+                assert!(dom.on_boundary(on), "{name}: exact point at t={t}");
+                assert!(
+                    dom.on_boundary(on + perp * (0.4 * tol::LINEAR)),
+                    "{name}: inside tol at t={t}"
+                );
+                assert!(
+                    !dom.on_boundary(on + perp * (3.0 * tol::LINEAR)),
+                    "{name}: outside tol at t={t}"
+                );
+                assert!(
+                    !dom.on_boundary(on + perp * 0.5),
+                    "{name}: far point at t={t}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn domain_winding_matches_closed_form_across_many_loops_vertices_and_flat_edges() {
+        use crate::profile::{NamedSegment as S, Profile, ProfileLoop};
+        use std::f64::consts::PI;
+
+        // Non-convex outer loop with a horizontal U-notch at y = 20 between x = 30 and x = 50,
+        // plus 52 interior holes (26 circular, 26 square) so there are 53 loops (> 16).
+        let outer = [
+            Vec2::new(0.0, 0.0),
+            Vec2::new(80.0, 0.0),
+            Vec2::new(80.0, 80.0),
+            Vec2::new(50.0, 80.0),
+            Vec2::new(50.0, 20.0),
+            Vec2::new(30.0, 20.0),
+            Vec2::new(30.0, 80.0),
+            Vec2::new(0.0, 80.0),
+        ];
+        let mut loops = Vec::with_capacity(53);
+        loops.push(ProfileLoop {
+            segments: (0..outer.len())
+                .map(|i| S::line(outer[i], outer[(i + 1) % outer.len()], &format!("o{i}")))
+                .collect(),
+        });
+        let mut circles = Vec::new();
+        let mut squares = Vec::new();
+        for iy in 0..8 {
+            for ix in 0..8 {
+                let c = Vec2::new(5.0 + ix as f64 * 10.0, 5.0 + iy as f64 * 10.0);
+                // Keep holes clear of the U-notch cutout [30, 50] x [20, 80].
+                if c.x >= 28.0 && c.x <= 52.0 && c.y >= 18.0 {
+                    continue;
+                }
+                if (ix + iy) % 2 == 0 {
+                    circles.push((c, 2.0));
+                    loops.push(ProfileLoop {
+                        segments: vec![
+                            S::arc(c, 2.0, 0.0, -PI, &format!("h_{ix}_{iy}_a")),
+                            S::arc(c, 2.0, -PI, -PI, &format!("h_{ix}_{iy}_b")),
+                        ],
+                    });
+                } else {
+                    let s = 1.5;
+                    squares.push((c, s));
+                    let q = [
+                        c + Vec2::new(-s, -s),
+                        c + Vec2::new(-s, s),
+                        c + Vec2::new(s, s),
+                        c + Vec2::new(s, -s),
+                    ];
+                    loops.push(ProfileLoop {
+                        segments: (0..4)
+                            .map(|i| S::line(q[i], q[(i + 1) % 4], &format!("r_{ix}_{iy}_{i}")))
+                            .collect(),
+                    });
+                }
+            }
+        }
+        assert!(loops.len() > 40);
+        let plate = crate::sweep::extrude(&Profile { loops }, &Frame::WORLD, 4.0, "plate").unwrap();
+        let face = plate
+            .face_ids()
+            .find(|&f| {
+                plate.face(f).loops.len() > 40
+                    && matches!(plate.face(f).surface, Surface::Plane(ref p) if p.frame.origin.z.abs() < 1e-6)
+            })
+            .unwrap();
+        let dom = crate::boolean::face_domain(&plate, face);
+
+        // Closed-form inside predicate for the bottom face (normal -Z, so outer loop is CW in
+        // plane UV or reversed by the face's orientation; magnitude of winding is 1 inside, 0 out).
+        let in_shape = |uv: Vec2| -> bool {
+            let in_outer = uv.x > 0.0
+                && uv.x < 80.0
+                && uv.y > 0.0
+                && uv.y < 80.0
+                && !(uv.x >= 30.0 && uv.x <= 50.0 && uv.y >= 20.0);
+            if !in_outer {
+                return false;
+            }
+            if circles.iter().any(|&(c, r)| uv.dist(c) <= r) {
+                return false;
+            }
+            if squares
+                .iter()
+                .any(|&(c, s)| (uv.x - c.x).abs() <= s && (uv.y - c.y).abs() <= s)
+            {
+                return false;
+            }
+            true
+        };
+
+        // Dense grid across the plate and outside it.
+        for iy in -2..=82 {
+            for ix in -2..=82 {
+                let uv = Vec2::new(ix as f64 + 0.13, iy as f64 + 0.29);
+                let w = dom.winding(uv);
+                assert_eq!(w, dom.winding_clear(uv).0, "grid mismatch at {uv:?}");
+                assert_eq!(w != 0, in_shape(uv), "closed-form mismatch at {uv:?}");
+            }
+        }
+
+        // Points collinear with horizontal edges (square hole tops/bottoms, outer top/bottom, and
+        // the reflex U-notch floor at y = 20) and level with convex/reflex vertices, plus +/-1e-13.
+        let levels = [
+            0.0,
+            3.5,
+            5.0,
+            6.5,
+            13.5,
+            15.0,
+            16.5,
+            20.0,
+            20.0 - 1e-13,
+            20.0 + 1e-13,
+            25.0,
+            75.0,
+            80.0,
+        ];
+        let xs = [
+            -5.0, 0.0, 2.0, 5.0, 10.0, 15.0, 25.0, 30.0, 40.0, 50.0, 55.0, 75.0, 80.0, 85.0,
+        ];
+        for &y in &levels {
+            for &x in &xs {
+                let uv = Vec2::new(x, y);
+                let p = dom.surface.eval(uv.x, uv.y);
+                if !dom.on_boundary(p) {
+                    let w = dom.winding(uv);
+                    assert_eq!(w, dom.winding_clear(uv).0, "level mismatch at {uv:?}");
+                }
+            }
+        }
+
+        // Open/seam loop on a periodic surface (cylinder wall) matches winding_clear too.
+        let cyl = crate::primitive::cylinder(&Frame::WORLD, 10.0, 12.0, "cyl").unwrap();
+        let wall = cyl
+            .face_ids()
+            .find(|&f| matches!(cyl.face(f).surface, Surface::Cylinder(_)))
+            .unwrap();
+        let cdom = crate::boolean::face_domain(&cyl, wall);
+        for iu in -1..=7 {
+            for iv in -1..=5 {
+                let uv = Vec2::new(iu as f64 * 1.1, iv as f64 * 3.0 + 0.5);
+                assert_eq!(
+                    cdom.winding(uv),
+                    cdom.winding_clear(uv).0,
+                    "cylinder mismatch at {uv:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn domain_winding_skips_far_curved_holes_without_building_chord_mids() {
+        use crate::profile::{NamedSegment as S, Profile, ProfileLoop};
+        use std::f64::consts::PI;
+
+        let mut loops = Vec::with_capacity(65);
+        let corners = [
+            Vec2::new(0.0, 0.0),
+            Vec2::new(80.0, 0.0),
+            Vec2::new(80.0, 80.0),
+            Vec2::new(0.0, 80.0),
+        ];
+        loops.push(ProfileLoop {
+            segments: (0..4)
+                .map(|i| S::line(corners[i], corners[(i + 1) % 4], &format!("e{i}")))
+                .collect(),
+        });
+        for iy in 0..8 {
+            for ix in 0..8 {
+                let c = Vec2::new(5.0 + ix as f64 * 10.0, 5.0 + iy as f64 * 10.0);
+                loops.push(ProfileLoop {
+                    segments: vec![
+                        S::arc(c, 1.5, 0.0, -PI, &format!("c_{ix}_{iy}_a")),
+                        S::arc(c, 1.5, -PI, -PI, &format!("c_{ix}_{iy}_b")),
+                    ],
+                });
+            }
+        }
+        let plate = crate::sweep::extrude(&Profile { loops }, &Frame::WORLD, 4.0, "plate").unwrap();
+        let face = plate
+            .face_ids()
+            .find(|&f| {
+                plate.face(f).loops.len() == 65
+                    && matches!(plate.face(f).surface, Surface::Plane(ref p) if (p.frame.origin.z - 4.0).abs() < 1e-6)
+            })
+            .unwrap();
+        let dom = crate::boolean::face_domain(&plate, face);
+        // Query points clear of every circular hole's reach box: inside (10, 10) and outside (-5, 40).
+        assert_eq!(dom.winding(Vec2::new(10.0, 10.0)), 1);
+        assert_eq!(dom.winding(Vec2::new(-5.0, 40.0)), 0);
+        assert!(
+            dom.mids.get().is_none(),
+            "pruned straight-loop winding should not build curved chord midpoints"
+        );
+    }
+
+    #[test]
+    fn locate_uv_uses_valid_hint_and_falls_back_on_stale_hint() {
+        let cyl = crate::primitive::cylinder(&Frame::WORLD, 4.0, 6.0, "c").unwrap();
+        let face = cyl
+            .face_ids()
+            .find(|&f| matches!(cyl.face(f).surface, Surface::Cylinder(_)))
+            .unwrap();
+        let dom = crate::boolean::face_domain(&cyl, face);
+        let s = &cyl.face(face).surface;
+
+        // Interior point: valid hint, shifted periodic hint, stale hint, and None all agree.
+        let p_in = s.eval(0.7, 3.0);
+        for hint in [
+            Some(Vec2::new(0.7, 3.0)),
+            Some(Vec2::new(0.7 + TAU, 3.0)),
+            Some(Vec2::new(2.5, 1.0)),
+            None,
+        ] {
+            let (uv, on_edge) = dom.locate_uv(p_in, hint).expect("interior point is inside");
+            assert!(!on_edge);
+            assert!(s.eval(uv.x, uv.y).dist(p_in) <= tol::LINEAR);
+        }
+
+        // Boundary point on the top rim (z = 6.0).
+        let p_edge = s.eval(1.2, 6.0);
+        for hint in [Some(Vec2::new(1.2, 6.0)), Some(Vec2::new(0.0, 0.0)), None] {
+            let (uv, on_edge) = dom.locate_uv(p_edge, hint).expect("rim point is on edge");
+            assert!(on_edge);
+            assert!(s.eval(uv.x, uv.y).dist(p_edge) <= tol::LINEAR);
+        }
+
+        // Point outside the cylinder face (above z = 6.0 and off the surface).
+        assert!(
+            dom.locate_uv(s.eval(1.2, 8.0), Some(Vec2::new(1.2, 8.0)))
+                .is_none()
+        );
+        assert!(
+            dom.locate_uv(Vec3::new(10.0, 0.0, 3.0), Some(Vec2::new(0.0, 3.0)))
+                .is_none()
+        );
+
+        // Rational NURBS face (ellipsoid): valid hint, stale hint, None, and off-surface point.
+        let ell =
+            crate::primitive::ellipsoid(&Frame::WORLD, Vec3::new(3.0, 2.0, 1.5), "e").unwrap();
+        let nface = ell
+            .face_ids()
+            .find(|&f| matches!(ell.face(f).surface, Surface::Nurbs(_)))
+            .unwrap();
+        let ndom = crate::boolean::face_domain(&ell, nface);
+        let ns = &ell.face(nface).surface;
+        let Surface::Nurbs(nurbs) = ns else {
+            unreachable!();
+        };
+        let ((u0, u1), (v0, v1)) = nurbs.domain();
+        let u_mid = 0.5 * (u0 + u1);
+        let v_mid = 0.5 * (v0 + v1);
+        let p_nurbs = ns.eval(u_mid, v_mid);
+        for hint in [
+            Some(Vec2::new(u_mid, v_mid)),
+            Some(Vec2::new(u0 + 0.1 * (u1 - u0), v0 + 0.1 * (v1 - v0))),
+            None,
+        ] {
+            let (uv, on_edge) = ndom
+                .locate_uv(p_nurbs, hint)
+                .expect("NURBS interior point is inside");
+            assert!(!on_edge);
+            assert!(ns.eval(uv.x, uv.y).dist(p_nurbs) <= tol::LINEAR);
+        }
+        assert!(
+            ndom.locate_uv(
+                p_nurbs + Vec3::new(5.0, 0.0, 0.0),
+                Some(Vec2::new(u_mid, v_mid))
+            )
+            .is_none()
         );
     }
 }

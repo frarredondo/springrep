@@ -1244,7 +1244,9 @@ A cut that ends on a pole splits the pole's degenerate edge where it arrives in 
 Merging faces maps each one's parameters onto the first's (planes in any frame; surfaces of
 revolution about one axis, whose angles and heights differ by sign and offset) and moves it by whole
 periods to meet its neighbours: a shared edge at one place becomes interior, and one shared a period
-apart becomes the merged face's seam.
+apart becomes the merged face's seam. An extrusion of an open spline is read only as far as the spline
+goes, so where the other faces lie past its ends, its end spans' polynomials are run on to cover them;
+faces whose curve would then need a weight that is not positive stay apart.
 
 ## Blends
 
@@ -1360,6 +1362,17 @@ Three ends need more than the edge's own corner, and each is still read from top
   the one asked for times the edge's length over the two set-backs' sum; the fillet is built at
   that radius, and is the full round exactly. Past the tolerance a narrower radius keeps its strip,
   however thin, and a wider one is refused, since its ball does not fit.
+
+Two edges either side of a flat face may be rounded by a ball too large for both strips, between
+planes that are not parallel. Two of one convexity are one round where the planes meet over the
+face: the ball touches both past it, and the face goes. A round that would run past the outline of
+either plane, or over a ledge or a boss on it, is refused, and so is any ball where the planes close
+in on its side. Over an opening inside a plane, or a notch in it from a corner of the face, a convex
+round is made on, as one edge's own round is. Of a concave edge and a convex one the concave is
+rounded first, and the convex one's ball rolls on over its round, as where such edges meet at a
+corner. Two convex rounds that would pass each other over a concave one are refused. A concave edge
+past the wall of one round over a face is rounded after it, where that ball touches the wall short
+of the edge.
 
 Where the pieces do not close up that way the tools are used instead: each is cut away at a convex
 edge and added at a concave one with a boolean, so the result is split, sewn, merged and checked as
@@ -1531,7 +1544,11 @@ its own edge does not meet, is refused: the face's boundary would cross itself.
   construction gives a vertex, its bevel lines' ends. It cuts a convex corner, and fills a concave
   one with a tool trimmed to the pocket's planes. Three points always span it; four or more must
   lie in it (an octahedron's apex), and a corner whose crossings do not (a pyramid's apex on a
-  rectangle) is refused.
+  rectangle) is refused. The plane may meet an edge past the edge's end, as it does by a short
+  edge or beside a slight kink, so long as each crossing lies on its own face: the corner's
+  face goes no further than they do. The tool is then only what the bevels leave past the plane,
+  and a bevel that would run past the end of another one's edge stops at the plane through the
+  corner and the line where the two cross.
 
 - **Over a smaller round** ([`blend/corner.rs`](../src/blend/corner.rs)). A fillet larger than a
   round it runs over, bent the same way (a plate's rim over its rounded corner, a pocket's floor

@@ -9,6 +9,7 @@ use crate::{
     Result,
     error::invalid,
     math::{Aabb, Transform, Vec3},
+    mesh::bvh::{Bvh, point_gap},
     numeric::{SparseRow, solve_banded, solve_cyclic},
     tol,
 };
@@ -31,19 +32,26 @@ pub struct BSpline {
     last_span: SpanHint,
 }
 
-/// Each knot span's parameter range and a ball holding its control points, so the span (inside
-/// their convex hull) lies in the ball.
+/// Each knot span's parameter range and a ball and box holding its control points, so the span
+/// (inside their convex hull) lies in both.
 #[derive(Debug)]
 struct Span {
     t0: f64,
     t1: f64,
     centre: Vec3,
     radius: f64,
+    bbox: Aabb,
+}
+
+#[derive(Debug)]
+struct BSplineSpans {
+    spans: Vec<Span>,
+    tree: OnceLock<Option<Bvh>>,
 }
 
 /// Built on first use; it depends only on the spline, so it never takes part in equality.
 #[derive(Clone, Debug, Default)]
-struct SpanCache(OnceLock<Arc<Vec<Span>>>);
+struct SpanCache(OnceLock<Arc<BSplineSpans>>);
 
 impl PartialEq for SpanCache {
     fn eq(&self, _: &SpanCache) -> bool {
@@ -360,7 +368,7 @@ impl BSpline {
         }
     }
 
-    fn spans(&self) -> &[Span] {
+    fn span_data(&self) -> &BSplineSpans {
         self.spans.0.get_or_init(|| {
             let p = self.degree;
             let spans = (p..self.ctrl.len())
@@ -369,16 +377,38 @@ impl BSpline {
                     let pts = &self.ctrl[i - p..=i];
                     let centre = pts.iter().fold(Vec3::ZERO, |a, &q| a + q) / pts.len() as f64;
                     let radius = pts.iter().map(|q| q.dist(centre)).fold(0.0, f64::max);
+                    let mut bbox = Aabb::EMPTY;
+                    for &q in pts {
+                        bbox.add(q);
+                    }
                     Span {
                         t0: self.knots[i],
                         t1: self.knots[i + 1],
                         centre,
                         radius: radius * (1.0 + 1e-12) + 1e-12,
+                        bbox,
                     }
                 })
                 .collect();
-            Arc::new(spans)
+            Arc::new(BSplineSpans {
+                spans,
+                tree: OnceLock::new(),
+            })
         })
+    }
+
+    fn spans(&self) -> &[Span] {
+        &self.span_data().spans
+    }
+
+    fn span_tree(&self) -> Option<&Bvh> {
+        let data = self.span_data();
+        data.tree
+            .get_or_init(|| {
+                (data.spans.len() > 16)
+                    .then(|| Bvh::of_boxes(data.spans.iter().map(|s| s.bbox).collect()))
+            })
+            .as_ref()
     }
 
     /// [t0, t1] cut where the polynomial pieces meet, each piece with its knot span, or `None`
@@ -486,6 +516,87 @@ impl BSpline {
         outs
     }
 
+    /// Nearest point on one piece `[lo, hi]` to `p`, measuring distance across `along` when given.
+    fn nearest_on_piece(&self, p: Vec3, along: Option<Vec3>, lo: f64, hi: f64) -> (f64, f64) {
+        let flat = |v: Vec3| match along {
+            Some(d) => v - d * v.dot(d),
+            None => v,
+        };
+        let dist = |t: f64| flat(self.eval(t) - p).norm();
+        let n = 8;
+        let mut seed = (f64::INFINITY, lo);
+        for i in 0..=n {
+            let t = lo + (hi - lo) * i as f64 / n as f64;
+            let d = dist(t);
+            if d < seed.0 {
+                seed = (d, t);
+            }
+        }
+        let mut t = seed.1;
+        for _ in 0..50 {
+            let [c, d1, d2] = self.eval_ders(t, 2);
+            let (r, d1, d2) = (flat(c - p), flat(d1), flat(d2));
+            let f = r.dot(d1);
+            let df = d1.norm2() + r.dot(d2);
+            if df.abs() < 1e-300 {
+                break;
+            }
+            let next = (t - f / df.max(d1.norm2() * 0.1)).clamp(lo, hi);
+            let done = (next - t).abs() <= 1e-15 * (1.0 + t.abs());
+            t = next;
+            if done {
+                break;
+            }
+        }
+        let d = dist(t);
+        if d <= seed.0 { (d, t) } else { seed }
+    }
+
+    /// Whether any point of the spline over `[t0, t1]` lies within `tol` of `p`, pruning spans
+    /// whose control-point hulls are farther away.
+    pub(crate) fn within(&self, p: Vec3, t0: f64, t1: f64, tol: f64) -> bool {
+        if t0 >= t1 {
+            return self.eval(t0).dist(p) <= tol;
+        }
+        let (a, b) = self.domain();
+        if !self.periodic && (t0 < a || t1 > b) {
+            return self.eval(self.nearest(p, None, t0, t1)).dist(p) <= tol;
+        }
+        let pad = tol + 1e-12 * (1.0 + p.max_abs());
+        let (k0, k1, period) = match self.period() {
+            Some(period) => (
+                ((t0 - b) / period).floor() as i64,
+                ((t1 - a) / period).ceil() as i64,
+                period,
+            ),
+            None => (0, 0, 0.0),
+        };
+        let check_span = |s: &Span| -> bool {
+            if (s.centre - p).norm() - s.radius > pad {
+                return false;
+            }
+            for k in k0..=k1 {
+                let shift = k as f64 * period;
+                if s.t1 + shift < t0 || s.t0 + shift > t1 {
+                    continue;
+                }
+                let (lo, hi) = ((s.t0 + shift).max(t0), (s.t1 + shift).min(t1));
+                if lo <= hi && self.nearest_on_piece(p, None, lo, hi).0 <= tol {
+                    return true;
+                }
+            }
+            false
+        };
+        let spans = self.spans();
+        if let Some(tree) = self.span_tree() {
+            tree.any_within_point(p, pad, |i| check_span(&spans[i]))
+        } else {
+            spans
+                .iter()
+                .any(|s| point_gap(&s.bbox, p) <= pad && check_span(s))
+        }
+    }
+
     /// The parameter in [t0, t1] of the point nearest `p`, measuring distance across `along`
     /// (a unit vector) when it is given, as an extrusion along it sees the curve. Only the spans
     /// whose ball could hold a nearer point than the best so far are searched.
@@ -502,43 +613,15 @@ impl BSpline {
                 (gap, lo, hi)
             })
             .collect();
-        let dist = |t: f64| flat(self.eval(t) - p).norm();
-        let search = |lo: f64, hi: f64| {
-            let n = 8;
-            let mut seed = (f64::INFINITY, lo);
-            for i in 0..=n {
-                let t = lo + (hi - lo) * i as f64 / n as f64;
-                let d = dist(t);
-                if d < seed.0 {
-                    seed = (d, t);
-                }
-            }
-            let mut t = seed.1;
-            for _ in 0..50 {
-                let [c, d1, d2] = self.eval_ders(t, 2);
-                let (r, d1, d2) = (flat(c - p), flat(d1), flat(d2));
-                let f = r.dot(d1);
-                let df = d1.norm2() + r.dot(d2);
-                if df.abs() < 1e-300 {
-                    break;
-                }
-                let next = (t - f / df.max(d1.norm2() * 0.1)).clamp(lo, hi);
-                let done = (next - t).abs() <= 1e-15 * (1.0 + t.abs());
-                t = next;
-                if done {
-                    break;
-                }
-            }
-            let d = dist(t);
-            if d <= seed.0 { (d, t) } else { seed }
-        };
         // The search stops at the first piece whose gap passes the best distance, and the piece of
         // least gap comes first, so no piece whose gap passes that piece's distance is reached.
         let Some(first) = (0..pieces.len()).min_by(|&a, &b| pieces[a].0.total_cmp(&pieces[b].0))
         else {
             return t0;
         };
-        let bound = search(pieces[first].1, pieces[first].2).0;
+        let bound = self
+            .nearest_on_piece(p, along, pieces[first].1, pieces[first].2)
+            .0;
         let mut order: Vec<(f64, f64, f64)> = pieces.into_iter().filter(|q| q.0 <= bound).collect();
         order.sort_by(|x, y| x.0.total_cmp(&y.0));
         let mut best = (f64::INFINITY, t0);
@@ -546,7 +629,7 @@ impl BSpline {
             if gap > best.0 {
                 break;
             }
-            let found = search(lo, hi);
+            let found = self.nearest_on_piece(p, along, lo, hi);
             if found.0 < best.0 {
                 best = found;
             }

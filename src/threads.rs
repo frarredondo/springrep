@@ -1,6 +1,6 @@
 //! Work spread over the machine's threads.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 /// Runs `work` on as many threads as the machine offers, at most `most`, and returns what each run
 /// returned. `work` takes its items from a queue its runs share until none is left, so however
@@ -68,6 +68,84 @@ pub(crate) fn map<T: Send>(threads: usize, n: usize, f: impl Fn(usize) -> T + Sy
     let mut parts: Vec<(usize, T)> = runs.into_iter().flatten().collect();
     parts.sort_by_key(|p| p.0);
     parts.into_iter().map(|p| p.1).collect()
+}
+
+/// Runs `work(state, start..end)` across chunks of `0..total` of size `chunk` on at most `workers`
+/// threads, stopping early if any chunk returns `Err` or panics. Each worker initializes its own
+/// scratch state with `init()`. Returns per-worker results in arbitrary worker order.
+pub(crate) fn spread_try_chunks<S, T: Send, E: Send>(
+    workers: usize,
+    total: usize,
+    chunk: usize,
+    init: impl Fn() -> S + Sync,
+    work: impl Fn(&mut S, std::ops::Range<usize>) -> std::result::Result<T, E> + Sync,
+) -> std::result::Result<Vec<T>, E> {
+    let offered = std::thread::available_parallelism().map_or(1, |n| n.get());
+    spread_try_chunks_on(offered.min(workers), total, chunk, init, work)
+}
+
+/// [`spread_try_chunks`] over at most `threads` threads directly (without clamping to
+/// `available_parallelism`), so tests can exercise specific worker counts deterministically.
+fn spread_try_chunks_on<S, T: Send, E: Send>(
+    threads: usize,
+    total: usize,
+    chunk: usize,
+    init: impl Fn() -> S + Sync,
+    work: impl Fn(&mut S, std::ops::Range<usize>) -> std::result::Result<T, E> + Sync,
+) -> std::result::Result<Vec<T>, E> {
+    if total == 0 {
+        return Ok(Vec::new());
+    }
+    let step = chunk.max(1);
+    let max_workers = threads.min(total.div_ceil(step));
+    if max_workers <= 1 {
+        let mut state = init();
+        let mut out = Vec::with_capacity(total.div_ceil(step));
+        let mut start = 0;
+        while start < total {
+            let end = (start + step).min(total);
+            out.push(work(&mut state, start..end)?);
+            start = end;
+        }
+        return Ok(out);
+    }
+    struct StopOnPanic<'a>(&'a AtomicBool);
+    impl Drop for StopOnPanic<'_> {
+        fn drop(&mut self) {
+            if std::thread::panicking() {
+                self.0.store(true, Ordering::Relaxed);
+            }
+        }
+    }
+    let next = AtomicUsize::new(0);
+    let failed = AtomicBool::new(false);
+    let runs: Vec<std::result::Result<Vec<T>, E>> = on(max_workers, || {
+        let _panic_guard = StopOnPanic(&failed);
+        let mut state = init();
+        let mut mine = Vec::new();
+        loop {
+            if failed.load(Ordering::Relaxed) {
+                return Ok(mine);
+            }
+            let start = next.fetch_add(step, Ordering::Relaxed);
+            if start >= total {
+                return Ok(mine);
+            }
+            let end = (start + step).min(total);
+            match work(&mut state, start..end) {
+                Ok(val) => mine.push(val),
+                Err(e) => {
+                    failed.store(true, Ordering::Relaxed);
+                    return Err(e);
+                }
+            }
+        }
+    });
+    let mut all = Vec::with_capacity(total.div_ceil(step));
+    for run in runs {
+        all.extend(run?);
+    }
+    Ok(all)
 }
 
 #[cfg(test)]
@@ -155,6 +233,105 @@ mod tests {
             })
         }));
         let want = struck.load(Ordering::Relaxed).then_some("the work failed");
+        assert_eq!(message(caught), want);
+    }
+
+    #[test]
+    fn spread_try_chunks_covers_all_indices_identically_across_thread_counts() {
+        let want: Vec<usize> = (0..103).collect();
+        for workers in [1, 2, 8] {
+            let batches = super::spread_try_chunks_on(
+                workers,
+                103,
+                7,
+                || 0usize,
+                |seen, range| -> Result<Vec<usize>, usize> {
+                    *seen += range.len();
+                    Ok(range.collect())
+                },
+            )
+            .unwrap();
+            let mut flat: Vec<usize> = batches.into_iter().flatten().collect();
+            flat.sort_unstable();
+            assert_eq!(flat, want, "workers={workers}");
+        }
+        let empty =
+            super::spread_try_chunks_on(4, 0, 7, || (), |_, _| -> Result<(), ()> { Ok(()) })
+                .unwrap();
+        assert!(empty.is_empty());
+    }
+
+    #[test]
+    fn spread_try_chunks_stops_all_workers_on_canceled_ctx() {
+        use crate::{ctx::Ctx, error::Error};
+
+        let ctx = Ctx::new();
+        let started = AtomicUsize::new(0);
+        let res = super::spread_try_chunks_on(
+            4,
+            2_000,
+            1,
+            || (),
+            |_, _| -> crate::error::Result<()> {
+                ctx.poll()?;
+                let n = started.fetch_add(1, Ordering::Relaxed) + 1;
+                if n >= 8 {
+                    ctx.cancel();
+                }
+                Ok(())
+            },
+        );
+        assert!(matches!(res, Err(Error::Canceled)), "{res:?}");
+        assert!(
+            started.load(Ordering::Relaxed) < 500,
+            "workers did not stop early after cancel: started={}",
+            started.load(Ordering::Relaxed)
+        );
+    }
+
+    #[cfg(panic = "unwind")]
+    #[test]
+    fn spread_try_chunks_propagates_worker_panic_via_resume_unwind() {
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+        use std::sync::atomic::AtomicBool;
+
+        let message = |caught: std::thread::Result<Result<Vec<()>, ()>>| {
+            caught
+                .err()
+                .and_then(|panic| panic.downcast_ref::<&str>().copied())
+        };
+        // Calling-thread panic (1 worker).
+        let caught = catch_unwind(|| {
+            super::spread_try_chunks_on(
+                1,
+                10,
+                2,
+                || (),
+                |_, _| -> Result<(), ()> { panic!("worker boom") },
+            )
+        });
+        assert_eq!(message(caught), Some("worker boom"));
+
+        // Spawned-worker panic (4 workers): only a non-caller thread panics.
+        let here = std::thread::current().id();
+        let struck = AtomicBool::new(false);
+        let caught = catch_unwind(AssertUnwindSafe(|| {
+            super::spread_try_chunks_on(
+                4,
+                1_000,
+                1,
+                || (),
+                |_, _| -> Result<(), ()> {
+                    if std::thread::current().id() != here {
+                        struck.store(true, Ordering::Relaxed);
+                        panic!("worker boom");
+                    }
+                    std::thread::yield_now();
+                    Ok(())
+                },
+            )
+        }));
+        let want = struck.load(Ordering::Relaxed).then_some("worker boom");
         assert_eq!(message(caught), want);
     }
 }

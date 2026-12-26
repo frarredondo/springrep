@@ -415,6 +415,69 @@ impl Surface {
         }
     }
 
+    /// Position and first and second partial derivatives `(p, su, sv, suu, suv, svv)` in one
+    /// evaluation, reusing the cached NURBS span in `hint` when `(u, v)` stays in the same span.
+    pub(crate) fn d1_d2_cached<'a>(
+        &'a self,
+        u: f64,
+        v: f64,
+        hint: &mut Option<crate::geom::NurbsSpanHint<'a>>,
+    ) -> (Point3, Vec3, Vec3, Vec3, Vec3, Vec3) {
+        match self {
+            Surface::Nurbs(s) => {
+                let [p, su, sv, uu, uv, vv] = s.d2_cached(u, v, hint);
+                (p, su, sv, uu, uv, vv)
+            }
+            _ => self.d1_d2(u, v),
+        }
+    }
+
+    /// Position and first and second partial derivatives `(p, su, sv, suu, suv, svv)` in one
+    /// evaluation: avoids evaluating spline bases twice when both orders are needed together.
+    pub(crate) fn d1_d2(&self, u: f64, v: f64) -> (Point3, Vec3, Vec3, Vec3, Vec3, Vec3) {
+        match self {
+            Surface::Nurbs(s) => {
+                let [p, su, sv, uu, uv, vv] = s.d2(u, v);
+                (p, su, sv, uu, uv, vv)
+            }
+            Surface::Revolution(s) => {
+                let (q, dq, ddq) = s.curve.d2(v);
+                let rot = Transform::rotation(s.origin, s.axis, u);
+                let p = rot.point(q);
+                let su = s.axis.cross(p - s.origin);
+                let sv = rot.vector(dq);
+                (
+                    p,
+                    su,
+                    sv,
+                    s.axis.cross(su),
+                    s.axis.cross(sv),
+                    rot.vector(ddq),
+                )
+            }
+            Surface::Ruled(s) => {
+                let sa = s.a_range.1 - s.a_range.0;
+                let sb = s.b_range.1 - s.b_range.0;
+                let (pa, da, dda) = s.a.d2(s.a_range.0 + u * sa);
+                let (pb, db, ddb) = s.b.d2(s.b_range.0 + u * sb);
+                let (da, db) = (da * sa, db * sb);
+                (
+                    pa * (1.0 - v) + pb * v,
+                    da * (1.0 - v) + db * v,
+                    pb - pa,
+                    dda * (sa * sa * (1.0 - v)) + ddb * (sb * sb * v),
+                    db - da,
+                    Vec3::ZERO,
+                )
+            }
+            _ => {
+                let (p, su, sv) = self.d1(u, v);
+                let (uu, uv, vv) = self.d2(u, v);
+                (p, su, sv, uu, uv, vv)
+            }
+        }
+    }
+
     /// The unit natural normal. At a pole, where the derivatives' cross product vanishes, it is
     /// the limit from inside the parameter domain: from the side of the pole the surface's faces
     /// lie on.
@@ -2504,5 +2567,55 @@ mod tests {
             }
         }
         assert_eq!(checked, 24);
+    }
+
+    #[test]
+    fn d1_d2_matches_separate_d1_and_d2_across_surface_kinds() {
+        let ell =
+            crate::primitive::ellipsoid(&Frame::WORLD, Vec3::new(3.0, 2.0, 1.5), "e").unwrap();
+        let nurbs_s = ell
+            .face_ids()
+            .map(|f| ell.face(f).surface.clone())
+            .find(|s| matches!(s, Surface::Nurbs(_)))
+            .unwrap();
+        let arc = Curve::Circle(Circle {
+            frame: Frame::new(Point3::new(4.0, 0.0, 0.0), Vec3::Y, Vec3::X).unwrap(),
+            radius: 1.5,
+        });
+        let rev = Surface::Revolution(Box::new(Revolution {
+            curve: arc.clone(),
+            origin: Point3::ZERO,
+            axis: Vec3::Z,
+        }));
+        let line = Curve::Line(crate::geom::Line {
+            origin: Point3::new(0.0, 2.0, 3.0),
+            dir: Vec3::X,
+        });
+        let ruled = Surface::Ruled(Box::new(Ruled {
+            a: arc,
+            a_range: (0.0, 1.0),
+            b: line,
+            b_range: (0.0, 3.0),
+        }));
+        let torus = Surface::Torus(Torus {
+            frame: Frame::WORLD,
+            major: 5.0,
+            minor: 1.2,
+        });
+        for s in [&nurbs_s, &rev, &ruled, &torus] {
+            let mut hint = None;
+            for (u, v) in [(0.25, 0.35), (0.3, 0.38), (0.6, 0.8)] {
+                let (p, su, sv, uu, uv, vv) = s.d1_d2(u, v);
+                let (pc, suc, svc, uuc, uvc, vvc) = s.d1_d2_cached(u, v, &mut hint);
+                let (p0, su0, sv0) = s.d1(u, v);
+                let (uu0, uv0, vv0) = s.d2(u, v);
+                assert!(p.dist(p0) <= 1e-12 && pc.dist(p0) <= 1e-12);
+                assert!(su.dist(su0) <= 1e-12 && suc.dist(su0) <= 1e-12);
+                assert!(sv.dist(sv0) <= 1e-12 && svc.dist(sv0) <= 1e-12);
+                assert!(uu.dist(uu0) <= 1e-11 && uuc.dist(uu0) <= 1e-11);
+                assert!(uv.dist(uv0) <= 1e-11 && uvc.dist(uv0) <= 1e-11);
+                assert!(vv.dist(vv0) <= 1e-11 && vvc.dist(vv0) <= 1e-11);
+            }
+        }
     }
 }

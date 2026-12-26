@@ -623,6 +623,23 @@ fn a_ring_torus_seen_along_its_axis_draws_its_outer_and_inner_rims() {
 }
 
 #[test]
+fn a_rim_behind_a_ring_on_the_line_of_its_outline_is_hidden_all_the_way_round() {
+    // Every sightline from the disc's rims touches the ring's outer rim, whichever way the disc
+    // is turned about the axis they share.
+    let (major, minor) = (10.0, 2.0);
+    let ring = torus(&Frame::WORLD, major, minor, "ring").unwrap();
+    for degrees in [0.0f64, 35.0, 160.0] {
+        let x = Frame::WORLD.radial(degrees.to_radians());
+        let at = Frame::new(Vec3::new(0.0, 0.0, -9.0), Vec3::Z, x).unwrap();
+        let disc = cylinder(&at, major + minor, 1.0, "disc").unwrap();
+        let pieces = scene(&[&ring, &disc], -Vec3::Z, CHORD, false).unwrap();
+        let shown = pieces.iter().filter(|p| p.body == 1 && p.visible).count();
+        assert_eq!(shown, 0, "disc turned {degrees} degrees");
+        assert!(pieces.iter().any(|p| p.body == 1));
+    }
+}
+
+#[test]
 fn a_ring_torus_seen_square_to_its_axis_hides_the_inner_halves_of_its_tube() {
     assert_seen_square_to_its_axis(&Frame::WORLD, 10.0, 2.0, Vec3::X);
     assert_seen_square_to_its_axis(&Frame::WORLD, 10.0, 2.0, Frame::WORLD.radial(0.3));
@@ -3207,6 +3224,91 @@ fn a_disc_that_ends_where_an_edge_on_rim_turns_back_leaves_it_whole() {
             let rim = rim_under_a_disc(&hole, f64::sqrt(x * x + 25.0));
             assert_eq!(rim.len(), 1, "{x}: {rim:?}");
             assert_eq!(rim[0].0, visible, "{x}: {rim:?}");
+        }
+    }
+}
+
+#[test]
+fn a_rim_is_hidden_where_a_tilted_disc_covers_less_of_it_than_its_chords_stray() {
+    let (radius, tilted_radius) = (100.0, 60.0);
+    // Turned about the view, so that no point the rims are sampled at is near the crossings.
+    let turn = |x: f64, y: f64, z: f64| {
+        let (sin, cos) = f64::sin_cos(1.0);
+        Vec3::new(x * cos - y * sin, x * sin + y * cos, z)
+    };
+    let disc = cylinder(&Frame::WORLD, radius, 5.0, "disc").unwrap();
+    for over in [2e-3, 1e-4, 1e-5] {
+        // The tilted rim is an ellipse as wide as 4/5 of its circle, its end `over` past the edge
+        // of the disc below.
+        let width = 0.8 * tilted_radius;
+        let center = radius + width - over;
+        let origin = turn(center, 0.0, 100.0);
+        let axis = turn(0.6, 0.0, 0.8);
+        let tilted = Frame::new(origin, axis, axis.any_perpendicular()).unwrap();
+        let above = cylinder(&tilted, tilted_radius, 1.0, "above").unwrap();
+        // (x - center)² / width² + (radius² - x²) / tilted_radius² = 1, whose root beside the edge
+        // is `q / a`, or `c / q` without canceling.
+        let (w, r) = (width * width, tilted_radius * tilted_radius);
+        let a = 1.0 / w - 1.0 / r;
+        let half = center / w;
+        let c = center * center / w + radius * radius / r - 1.0;
+        let x = c / (half + f64::sqrt(half * half - a * c));
+        let y = f64::sqrt((radius - x) * (radius + x));
+
+        let pieces = scene(&[&disc, &above], -Vec3::Z, 0.05, false).unwrap();
+        let hidden: Vec<&Piece> = pieces
+            .iter()
+            .filter(|p| p.body == 0 && !p.visible)
+            .collect();
+        assert_eq!(hidden.len(), 2, "{over}: the upper rim and the lower one");
+        for piece in hidden {
+            let z = piece.points[0].z;
+            let mut ends = [piece.points[0], piece.points[piece.points.len() - 1]];
+            let along = turn(0.0, 1.0, 0.0);
+            ends.sort_by(|p, q| p.dot(along).total_cmp(&q.dot(along)));
+            for (end, y) in ends.into_iter().zip([-y, y]) {
+                let off = end.dist(turn(x, y, z));
+                assert!(off <= 1e-6, "{over}: {off} mm off");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_bar_over_one_row_of_many_blocks_hides_its_width_of_each_block_there() {
+    let block_at = |x: f64, y: f64, z: f64, size: Vec3| {
+        block(&Frame::WORLD.translated(Vec3::new(x, y, z)), size, "b").unwrap()
+    };
+    let (side, row) = (12, 5);
+    let mut bodies: Vec<Brep> = (0..side * side)
+        .map(|k| {
+            let (x, y) = ((k % side) as f64 * 4.0, (k / side) as f64 * 4.0);
+            block_at(x, y, 0.0, Vec3::new(2.0, 2.0, 1.0))
+        })
+        .collect();
+    let y = row as f64 * 4.0;
+    bodies.push(block_at(-1.0, y + 0.5, 5.0, Vec3::new(48.0, 1.0, 1.0)));
+
+    let seen: Vec<&Brep> = bodies.iter().collect();
+    let pieces = scene(&seen, -Vec3::Z, 0.05, false).unwrap();
+    // Along x, y and z, hidden and visible, of each body's edges.
+    let mut lengths = vec![[[0.0; 2]; 3]; bodies.len()];
+    for piece in &pieces {
+        let along = piece.points[piece.points.len() - 1] - piece.points[0];
+        for axis in 0..3 {
+            lengths[piece.body][axis][usize::from(piece.visible)] += along[axis].abs();
+        }
+    }
+    for (k, [along_x, along_y, _]) in lengths[..side * side].iter().enumerate() {
+        // Each block has four edges along either, two above and two below.
+        let hidden = if k / side == row { 4.0 } else { 0.0 };
+        for (found, expected) in [(along_x, [0.0, 8.0]), (along_y, [hidden, 8.0 - hidden])] {
+            for (f, e) in found.iter().zip(expected) {
+                assert!(
+                    (f - e).abs() <= 1e-6,
+                    "block {k}: {found:?}, not {expected:?}"
+                );
+            }
         }
     }
 }

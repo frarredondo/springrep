@@ -99,6 +99,9 @@ impl Basis {
         let (a, b) = self.domain();
         match period {
             Some(p) => {
+                if t >= a && t < b && (t - a) < p {
+                    return t;
+                }
                 let w = a + (t - a).rem_euclid(p);
                 if w >= b { a } else { w }
             }
@@ -535,6 +538,128 @@ pub(crate) fn span_series<const N: usize>(
     out
 }
 
+/// Cached knot span and half-span monomial polynomial slice for repeated evaluations on one
+/// [`NurbsSurface`].
+#[derive(Clone, Copy)]
+pub(crate) struct NurbsSpanHint<'a> {
+    iu: usize,
+    iv: usize,
+    eu: usize,
+    ev: usize,
+    u0: f64,
+    u1: f64,
+    v0: f64,
+    v1: f64,
+    hu: f64,
+    hv: f64,
+    cell: &'a [[f64; 4]],
+}
+
+#[inline(always)]
+fn add4(a: [f64; 4], b: [f64; 4], k: f64) -> [f64; 4] {
+    [
+        a[0] * k + b[0],
+        a[1] * k + b[1],
+        a[2] * k + b[2],
+        a[3] * k + b[3],
+    ]
+}
+
+#[inline(always)]
+fn scale4(x: [f64; 4], k: f64) -> [f64; 4] {
+    [x[0] * k, x[1] * k, x[2] * k, x[3] * k]
+}
+
+#[inline(always)]
+fn eval_poly_row<const ORDER: usize>(
+    row: &[[f64; 4]],
+    pv: usize,
+    t: f64,
+) -> ([f64; 4], [f64; 4], [f64; 4]) {
+    let mut p0 = row[pv];
+    let mut p1 = [0.0; 4];
+    let mut p2 = [0.0; 4];
+    let mut l = pv;
+    while l > 0 {
+        l -= 1;
+        if ORDER >= 2 {
+            p2 = add4(p2, p1, t);
+        }
+        if ORDER >= 1 {
+            p1 = add4(p1, p0, t);
+        }
+        p0 = add4(p0, row[l], t);
+    }
+    if ORDER >= 2 {
+        p2 = scale4(p2, 2.0);
+    }
+    (p0, p1, p2)
+}
+
+#[inline(always)]
+fn assemble_poly_ders<const ORDER: usize>(
+    [a, a_s, a_t, a_ss, a_st, a_tt]: [[f64; 4]; 6],
+    (hu, hv): (f64, f64),
+) -> ([[f64; 4]; 6], usize) {
+    let mut out = [[0.0; 4]; 6];
+    out[0] = a;
+    if ORDER == 0 {
+        return (out, 1);
+    }
+    out[1] = scale4(a_s, 1.0 / hu);
+    out[2] = scale4(a_t, 1.0 / hv);
+    if ORDER == 1 {
+        return (out, 3);
+    }
+    out[3] = scale4(scale4(a_ss, 2.0), 1.0 / (hu * hu));
+    out[4] = scale4(a_st, 1.0 / (hu * hv));
+    out[5] = scale4(a_tt, 1.0 / (hv * hv));
+    (out, 6)
+}
+
+#[inline(always)]
+fn eval_poly_ders_loop<const ORDER: usize>(
+    c: &[[f64; 4]],
+    pu: usize,
+    pv: usize,
+    s: f64,
+    t: f64,
+    hu: f64,
+    hv: f64,
+) -> ([[f64; 4]; 6], usize) {
+    let stride = pv + 1;
+    let (mut a, mut a_t, mut a_tt) =
+        eval_poly_row::<ORDER>(&c[pu * stride..(pu + 1) * stride], pv, t);
+    let (mut a_s, mut a_ss, mut a_st) = ([0.0; 4], [0.0; 4], [0.0; 4]);
+    let mut k = pu;
+    while k > 0 {
+        k -= 1;
+        let (p0, p1, p2) = eval_poly_row::<ORDER>(&c[k * stride..(k + 1) * stride], pv, t);
+        if ORDER >= 2 {
+            a_ss = add4(a_ss, a_s, s);
+            a_st = add4(a_st, a_t, s);
+            a_tt = add4(a_tt, p2, s);
+        }
+        if ORDER >= 1 {
+            a_s = add4(a_s, a, s);
+            a_t = add4(a_t, p1, s);
+        }
+        a = add4(a, p0, s);
+    }
+    assemble_poly_ders::<ORDER>([a, a_s, a_t, a_ss, a_st, a_tt], (hu, hv))
+}
+
+#[inline(always)]
+fn eval_poly_ders_fixed<const ORDER: usize, const PU: usize, const PV: usize>(
+    c: &[[f64; 4]],
+    s: f64,
+    t: f64,
+    hu: f64,
+    hv: f64,
+) -> ([[f64; 4]; 6], usize) {
+    eval_poly_ders_loop::<ORDER>(c, PU, PV, s, t, hu, hv)
+}
+
 /// The point and its derivatives on a rational surface from the homogeneous ones `h`, the first
 /// `n` of `(0,0), (1,0), (0,1), (2,0), (1,1), (0,2)` filled; the rest come back zero.
 fn rational(h: &[[f64; 4]; 6], n: usize) -> [Vec3; 6] {
@@ -604,66 +729,106 @@ impl Bezier {
 
     /// The box of the control points, which holds the patch.
     pub(crate) fn bbox(&self) -> Aabb {
+        Self::bbox_slice(&self.net)
+    }
+
+    pub(crate) fn rows(&self) -> usize {
+        self.rows
+    }
+
+    pub(crate) fn cols(&self) -> usize {
+        self.cols
+    }
+
+    /// The box of homogeneous control points `net`, which holds the patch.
+    pub(crate) fn bbox_slice(net: &[[f64; 4]]) -> Aabb {
         let mut bb = Aabb::EMPTY;
-        for q in &self.net {
-            bb.add(Vec3::new(q[0] / q[3], q[1] / q[3], q[2] / q[3]));
+        for q in net {
+            let inv_w = 1.0 / q[3];
+            bb.add(Vec3::new(q[0] * inv_w, q[1] * inv_w, q[2] * inv_w));
         }
         bb
     }
 
-    /// The patch's two halves, cut across u or across v at the middle (de Casteljau).
-    pub(crate) fn halves(&self, across_u: bool) -> [Bezier; 2] {
-        let (lines, len) = if across_u {
-            (self.cols, self.rows)
-        } else {
-            (self.rows, self.cols)
-        };
-        let at = |line: usize, k: usize| {
-            if across_u {
-                k * self.cols + line
-            } else {
-                line * self.cols + k
+    /// Halves `src` (`rows * cols`) across `u` or `v` at the midpoint into `first` and `second`.
+    pub(crate) fn halves_into(
+        rows: usize,
+        cols: usize,
+        src: &[[f64; 4]],
+        across_u: bool,
+        first: &mut [[f64; 4]],
+        second: &mut [[f64; 4]],
+    ) {
+        second.copy_from_slice(src);
+        if across_u {
+            for col in 0..cols {
+                for step in 0..rows {
+                    first[step * cols + col] = second[col];
+                    for k in 0..rows - 1 - step {
+                        let i = k * cols + col;
+                        let j = i + cols;
+                        let a = second[i];
+                        let b = second[j];
+                        second[i] = [
+                            0.5 * (a[0] + b[0]),
+                            0.5 * (a[1] + b[1]),
+                            0.5 * (a[2] + b[2]),
+                            0.5 * (a[3] + b[3]),
+                        ];
+                    }
+                }
             }
-        };
-        let (mut first, mut second) = (vec![[0.; 4]; self.net.len()], self.net.clone());
-        for line in 0..lines {
-            for step in 0..len {
-                first[at(line, step)] = second[at(line, 0)];
-                for k in 0..len - 1 - step {
-                    let (i, j) = (at(line, k), at(line, k + 1));
-                    second[i] = std::array::from_fn(|c| 0.5 * (second[i][c] + second[j][c]));
+        } else {
+            for row in 0..rows {
+                let base = row * cols;
+                let f_row = &mut first[base..base + cols];
+                let s_row = &mut second[base..base + cols];
+                for (step, slot) in f_row.iter_mut().enumerate() {
+                    *slot = s_row[0];
+                    for k in 0..cols - 1 - step {
+                        let a = s_row[k];
+                        let b = s_row[k + 1];
+                        s_row[k] = [
+                            0.5 * (a[0] + b[0]),
+                            0.5 * (a[1] + b[1]),
+                            0.5 * (a[2] + b[2]),
+                            0.5 * (a[3] + b[3]),
+                        ];
+                    }
                 }
             }
         }
+    }
+
+    /// The patch's two halves, cut across u or across v at the middle (de Casteljau).
+    pub(crate) fn halves(&self, across_u: bool) -> [Bezier; 2] {
+        let rows = self.rows;
+        let cols = self.cols;
+        let mut first = vec![[0.0; 4]; self.net.len()];
+        let mut second = vec![[0.0; 4]; self.net.len()];
+        Self::halves_into(rows, cols, &self.net, across_u, &mut first, &mut second);
         let mid = (self.lo + self.hi) * 0.5;
         let (first_hi, second_lo) = if across_u {
             (Vec2::new(mid.x, self.hi.y), Vec2::new(mid.x, self.lo.y))
         } else {
             (Vec2::new(self.hi.x, mid.y), Vec2::new(self.lo.x, mid.y))
         };
-        let half = |lo: Vec2, hi: Vec2, net: Vec<[f64; 4]>| Bezier {
-            lo,
-            hi,
-            rows: self.rows,
-            cols: self.cols,
-            net,
-        };
         [
-            half(self.lo, first_hi, first),
-            half(second_lo, self.hi, second),
+            Bezier {
+                lo: self.lo,
+                hi: first_hi,
+                rows,
+                cols,
+                net: first,
+            },
+            Bezier {
+                lo: second_lo,
+                hi: self.hi,
+                rows,
+                cols,
+                net: second,
+            },
         ]
-    }
-
-    /// The patch with each control point, in homogeneous coordinates, put through a linear map:
-    /// the same piece of surface in other coordinates.
-    pub(crate) fn mapped(&self, f: impl Fn([f64; 4]) -> [f64; 4]) -> Bezier {
-        Bezier {
-            lo: self.lo,
-            hi: self.hi,
-            rows: self.rows,
-            cols: self.cols,
-            net: self.net.iter().map(|&q| f(q)).collect(),
-        }
     }
 
     /// The control points.
@@ -676,33 +841,176 @@ impl Bezier {
         (self.rows, self.cols)
     }
 
-    /// The least and greatest slope of homogeneous coordinate `c` across u and across v, each
-    /// over the patch's own unit square: its derivative is a Bézier patch whose control values
-    /// are the steps between neighbouring control points, so it lies between their extremes.
-    pub(crate) fn slopes(&self, c: usize) -> [(f64, f64); 2] {
-        let at = |i: usize, j: usize| self.net[i * self.cols + j][c];
-        let span = |values: &mut dyn Iterator<Item = f64>| {
-            values.fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), x| {
-                (lo.min(x), hi.max(x))
-            })
-        };
-        let (pu, pv) = ((self.rows - 1) as f64, (self.cols - 1) as f64);
-        let across_u = span(
-            &mut (0..self.rows - 1)
-                .flat_map(|i| (0..self.cols).map(move |j| (i, j)))
-                .map(|(i, j)| pu * (at(i + 1, j) - at(i, j))),
-        );
-        let across_v = span(
-            &mut (0..self.rows)
-                .flat_map(|i| (0..self.cols - 1).map(move |j| (i, j)))
-                .map(|(i, j)| pv * (at(i, j + 1) - at(i, j))),
-        );
-        [across_u, across_v]
+    /// The least and greatest slopes of homogeneous coordinates `0` and `1` across u and across v,
+    /// computed in one pass over the control net.
+    pub(crate) fn slopes_xy_slice(
+        rows: usize,
+        cols: usize,
+        net: &[[f64; 4]],
+    ) -> [[(f64, f64); 2]; 2] {
+        let pu = (rows - 1) as f64;
+        let pv = (cols - 1) as f64;
+        let mut u0 = (f64::INFINITY, f64::NEG_INFINITY);
+        let mut u1 = (f64::INFINITY, f64::NEG_INFINITY);
+        let mut v0 = (f64::INFINITY, f64::NEG_INFINITY);
+        let mut v1 = (f64::INFINITY, f64::NEG_INFINITY);
+        for i in 0..rows {
+            let row = &net[i * cols..(i + 1) * cols];
+            for j in 0..cols - 1 {
+                let d0 = row[j + 1][0] - row[j][0];
+                let d1 = row[j + 1][1] - row[j][1];
+                v0.0 = v0.0.min(d0);
+                v0.1 = v0.1.max(d0);
+                v1.0 = v1.0.min(d1);
+                v1.1 = v1.1.max(d1);
+            }
+            if i + 1 < rows {
+                let next = &net[(i + 1) * cols..(i + 2) * cols];
+                for j in 0..cols {
+                    let d0 = next[j][0] - row[j][0];
+                    let d1 = next[j][1] - row[j][1];
+                    u0.0 = u0.0.min(d0);
+                    u0.1 = u0.1.max(d0);
+                    u1.0 = u1.0.min(d1);
+                    u1.1 = u1.1.max(d1);
+                }
+            }
+        }
+        [
+            [(u0.0 * pu, u0.1 * pu), (v0.0 * pv, v0.1 * pv)],
+            [(u1.0 * pu, u1.1 * pu), (v1.0 * pv, v1.1 * pv)],
+        ]
+    }
+
+    /// Evaluates only coordinates 0 and 1 (value, u-derivative, v-derivative) of a homogeneous
+    /// patch slice at `(s, t)` via Bernstein basis polynomials.
+    pub(crate) fn at_xy_slice(
+        rows: usize,
+        cols: usize,
+        net: &[[f64; 4]],
+        s: f64,
+        t: f64,
+    ) -> [[f64; 2]; 3] {
+        if rows <= M && cols <= M {
+            let mut bs = [0.0; M];
+            let mut dbs = [0.0; M];
+            let mut bt = [0.0; M];
+            let mut dbt = [0.0; M];
+            bernstein_val_der(rows, s, &mut bs, &mut dbs);
+            bernstein_val_der(cols, t, &mut bt, &mut dbt);
+            let mut val = [0.0; 2];
+            let mut du = [0.0; 2];
+            let mut dv = [0.0; 2];
+            for i in 0..rows {
+                let row = &net[i * cols..(i + 1) * cols];
+                let mut r0 = 0.0;
+                let mut r1 = 0.0;
+                let mut rt0 = 0.0;
+                let mut rt1 = 0.0;
+                for j in 0..cols {
+                    let q = row[j];
+                    let b = bt[j];
+                    let db = dbt[j];
+                    r0 += b * q[0];
+                    r1 += b * q[1];
+                    rt0 += db * q[0];
+                    rt1 += db * q[1];
+                }
+                let b = bs[i];
+                let db = dbs[i];
+                val[0] += b * r0;
+                val[1] += b * r1;
+                du[0] += db * r0;
+                du[1] += db * r1;
+                dv[0] += b * rt0;
+                dv[1] += b * rt1;
+            }
+            return [val, du, dv];
+        }
+        let full = Self::at_slice(rows, cols, net, s, t);
+        [
+            [full[0][0], full[0][1]],
+            [full[1][0], full[1][1]],
+            [full[2][0], full[2][1]],
+        ]
+    }
+
+    /// Evaluates the homogeneous value `[x, y, z, w]` of a patch slice at `(s, t)`.
+    pub(crate) fn at_point_slice(
+        rows: usize,
+        cols: usize,
+        net: &[[f64; 4]],
+        s: f64,
+        t: f64,
+    ) -> [f64; 4] {
+        if rows <= M && cols <= M {
+            let mut bs = [0.0; M];
+            let mut bt = [0.0; M];
+            bernstein_val(rows, s, &mut bs);
+            bernstein_val(cols, t, &mut bt);
+            let mut val = [0.0; 4];
+            for i in 0..rows {
+                let row = &net[i * cols..(i + 1) * cols];
+                let mut r = [0.0; 4];
+                for j in 0..cols {
+                    let b = bt[j];
+                    let q = row[j];
+                    r[0] += b * q[0];
+                    r[1] += b * q[1];
+                    r[2] += b * q[2];
+                    r[3] += b * q[3];
+                }
+                let b = bs[i];
+                val[0] += b * r[0];
+                val[1] += b * r[1];
+                val[2] += b * r[2];
+                val[3] += b * r[3];
+            }
+            return val;
+        }
+        Self::at_slice(rows, cols, net, s, t)[0]
     }
 
     /// The patch at `(s, t)` of its own unit square, and its slopes across u and across v there,
-    /// all in homogeneous coordinates (de Casteljau).
+    /// all in homogeneous coordinates.
     pub(crate) fn at(&self, s: f64, t: f64) -> [[f64; 4]; 3] {
+        Self::at_slice(self.rows, self.cols, &self.net, s, t)
+    }
+
+    fn at_slice(rows: usize, cols: usize, net: &[[f64; 4]], s: f64, t: f64) -> [[f64; 4]; 3] {
+        if rows <= M && cols <= M {
+            let mut bs = [0.0; M];
+            let mut dbs = [0.0; M];
+            let mut bt = [0.0; M];
+            let mut dbt = [0.0; M];
+            bernstein_val_der(rows, s, &mut bs, &mut dbs);
+            bernstein_val_der(cols, t, &mut bt, &mut dbt);
+            let mut val = [0.0; 4];
+            let mut du = [0.0; 4];
+            let mut dv = [0.0; 4];
+            for i in 0..rows {
+                let row = &net[i * cols..(i + 1) * cols];
+                let mut r = [0.0; 4];
+                let mut rt = [0.0; 4];
+                for j in 0..cols {
+                    let b = bt[j];
+                    let db = dbt[j];
+                    let q = row[j];
+                    for c in 0..4 {
+                        r[c] += b * q[c];
+                        rt[c] += db * q[c];
+                    }
+                }
+                let b = bs[i];
+                let db = dbs[i];
+                for c in 0..4 {
+                    val[c] += b * r[c];
+                    du[c] += db * r[c];
+                    dv[c] += b * rt[c];
+                }
+            }
+            return [val, du, dv];
+        }
         let mix = |a: [f64; 4], b: [f64; 4], x: f64| -> [f64; 4] {
             std::array::from_fn(|c| (1.0 - x) * a[c] + x * b[c])
         };
@@ -720,8 +1028,8 @@ impl Bezier {
                 std::array::from_fn(|c| n * (level[1][c] - level[0][c])),
             )
         };
-        let along: Vec<([f64; 4], [f64; 4])> = (0..self.rows)
-            .map(|i| fold(self.net[i * self.cols..(i + 1) * self.cols].to_vec(), t))
+        let along: Vec<([f64; 4], [f64; 4])> = (0..rows)
+            .map(|i| fold(net[i * cols..(i + 1) * cols].to_vec(), t))
             .collect();
         let (value, across_u) = fold(along.iter().map(|r| r.0).collect(), s);
         let (across_v, _) = fold(along.iter().map(|r| r.1).collect(), s);
@@ -730,15 +1038,120 @@ impl Bezier {
 
     /// Whether the patch runs further across u than across v, by its control points' spread.
     pub(crate) fn longer_in_u(&self) -> bool {
+        Self::longer_in_u_slice(self.rows, self.cols, &self.net)
+    }
+
+    /// Whether a homogeneous patch slice runs further across u than across v.
+    pub(crate) fn longer_in_u_slice(rows: usize, cols: usize, net: &[[f64; 4]]) -> bool {
         let point = |i: usize, j: usize| {
-            let q = self.net[i * self.cols + j];
-            Vec3::new(q[0] / q[3], q[1] / q[3], q[2] / q[3])
+            let q = net[i * cols + j];
+            let inv_w = 1.0 / q[3];
+            Vec3::new(q[0] * inv_w, q[1] * inv_w, q[2] * inv_w)
         };
-        let across_u = point(0, 0).dist(point(self.rows - 1, 0))
-            + point(0, self.cols - 1).dist(point(self.rows - 1, self.cols - 1));
-        let across_v = point(0, 0).dist(point(0, self.cols - 1))
-            + point(self.rows - 1, 0).dist(point(self.rows - 1, self.cols - 1));
+        let across_u = point(0, 0).dist(point(rows - 1, 0))
+            + point(0, cols - 1).dist(point(rows - 1, cols - 1));
+        let across_v = point(0, 0).dist(point(0, cols - 1))
+            + point(rows - 1, 0).dist(point(rows - 1, cols - 1));
         across_u >= across_v
+    }
+}
+
+/// Bernstein basis values `B_{i,n}(x)` for `len = n + 1 <= M`.
+#[inline]
+fn bernstein_val(len: usize, x: f64, val: &mut [f64; M]) {
+    let u = 1.0 - x;
+    match len {
+        0 => {}
+        1 => val[0] = 1.0,
+        2 => {
+            val[0] = u;
+            val[1] = x;
+        }
+        3 => {
+            val[0] = u * u;
+            val[1] = 2.0 * u * x;
+            val[2] = x * x;
+        }
+        4 => {
+            let u2 = u * u;
+            let x2 = x * x;
+            val[0] = u2 * u;
+            val[1] = 3.0 * u2 * x;
+            val[2] = 3.0 * u * x2;
+            val[3] = x2 * x;
+        }
+        _ => {
+            let n = len - 1;
+            val[0] = 1.0;
+            for deg in 1..=n {
+                val[deg] = val[deg - 1] * x;
+                for k in (1..deg).rev() {
+                    val[k] = val[k] * u + val[k - 1] * x;
+                }
+                val[0] *= u;
+            }
+        }
+    }
+}
+
+/// Bernstein basis values `B_{i,n}(x)` and derivatives `B'_{i,n}(x)` for `len = n + 1 <= M`.
+#[inline]
+fn bernstein_val_der(len: usize, x: f64, val: &mut [f64; M], der: &mut [f64; M]) {
+    let u = 1.0 - x;
+    match len {
+        0 => {}
+        1 => {
+            val[0] = 1.0;
+            der[0] = 0.0;
+        }
+        2 => {
+            val[0] = u;
+            val[1] = x;
+            der[0] = -1.0;
+            der[1] = 1.0;
+        }
+        3 => {
+            val[0] = u * u;
+            val[1] = 2.0 * u * x;
+            val[2] = x * x;
+            der[0] = -2.0 * u;
+            der[1] = 2.0 * (u - x);
+            der[2] = 2.0 * x;
+        }
+        4 => {
+            let u2 = u * u;
+            let x2 = x * x;
+            let ux2 = 2.0 * u * x;
+            val[0] = u2 * u;
+            val[1] = 3.0 * u2 * x;
+            val[2] = 3.0 * u * x2;
+            val[3] = x2 * x;
+            der[0] = -3.0 * u2;
+            der[1] = 3.0 * (u2 - ux2);
+            der[2] = 3.0 * (ux2 - x2);
+            der[3] = 3.0 * x2;
+        }
+        _ => {
+            let n = len - 1;
+            let mut prev = [0.0; M];
+            prev[0] = 1.0;
+            for deg in 1..n {
+                prev[deg] = prev[deg - 1] * x;
+                for k in (1..deg).rev() {
+                    prev[k] = prev[k] * u + prev[k - 1] * x;
+                }
+                prev[0] *= u;
+            }
+            let nf = n as f64;
+            val[0] = prev[0] * u;
+            der[0] = -nf * prev[0];
+            for k in 1..n {
+                val[k] = prev[k] * u + prev[k - 1] * x;
+                der[k] = nf * (prev[k - 1] - prev[k]);
+            }
+            val[n] = prev[n - 1] * x;
+            der[n] = nf * prev[n - 1];
+        }
     }
 }
 
@@ -827,6 +1240,56 @@ pub(crate) fn piece(
     (out, pts[k - p..j].to_vec())
 }
 
+/// The clamped spline of degree `p` on `knots` with the homogeneous control points `pts`, over
+/// the wider parameters from `lo` to `hi`: its knots with their ends moved there, and the
+/// control points of the same curve on them, its first and last spans' polynomials run on. Each
+/// is the span's polar form at its new knots (Ramshaw, Blossoming: a connect-the-dots approach
+/// to splines, 1987), taken by de Boor's steps with a knot of its own at each. A control point
+/// that answers to both ends' spans has every knot between them among its own, where the two
+/// polar forms agree.
+pub(crate) fn polynomial_ends(
+    p: usize,
+    knots: &[f64],
+    pts: &[[f64; 4]],
+    lo: f64,
+    hi: f64,
+) -> Option<(Vec<f64>, Vec<[f64; 4]>)> {
+    let n = pts.len();
+    if n < p + 1 || knots.len() != n + p + 1 {
+        return None;
+    }
+    let mut wide = knots.to_vec();
+    for k in wide.iter_mut().take(p + 1) {
+        *k = lo;
+    }
+    for k in wide.iter_mut().skip(n) {
+        *k = hi;
+    }
+    // The polar form of span `k`'s polynomial at `args`.
+    let polar = |k: usize, args: &[f64]| -> Option<[f64; 4]> {
+        let mut d: Vec<[f64; 4]> = pts[k - p..=k].to_vec();
+        for r in 1..=p {
+            for j in (r..=p).rev() {
+                let i = k - p + j;
+                let width = knots[i + p - r + 1] - knots[i];
+                if width <= 0.0 {
+                    return None;
+                }
+                let a = (args[r - 1] - knots[i]) / width;
+                let (lo, hi) = (d[j - 1], d[j]);
+                d[j] = std::array::from_fn(|c| lo[c] * (1.0 - a) + hi[c] * a);
+            }
+        }
+        Some(d[p])
+    };
+    let mut out = pts.to_vec();
+    for i in (0..p.min(n)).chain(n.saturating_sub(p)..n) {
+        let span = if i < p { p } else { n - 1 };
+        out[i] = polar(span, &wide[i + 1..=i + p])?;
+    }
+    Some((wide, out))
+}
+
 /// A curve of homogeneous control points cut at `splits`, increasing values inside its domain
 /// that include every knot strictly between the first and the last, into one Bézier curve
 /// between each two: each split is inserted until it is `p` times a knot (Boehm's algorithm;
@@ -878,20 +1341,27 @@ pub struct NurbsCurve {
     spans: CurveSpanCache,
 }
 
-/// One nonempty knot span of a [`NurbsCurve`] with a ball holding its control points: every point
-/// of the curve on the span lies in their convex hull and so inside the ball.
+/// One nonempty knot span of a [`NurbsCurve`] with a ball and box holding its control points:
+/// every point of the curve on the span lies in their convex hull and so inside both.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct CurveSpan {
     pub t0: f64,
     pub t1: f64,
     pub centre: Point3,
     pub radius: f64,
+    pub bbox: Aabb,
+}
+
+#[derive(Debug)]
+struct CurveSpans {
+    spans: Vec<CurveSpan>,
+    tree: OnceLock<Option<Bvh>>,
 }
 
 /// Each nonempty knot span's [`CurveSpan`], worked out on first use and shared with the curve's
 /// copies. It depends only on the curve, so it never takes part in equality.
 #[derive(Clone, Debug, Default)]
-struct CurveSpanCache(Arc<OnceLock<Vec<CurveSpan>>>);
+struct CurveSpanCache(Arc<OnceLock<CurveSpans>>);
 
 impl PartialEq for CurveSpanCache {
     fn eq(&self, _: &CurveSpanCache) -> bool {
@@ -1014,18 +1484,6 @@ impl NurbsCurve {
         self.basis.breakpoints(t0, t1, self.period)
     }
 
-    /// The box of the control points that shape the curve at `t`. Its weights being positive, the
-    /// curve over the knot span there lies in their convex hull, and so in the box.
-    pub(crate) fn span_box(&self, t: f64) -> Aabb {
-        let t = self.basis.wrap(t, self.period);
-        let (p, i) = (self.basis.degree, self.basis.span(t));
-        let mut bb = Aabb::EMPTY;
-        for &q in &self.ctrl[i - p..=i] {
-            bb.add(q);
-        }
-        bb
-    }
-
     /// The point and its first two derivatives at `t`.
     pub fn d2(&self, t: f64) -> (Point3, Vec3, Vec3) {
         self.ders(t, 2)
@@ -1120,25 +1578,49 @@ impl NurbsCurve {
         })
     }
 
-    /// The nonempty knot spans with a ball holding each span's control points.
-    pub(crate) fn spans(&self) -> &[CurveSpan] {
+    fn curve_spans(&self) -> &CurveSpans {
         self.spans.0.get_or_init(|| {
             let p = self.basis.degree;
-            (p..self.ctrl.len())
+            let spans = (p..self.ctrl.len())
                 .filter(|&i| self.basis.knots[i + 1] > self.basis.knots[i])
                 .map(|i| {
                     let pts = &self.ctrl[i - p..=i];
                     let centre = pts.iter().fold(Vec3::ZERO, |a, &q| a + q) / pts.len() as f64;
                     let radius = pts.iter().map(|q| q.dist(centre)).fold(0.0, f64::max);
+                    let mut bbox = Aabb::EMPTY;
+                    for &q in pts {
+                        bbox.add(q);
+                    }
                     CurveSpan {
                         t0: self.basis.knots[i],
                         t1: self.basis.knots[i + 1],
                         centre,
                         radius: radius * (1.0 + 1e-12) + 1e-12,
+                        bbox,
                     }
                 })
-                .collect()
+                .collect();
+            CurveSpans {
+                spans,
+                tree: OnceLock::new(),
+            }
         })
+    }
+
+    /// The nonempty knot spans with a ball and box holding each span's control points.
+    pub(crate) fn spans(&self) -> &[CurveSpan] {
+        &self.curve_spans().spans
+    }
+
+    /// A box hierarchy over [`NurbsCurve::spans`]'s control-point boxes for curves of many spans.
+    pub(crate) fn span_tree(&self) -> Option<&Bvh> {
+        let cs = self.curve_spans();
+        cs.tree
+            .get_or_init(|| {
+                (cs.spans.len() > 16)
+                    .then(|| Bvh::of_boxes(cs.spans.iter().map(|s| s.bbox).collect()))
+            })
+            .as_ref()
     }
 
     /// Whether the curve is periodic, its ends meeting, but turns where they meet: the direction it
@@ -1855,7 +2337,7 @@ impl NurbsSurface {
         if !self.by_polys() {
             return self.d1(u, v);
         }
-        let (h, n) = self.poly_ders(u, v, 1);
+        let (h, n) = self.poly_ders_order::<1>(u, v, None);
         let [s, su, sv, ..] = rational(&h, n);
         (s, su, sv)
     }
@@ -2894,7 +3376,26 @@ impl NurbsSurface {
                 self.d2_n::<M>(u, v)
             };
         }
-        let (h, n) = self.poly_ders(u, v, 2);
+        let (h, n) = self.poly_ders_order::<2>(u, v, None);
+        rational(&h, n)
+    }
+
+    /// [`NurbsSurface::d2`], reusing the span and polynomial cell cached in `hint` when
+    /// `(u, v)` stays in the same knot span.
+    pub(crate) fn d2_cached<'a>(
+        &'a self,
+        u: f64,
+        v: f64,
+        hint: &mut Option<NurbsSpanHint<'a>>,
+    ) -> [Vec3; 6] {
+        if !self.by_polys() {
+            return if self.bu.degree.max(self.bv.degree) < 8 {
+                self.d2_n::<8>(u, v)
+            } else {
+                self.d2_n::<M>(u, v)
+            };
+        }
+        let (h, n) = self.poly_ders_order::<2>(u, v, Some(hint));
         rational(&h, n)
     }
 
@@ -2993,65 +3494,83 @@ impl NurbsSurface {
         })
     }
 
-    /// The homogeneous point and its derivatives up to `order` (at most 2), in the order
+    /// The homogeneous point and its derivatives up to `ORDER` (at most 2), in the order
     /// `(0,0), (1,0), (0,1), (2,0), (1,1), (0,2)`, and how many of them are filled.
-    fn poly_ders(&self, u: f64, v: f64, order: usize) -> ([[f64; 4]; 6], usize) {
+    fn poly_ders_order<'a, const ORDER: usize>(
+        &'a self,
+        u: f64,
+        v: f64,
+        hint: Option<&mut Option<NurbsSpanHint<'a>>>,
+    ) -> ([[f64; 4]; 6], usize) {
         let u = self.bu.wrap(u, self.u_period);
         let v = self.bv.wrap(v, self.v_period);
         let (pu, pv) = (self.bu.degree, self.bv.degree);
-        let (iu, iv) = (self.bu.span(u), self.bv.span(v));
-        let (ku, kv) = (&self.bu.knots, &self.bv.knots);
-        let (hu, hv) = (ku[iu + 1] - ku[iu], kv[iv + 1] - kv[iv]);
-        // The series about the nearer end of each span: exact at both ends, and |s| ≤ ½.
-        let local = |x: f64| if x > 0.5 { (x - 1.0, 1) } else { (x, 0) };
-        let ((s, eu), (t, ev)) = (local((u - ku[iu]) / hu), local((v - kv[iv]) / hv));
-        let c = self.cell(iu, iv, eu, ev);
-        let add = |a: [f64; 4], b: [f64; 4], k: f64| std::array::from_fn(|i| a[i] * k + b[i]);
-        // Evaluate rows from pu down to 0 and fold them in s directly, avoiding a zeroed scratch array.
-        let eval_row = |k: usize| {
-            let row = &c[k * (pv + 1)..(k + 1) * (pv + 1)];
-            let (mut p0, mut p1, mut p2) = (row[pv], [0.0; 4], [0.0; 4]);
-            for l in (0..pv).rev() {
-                if order >= 2 {
-                    p2 = add(p2, p1, t);
+        let (s, t, hu, hv, c) = if let Some(hint_slot) = hint {
+            if let Some(h) = *hint_slot
+                && u >= h.u0
+                && u < h.u1
+                && v >= h.v0
+                && v < h.v1
+            {
+                let xu = (u - h.u0) / h.hu;
+                let (s, eu) = if xu > 0.5 { (xu - 1.0, 1) } else { (xu, 0) };
+                let xv = (v - h.v0) / h.hv;
+                let (t, ev) = if xv > 0.5 { (xv - 1.0, 1) } else { (xv, 0) };
+                if eu == h.eu && ev == h.ev {
+                    (s, t, h.hu, h.hv, h.cell)
+                } else {
+                    let cell = self.cell(h.iu, h.iv, eu, ev);
+                    *hint_slot = Some(NurbsSpanHint { eu, ev, cell, ..h });
+                    (s, t, h.hu, h.hv, cell)
                 }
-                if order >= 1 {
-                    p1 = add(p1, p0, t);
-                }
-                p0 = add(p0, row[l], t);
+            } else {
+                let (iu, iv) = (self.bu.span(u), self.bv.span(v));
+                let (ku, kv) = (&self.bu.knots, &self.bv.knots);
+                let (u0, u1) = (ku[iu], ku[iu + 1]);
+                let (v0, v1) = (kv[iv], kv[iv + 1]);
+                let (hu, hv) = (u1 - u0, v1 - v0);
+                let xu = (u - u0) / hu;
+                let (s, eu) = if xu > 0.5 { (xu - 1.0, 1) } else { (xu, 0) };
+                let xv = (v - v0) / hv;
+                let (t, ev) = if xv > 0.5 { (xv - 1.0, 1) } else { (xv, 0) };
+                let cell = self.cell(iu, iv, eu, ev);
+                *hint_slot = Some(NurbsSpanHint {
+                    iu,
+                    iv,
+                    eu,
+                    ev,
+                    u0,
+                    u1,
+                    v0,
+                    v1,
+                    hu,
+                    hv,
+                    cell,
+                });
+                (s, t, hu, hv, cell)
             }
-            (p0, p1, std::array::from_fn(|i| 2.0 * p2[i]))
+        } else {
+            let (iu, iv) = (self.bu.span(u), self.bv.span(v));
+            let (ku, kv) = (&self.bu.knots, &self.bv.knots);
+            let (hu, hv) = (ku[iu + 1] - ku[iu], kv[iv + 1] - kv[iv]);
+            let xu = (u - ku[iu]) / hu;
+            let (s, eu) = if xu > 0.5 { (xu - 1.0, 1) } else { (xu, 0) };
+            let xv = (v - kv[iv]) / hv;
+            let (t, ev) = if xv > 0.5 { (xv - 1.0, 1) } else { (xv, 0) };
+            (s, t, hu, hv, self.cell(iu, iv, eu, ev))
         };
-        let (mut a, mut a_t, mut a_tt) = eval_row(pu);
-        let (mut a_s, mut a_ss, mut a_st) = ([0.0; 4], [0.0; 4], [0.0; 4]);
-        for k in (0..pu).rev() {
-            let (p0, p1, p2) = eval_row(k);
-            if order >= 2 {
-                a_ss = add(a_ss, a_s, s);
-                a_st = add(a_st, a_t, s);
-                a_tt = add(a_tt, p2, s);
-            }
-            if order >= 1 {
-                a_s = add(a_s, a, s);
-                a_t = add(a_t, p1, s);
-            }
-            a = add(a, p0, s);
+        match (pu, pv) {
+            (1, 1) => eval_poly_ders_fixed::<ORDER, 1, 1>(c, s, t, hu, hv),
+            (1, 2) => eval_poly_ders_fixed::<ORDER, 1, 2>(c, s, t, hu, hv),
+            (1, 3) => eval_poly_ders_fixed::<ORDER, 1, 3>(c, s, t, hu, hv),
+            (2, 1) => eval_poly_ders_fixed::<ORDER, 2, 1>(c, s, t, hu, hv),
+            (2, 2) => eval_poly_ders_fixed::<ORDER, 2, 2>(c, s, t, hu, hv),
+            (2, 3) => eval_poly_ders_fixed::<ORDER, 2, 3>(c, s, t, hu, hv),
+            (3, 1) => eval_poly_ders_fixed::<ORDER, 3, 1>(c, s, t, hu, hv),
+            (3, 2) => eval_poly_ders_fixed::<ORDER, 3, 2>(c, s, t, hu, hv),
+            (3, 3) => eval_poly_ders_fixed::<ORDER, 3, 3>(c, s, t, hu, hv),
+            _ => eval_poly_ders_loop::<ORDER>(c, pu, pv, s, t, hu, hv),
         }
-        let scale = |x: [f64; 4], k: f64| std::array::from_fn(|i| x[i] * k);
-        let mut out = [[0.0; 4]; 6];
-        out[0] = a;
-        if order == 0 {
-            return (out, 1);
-        }
-        out[1] = scale(a_s, 1.0 / hu);
-        out[2] = scale(a_t, 1.0 / hv);
-        if order == 1 {
-            return (out, 3);
-        }
-        out[3] = scale(std::array::from_fn(|i| 2.0 * a_ss[i]), 1.0 / (hu * hu));
-        out[4] = scale(a_st, 1.0 / (hu * hv));
-        out[5] = scale(a_tt, 1.0 / (hv * hv));
-        (out, 6)
     }
 
     #[allow(clippy::needless_range_loop)]
@@ -4313,6 +4832,73 @@ pub(crate) mod tests {
         let weights = (0..9).map(|i| if i % 2 == 0 { 1.0 } else { w }).collect();
         let knots = vec![0.0, 0.0, 0.0, 1.0, 1.0, 2.0, 2.0, 3.0, 3.0, 4.0, 4.0, 4.0];
         NurbsCurve::new(2, knots, ctrl, Some(weights)).unwrap()
+    }
+
+    #[test]
+    fn a_spline_s_ends_run_on_are_the_same_polynomials_over_wider_parameters() {
+        // A cubic of three spans, rational: its points at parameters within it are the wider
+        // spline's too, and past its ends the wider spline is its end spans' own cubics.
+        let knots = [0.0, 0.0, 0.0, 0.0, 1.0, 2.0, 3.0, 3.0, 3.0, 3.0];
+        let pts: Vec<[f64; 4]> = [
+            (0.0, 0.0, 1.0),
+            (1.0, 2.0, 0.8),
+            (2.5, 2.5, 1.2),
+            (4.0, 1.0, 1.0),
+            (5.0, -1.0, 0.9),
+            (6.0, 0.5, 1.0),
+        ]
+        .iter()
+        .map(|&(x, y, w)| [x * w, y * w, 0.3 * x * w, w])
+        .collect();
+        // A point of the spline of degree 3 on `knots` at `t`, by de Boor's steps, `t` taken in
+        // the span `k` whichever span it lies in: that span's polynomial there.
+        let at = |knots: &[f64], pts: &[[f64; 4]], k: usize, t: f64| {
+            let mut d: Vec<[f64; 4]> = pts[k - 3..=k].to_vec();
+            for r in 1..=3 {
+                for j in (r..=3).rev() {
+                    let i = k - 3 + j;
+                    let a = (t - knots[i]) / (knots[i + 3 - r + 1] - knots[i]);
+                    let (lo, hi) = (d[j - 1], d[j]);
+                    d[j] = std::array::from_fn(|c| lo[c] * (1.0 - a) + hi[c] * a);
+                }
+            }
+            [d[3][0] / d[3][3], d[3][1] / d[3][3], d[3][2] / d[3][3]]
+        };
+        let (wide, moved) = polynomial_ends(3, &knots, &pts, -0.7, 3.4).expect("run on");
+        assert_eq!(wide[..4], [-0.7; 4]);
+        assert_eq!(wide[6..], [3.4; 4]);
+        for (span, t) in [
+            (3, -0.7),
+            (3, -0.2),
+            (3, 0.5),
+            (4, 1.5),
+            (5, 2.5),
+            (5, 3.2),
+            (5, 3.4),
+        ] {
+            let (a, b) = (at(&knots, &pts, span, t), at(&wide, &moved, span, t));
+            for c in 0..3 {
+                assert!((a[c] - b[c]).abs() < 1e-12, "{t}: {a:?} {b:?}");
+            }
+        }
+        // Of two spans, control points between them answer to both ends.
+        let two = [0.0, 0.0, 0.0, 0.0, 1.0, 3.0, 3.0, 3.0, 3.0];
+        let (wide, moved) = polynomial_ends(3, &two, &pts[..5], -0.7, 3.4).expect("run on");
+        for (span, t) in [(3, -0.7), (3, 0.5), (4, 1.5), (4, 3.0), (4, 3.4)] {
+            let (a, b) = (at(&two, &pts[..5], span, t), at(&wide, &moved, span, t));
+            for c in 0..3 {
+                assert!((a[c] - b[c]).abs() < 1e-12, "{t}: {a:?} {b:?}");
+            }
+        }
+        // One span alone, a Bézier, answers to both its ends at once.
+        let bezier = [0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
+        let (wide, moved) = polynomial_ends(3, &bezier, &pts[..4], -0.5, 1.5).expect("run on");
+        for t in [-0.5, 0.0, 0.3, 1.0, 1.5] {
+            let (a, b) = (at(&bezier, &pts[..4], 3, t), at(&wide, &moved, 3, t));
+            for c in 0..3 {
+                assert!((a[c] - b[c]).abs() < 1e-12, "{t}: {a:?} {b:?}");
+            }
+        }
     }
 
     /// The basis on a Bézier span is the general recurrence's bit for bit, at every degree, on
@@ -5929,5 +6515,215 @@ pub(crate) mod tests {
         )
         .unwrap();
         assert_eq!(finite.breakpoints(-1.0, 1.0), vec![0.0]);
+    }
+
+    #[test]
+    fn bezier_slice_helpers_match_bernstein_and_de_casteljau_across_degrees() {
+        for (rows, cols) in [(2, 2), (3, 2), (3, 3), (4, 4), (6, 5), (M + 1, 3)] {
+            let mut net = Vec::with_capacity(rows * cols);
+            for i in 0..rows {
+                for j in 0..cols {
+                    let u = i as f64 / (rows - 1) as f64;
+                    let v = j as f64 / (cols - 1) as f64;
+                    let w = 1.0 + 0.1 * ((i + 2 * j) % 4) as f64;
+                    let x = (2.0 * u + 0.5 * v) * w;
+                    let y = (0.3 * u * u - 1.5 * v + 0.2 * u * v) * w;
+                    let z = (u - v).powi(2) * w;
+                    net.push([x, y, z, w]);
+                }
+            }
+            let (s, t) = (0.37, 0.62);
+            let full = Bezier::at_slice(rows, cols, &net, s, t);
+            let xy = Bezier::at_xy_slice(rows, cols, &net, s, t);
+            let pt = Bezier::at_point_slice(rows, cols, &net, s, t);
+            for c in 0..4 {
+                assert!((pt[c] - full[0][c]).abs() <= 1e-12);
+            }
+            for k in 0..3 {
+                assert!((xy[k][0] - full[k][0]).abs() <= 1e-12);
+                assert!((xy[k][1] - full[k][1]).abs() <= 1e-12);
+            }
+            // Check derivatives against central finite differences and slope bounds.
+            let h = 1e-6;
+            let fp_u = Bezier::at_point_slice(rows, cols, &net, s + h, t);
+            let fm_u = Bezier::at_point_slice(rows, cols, &net, s - h, t);
+            let fp_v = Bezier::at_point_slice(rows, cols, &net, s, t + h);
+            let fm_v = Bezier::at_point_slice(rows, cols, &net, s, t - h);
+            let slopes = Bezier::slopes_xy_slice(rows, cols, &net);
+            for c in 0..2 {
+                let du_fd = (fp_u[c] - fm_u[c]) / (2.0 * h);
+                let dv_fd = (fp_v[c] - fm_v[c]) / (2.0 * h);
+                assert!((xy[1][c] - du_fd).abs() <= 1e-6 * (1.0 + du_fd.abs()));
+                assert!((xy[2][c] - dv_fd).abs() <= 1e-6 * (1.0 + dv_fd.abs()));
+                assert!(xy[1][c] >= slopes[c][0].0 - 1e-10 && xy[1][c] <= slopes[c][0].1 + 1e-10);
+                assert!(xy[2][c] >= slopes[c][1].0 - 1e-10 && xy[2][c] <= slopes[c][1].1 + 1e-10);
+            }
+            // Check halves_into reproduces the parent patch at corresponding local parameters.
+            let mut first = vec![[0.0; 4]; net.len()];
+            let mut second = vec![[0.0; 4]; net.len()];
+            for across_u in [true, false] {
+                Bezier::halves_into(rows, cols, &net, across_u, &mut first, &mut second);
+                let (s0, t0) = if across_u { (0.25, 0.6) } else { (0.6, 0.25) };
+                let (s1, t1) = if across_u { (0.75, 0.6) } else { (0.6, 0.75) };
+                let p0 = Bezier::at_point_slice(rows, cols, &net, s0, t0);
+                let p1 = Bezier::at_point_slice(rows, cols, &net, s1, t1);
+                let q0 = Bezier::at_point_slice(
+                    rows,
+                    cols,
+                    &first,
+                    if across_u { 0.5 } else { 0.6 },
+                    if across_u { 0.6 } else { 0.5 },
+                );
+                let q1 = Bezier::at_point_slice(
+                    rows,
+                    cols,
+                    &second,
+                    if across_u { 0.5 } else { 0.6 },
+                    if across_u { 0.6 } else { 0.5 },
+                );
+                for c in 0..4 {
+                    assert!((p0[c] - q0[c]).abs() <= 1e-11);
+                    assert!((p1[c] - q1[c]).abs() <= 1e-11);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn nurbs_d1_by_polys_and_d2_match_finite_differences_across_degrees() {
+        for (pu, pv) in [
+            (1, 1),
+            (1, 2),
+            (1, 3),
+            (2, 1),
+            (2, 2),
+            (2, 3),
+            (3, 1),
+            (3, 2),
+            (3, 3),
+            (4, 4),
+        ] {
+            let nu = pu + 2;
+            let nv = pv + 2;
+            let make_knots = |p: usize, n: usize| {
+                let mut k = vec![0.0; p + 1];
+                let interior = n - p - 1;
+                for m in 1..=interior {
+                    k.push(m as f64 / (interior + 1) as f64);
+                }
+                k.extend(std::iter::repeat_n(1.0, p + 1));
+                k
+            };
+            let ku = make_knots(pu, nu);
+            let kv = make_knots(pv, nv);
+            let mut ctrl = Vec::with_capacity(nu * nv);
+            let mut weights = Vec::with_capacity(nu * nv);
+            for i in 0..nu {
+                for j in 0..nv {
+                    let x = i as f64;
+                    let y = j as f64;
+                    let z = 0.25 * (x * 0.7).sin() + 0.3 * (y * 0.5).cos();
+                    ctrl.push(Point3::new(x, y, z));
+                    weights.push(1.0 + 0.1 * ((i + 2 * j) % 4) as f64);
+                }
+            }
+            let surf =
+                NurbsSurface::new((pu, pv), (ku, kv), (nu, nv), ctrl, Some(weights)).unwrap();
+            let h = 1e-6;
+            for &(u, v) in &[(0.2, 0.3), (0.25, 0.32), (0.65, 0.75)] {
+                let d2 = surf.d2(u, v);
+                let (p1, su1, sv1) = surf.d1_by_polys(u, v);
+                assert!(p1.dist(d2[0]) <= 1e-11, "({pu},{pv}) pos");
+                assert!(su1.dist(d2[1]) <= 1e-10, "({pu},{pv}) su");
+                assert!(sv1.dist(d2[2]) <= 1e-10, "({pu},{pv}) sv");
+                let du_fd = (surf.eval(u + h, v) - surf.eval(u - h, v)) * (0.5 / h);
+                let dv_fd = (surf.eval(u, v + h) - surf.eval(u, v - h)) * (0.5 / h);
+                assert!(su1.dist(du_fd) <= 1e-5 * (1.0 + du_fd.norm()));
+                assert!(sv1.dist(dv_fd) <= 1e-5 * (1.0 + dv_fd.norm()));
+                let (su_p, sv_p) = {
+                    let (_, a, b) = surf.d1_by_polys(u + h, v);
+                    (a, b)
+                };
+                let (su_m, sv_m) = {
+                    let (_, a, b) = surf.d1_by_polys(u - h, v);
+                    (a, b)
+                };
+                let sv_vp = surf.d1_by_polys(u, v + h).2;
+                let sv_vm = surf.d1_by_polys(u, v - h).2;
+                let uu_fd = (su_p - su_m) * (0.5 / h);
+                let uv_fd = (sv_p - sv_m) * (0.5 / h);
+                let vv_fd = (sv_vp - sv_vm) * (0.5 / h);
+                assert!(d2[3].dist(uu_fd) <= 1e-5 * (1.0 + uu_fd.norm()));
+                assert!(d2[4].dist(uv_fd) <= 1e-5 * (1.0 + uv_fd.norm()));
+                assert!(d2[5].dist(vv_fd) <= 1e-5 * (1.0 + vv_fd.norm()));
+            }
+        }
+    }
+
+    #[test]
+    fn eval_poly_ders_fixed_and_dyn_match_d2_across_degrees() {
+        for (pu, pv) in [
+            (1, 1),
+            (2, 1),
+            (1, 2),
+            (2, 2),
+            (3, 2),
+            (2, 3),
+            (3, 3),
+            (4, 4),
+        ] {
+            let nu = pu + 2;
+            let nv = pv + 2;
+            let make_knots = |p: usize, n: usize| {
+                let mut k = vec![0.0; p + 1];
+                let interior = n - p - 1;
+                for m in 1..=interior {
+                    k.push(m as f64 / (interior + 1) as f64);
+                }
+                k.extend(std::iter::repeat_n(1.0, p + 1));
+                k
+            };
+            let ku = make_knots(pu, nu);
+            let kv = make_knots(pv, nv);
+            let mut ctrl = Vec::with_capacity(nu * nv);
+            let mut weights = Vec::with_capacity(nu * nv);
+            for i in 0..nu {
+                for j in 0..nv {
+                    let x = i as f64;
+                    let y = j as f64;
+                    let z = 0.25 * (x * 0.7).sin() + 0.3 * (y * 0.5).cos();
+                    ctrl.push(Point3::new(x, y, z));
+                    weights.push(1.0 + 0.1 * ((i + 2 * j) % 4) as f64);
+                }
+            }
+            let surf =
+                NurbsSurface::new((pu, pv), (ku, kv), (nu, nv), ctrl, Some(weights)).unwrap();
+            let mut hint = None;
+            // Visit same half-span, opposite half-span in the same knot span, and another span.
+            for &(u, v) in &[(0.12, 0.15), (0.18, 0.2), (0.38, 0.42), (0.65, 0.75)] {
+                let want = surf.d2(u, v);
+                let (p1, su1, sv1) = surf.d1_by_polys(u, v);
+                assert!(p1.dist(want[0]) <= 1e-11, "({pu},{pv}) pos");
+                assert!(su1.dist(want[1]) <= 1e-10, "({pu},{pv}) su");
+                assert!(sv1.dist(want[2]) <= 1e-10, "({pu},{pv}) sv");
+                let got_cached = surf.d2_cached(u, v, &mut hint);
+                let (h2, n2) = surf.poly_ders_order::<2>(u, v, Some(&mut hint));
+                let got2 = rational(&h2, n2);
+                for k in 0..6 {
+                    assert!(
+                        got_cached[k].dist(want[k]) <= 1e-9,
+                        "({pu},{pv}) d2_cached {k}: {:?} vs {:?}",
+                        got_cached[k],
+                        want[k]
+                    );
+                    assert!(
+                        got2[k].dist(want[k]) <= 1e-9,
+                        "({pu},{pv}) poly_ders_order {k}: {:?} vs {:?}",
+                        got2[k],
+                        want[k]
+                    );
+                }
+            }
+        }
     }
 }

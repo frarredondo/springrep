@@ -15,7 +15,6 @@
 //! clear of its boundary by mapping it back to that solid (see [`mapped`]).
 
 use std::cell::OnceCell;
-use std::collections::BTreeMap;
 use std::marker::PhantomData;
 use std::rc::Rc;
 use std::sync::{Arc, OnceLock};
@@ -23,12 +22,12 @@ use std::sync::{Arc, OnceLock};
 use crate::{
     boolean::{
         classify::DIRECTIONS,
-        csi::curve_surface,
+        csi::{line_extrusion_uv, line_nurbs_uv, ray_meetings},
         domain::{Domain, Frozen, Where},
         face_domain,
     },
     error::{Error, Result},
-    geom::{Curve, Line, Surface},
+    geom::{Curve, Surface},
     math::{Aabb, Point3, Vec3},
     mesh::{
         self,
@@ -177,6 +176,15 @@ enum Cell {
     Box(Aabb),
 }
 
+/// One candidate face's merged ray-parameter span slice inside a flat spans buffer.
+#[derive(Clone, Copy)]
+struct FaceSpanGroup {
+    face: FaceId,
+    min_lo: f64,
+    start: usize,
+    end: usize,
+}
+
 /// The widest tolerance of any edge or vertex of `b`: the linear one but on imported geometry.
 fn widest(b: &Brep) -> f64 {
     let (vertices, edges) = b.tolerant();
@@ -190,10 +198,28 @@ fn widest(b: &Brep) -> f64 {
 impl Seeds {
     fn new(b: &Brep) -> Result<Arc<Seeds>> {
         let widest = widest(b);
-        if boxable(b, false) {
-            return Ok(Seeds::boxed(face_boxes(b), widest));
+        let mut box_faces = Vec::new();
+        let mut mesh_faces = Vec::new();
+        for f in b.face_ids() {
+            if face_is_boxable(b, f, false) {
+                box_faces.push(f);
+            } else {
+                mesh_faces.push(f);
+            }
         }
-        Seeds::meshed(b, widest)
+        if mesh_faces.is_empty() {
+            return Ok(Seeds::boxed(
+                box_faces
+                    .into_iter()
+                    .map(|f| (f, face_box_exact(b, f)))
+                    .collect(),
+                widest,
+            ));
+        }
+        if box_faces.is_empty() {
+            return Seeds::meshed(b, widest);
+        }
+        Seeds::hybrid(b, &box_faces, &mesh_faces, widest)
     }
 
     /// The seeds whose cells are the faces' boxes.
@@ -212,6 +238,53 @@ impl Seeds {
             reach,
             convex: OnceLock::new(),
         })
+    }
+
+    /// Hybrid seeds: exact boxes for analytic faces and seed-mesh triangles only for curved/spline
+    /// faces whose line intersection benefits from tight spatial subdivision.
+    fn hybrid(
+        b: &Brep,
+        box_faces: &[FaceId],
+        mesh_faces: &[FaceId],
+        widest: f64,
+    ) -> Result<Arc<Seeds>> {
+        let (m, options) = mesh::seed_mesh_faces(b, mesh_faces)?;
+        let mut face_of = vec![None; m.triangles.len()];
+        for (f, range) in &m.faces {
+            for k in range.clone() {
+                face_of[k] = Some(*f);
+            }
+        }
+        let mut cells = Vec::with_capacity(box_faces.len() + m.triangles.len());
+        let mut boxes = Vec::with_capacity(box_faces.len() + m.triangles.len());
+        let mut reach = Aabb::EMPTY;
+        for &f in box_faces {
+            let bb = face_box_exact(b, f);
+            reach.union(&bb);
+            boxes.push(bb);
+            cells.push((f, Cell::Box(bb)));
+        }
+        for (t, f) in m.triangles.iter().zip(face_of) {
+            let f = f.expect("every mesh triangle lies in its face's range");
+            let tri = t.map(|i| m.positions[i as usize]);
+            let mut bb = Aabb::EMPTY;
+            for p in tri {
+                bb.add(p);
+            }
+            reach.union(&bb);
+            boxes.push(bb);
+            cells.push((f, Cell::Tri(tri)));
+        }
+        let deflection = options.linear;
+        Ok(Arc::new(Seeds {
+            cells,
+            tree: Bvh::of_boxes(boxes),
+            deflection,
+            pad: (2.0 * deflection).max(2.0 * widest),
+            widest,
+            reach,
+            convex: OnceLock::new(),
+        }))
     }
 
     /// The seeds from the arena's seed mesh, its triangles the cells.
@@ -243,7 +316,7 @@ impl Seeds {
             cells,
             tree,
             deflection: seed.options.linear,
-            pad: 2.0 * seed.options.linear,
+            pad: (2.0 * seed.options.linear).max(2.0 * widest),
             widest,
             reach,
             convex: OnceLock::new(),
@@ -251,100 +324,89 @@ impl Seeds {
     }
 }
 
-/// Whether [`face_boxes`] bounds every face of `b`: where every face lies on a plane, cylinder,
-/// cone, sphere or torus, whose meeting with a line has a closed form, and no edge is a rational
-/// spline; or, with `splines`, also where faces lie on spline surfaces and edges are rational
-/// splines, which lie in the hulls of their control points as well.
-///
-/// Without `splines`, these are the arenas whose seeds are boxes: a face is searched along the
-/// whole stretch of a ray through its box at no more cost than through a triangle. A spline face
-/// is searched along such a stretch by the same exact intersection as along a triangle's,
-/// [`curve_surface`], which cuts the surface into Bézier patches, drops each whose control points
-/// the line clears or whose stretch of the line lies beyond the range, and solves or halves the
-/// rest, within the same bound on its work: a longer stretch finds every crossing a shorter one
-/// does, at more cost. So an image falls back to boxes only where it cannot be meshed.
-fn boxable(b: &Brep, splines: bool) -> bool {
-    b.face_ids().all(|f| {
-        let face = b.face(f);
-        let surface = match &face.surface {
-            Surface::Plane(_) | Surface::Cylinder(_) | Surface::Sphere(_) | Surface::Torus(_) => {
-                true
-            }
-            Surface::Cone(c) => c.half_angle.cos().abs() > 1e-9,
-            Surface::Nurbs(_) => splines,
-            _ => false,
-        };
-        surface
-            && (splines
-                || face.loops.iter().all(|&lp| {
-                    b.lp(lp).coedges.iter().all(|&co| {
-                        let edge = b.edge(b.coedge(co).edge);
-                        !matches!(edge.curve, Some(Curve::Nurbs(_)))
-                    })
-                }))
-    })
+/// Whether [`face_box_exact`] bounds face `f` cleanly without needing per-triangle seeding: where
+/// `f` lies on a plane, cylinder, cone, sphere or torus, whose meeting with a line has a closed
+/// form, and no edge is a rational spline; or, with `splines`, also where `f` lies on a spline
+/// surface or has rational spline edges, which lie in the hulls of their control points as well.
+fn face_is_boxable(b: &Brep, f: FaceId, splines: bool) -> bool {
+    let face = b.face(f);
+    let surface = match &face.surface {
+        Surface::Plane(_) | Surface::Cylinder(_) | Surface::Sphere(_) | Surface::Torus(_) => true,
+        Surface::Cone(c) => c.half_angle.cos().abs() > 1e-9,
+        Surface::Nurbs(_) => splines,
+        _ => false,
+    };
+    surface
+        && (splines
+            || face.loops.iter().all(|&lp| {
+                b.lp(lp).coedges.iter().all(|&co| {
+                    let edge = b.edge(b.coedge(co).edge);
+                    !matches!(edge.curve, Some(Curve::Nurbs(_)))
+                })
+            }))
 }
 
-/// Each face's box, for an arena [`boxable`] bounds. The box holds the face's edges, at their ends
-/// and coordinate extremes or, for a spline or a rational spline, its control points, and for a
-/// sphere, a torus or a spline surface the whole surface: a plane face lies in the convex hull of
-/// its edges, a cylinder or cone face is ruled by lines along which each coordinate peaks at the
-/// face's boundary, and a spline surface or curve lies in the convex hull of its control points,
-/// its weights being positive (Piegl and Tiller, *The NURBS Book*, 2nd ed., 1997, §4.2, §4.4).
-fn face_boxes(b: &Brep) -> Vec<(FaceId, Aabb)> {
+/// One face's exact bounding box, for a face [`face_is_boxable`] bounds. The box holds the face's
+/// edges, at their ends and coordinate extremes or, for a spline or a rational spline, its control
+/// points, and for a sphere, a torus or a spline surface the whole surface: a plane face lies in
+/// the convex hull of its edges, a cylinder or cone face is ruled by lines along which each
+/// coordinate peaks at the face's boundary, and a spline surface or curve lies in the convex hull
+/// of its control points, its weights being positive (Piegl and Tiller, *The NURBS Book*, 2nd ed.,
+/// 1997, §4.2, §4.4).
+fn face_box_exact(b: &Brep, f: FaceId) -> Aabb {
     let axes = [Vec3::X, Vec3::Y, Vec3::Z];
-    b.face_ids()
-        .map(|f| {
-            let face = b.face(f);
-            let mut bb = Aabb::EMPTY;
-            match &face.surface {
-                Surface::Nurbs(ns) => ns.control_points().iter().for_each(|&q| bb.add(q)),
-                Surface::Sphere(s) => {
-                    let r = Vec3::new(s.radius, s.radius, s.radius);
-                    bb.add(s.frame.origin - r);
-                    bb.add(s.frame.origin + r);
-                }
-                Surface::Torus(t) => {
-                    // Across its axis as far as the outer equator, along it the tube's radius.
-                    let z = t.frame.z;
-                    let k = [z.x, z.y, z.z].map(|a| {
-                        (t.major + t.minor) * (1.0 - a * a).max(0.0).sqrt() + t.minor * a.abs()
-                    });
-                    let r = Vec3::new(k[0], k[1], k[2]);
-                    bb.add(t.frame.origin - r);
-                    bb.add(t.frame.origin + r);
-                }
-                // A plane, cylinder or cone face: its edges bound it.
-                _ => {}
+    let face = b.face(f);
+    let mut bb = Aabb::EMPTY;
+    match &face.surface {
+        Surface::Nurbs(ns) => ns.control_points().iter().for_each(|&q| bb.add(q)),
+        Surface::Sphere(s) => {
+            let r = Vec3::new(s.radius, s.radius, s.radius);
+            bb.add(s.frame.origin - r);
+            bb.add(s.frame.origin + r);
+        }
+        Surface::Torus(t) => {
+            // Across its axis as far as the outer equator, along it the tube's radius.
+            let z = t.frame.z;
+            let k = [z.x, z.y, z.z]
+                .map(|a| (t.major + t.minor) * (1.0 - a * a).max(0.0).sqrt() + t.minor * a.abs());
+            let r = Vec3::new(k[0], k[1], k[2]);
+            bb.add(t.frame.origin - r);
+            bb.add(t.frame.origin + r);
+        }
+        // A plane, cylinder or cone face: its edges bound it.
+        _ => {}
+    }
+    for &lp in &face.loops {
+        for &co in &b.lp(lp).coedges {
+            let edge = b.edge(b.coedge(co).edge);
+            bb.add(b.vertex(edge.start).point);
+            bb.add(b.vertex(edge.end).point);
+            let Some(c) = &edge.curve else { continue };
+            // A spline lies in the convex hull of its control points.
+            if let Curve::Nurbs(n) = c {
+                n.control_points().iter().for_each(|&q| bb.add(q));
+                continue;
             }
-            for &lp in &face.loops {
-                for &co in &b.lp(lp).coedges {
-                    let edge = b.edge(b.coedge(co).edge);
-                    bb.add(b.vertex(edge.start).point);
-                    bb.add(b.vertex(edge.end).point);
-                    let Some(c) = &edge.curve else { continue };
-                    // A spline lies in the convex hull of its control points.
-                    if let Curve::Nurbs(n) = c {
-                        n.control_points().iter().for_each(|&q| bb.add(q));
-                        continue;
-                    }
-                    if let Some(s) = c.spline() {
-                        s.control_points().iter().for_each(|&q| bb.add(q));
-                        continue;
-                    }
-                    let (t0, t1) = edge.range;
-                    bb.add(c.eval(t0));
-                    bb.add(c.eval(t1));
-                    for ax in axes {
-                        for t in c.extremes(ax, t0, t1) {
-                            bb.add(c.eval(t));
-                        }
-                    }
+            if let Some(s) = c.spline() {
+                s.control_points().iter().for_each(|&q| bb.add(q));
+                continue;
+            }
+            let (t0, t1) = edge.range;
+            bb.add(c.eval(t0));
+            bb.add(c.eval(t1));
+            for ax in axes {
+                for t in c.extremes(ax, t0, t1) {
+                    bb.add(c.eval(t));
                 }
             }
-            (f, bb)
-        })
-        .collect()
+        }
+    }
+    bb
+}
+
+/// Each face's box, for an arena whose faces [`face_is_boxable`] bounds.
+fn face_boxes(b: &Brep) -> Vec<(FaceId, Aabb)> {
+    b.face_ids().map(|f| (f, face_box_exact(b, f))).collect()
 }
 
 impl<'a> Rays<'a> {
@@ -394,11 +456,11 @@ impl<'a> Rays<'a> {
     /// Whether these rays put off building the arena's seeds until a point or a ray needs them:
     /// where the arena is an affine image whose source settles points (see [`mapped`]), and its
     /// faces' boxes can stand in for its mesh should that fail, which the planes and spline
-    /// surfaces an image's faces lie on always can ([`boxable`]). A point the source settles
+    /// surfaces an image's faces lie on always can ([`face_is_boxable`]). A point the source settles
     /// then needs no mesh of the image, and every other answer is the one the seeds give as if
     /// built at once: they are the same seeds, the arena's, built by the same call.
     fn puts_off_seeds(&self) -> bool {
-        self.mapped.is_some() && boxable(self.b, true)
+        self.mapped.is_some() && self.b.face_ids().all(|f| face_is_boxable(self.b, f, true))
     }
 
     /// The arena's seeds, built now if put off: those every ray of the arena shares, or, where an
@@ -409,7 +471,7 @@ impl<'a> Rays<'a> {
             match self.b.arena().rays.get_or_init(|| Seeds::new(self.b)) {
                 Ok(seeds) => seeds.clone(),
                 // Only rays that put their seeds off come here, `new` having failed for any
-                // other, and those [`boxable`] has bounded.
+                // other, and those [`face_is_boxable`] has bounded.
                 Err(_) => Seeds::boxed(face_boxes(self.b), widest(self.b)),
             }
         })
@@ -625,7 +687,7 @@ impl<'a> Rays<'a> {
     ///
     /// The cells say where to look, and no more: each face is searched over the stretches of the
     /// ray that pass one of its cells, and what is found there is every meeting of the line with
-    /// the face's exact surface, by the intersection the booleans use. A chord across a curved
+    /// the face's exact surface, found by [`ray_meetings`]. A chord across a curved
     /// face shallower than the mesh resolves is two crossings, as any other chord is.
     pub(crate) fn crossings(&self, o: Point3, d: Vec3, range: (f64, f64)) -> Vec<Hit> {
         let near = self.cells_along(o, d, range);
@@ -641,82 +703,305 @@ impl<'a> Rays<'a> {
         near
     }
 
-    /// [`Rays::crossings`], given the cells the ray's search finds.
-    fn crossings_among(
+    /// Whether any crossing along the unit ray `o + t·d` in `range` satisfies `stop`, testing
+    /// candidate faces front-to-back and stopping as soon as one triggers `stop`.
+    pub(crate) fn any_crossing(
+        &self,
+        o: Point3,
+        d: Vec3,
+        range: (f64, f64),
+        mut stop: impl FnMut(&Hit) -> bool,
+    ) -> bool {
+        let near = self.cells_along(o, d, range);
+        if near.is_empty() {
+            return false;
+        }
+        let (mut faces, spans) = self.face_spans(o, d, range, &near);
+        if faces.is_empty() {
+            return false;
+        }
+        // Visit faces nearest to the ray origin first so frontmost occluders exit early.
+        faces.sort_unstable_by(|a, b| a.min_lo.total_cmp(&b.min_lo).then(a.face.cmp(&b.face)));
+        let mut face_hits: Vec<Hit> = Vec::new();
+        for group in &faces {
+            let group_spans = &spans[group.start..group.end];
+            // Process disjoint ray-parameter span clusters front-to-back so a multi-lobe
+            // surface (such as a helical spline) exits on its frontmost crossing without
+            // intersecting deeper spans.
+            let mut c_start = 0;
+            while c_start < group_spans.len() {
+                let mut c_end = c_start + 1;
+                while c_end < group_spans.len()
+                    && group_spans[c_end].0 - group_spans[c_end - 1].1 <= 2.0 * ON
+                {
+                    c_end += 1;
+                }
+                face_hits.clear();
+                self.face_hits(
+                    group.face,
+                    &group_spans[c_start..c_end],
+                    o,
+                    d,
+                    range,
+                    &mut face_hits,
+                );
+                // If a grazing hit may merge across a gap into the next span cluster on the same
+                // face, pull in that cluster before checking `touches`.
+                while c_end < group_spans.len()
+                    && !face_hits.is_empty()
+                    && (face_hits.iter().any(|h| h.normal.dot(d).abs() <= 0.25)
+                        || group_spans[c_end].0
+                            - face_hits
+                                .iter()
+                                .map(|h| h.t)
+                                .fold(f64::NEG_INFINITY, f64::max)
+                            <= 0.1)
+                {
+                    let next_start = c_end;
+                    c_end += 1;
+                    while c_end < group_spans.len()
+                        && group_spans[c_end].0 - group_spans[c_end - 1].1 <= 2.0 * ON
+                    {
+                        c_end += 1;
+                    }
+                    self.face_hits(
+                        group.face,
+                        &group_spans[next_start..c_end],
+                        o,
+                        d,
+                        range,
+                        &mut face_hits,
+                    );
+                }
+                if !face_hits.is_empty() {
+                    if face_hits.len() >= 2 {
+                        face_hits.sort_by(|x, y| x.t.total_cmp(&y.t));
+                        let mut needs_touches = false;
+                        for w in face_hits.windows(2) {
+                            if self.stays_on(group.face, w[0].t, w[1].t, o, d) {
+                                // Global `touches` only merges consecutive hits on the same face;
+                                // if another candidate face's span overlaps this grazing pair,
+                                // defer to `crossings_among` so an intervening hit breaks the run.
+                                let (lo_t, hi_t) = (w[0].t - ON, w[1].t + ON);
+                                let other_overlaps = faces.iter().any(|other| {
+                                    other.face != group.face
+                                        && spans[other.start..other.end]
+                                            .iter()
+                                            .any(|&(s_lo, s_hi)| s_hi >= lo_t && s_lo <= hi_t)
+                                });
+                                if other_overlaps {
+                                    return self
+                                        .crossings_among(o, d, range, &near)
+                                        .iter()
+                                        .any(stop);
+                                }
+                                needs_touches = true;
+                            }
+                        }
+                        if needs_touches {
+                            face_hits = self.touches(face_hits, o, d);
+                        }
+                    }
+                    if face_hits.iter().any(&mut stop) {
+                        return true;
+                    }
+                }
+                c_start = c_end;
+            }
+        }
+        false
+    }
+
+    /// Groups candidate cells by face into merged ray-parameter spans in two flat vectors.
+    fn face_spans(
         &self,
         o: Point3,
         d: Vec3,
         (t0, t1): (f64, f64),
         near: &[usize],
-    ) -> Vec<Hit> {
+    ) -> (Vec<FaceSpanGroup>, Vec<(f64, f64)>) {
         let seeds = self.seeds();
-        let pad = seeds.pad;
-        let (s0, s1) = (t0 - pad, t1 + pad);
-        let (a, z) = (o + d * s0, o + d * s1);
-        let mut stretches: BTreeMap<FaceId, Vec<(f64, f64)>> = BTreeMap::new();
+        let tri_pad = (2.0 * seeds.deflection).max(2.0 * seeds.widest);
+        let box_pad = 2.0 * seeds.widest;
+        let (s0_tri, s1_tri) = (t0 - tri_pad, t1 + tri_pad);
+        let (s0_box, s1_box) = (t0 - box_pad, t1 + box_pad);
+        let (a_tri, z_tri) = (o + d * s0_tri, o + d * s1_tri);
+        let ortho = (seeds.deflection > 0.0).then(|| {
+            let e1 = d.any_perpendicular();
+            (e1, d.cross(e1))
+        });
+        let mut raw: Vec<(FaceId, f64, f64)> = Vec::with_capacity(near.len());
         for &k in near {
             let (f, cell) = &seeds.cells[k];
             let (lo, hi) = match cell {
                 Cell::Tri(tri) => {
-                    if segment_triangle(a, z, tri).0 > pad {
+                    let r0 = tri[0] - o;
+                    let r1 = tri[1] - o;
+                    let r2 = tri[2] - o;
+                    let t_a = r0.dot(d);
+                    let t_b = r1.dot(d);
+                    let t_c = r2.dot(d);
+                    let along_lo = t_a.min(t_b).min(t_c);
+                    let along_hi = t_a.max(t_b).max(t_c);
+                    if along_hi < s0_tri - tri_pad || along_lo > s1_tri + tri_pad {
+                        continue;
+                    }
+                    let mut hit_inside = false;
+                    if let Some((e1, e2)) = ortho {
+                        let u0 = r0.dot(e1);
+                        let u1 = r1.dot(e1);
+                        let u2 = r2.dot(e1);
+                        if u0.max(u1).max(u2) < -tri_pad || u0.min(u1).min(u2) > tri_pad {
+                            continue;
+                        }
+                        let v0 = r0.dot(e2);
+                        let v1 = r1.dot(e2);
+                        let v2 = r2.dot(e2);
+                        if v0.max(v1).max(v2) < -tri_pad || v0.min(v1).min(v2) > tri_pad {
+                            continue;
+                        }
+                        if along_lo >= s0_tri && along_hi <= s1_tri {
+                            let c0 = u1 * v0 - v1 * u0;
+                            let c1 = u2 * v1 - v2 * u1;
+                            let c2 = u0 * v2 - v0 * u2;
+                            if (c0 >= 0.0 && c1 >= 0.0 && c2 >= 0.0)
+                                || (c0 <= 0.0 && c1 <= 0.0 && c2 <= 0.0)
+                            {
+                                hit_inside = true;
+                            }
+                        }
+                    }
+                    if !hit_inside && segment_triangle(a_tri, z_tri, tri).0 > tri_pad {
                         continue;
                     }
                     // The surface over this triangle lies within the deflection of it, so the ray
                     // can meet it only this far past the triangle's own reach along the ray.
-                    let along = tri.map(|v| (v - o).dot(d));
-                    let lo = along.iter().copied().fold(f64::INFINITY, f64::min) - pad;
-                    let hi = along.iter().copied().fold(f64::NEG_INFINITY, f64::max) + pad;
-                    (lo, hi)
+                    (
+                        (along_lo - tri_pad).max(s0_tri),
+                        (along_hi + tri_pad).min(s1_tri),
+                    )
                 }
-                Cell::Box(bb) => match through_box(o, d, bb, pad) {
-                    Some(span) => span,
+                Cell::Box(bb) => match through_box(o, d, bb, box_pad) {
+                    Some((lo, hi)) => (lo.max(s0_box), hi.min(s1_box)),
                     None => continue,
                 },
             };
-            stretches
-                .entry(*f)
-                .or_default()
-                .push((lo.max(s0), hi.min(s1)));
+            if lo <= hi {
+                raw.push((*f, lo, hi));
+            }
         }
-        let line = Curve::Line(Line { origin: o, dir: d });
-        let mut hits: Vec<Hit> = Vec::new();
-        for (f, mut spans) in stretches {
-            spans.sort_by(|x, y| x.0.total_cmp(&y.0));
-            let mut merged: Vec<(f64, f64)> = Vec::new();
-            for (lo, hi) in spans {
-                match merged.last_mut() {
-                    Some(last) if lo <= last.1 => last.1 = last.1.max(hi),
-                    _ => merged.push((lo, hi)),
+        if raw.is_empty() {
+            return (Vec::new(), Vec::new());
+        }
+        raw.sort_unstable_by(|x, y| x.0.cmp(&y.0).then_with(|| x.1.total_cmp(&y.1)));
+        let mut faces: Vec<FaceSpanGroup> = Vec::new();
+        let mut merged: Vec<(f64, f64)> = Vec::with_capacity(raw.len());
+        let mut i = 0;
+        while i < raw.len() {
+            let f = raw[i].0;
+            let start = merged.len();
+            let min_lo = raw[i].1;
+            let mut cur = (raw[i].1, raw[i].2);
+            i += 1;
+            while i < raw.len() && raw[i].0 == f {
+                let (lo, hi) = (raw[i].1, raw[i].2);
+                if lo <= cur.1 {
+                    cur.1 = cur.1.max(hi);
+                } else {
+                    merged.push(cur);
+                    cur = (lo, hi);
                 }
+                i += 1;
             }
-            let face = self.b.face(f);
-            let s = &face.surface;
-            for span in merged {
-                // A ray that runs in the surface crosses it nowhere.
-                let found = curve_surface(&line, span, s);
+            merged.push(cur);
+            faces.push(FaceSpanGroup {
+                face: f,
+                min_lo,
+                start,
+                end: merged.len(),
+            });
+        }
+        (faces, merged)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn face_hits(
+        &self,
+        f: FaceId,
+        spans: &[(f64, f64)],
+        o: Point3,
+        d: Vec3,
+        (t0, t1): (f64, f64),
+        hits: &mut Vec<Hit>,
+    ) {
+        let face = self.b.face(f);
+        let s = &face.surface;
+        for &span in spans {
+            // A ray that runs in the surface crosses it nowhere.
+            let mut record = |t: f64, uv_hint: Option<crate::math::Vec2>| {
+                if t < t0 - ON || t > t1 + ON {
+                    return;
+                }
+                let q = o + d * t;
+                let dom = self.domain(f);
+                let Some((uv, on_edge)) = dom.locate_uv(q, uv_hint) else {
+                    return;
+                };
+                hits.push(Hit {
+                    t: t.clamp(t0, t1),
+                    point: q,
+                    face: f,
+                    normal: dom.outward(uv),
+                    on_edge,
+                });
+            };
+            if let Surface::Nurbs(ns) = s {
+                for (t, uv_hint) in line_nurbs_uv(o, d, s, ns, span) {
+                    record(t, uv_hint);
+                }
+            } else if let Surface::Extrusion(ext) = s {
+                for (t, uv_hint) in line_extrusion_uv(o, d, ext, span) {
+                    record(t, uv_hint);
+                }
+            } else {
+                let found = ray_meetings(o, d, span, s);
                 for t in found.ts {
-                    if t < t0 - ON || t > t1 + ON {
-                        continue;
-                    }
-                    let q = o + d * t;
-                    let dom = self.domain(f);
-                    let (uv, on_edge) = match dom.locate(q) {
-                        Where::Outside => continue,
-                        Where::Inside(uv) => (uv, false),
-                        Where::Boundary => (s.project(q), true),
-                    };
-                    hits.push(Hit {
-                        t: t.clamp(t0, t1),
-                        point: q,
-                        face: f,
-                        normal: dom.outward(uv),
-                        on_edge,
-                    });
+                    record(t, None);
                 }
             }
+        }
+    }
+
+    /// [`Rays::crossings`], given the cells the ray's search finds.
+    fn crossings_among(&self, o: Point3, d: Vec3, range: (f64, f64), near: &[usize]) -> Vec<Hit> {
+        let (faces, merged) = self.face_spans(o, d, range, near);
+        if faces.is_empty() {
+            return Vec::new();
+        }
+        let mut hits: Vec<Hit> = Vec::new();
+        for group in faces {
+            self.face_hits(
+                group.face,
+                &merged[group.start..group.end],
+                o,
+                d,
+                range,
+                &mut hits,
+            );
         }
         hits.sort_by(|x, y| x.t.total_cmp(&y.t).then(x.face.cmp(&y.face)));
         self.touches(hits, o, d)
+    }
+
+    /// Whether the midpoint between `t0` and `t1` along `o + t·d` stays within [`ON`] of `face`.
+    fn stays_on(&self, face: FaceId, t0: f64, t1: f64, o: Point3, d: Vec3) -> bool {
+        let s = &self.b.face(face).surface;
+        let p = o + d * (0.5 * (t0 + t1));
+        if clear_of(s, p, ON) {
+            return false;
+        }
+        let uv = s.project(p);
+        s.eval(uv.x, uv.y).dist(p) <= ON
     }
 
     /// `hits` with each run on one face that the ray stays on between, a ray grazing the surface,
@@ -1328,5 +1613,516 @@ mod tests {
             first.normal.dot(dir) < 0.0,
             "the bore's first crossing enters the nut"
         );
+    }
+
+    #[test]
+    fn crossings_keeps_grazing_spline_hits_separate_across_intervening_face() {
+        // Lofted quadratic NURBS wall y(x) = -1e-4 * x^2 + 5e-10 on x in [-5, 5], z in [0, 10]:
+        // a ray along +X at y = 0 crosses the NURBS wall at x = +/-sqrt(5e-6) ~= +/-0.002236 with
+        // |normal.dot(X)| ~= 4.47e-7, while at x = 0 the wall lies 5e-10 (< ON = 1e-9) from the
+        // ray. Alone, `touches` collapses the hits into one tangent touch with
+        // |normal.dot(X)| < 1e-10; with an intervening thin block spanning x in [-0.0005, 0.0005],
+        // global `touches` sees the intervening faces and keeps both outer grazing hits separate.
+        use crate::geom::BSpline;
+        use crate::loft::{Section, loft};
+        use crate::profile::{NamedSegment, Profile, ProfileLoop, Segment};
+
+        let y_end = -1e-4 * 25.0 + 5e-10;
+        let wall = BSpline::new(
+            2,
+            vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            vec![
+                Point3::new(-5.0, y_end, 0.0),
+                Point3::new(0.0, 0.0025 + 5e-10, 0.0),
+                Point3::new(5.0, y_end, 0.0),
+            ],
+        )
+        .unwrap();
+        let profile = Profile {
+            loops: vec![ProfileLoop {
+                segments: vec![
+                    NamedSegment::line(Vec2::new(-5.0, -4.0), Vec2::new(5.0, -4.0), "bot"),
+                    NamedSegment::line(Vec2::new(5.0, -4.0), Vec2::new(5.0, y_end), "r"),
+                    NamedSegment::new(
+                        Segment::Spline {
+                            curve: wall,
+                            reversed: true,
+                        },
+                        "wall",
+                    ),
+                    NamedSegment::line(Vec2::new(-5.0, y_end), Vec2::new(-5.0, -4.0), "l"),
+                ],
+            }],
+        };
+        let slab = loft(
+            &[
+                Section::new(profile.clone(), Frame::WORLD),
+                Section::new(profile, Frame::WORLD.translated(Vec3::Z * 10.0)),
+            ],
+            false,
+            "slab",
+        )
+        .unwrap();
+        let wall_face = slab
+            .face_ids()
+            .find(|&f| matches!(slab.face(f).surface, Surface::Nurbs(_)))
+            .unwrap();
+        let o = Point3::new(-10.0, 0.0, 5.0);
+        let d = Vec3::X;
+        // Sanity check: alone, `touches` merges the grazing NURBS wall hits into 1 tangent hit.
+        let alone = Rays::new(&slab).unwrap();
+        let merged = alone.crossings(o, d, (0.0, 20.0));
+        let merged_wall: Vec<_> = merged.iter().filter(|h| h.face == wall_face).collect();
+        assert_eq!(
+            merged_wall.len(),
+            1,
+            "uninterrupted grazing should merge to 1 touch: {merged:?}"
+        );
+        assert!(merged_wall[0].normal.dot(d).abs() < 1e-10);
+
+        // Add an intervening block crossing the ray at x = +/-0.0005, strictly between +/-0.002236.
+        let fin = primitive::block(
+            &Frame::WORLD.translated(Vec3::new(-0.0005, -0.5, 2.0)),
+            Vec3::new(0.001, 1.0, 6.0),
+            "fin",
+        )
+        .unwrap();
+        let mut combined = slab.clone();
+        combined.append(&fin);
+        let rays = Rays::new(&combined).unwrap();
+        let cross = rays.crossings(o, d, (0.0, 20.0));
+        let outer_wall_hits: Vec<_> = cross
+            .iter()
+            .filter(|h| h.face == wall_face && h.normal.dot(d).abs() > 1e-7)
+            .collect();
+        assert_eq!(
+            outer_wall_hits.len(),
+            2,
+            "intervening faces must keep both grazing wall hits separate: {cross:?}"
+        );
+    }
+
+    #[test]
+    fn any_crossing_agrees_with_crossings_across_solids() {
+        let block = primitive::block(&Frame::WORLD, Vec3::new(10.0, 8.0, 6.0), "b").unwrap();
+        let edges: Vec<_> = block.edge_ids().collect();
+        let filleted = crate::blend::fillet_edges(&block, &edges, 1.5, "f").unwrap();
+        let ellipsoid = primitive::ellipsoid(&Frame::WORLD, Vec3::new(3.0, 2.0, 1.5), "e").unwrap();
+        for body in [&block, &filleted, &ellipsoid] {
+            let rays = Rays::new(body).unwrap();
+            let pts = spread(body, 60);
+            for d in [
+                Vec3::X,
+                Vec3::Y,
+                Vec3::Z,
+                Vec3::new(1.0, 1.0, 1.0).unit().unwrap(),
+            ] {
+                for &p in &pts {
+                    let all = rays.crossings(p, d, (0.0, 100.0));
+                    let want_any = !all.is_empty();
+                    let want_exit = all.iter().any(|h| h.normal.dot(d) > 1e-9);
+                    let want_nongrazing = all.iter().any(|h| h.normal.dot(d).abs() > tol::TANGENT);
+                    assert_eq!(rays.any_crossing(p, d, (0.0, 100.0), |_| true), want_any);
+                    assert_eq!(
+                        rays.any_crossing(p, d, (0.0, 100.0), |h| h.normal.dot(d) > 1e-9),
+                        want_exit
+                    );
+                    assert_eq!(
+                        rays.any_crossing(p, d, (0.0, 100.0), |h| {
+                            h.normal.dot(d).abs() > tol::TANGENT
+                        }),
+                        want_nongrazing
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn any_crossing_matches_crossings_with_intervening_face_between_grazing_hits() {
+        use crate::geom::BSpline;
+        use crate::loft::{Section, loft};
+        use crate::profile::{NamedSegment, Profile, ProfileLoop, Segment};
+
+        // 1) Grazing NURBS wall split by an intervening thin block: alone, `touches` merges the
+        // grazing wall hits so `normal.dot(X) == 0`; with the intervening block, global `touches`
+        // keeps both outer grazing hits with |normal.dot(X)| > 1e-7. Asking only about `wall_face`
+        // (ignoring the fin faces in `stop`) must still match `crossings`.
+        let y_end = -1e-4 * 25.0 + 5e-10;
+        let wall = BSpline::new(
+            2,
+            vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            vec![
+                Point3::new(-5.0, y_end, 0.0),
+                Point3::new(0.0, 0.0025 + 5e-10, 0.0),
+                Point3::new(5.0, y_end, 0.0),
+            ],
+        )
+        .unwrap();
+        let profile = Profile {
+            loops: vec![ProfileLoop {
+                segments: vec![
+                    NamedSegment::line(Vec2::new(-5.0, -4.0), Vec2::new(5.0, -4.0), "bot"),
+                    NamedSegment::line(Vec2::new(5.0, -4.0), Vec2::new(5.0, y_end), "r"),
+                    NamedSegment::new(
+                        Segment::Spline {
+                            curve: wall,
+                            reversed: true,
+                        },
+                        "wall",
+                    ),
+                    NamedSegment::line(Vec2::new(-5.0, y_end), Vec2::new(-5.0, -4.0), "l"),
+                ],
+            }],
+        };
+        let slab = loft(
+            &[
+                Section::new(profile.clone(), Frame::WORLD),
+                Section::new(profile, Frame::WORLD.translated(Vec3::Z * 10.0)),
+            ],
+            false,
+            "slab",
+        )
+        .unwrap();
+        let wall_face = slab
+            .face_ids()
+            .find(|&f| matches!(slab.face(f).surface, Surface::Nurbs(_)))
+            .unwrap();
+        let fin = primitive::block(
+            &Frame::WORLD.translated(Vec3::new(-0.0005, -0.5, 2.0)),
+            Vec3::new(0.001, 1.0, 6.0),
+            "fin",
+        )
+        .unwrap();
+        let mut combined = slab.clone();
+        combined.append(&fin);
+
+        let o = Point3::new(-10.0, 0.0, 5.0);
+        let d = Vec3::X;
+        let pred = |h: &Hit| h.face == wall_face && h.normal.dot(d).abs() > 1e-7;
+        let alone_rays = Rays::new(&slab).unwrap();
+        assert!(!alone_rays.crossings(o, d, (0.0, 20.0)).iter().any(pred));
+        assert!(!alone_rays.any_crossing(o, d, (0.0, 20.0), pred));
+
+        let comb_rays = Rays::new(&combined).unwrap();
+        assert!(comb_rays.crossings(o, d, (0.0, 20.0)).iter().any(pred));
+        assert!(comb_rays.any_crossing(o, d, (0.0, 20.0), pred));
+
+        // 2) Notched cylinder grazing rays also agree between `any_crossing` and `crossings`.
+        let cyl = primitive::cylinder(&Frame::WORLD, 10.0, 10.0, "c").unwrap();
+        let notch = primitive::block(
+            &Frame::WORLD.translated(Vec3::new(-0.005, 9.9, 2.0)),
+            Vec3::new(0.01, 0.2, 6.0),
+            "n",
+        )
+        .unwrap();
+        let notched = boolean::difference(&cyl, &notch).unwrap();
+        let notched_rays = Rays::new(&notched).unwrap();
+        for dy in [1e-7, 5e-7, 9e-7, 2e-6] {
+            let o = Point3::new(-20.0, 10.0 - dy, 5.0);
+            let want = notched_rays
+                .crossings(o, d, (0.0, 40.0))
+                .iter()
+                .any(|h| h.normal.dot(d).abs() > tol::TANGENT);
+            let got = notched_rays
+                .any_crossing(o, d, (0.0, 40.0), |h| h.normal.dot(d).abs() > tol::TANGENT);
+            assert_eq!(got, want, "notched cylinder mismatch at dy={dy}");
+        }
+    }
+
+    #[test]
+    fn any_crossing_stops_at_frontmost_occluder_without_building_rear_domains() {
+        let mut stack_early = Brep::new();
+        let mut stack_full = Brep::new();
+        for i in 0..20 {
+            let b = primitive::block(
+                &Frame::WORLD.translated(Vec3::new(0.0, 0.0, i as f64 * 5.0)),
+                Vec3::new(10.0, 10.0, 2.0),
+                &format!("b{i}"),
+            )
+            .unwrap();
+            stack_early.append(&b);
+            stack_full.append(&b);
+        }
+        let rays_early = Rays::new(&stack_early).unwrap();
+        assert!(rays_early.any_crossing(
+            Point3::new(5.0, 5.0, -5.0),
+            Vec3::Z,
+            (0.0, 200.0),
+            |_| true,
+        ));
+        let built_early = rays_early
+            .domains()
+            .iter()
+            .filter(|d| d.get().is_some())
+            .count();
+
+        let rays_full = Rays::new(&stack_full).unwrap();
+        let hits = rays_full.crossings(Point3::new(5.0, 5.0, -5.0), Vec3::Z, (0.0, 200.0));
+        assert_eq!(hits.len(), 40);
+        let built_full = rays_full
+            .domains()
+            .iter()
+            .filter(|d| d.get().is_some())
+            .count();
+
+        assert_eq!(built_early, 1, "expected early exit after 1 front face");
+        assert_eq!(
+            built_full, 40,
+            "expected full crossings to touch all 40 Z faces"
+        );
+    }
+
+    #[test]
+    fn hybrid_seeds_box_analytic_faces_and_match_meshed_on_mixed_solid() {
+        let block = primitive::block(&Frame::WORLD, Vec3::new(10.0, 8.0, 6.0), "b").unwrap();
+        let ellipsoid = primitive::ellipsoid(
+            &Frame::WORLD.translated(Vec3::new(8.0, 4.0, 3.0)),
+            Vec3::new(3.5, 2.5, 2.0),
+            "e",
+        )
+        .unwrap();
+        let mixed = boolean::union(&block, &ellipsoid).unwrap();
+        let mut hybrid = Rays::new(&mixed).unwrap();
+        hybrid.convex = OnceCell::from(None);
+
+        let mut meshed = Rays::new(&mixed).unwrap();
+        meshed.seeds = OnceCell::from(Seeds::meshed(&mixed, widest(&mixed)).unwrap());
+        meshed.convex = OnceCell::from(None);
+
+        // Pin exact closed-form axis hits through the block face (x = 0) and ellipsoid tip (x = 11.5).
+        let axis_hits = hybrid
+            .cast(Point3::new(-5.0, 4.0, 3.0), Vec3::X, (0.0, 30.0))
+            .unwrap();
+        assert_eq!(axis_hits.len(), 2, "expected entry + exit: {axis_hits:?}");
+        assert!((axis_hits[0].t - 5.0).abs() <= tol::LINEAR);
+        assert!((axis_hits[1].t - 16.5).abs() <= tol::LINEAR);
+
+        // Pin exact closed-form Z hits through the protruding ellipsoid cap at x = 10.5.
+        let half_z = 2.0 * (1.0 - (2.5_f64 / 3.5).powi(2)).sqrt();
+        let cap_hits = hybrid
+            .cast(Point3::new(10.5, 4.0, -5.0), Vec3::Z, (0.0, 20.0))
+            .unwrap();
+        assert_eq!(cap_hits.len(), 2, "expected cap entry + exit: {cap_hits:?}");
+        assert!((cap_hits[0].t - (8.0 - half_z)).abs() <= tol::LINEAR);
+        assert!((cap_hits[1].t - (8.0 + half_z)).abs() <= tol::LINEAR);
+
+        // Hybrid seeds box analytic faces instead of meshing the entire solid.
+        let hybrid_cells = &hybrid.seeds().cells;
+        let has_box = hybrid_cells.iter().any(|(_, c)| matches!(c, Cell::Box(_)));
+        let has_tri = hybrid_cells.iter().any(|(_, c)| matches!(c, Cell::Tri(_)));
+        assert!(has_box && has_tri, "expected hybrid box+tri seeds");
+        assert!(
+            hybrid_cells.len() < meshed.seeds().cells.len(),
+            "expected fewer hybrid cells ({}) than meshed ({})",
+            hybrid_cells.len(),
+            meshed.seeds().cells.len()
+        );
+
+        let bb = measure::bbox(&mixed);
+        let middle = (bb.min + bb.max) * 0.5;
+        let size = bb.diagonal();
+        for (k, o) in spread(&mixed, 150).into_iter().enumerate() {
+            let d = DIRECTIONS[k % DIRECTIONS.len()];
+            let d = (middle - o + Vec3::from_array(d)).unit().unwrap();
+            let x = hybrid.cast(o, d, (0.0, 100.0)).unwrap();
+            let y = meshed.cast(o, d, (0.0, 100.0)).unwrap();
+            assert_eq!(x.len(), y.len(), "from {o:?}: {x:?} vs {y:?}");
+            assert!(
+                x.iter()
+                    .zip(&y)
+                    .all(|(a, b)| (a.t - b.t).abs() <= 1e-9 * size),
+                "from {o:?}: {x:?} vs {y:?}"
+            );
+            assert_eq!(
+                hybrid.any_crossing(o, d, (0.0, 100.0), |_| true),
+                !y.is_empty()
+            );
+        }
+    }
+
+    #[test]
+    fn curved_tolerant_solid_pads_triangles_by_widest_and_matches_closed_form() {
+        // Curved NURBS solid with edge tolerances raised above mesh deflection: both `pad` and
+        // `tri_pad` must keep `2 * widest` so boundary-tolerant rays agree with closed forms.
+        let mut ell = primitive::ellipsoid(&Frame::WORLD, Vec3::new(3.0, 2.0, 2.0), "ell").unwrap();
+        for e in ell.edge_ids().collect::<Vec<_>>() {
+            ell.set_edge_tolerance(e, 0.25);
+        }
+        let rays = Rays::new(&ell).unwrap();
+        let seeds = rays.seeds();
+        assert!(
+            seeds.widest > seeds.deflection,
+            "expected widest ({}) > deflection ({})",
+            seeds.widest,
+            seeds.deflection
+        );
+        assert!(
+            seeds.pad >= 2.0 * seeds.widest,
+            "expected pad ({}) >= 2 * widest ({})",
+            seeds.pad,
+            2.0 * seeds.widest
+        );
+        // A ray passing 0.1 outside the ellipsoid equator lies past `2 * deflection` but well
+        // inside `2 * widest`; `face_spans` must keep the curved face's triangles rather than
+        // pruning them with deflection alone.
+        let mut near = Vec::new();
+        let graze_o = Point3::new(-10.0, 2.1, 0.0);
+        seeds
+            .tree
+            .along(graze_o, Vec3::X, (0.0, 20.0), seeds.pad, &mut near);
+        let (graze_faces, _) = rays.face_spans(graze_o, Vec3::X, (0.0, 20.0), &near);
+        assert!(
+            !graze_faces.is_empty(),
+            "expected curved triangles within 2 * widest to survive face_spans"
+        );
+        for k in -10i32..=10 {
+            let y = 0.2 * k as f64;
+            let o = Point3::new(-10.0, y, 0.0);
+            let d = Vec3::X;
+            let hits = rays.crossings(o, d, (0.0, 20.0));
+            if k.abs() < 10 {
+                let dx = 3.0 * (1.0 - (y / 2.0).powi(2)).sqrt();
+                assert_eq!(hits.len(), 2, "at y={y}: {hits:?}");
+                assert!((hits[0].t - (10.0 - dx)).abs() <= tol::LINEAR);
+                assert!((hits[1].t - (10.0 + dx)).abs() <= tol::LINEAR);
+            }
+            let got = rays.any_crossing(o, d, (0.0, 20.0), |_| true);
+            assert_eq!(got, !hits.is_empty(), "mismatch at y={y}");
+        }
+
+        // Also check a hybrid solid (analytic block + curved ellipsoid) with widened tolerances.
+        let block = primitive::block(&Frame::WORLD, Vec3::new(10.0, 8.0, 6.0), "b").unwrap();
+        let bulge = primitive::ellipsoid(
+            &Frame::WORLD.translated(Vec3::new(8.0, 4.0, 3.0)),
+            Vec3::new(3.5, 2.5, 2.0),
+            "e",
+        )
+        .unwrap();
+        let mut mixed = boolean::union(&block, &bulge).unwrap();
+        for e in mixed.edge_ids().collect::<Vec<_>>() {
+            mixed.set_edge_tolerance(e, 0.25);
+        }
+        let mixed_rays = Rays::new(&mixed).unwrap();
+        assert!(mixed_rays.seeds().pad >= 2.0 * mixed_rays.seeds().widest);
+        for dy in [-2.6, -2.4, -1.5, 0.0, 1.5, 2.4, 2.6] {
+            let o = Point3::new(-5.0, 4.0 + dy, 3.0);
+            let d = Vec3::X;
+            let hits = mixed_rays.crossings(o, d, (0.0, 30.0));
+            let any = mixed_rays.any_crossing(o, d, (0.0, 30.0), |_| true);
+            assert_eq!(any, !hits.is_empty(), "mixed tolerant mismatch at dy={dy}");
+        }
+    }
+
+    #[test]
+    fn spline_ray_crossings_match_closed_form_ellipsoid() {
+        let f = frame([0.5, -0.25, 1.0], [0.3, 0.2, 0.9], [1.0, 0.0, 0.0]);
+        let radii = Vec3::new(3.0, 1.0, 1.5);
+        let ellipsoid = primitive::ellipsoid(&f, radii, "e").unwrap();
+        let rays = Rays::new(&ellipsoid).unwrap();
+        let scaled = |v: Vec3| Vec3::new(v.x / radii.x, v.y / radii.y, v.z / radii.z);
+        for (o, dir) in [
+            (Point3::new(-5.0, -0.25, 1.0), Vec3::X),
+            (Point3::new(0.5, -5.0, 1.0), Vec3::Y),
+            (Point3::new(0.5, -0.25, -5.0), Vec3::Z),
+            (Point3::new(-3.0, -3.0, -2.0), Vec3::new(1.0, 0.8, 0.7)),
+        ] {
+            let d = dir.unit().unwrap();
+            let lo = scaled(f.to_local(o));
+            let ld = scaled(f.dir_to_local(d));
+            let qa = ld.norm2();
+            let qb = 2.0 * lo.dot(ld);
+            let qc = lo.norm2() - 1.0;
+            let disc = (qb * qb - 4.0 * qa * qc).sqrt();
+            let want = [(-qb - disc) / (2.0 * qa), (-qb + disc) / (2.0 * qa)];
+            let hits = rays.cast(o, d, (0.0, 20.0)).unwrap();
+            assert_eq!(hits.len(), 2, "from {o:?}: {hits:?}");
+            for (h, &t) in hits.iter().zip(&want) {
+                assert!((h.t - t).abs() <= tol::LINEAR, "{} vs {t}", h.t);
+                let lp = f.to_local(h.point);
+                let g = Vec3::new(
+                    lp.x / (radii.x * radii.x),
+                    lp.y / (radii.y * radii.y),
+                    lp.z / (radii.z * radii.z),
+                );
+                let want_n = f.dir_to_world(g).unit().unwrap();
+                assert!(h.normal.dot(want_n) > 1.0 - 1e-9);
+            }
+        }
+    }
+
+    #[test]
+    fn line_spline_uv_hits_match_surface_and_ray_crossings() {
+        let ellipsoid = primitive::ellipsoid(
+            &frame([0.5, -0.25, 1.0], [0.3, 0.2, 0.9], [1.0, 0.0, 0.0]),
+            Vec3::new(3.0, 1.0, 1.5),
+            "e",
+        )
+        .unwrap();
+        let rays = Rays::new(&ellipsoid).unwrap();
+        let f = ellipsoid
+            .face_ids()
+            .find(|&f| matches!(ellipsoid.face(f).surface, Surface::Nurbs(_)))
+            .unwrap();
+        let s = &ellipsoid.face(f).surface;
+        let Surface::Nurbs(ns) = s else {
+            unreachable!()
+        };
+        let mut tested = 0;
+        for (o, dir) in [
+            (Point3::new(-5.0, -0.25, 1.0), Vec3::X),
+            (Point3::new(0.5, -5.0, 1.0), Vec3::Y),
+            (Point3::new(0.5, -0.25, -5.0), Vec3::Z),
+            (Point3::new(-3.0, -3.0, -2.0), Vec3::new(1.0, 0.8, 0.7)),
+        ] {
+            let d = dir.unit().unwrap();
+            let uv_hits = crate::boolean::csi::line_spline_uv(o, d, s, ns, (0.0, 20.0)).unwrap();
+            assert_eq!(uv_hits.len(), 2);
+            for (t, uv) in &uv_hits {
+                let uv = uv.expect("ellipsoid crossing gives uv");
+                assert!(s.eval(uv.x, uv.y).dist(o + d * *t) <= tol::LINEAR);
+                tested += 1;
+            }
+            let cast = rays.cast(o, d, (0.0, 20.0)).unwrap();
+            assert_eq!(cast.len(), 2);
+            for (h, (t, _)) in cast.iter().zip(&uv_hits) {
+                assert!((h.t - *t).abs() <= tol::LINEAR);
+            }
+        }
+        assert_eq!(tested, 8);
+    }
+
+    #[test]
+    fn line_extrusion_uv_matches_ray_crossings_on_spline_extrusion() {
+        use crate::boolean::csi::curve_surface;
+        use crate::geom::{BSpline, Extrusion, Line};
+        let pts = vec![
+            Point3::new(0.0, 0.0, 0.0),
+            Point3::new(1.0, 2.0, 0.0),
+            Point3::new(2.0, -1.5, 0.0),
+            Point3::new(3.0, 2.5, 0.0),
+            Point3::new(4.0, -1.0, 0.0),
+            Point3::new(5.0, 1.5, 0.0),
+        ];
+        let curve = Curve::BSpline(BSpline::interpolate(&pts).unwrap());
+        let ext = Extrusion {
+            curve,
+            dir: Vec3::Z,
+        };
+        let s = Surface::Extrusion(Box::new(ext.clone()));
+        let o = Point3::new(-1.0, 0.4, 2.5);
+        let d = Vec3::new(1.0, 0.1, 0.2).unit().unwrap();
+        let all_ts = curve_surface(&Curve::Line(Line { origin: o, dir: d }), (0.0, 10.0), &s).ts;
+        let uv_hits = line_extrusion_uv(o, d, &ext, (0.0, 10.0));
+        let in_range: Vec<f64> = all_ts
+            .into_iter()
+            .filter(|&t| (0.0..=10.0).contains(&t))
+            .collect();
+        assert_eq!(uv_hits.len(), in_range.len());
+        for ((t, uv), expected) in uv_hits.iter().zip(&in_range) {
+            assert!((t - expected).abs() <= tol::LINEAR);
+            let uv = uv.expect("extrusion crossing gives uv");
+            assert!(s.eval(uv.x, uv.y).dist(o + d * *t) <= tol::LINEAR);
+        }
     }
 }
