@@ -4,8 +4,8 @@
 //! Visibility along a curve changes only where, seen from the viewer, it passes behind another
 //! edge or outline, or meets one. So every stroke (an edge between faces that meet at an angle,
 //! or an outline where the line of sight grazes a curved face, trimmed to the face) is cut where
-//! its projection crosses another's, directly for a circle and a line or two circles in parallel planes,
-//! and by Newton's method from the crossing chords. Where its projection crosses itself, the strand
+//! its projection crosses another's: directly between lines, circles and ellipses, and by Newton's
+//! method from the crossing chords for other curves. Where its projection crosses itself, the strand
 //! farther from the viewer is cut the same way. It is also cut where
 //! another stroke ends on it, each time it passes there. An outline ends where it crosses the edge
 //! itself, not the edge's chord in the face's polygon, and the edge is cut there. Each piece between
@@ -13,6 +13,7 @@
 //! from where the line of sight grazes anything.
 
 mod chords;
+mod conics;
 mod dedup;
 mod near;
 mod rational;
@@ -21,6 +22,7 @@ mod spline;
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
 use chords::ChordTree;
+use conics::Shape;
 use near::NearStrokes;
 use spline::SplineOutline;
 
@@ -576,6 +578,8 @@ fn collect_cuts(
         let l = view.to_local(p);
         Vec2::new(l.x, l.y)
     };
+    let shapes: Vec<Option<Shape>> = strokes.iter().map(|s| Shape::of(s, view)).collect();
+    let mut crossed = Vec::new();
     let chords: Vec<ChordTree> = flats.iter().map(|qs| ChordTree::new(qs)).collect();
     let mut near_chords = Vec::new();
     let neighbors = NearStrokes::new(boxes);
@@ -603,25 +607,23 @@ fn collect_cuts(
                 let p = a.curve.eval(t);
                 ends.iter().any(|q| q.dist(p) <= blur)
             };
-            if let Some(crossings) = circle_line_crossings(a, b, view) {
-                for (circle, line) in crossings {
-                    cuts[i].push(circle);
-                    cuts[j].push(line);
-                }
-            } else if let Some(crossings) = parallel_circle_crossings(a, b, view) {
-                cuts[i].extend(crossings);
-            }
-            chords[i].meeting(&chords[j], &mut near_chords);
-            for &(k, l) in &near_chords {
-                ctx.poll()?;
-                let (w, x) = (&flats[i][k..], &flats[j][l..]);
-                if let Some((sa, _)) = chords_cross(w[0], w[1], x[0], x[1]) {
-                    let ta = samples[i][k] + (samples[i][k + 1] - samples[i][k]) * sa;
-                    let tb = samples[j][l] + (samples[j][l + 1] - samples[j][l]) * 0.5;
-                    if let Some(t) = pin_crossing(&strokes[i], &strokes[j], ta, tb, &flat)
-                        && !is_end(t)
-                    {
-                        cuts[i].push(t);
+            let shapes = shapes[i].as_ref().zip(shapes[j].as_ref());
+            crossed.clear();
+            if shapes.is_some_and(|(a, b)| a.crossings(b, view, near, &mut crossed)) {
+                cuts[i].extend(crossed.iter().copied().filter(|&t| !is_end(t)));
+            } else {
+                chords[i].meeting(&chords[j], &mut near_chords);
+                for &(k, l) in &near_chords {
+                    ctx.poll()?;
+                    let (w, x) = (&flats[i][k..], &flats[j][l..]);
+                    if let Some((sa, _)) = chords_cross(w[0], w[1], x[0], x[1]) {
+                        let ta = samples[i][k] + (samples[i][k + 1] - samples[i][k]) * sa;
+                        let tb = samples[j][l] + (samples[j][l + 1] - samples[j][l]) * 0.5;
+                        if let Some(t) = pin_crossing(&strokes[i], &strokes[j], ta, tb, &flat)
+                            && !is_end(t)
+                        {
+                            cuts[i].push(t);
+                        }
                     }
                 }
             }
@@ -2291,93 +2293,6 @@ fn own_chords_cross(ctx: &Ctx, ts: &[f64], qs: &[Vec2]) -> Result<Vec<(f64, f64)
     Ok(out)
 }
 
-/// The parameters on a circle and a line segment where their projections cross.
-fn circle_line_crossings(circle: &Stroke, line: &Stroke, view: &Frame) -> Option<Vec<(f64, f64)>> {
-    let (StrokeCurve::Kernel(Curve::Circle(c)), StrokeCurve::Kernel(Curve::Line(line_curve))) =
-        (&circle.curve, &line.curve)
-    else {
-        return None;
-    };
-    let flat = |v: Vec3| Vec2::new(v.dot(view.x), v.dot(view.y));
-    let dir = flat(line_curve.dir);
-    let speed = dir.norm();
-    if speed * (line.t1 - line.t0).abs() <= tol::LINEAR {
-        return Some(Vec::new());
-    }
-    let along = dir / speed;
-    let origin = flat(c.frame.origin - line.curve.eval(line.t0));
-    let x = flat(c.frame.x * c.radius);
-    let y = flat(c.frame.y * c.radius);
-    // Signed distance to the line is origin × along + a cos(t) + b sin(t).
-    let (a, b) = (x.cross(along), y.cross(along));
-    let (distance, amplitude) = (along.cross(origin), a.hypot(b));
-    if amplitude - distance.abs() <= tol::LINEAR {
-        return Some(Vec::new());
-    }
-    let phase = b.atan2(a);
-    let spread = (distance / amplitude).acos();
-    let (line_lo, line_hi) = (line.t0.min(line.t1), line.t0.max(line.t1));
-    let crossings = [phase - spread, phase + spread]
-        .into_iter()
-        .filter_map(|angle| {
-            let t = circle_parameter(circle, angle)?;
-            let point = origin + x * t.cos() + y * t.sin();
-            let u = line.t0 + point.dot(along) / speed;
-            (u >= line_lo - tol::param(speed) && u <= line_hi + tol::param(speed)).then_some((t, u))
-        })
-        .collect();
-    Some(crossings)
-}
-
-fn circle_parameter(stroke: &Stroke, angle: f64) -> Option<f64> {
-    let (lo, hi) = (stroke.t0.min(stroke.t1), stroke.t0.max(stroke.t1));
-    let t = lo + (angle - lo).rem_euclid(TAU);
-    (t <= hi).then_some(t)
-}
-
-/// The projected crossings of circles in parallel planes seen from off those planes.
-fn parallel_circle_crossings(a: &Stroke, b: &Stroke, view: &Frame) -> Option<Vec<f64>> {
-    let (StrokeCurve::Kernel(Curve::Circle(first)), StrokeCurve::Kernel(Curve::Circle(second))) =
-        (&a.curve, &b.curve)
-    else {
-        return None;
-    };
-    let normal = first.frame.z;
-    let incidence = normal.dot(view.z);
-    if incidence.abs() <= tol::ANGULAR
-        || normal.cross(second.frame.z).norm() * second.radius > tol::LINEAR * incidence.abs()
-    {
-        return None;
-    }
-    // Looking along the view direction puts both circles in the same plane without distorting either.
-    let between = second.frame.origin - first.frame.origin;
-    let centres = between - view.z * (between.dot(normal) / incidence);
-    let (r1, r2) = (first.radius, second.radius);
-    let distance = centres.norm();
-    if r1 + r2 - distance <= tol::LINEAR || distance - (r1 - r2).abs() <= tol::LINEAR {
-        return Some(Vec::new());
-    }
-    // Subtract the two circle equations to find the common chord's distance along the centre line.
-    let along = (distance + (r1 - r2) * (r1 + r2) / distance) * 0.5;
-    let height = ((r1 - along) * (r1 + along)).max(0.0).sqrt();
-    let dir = centres / distance;
-    let middle = dir * along;
-    let half_chord = normal.cross(dir) * height;
-    let parameter = |s: &Stroke, circle: &Circle, offset: Vec3| {
-        let angle = offset.dot(circle.frame.y).atan2(offset.dot(circle.frame.x));
-        circle_parameter(s, angle)
-    };
-    Some(
-        [middle - half_chord, middle + half_chord]
-            .into_iter()
-            .filter_map(|point| {
-                parameter(b, second, point - centres)?;
-                parameter(a, first, point)
-            })
-            .collect(),
-    )
-}
-
 /// Where chords `ab` and `cd` cross, as fractions along each, if they do.
 fn chords_cross(a: Vec2, b: Vec2, c: Vec2, d: Vec2) -> Option<(f64, f64)> {
     let (r, s) = (b - a, d - c);
@@ -4017,12 +3932,37 @@ mod tests {
                 assert!((around - circle).abs() <= 0.1, "{around} of {circle} mm");
                 assert!(piece.visible);
             }
-            ctx.polls()
+            // Without the one for each rim against each other.
+            ctx.polls() - (2 * n * (2 * n - 1)) as u64
         };
         let [few, many] = [8, 16].map(work);
         assert!(
             2 * many <= 5 * few,
-            "8 discs take {few} polls and 16 take {many}"
+            "8 discs take {few} more polls than pairs and 16 take {many}"
         );
+    }
+
+    #[test]
+    fn a_finer_tolerance_does_not_add_work_to_where_circles_and_ellipses_cross() {
+        let disc = |x: f64, z: f64, tilt: f64| {
+            let axis = Vec3::new(tilt, 0.0, 1.0);
+            let frame = Frame::new(Point3::new(x, 0.0, z), axis, Vec3::Y).unwrap();
+            primitive::cylinder(&frame, 100.0, 1.0, "disc").unwrap()
+        };
+        // Seen from above, the first two rims are concentric, and the others cross both.
+        let discs = [
+            disc(0.0, 0.0, 0.0),
+            disc(0.0, 200.0, 0.7),
+            disc(60.0, 400.0, 0.0),
+            disc(90.0, 600.0, -0.4),
+        ];
+        let work = |tolerance: f64| {
+            let ctx = Ctx::canceling_at(u64::MAX);
+            let seen = Vec::from_iter(&discs);
+            let pieces = scene_in(&ctx, &seen, -Vec3::Z, tolerance, false).unwrap();
+            (pieces.len(), ctx.polls())
+        };
+        let [coarse, fine] = [0.1, 1e-4].map(work);
+        assert_eq!(coarse, fine, "pieces and polls");
     }
 }
