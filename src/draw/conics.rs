@@ -619,6 +619,49 @@ mod tests {
     }
 
     #[test]
+    fn holes_through_parallel_planes_seen_at_a_slant_cross_twice_touch_once_or_not_at_all() {
+        // Along the view the plane 12 above shifts by (3, 4), so that both holes are circles in
+        // the lower one, the second about `x`, `y`.
+        let view = Frame::from_axis(Point3::ZERO, Vec3::new(3.0, 4.0, 12.0)).unwrap();
+        let hole = |center: Point3, radius: f64, (lo, hi): (f64, f64)| {
+            let [x, y] = [Vec3::X, Vec3::Y].map(|v| {
+                let v = v * radius;
+                Vec2::new(v.dot(view.x), v.dot(view.y))
+            });
+            Shape {
+                origin: center,
+                form: Form::Conic(Conic { x, y }),
+                lo,
+                hi,
+            }
+        };
+        let corner = f64::atan2(4.0, 3.0);
+        let (all, upper, lower) = ((0.0, TAU), (0.0, PI), (PI, TAU));
+        for (x, y, radius, range, expected) in [
+            (6.0, 0.0, 5.0, all, vec![corner, TAU - corner]),
+            (6.0, 0.0, 5.0, upper, vec![corner]),
+            (6.0, 0.0, 5.0, lower, vec![TAU - corner]),
+            (6.0, 8.0, 5.0, all, vec![corner]),
+            (1.8, 2.4, 2.0, all, vec![corner]),
+            (6.6, 8.8, 5.0, all, vec![]),
+            (1.0, 0.0, 2.0, all, vec![]),
+            (0.0, 0.0, 5.0, all, vec![]),
+        ] {
+            let below = hole(Point3::ZERO, 5.0, range);
+            let above = hole(Point3::new(x + 3.0, y + 4.0, 12.0), radius, all);
+            let (mut ts, mut back) = (Vec::new(), Vec::new());
+            assert!(below.crossings(&above, &view, 1e-9, &mut ts));
+            assert!(above.crossings(&below, &view, 1e-9, &mut back));
+            ts.sort_by(f64::total_cmp);
+            assert_eq!(ts.len(), expected.len(), "{x}, {y}: {ts:?}");
+            assert_eq!(back.len(), expected.len(), "{x}, {y}: {back:?}");
+            for (t, e) in ts.iter().zip(&expected) {
+                assert!((t - e).abs() <= 1e-7, "{x}, {y}: {t}, not {e}");
+            }
+        }
+    }
+
+    #[test]
     fn curves_within_the_tolerance_of_each_other_touch_once() {
         let rim = circle(0.0, 0.0, 300.0);
         for gap in [-1e-10, 0.0, 1e-10, 5e-8] {
