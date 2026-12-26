@@ -213,6 +213,20 @@ pub(crate) fn scalar_casteljau(c: &[f64], t: f64) -> f64 {
             _ => {}
         }
     }
+    // Cubics and quartics are evaluated once for each step to a root.
+    fn along<const N: usize>(mut x: [f64; N], t: f64) -> f64 {
+        for k in (1..N).rev() {
+            for i in 0..k {
+                x[i] = (1.0 - t) * x[i] + t * x[i + 1];
+            }
+        }
+        x[0]
+    }
+    match c.len() {
+        4 => return along::<4>(c.try_into().unwrap(), t),
+        5 => return along::<5>(c.try_into().unwrap(), t),
+        _ => {}
+    }
     let mut small = [0.0; SMALL];
     let mut large = Vec::new();
     let level: &mut [f64] = if c.len() <= SMALL {
@@ -306,6 +320,10 @@ pub(crate) fn bernstein_roots(b: &[f64], lo: f64, hi: f64, depth: u32, out: &mut
             let (mut a, mut z) = (0.0, 1.0);
             for _ in 0..64 {
                 let m = 0.5 * (a + z);
+                // No number lies between the two: more steps change neither.
+                if m == a || m == z {
+                    break;
+                }
                 if (scalar_casteljau(b, m) > 0.0) == (first > 0.0) {
                     a = m;
                 } else {
