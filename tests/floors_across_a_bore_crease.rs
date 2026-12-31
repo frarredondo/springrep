@@ -1,7 +1,7 @@
-//! A pin cut down into a bar through which a bore is lofted from a circle through two stadiums,
-//! its flat floor at the height of the bore's top (issue #863). The bore's top face has a double
-//! knot along x = 0, where its normal turns by 0.07°, and the floor meets the face at so shallow an
-//! angle there that their intersection turns by about 15° where it crosses that line. Where the
+//! A pin cut down into a bar through which a bore runs from a circle through two stadiums, its flat
+//! floor at the height of the bore's top (issue #863). The bore's top face has a double knot along
+//! x = 0, where its normal turns by 0.07°, and the floor meets the face at so shallow an angle
+//! there that their intersection turns by about 15° where it crosses that line. Where the
 //! bore's top runs nearly level along the bore, at z = 200, it turns by nearly a right angle, and
 //! past one at z = 100 and 150 (issue #868).
 //!
@@ -17,13 +17,14 @@ use springrep::{
     boolean::difference,
     check,
     geom::Surface,
-    loft::{Section, loft},
     math::{Frame, Point3, Vec2, Vec3},
     measure,
     primitive::{block, cylinder},
-    profile::{NamedSegment as S, Profile},
     topo::Brep,
 };
+
+#[path = "common/creased.rs"]
+mod creased;
 
 /// The bar's top, at y = 30, which the pin passes.
 const TOP: f64 = 30.0;
@@ -32,28 +33,21 @@ const TOP: f64 = 30.0;
 const PIN_RADIUS: f64 = 2.5;
 const PIN_LENGTH: f64 = 10.0;
 
-fn stadium(r: f64, h: f64) -> Profile {
-    Profile::outline(vec![
-        S::line(Vec2::new(-r, h), Vec2::new(-r, -h), "a"),
-        S::arc(Vec2::new(0.0, -h), r, -PI, PI, "b"),
-        S::line(Vec2::new(r, -h), Vec2::new(r, h), "c"),
-        S::arc(Vec2::new(0.0, h), r, 0.0, PI, "d"),
-    ])
-}
-
-/// The bar with the bore through it, and the surface of the bore's top face.
+/// The bar with the bore through it, and the surface of the bore's top face. The bore is its top
+/// alone, closed flat below: the pins reach no lower.
 fn tube() -> (Brep, Surface) {
     let at = |z: f64| Frame::WORLD.translated(Vec3::new(0.0, 0.0, z));
-    let bore = loft(
-        &[
-            Section::new(Profile::circle(Vec2::ZERO, 41.4), at(0.0)),
-            Section::new(stadium(19.7, 1.5), at(344.3906)),
-            Section::new(stadium(18.7, 5.0), at(626.1647)),
-        ],
-        false,
-        "bore",
-    )
-    .unwrap();
+    // The top arcs of a circle and of stadiums whose straight sides end 1.5 and 5 above the axis.
+    let arc = |radius: f64, up: f64, z: f64, sweep: f64| {
+        let frame = Frame::new(Point3::new(0.0, up, z), Vec3::Z, Vec3::Y).unwrap();
+        (frame, radius, sweep)
+    };
+    let arcs = [
+        arc(20.7, 0.0, 0.0, 150.0609),
+        arc(19.7, 1.5, 344.3906, 158.4977),
+        arc(18.7, 5.0, 626.1647, 180.0),
+    ];
+    let bore = creased::creased_tube(arcs, 0.5499966383896441, "bore");
     let bar = block(
         &at(10.0).translated(Vec3::new(-30.0, -30.0, 0.0)),
         Vec3::new(60.0, TOP + 30.0, 590.0),

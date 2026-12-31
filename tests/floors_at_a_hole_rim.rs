@@ -8,19 +8,20 @@
 //! where that is higher, up to the bar's top. That is integrated over the ring by the midpoint rule
 //! in polar coordinates, the bore's top in closed form or by Newton's method on its face.
 
-use std::f64::consts::{PI, TAU};
+use std::f64::consts::TAU;
 
 use springrep::{
     boolean::difference,
     check,
     geom::Surface,
-    loft::{Section, loft},
     math::{Frame, Point3, Vec2, Vec3},
     measure,
     primitive::{block, cone, cylinder, sphere},
-    profile::{NamedSegment as S, Profile},
     topo::Brep,
 };
+
+#[path = "common/creased.rs"]
+mod creased;
 
 const HOLE_RADIUS: f64 = 2.1;
 const PIN_RADIUS: f64 = 2.5;
@@ -105,28 +106,22 @@ fn pins_floored_at_a_hole_rims_vertex_on_a_conical_bore_take_the_ring_round_the_
 #[test]
 fn pins_floored_where_a_hole_rim_crosses_a_lofted_bores_top_line_take_the_ring_round_the_hole() {
     // The rim crosses the bore's top line, a crease of its face, at y = 20.96837802.
-    let stadium = |r: f64, h: f64| {
-        Profile::outline(vec![
-            S::line(Vec2::new(-r, h), Vec2::new(-r, -h), "a"),
-            S::arc(Vec2::new(0.0, -h), r, -PI, PI, "b"),
-            S::line(Vec2::new(r, -h), Vec2::new(r, h), "c"),
-            S::arc(Vec2::new(0.0, h), r, 0.0, PI, "d"),
-        ])
+    // The bore is its top alone, through the top arcs of a circle and of two stadiums, closed flat
+    // below the bar.
+    let arc = |radius: f64, up: f64, z: f64, sweep: f64| {
+        let frame = Frame::new(Point3::new(0.0, up, z), Vec3::Z, Vec3::Y).unwrap();
+        (frame, radius, sweep)
     };
-    let bore = loft(
-        &[
-            Section::new(Profile::circle(Vec2::ZERO, 41.4), at(0.0)),
-            Section::new(stadium(19.7, 1.5), at(344.3906)),
-            Section::new(stadium(18.7, 5.0), at(626.1647)),
-        ],
-        false,
-        "bore",
-    )
-    .unwrap();
-    let corner = Vec3::new(-30.0, -30.0, 250.0);
+    let arcs = [
+        arc(20.7, 0.0, 0.0, 150.0609),
+        arc(19.7, 1.5, 344.3906, 158.4977),
+        arc(18.7, 5.0, 626.1647, 180.0),
+    ];
+    let bore = creased::creased_tube(arcs, 0.5499966383896441, "bore");
+    let corner = Vec3::new(-30.0, 15.0, 250.0);
     let bar = block(
         &Frame::WORLD.translated(corner),
-        Vec3::new(60.0, 60.0, 100.0),
+        Vec3::new(60.0, 15.0, 100.0),
         "bar",
     )
     .unwrap();

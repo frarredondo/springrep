@@ -88,6 +88,17 @@ on the face all but touch. They were refused where the arcs turn away from each 
 contacts meet farther on than the angle between them tells, where a blend ran on most of the way
 round its circle, and, for chamfers, at a slight kink.
 
+A smooth loft whose sections are not all round in the same places, as from a
+square through a circle to a square, carries its sections' points from one to
+the next. It carried the arcs' weights as well, which dip between sections that
+are unevenly spaced. Such a loft was often refused, for a weight that is not
+positive, and one that was built had sides that strayed between the sections
+from where the sections' points lead, with a slight crease down the middle of a
+wide arc's side. The same holds beside arcs of different angles, with end
+conditions, along a path and to an apex, where it holds for round sections
+alone too. Ruled lofts, and other sides that are straight or turn by one angle
+in every section, are as they were.
+
 STEP contact joining now recognises single-vertex bounded curves whose
 endpoints meet within a small fraction of their full length as closed rings,
 preventing tolerant closed B-spline rings in multi-edge loops from being

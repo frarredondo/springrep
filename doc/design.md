@@ -216,6 +216,18 @@ tenth of its parameter range on past every edge that is not a seam, as a swept s
 its profile's ends, so an intersection that ends on a loft edge is traced across it and meets the
 edge's vertex.
 
+Across a smooth loft the points alone are carried, not the weights. An arc's weights dip below 1
+between its ends and a line's do not, so where a column holds both, or arcs of different angles, a
+fit of the homogeneous points would carry the weight as well, through zero where the sections are
+unevenly spaced, and pull the sides about with it. Each of the column's rails is therefore
+multiplied, numerator and denominator, by the weights of the others, which leaves its points and its
+parameter as they were and gives every row one weight. The degree along the section is then the sum
+of the distinct weights' degrees, two for each angle, and one more beside a line. Past degree 10 each
+rational rail is replaced by the polynomial with its points and first three derivatives at the ends
+of spans halved until it is within a tenth of `LINEAR`. Only the surfaces take these rails. The
+sections' own edges stay the conics they were, and a ruled side needs none, as its weights run
+straight from one section's to the next's.
+
 Every loop of a section is lofted: the sections have as many holes, and each hole is matched and
 skinned with the hole at its place in the next section by the same rules as the outer loop, its
 sides facing into the hole; the caps carry a loop for each. `loft_to_point` adds the apex as a last

@@ -388,6 +388,14 @@ pub(crate) fn make_compatible(rails: &mut [Rail]) {
         return;
     }
     let q = rails.iter().map(|r| r.degree).max().unwrap_or(1);
+    for r in rails.iter_mut() {
+        *r = r.elevated(q);
+    }
+    share_breaks(rails);
+}
+
+/// Every rail of one column with a knot of full multiplicity wherever any of them has one.
+pub(super) fn share_breaks(rails: &mut [Rail]) {
     let mut all: Vec<f64> = rails.iter().flat_map(|r| r.breaks()).collect();
     all.sort_by(f64::total_cmp);
     let mut breaks: Vec<f64> = Vec::new();
@@ -397,13 +405,12 @@ pub(crate) fn make_compatible(rails: &mut [Rail]) {
         }
     }
     for r in rails.iter_mut() {
-        let mut e = r.elevated(q);
-        for k in &mut e.knots {
+        for k in &mut r.knots {
             if let Some(&b) = breaks.iter().find(|&&b| (b - *k).abs() <= KNOT_TOL) {
                 *k = b;
             }
         }
-        *r = e.refined(&breaks);
+        *r = r.refined(&breaks);
     }
 }
 

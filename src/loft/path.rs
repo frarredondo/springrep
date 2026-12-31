@@ -3,7 +3,7 @@
 //! the frame at stations that double, as a path sweep's do, until every column follows its track.
 
 use super::{
-    Piece, Ring, Section, across, close, columns_of, match_holes, match_rings,
+    Piece, Ring, Section, across, close, columns_of, evenly_weighted, match_holes, match_rings,
     rail::{Hom, Rail, hom, interpolation_pieces, point},
     ring, skin, smooth_band,
 };
@@ -136,9 +136,14 @@ pub(super) fn lofted(
             ]);
             let mut pieces: Vec<Vec<Piece>> = rings.into_iter().map(|r| r.pieces).collect();
             let mut columns = columns_of(&pieces)?;
+            let skinned = if ruled || n == 2 {
+                columns.clone()
+            } else {
+                evenly_weighted(&pieces, &columns)?
+            };
             let mut bands = Vec::new();
             for &(lo, hi) in &spans {
-                let rows: Vec<_> = columns.iter().map(|col| col[lo..=hi].to_vec()).collect();
+                let rows: Vec<_> = skinned.iter().map(|col| col[lo..=hi].to_vec()).collect();
                 // At the limit, as a path sweep's, a column within the tolerance will do.
                 let limit = per * (breaks.len() - 1) >= 512;
                 let near = tol::LINEAR / if limit { 1.0 } else { 10.0 };

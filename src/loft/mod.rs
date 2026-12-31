@@ -9,6 +9,8 @@
 //! across the sections: linearly when ruled or with two sections, otherwise by the lowest-degree
 //! Bézier through the first and last sections that fits the others within the linear tolerance.
 //! With an end condition ([`loft_with`]) they are carried by a cubic spline instead.
+//! When smooth, a column is first given one weight on every section, so that a side between arcs and
+//! lines, or arcs of different angles, carries their points and not their weights.
 //! [Connections](LoftOptions::connect) replace the default matching.
 //! A [path](LoftOptions::along) carries sections along a curve in its rotation-minimizing frame.
 
@@ -20,6 +22,7 @@ mod skin;
 mod tangent;
 #[cfg(test)]
 mod tests;
+mod weights;
 
 use std::f64::consts::TAU;
 
@@ -662,8 +665,9 @@ pub fn loft_to_point(
 /// With a [`Normal`](EndCondition::Normal), [`Tangent`](EndCondition::Tangent) or
 /// [`Natural`](EndCondition::Natural) end, the loft is smooth even through two sections.
 /// Each unguided control column is fitted in homogeneous coordinates by a cubic spline through all
-/// sections, with a knot at each section and a natural end at any free end. The derivative scale
-/// is measured before the fit or further refinement of the matched columns.
+/// sections, with a knot at each section and a natural end at any free end, once the column has
+/// the same weights on every section. The derivative scale is measured before the fit or further
+/// refinement of the matched columns.
 ///
 /// Explicit [parameters](LoftOptions::parameters) replace the default spacing, not the choice
 /// of fit. Invalid spacing or parameters on a ruled or path loft give [`Error::InvalidInput`].
@@ -987,6 +991,25 @@ fn columns_of(pieces: &[Vec<Piece>]) -> Result<Vec<Vec<Rail>>> {
         .collect()
 }
 
+/// The columns a smooth band's surfaces are skinned through: `columns`, those of `pieces`, with the
+/// weights of each the same on every row, so that its points alone are carried across them.
+fn evenly_weighted(pieces: &[Vec<Piece>], columns: &[Vec<Rail>]) -> Result<Vec<Vec<Rail>>> {
+    columns
+        .iter()
+        .enumerate()
+        .map(|(j, col)| {
+            if weights::agree(col) {
+                return Ok(col.clone());
+            }
+            let rails = pieces
+                .iter()
+                .map(|row| Rail::of_curve(&row[j].curve, row[j].t0, row[j].t1))
+                .collect::<Result<_>>()?;
+            weights::shared(rails)
+        })
+        .collect()
+}
+
 /// The control points a band's side edges pass through on row `r`: each column's first, and the
 /// last column's last where the row is an open run.
 fn corners(columns: &[Vec<Rail>], r: usize, closed: bool) -> Vec<Hom> {
@@ -1072,8 +1095,9 @@ fn plain_bands(
             &defaults
         }
     };
-    let fit = across(columns, params)?;
-    Ok(vec![smooth_band(columns, rows, &fit, closed, None)?])
+    let columns = evenly_weighted(pieces, columns)?;
+    let fit = across(&columns, params)?;
+    Ok(vec![smooth_band(&columns, rows, &fit, closed, None)?])
 }
 
 /// One smooth band through every row using the given fit across the sections, with each column's
@@ -1275,19 +1299,27 @@ fn lofted(
             )?]
         } else if let Some(params) = params {
             let spacing = spacing.as_deref().unwrap_or(&params);
+            let mut skinned = evenly_weighted(&pieces, &columns)?;
             if tangents.iter().all(Option::is_none) {
                 vec![smooth_band(
-                    &columns,
+                    &skinned,
                     rows,
                     &rail::clamped(spacing, given)?,
                     true,
                     None,
                 )?]
             } else {
-                let ends = column_ends(&mut columns, &pieces, li, &tangents, given, frames)?;
+                let ends = column_ends(&mut skinned, &pieces, li, &tangents, given, frames)?;
                 let derived = std::array::from_fn(|i| given[i].is_some() || tangents[i].is_some());
                 let acr = rail::clamped_open(spacing, derived)?;
-                vec![smooth_band(&columns, rows, &acr, true, Some(&ends))?]
+                let band = smooth_band(&skinned, rows, &acr, true, Some(&ends))?;
+                // The section's edges take their sides' knots, but not weights they had to share.
+                for (col, skinned) in columns.iter_mut().zip(skinned) {
+                    if weights::agree(col) {
+                        *col = skinned;
+                    }
+                }
+                vec![band]
             }
         } else {
             plain_bands(&pieces, &columns, true, ruled, spacing.as_deref())?

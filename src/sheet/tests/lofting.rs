@@ -59,6 +59,31 @@ fn quarter_circles_lofted_smooth_follow_a_parabola() {
     }
 }
 
+// A quarter circle between two of its chord, evenly spaced: slice v is the chord's P(u) and the
+// arc's C(u) mixed by 4v(1 − v), each at its own parameter.
+#[test]
+fn a_quarter_circle_between_chords_lofts_smooth_through_their_points() {
+    let line = |z: f64| [Span::line(Vec3::new(5.0, 0.0, z), Vec3::new(0.0, 5.0, z)).unwrap()];
+    let (low, middle, high) = (line(0.0), [arc(5.0, 4.0, 0.0, FRAC_PI_2)], line(8.0));
+    let s = sheet::loft(&[&low, &middle, &high], false, "l").unwrap();
+    assert_eq!(s.face_count(), 1);
+    let surface = &s.face(s.face_ids().next().unwrap()).surface;
+    for i in 0..=8 {
+        let u = i as f64 / 8.0;
+        let q = SQRT_2 * u * (1.0 - u);
+        let w = (1.0 - u).powi(2) + q + u * u;
+        let round = Vec3::new((1.0 - u).powi(2) + q, q + u * u, 0.0) * (5.0 / w);
+        let chord = Vec3::new(1.0 - u, u, 0.0) * 5.0;
+        for j in 0..=8 {
+            let v = j as f64 / 8.0;
+            let share = 4.0 * v * (1.0 - v);
+            let want = round * share + chord * (1.0 - share) + Vec3::Z * (8.0 * v);
+            let got = surface.eval(u, v);
+            assert!(got.dist(want) < 1e-12, "{got:?} vs {want:?}");
+        }
+    }
+}
+
 #[test]
 fn runs_of_a_line_and_an_arc_give_two_faces_in_span_order() {
     let run = |z: f64| {

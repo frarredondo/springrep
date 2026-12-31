@@ -3,7 +3,7 @@ mod lofting;
 mod pieces;
 mod sweeping;
 
-use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2, PI, TAU};
+use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2, PI, SQRT_2, TAU};
 
 use super::*;
 use crate::{

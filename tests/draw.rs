@@ -25,6 +25,9 @@ use springrep::{
     topo::{Brep, EdgeId},
 };
 
+#[path = "common/creased.rs"]
+mod creased;
+
 #[test]
 fn a_side_view_shows_both_generators_of_a_cylinder() {
     let (radius, height) = (5.0, 2.0);
@@ -1199,26 +1202,20 @@ fn a_lofted_spline_face_seen_obliquely_draws_where_it_grazes_the_view() {
     }
 }
 
-/// A smooth loft through circles of radius 4, 6 and 4 on z = 0, 5 and 10, each cut flat across to
-/// leave an arc of `sweeps` degrees about x. The arcs' side is one spline face, cut in two by a knot
-/// at y = 0, along which it runs smoothly at the sections and has a slight crease between them.
+/// A tube through circles of radius 4, 6 and 4 on z = 0, 5 and 10, each cut flat across to leave an
+/// arc of `sweeps` degrees about x. The arcs' side is one spline face, cut in two by a knot at y = 0,
+/// along which it runs smoothly at the arcs and has a slight crease between them.
 fn creased_tube(sweeps: [f64; 3]) -> Brep {
-    let sections: Vec<Section> = [(4.0, 0.0), (6.0, 5.0), (4.0, 10.0)]
-        .into_iter()
-        .zip(sweeps)
-        .map(|((radius, z), sweep)| {
-            let half = 0.5 * sweep.to_radians();
-            let end = Vec2::new(radius * half.cos(), radius * half.sin());
-            let profile = Profile::outline(vec![
-                NamedSegment::arc(Vec2::ZERO, radius, -half, 2.0 * half, "round"),
-                NamedSegment::line(end, Vec2::new(end.x, -end.y), "flat"),
-            ]);
-            Section::new(profile, Frame::WORLD.translated(Vec3::Z * z))
-        })
-        .collect();
-    let body = loft(&sections, false, "tube").unwrap();
-    assert!(check(&body).is_empty());
-    body
+    let arc = |radius: f64, z: f64, sweep: f64| {
+        let frame = Frame::WORLD.translated(Vec3::Z * z);
+        (frame, radius, sweep)
+    };
+    let arcs = [
+        arc(4.0, 0.0, sweeps[0]),
+        arc(6.0, 5.0, sweeps[1]),
+        arc(4.0, 10.0, sweeps[2]),
+    ];
+    creased::creased_tube(arcs, 0.5, "tube")
 }
 
 #[test]

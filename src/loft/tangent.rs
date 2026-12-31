@@ -252,7 +252,7 @@ pub(super) fn bounded(beside: &[Vec<Surface>]) -> Result<()> {
 
 /// The Bézier control points of `rail` on each of its knot spans, with the span, by inserting every
 /// inner knot up to the degree.
-fn bezier_pieces(mut rail: Rail) -> Vec<((f64, f64), Vec<Hom>)> {
+pub(super) fn bezier_pieces(mut rail: Rail) -> Vec<((f64, f64), Vec<Hom>)> {
     let p = rail.degree;
     let mut breaks = rail.knots.clone();
     breaks.dedup();
@@ -359,7 +359,7 @@ fn middle(pw: &[Hom]) -> Hom {
 
 /// The Bernstein coefficients of the product of two polynomials given by theirs on one span,
 /// multiplied term by term with `times`.
-fn product<T: Copy>(a: &[T], b: &[T], times: impl Fn(T, T) -> f64) -> Vec<f64> {
+pub(super) fn product<T: Copy>(a: &[T], b: &[T], times: impl Fn(T, T) -> f64) -> Vec<f64> {
     let (m, n) = (a.len() - 1, b.len() - 1);
     let mut c = vec![0.0; m + n + 1];
     for (i, &a) in a.iter().enumerate() {

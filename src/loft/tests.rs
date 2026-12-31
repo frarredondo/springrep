@@ -1,7 +1,12 @@
-use std::f64::consts::PI;
+use std::f64::consts::{FRAC_PI_2, FRAC_PI_4, PI, SQRT_2};
 
 use super::*;
-use crate::{geom::NurbsCurve, measure, profile::PointsInterp};
+use crate::{
+    geom::NurbsCurve,
+    measure,
+    numeric::gauss_fixed,
+    profile::{NamedSegment, PointsInterp},
+};
 
 fn at_z(z: f64) -> Frame {
     Frame::WORLD.translated(Vec3::Z * z)
@@ -1893,4 +1898,223 @@ fn a_tangent_end_across_a_cone_s_apex_is_bounded_on_either_nappe() {
             assert!(out <= tol::ANGULAR, "at {i}: {out:e}");
         }
     }
+}
+
+/// The circle through the corners of [`square`]`(2·half, z)`, cut at them.
+fn round(half: f64, z: f64) -> Section {
+    let quarter = |k| {
+        let start = (2 * k - 1) as f64 * FRAC_PI_4;
+        NamedSegment::arc(Vec2::ZERO, half * SQRT_2, start, FRAC_PI_2, "arc")
+    };
+    sec(Profile::outline((0..4).map(quarter).collect()), at_z(z))
+}
+
+/// The mean area of the slices aC + (1 − a)S of [`round`] and [`square`], corner to corner, from
+/// the means of a², a(1 − a) and (1 − a)². The slice's area is
+/// ½∮P × dP = 2πh²a² + 8√2·mh²a(1 − a) + 4h²(1 − a)², h the half side and m the mean of x along the
+/// quarter of a unit circle about the x axis, by the parameter of its quadratic with weights 1, w, 1,
+/// w = √½: there x = (1 + w)/D − 1, D = 1 − 2(1 − w)u(1 − u), and ∫ du/D = √2·π/4.
+fn mean_area(half: f64, [round, mixed, square]: [f64; 3]) -> f64 {
+    let m = (1.0 + SQRT_2) * FRAC_PI_4 - 1.0;
+    half * half * (2.0 * PI * round + 8.0 * SQRT_2 * m * mixed + 4.0 * square)
+}
+
+/// Asserts that `b` is sound, holds `want` and has a straight edge up from each corner of
+/// [`square`]`(2·half, 0)`.
+fn assert_rounded(b: &Brep, half: f64, want: f64) {
+    assert!(check::check(b).is_empty());
+    assert!(rel(volume(b), want) < 1e-9, "{} vs {want}", volume(b));
+    for (x, y) in [(1.0, 1.0), (-1.0, 1.0), (-1.0, -1.0), (1.0, -1.0)] {
+        assert!(measure::edge_at(b, Vec3::new(x * half, y * half, 5.0)).is_some());
+    }
+}
+
+// With the sections' heights for parameters the height runs evenly, and the middle section's share
+// of a slice is v(1 − v)/k, k = t(1 − t), of mean 1/(6k) and mean square 1/(30k²).
+#[test]
+fn a_smooth_loft_between_round_and_straight_sections_carries_their_points() {
+    for t in [0.5, 0.25, 0.1, 0.04] {
+        let k = t * (1.0 - t);
+        let (mean, squared) = (1.0 / (6.0 * k), 1.0 / (30.0 * k * k));
+        let means = [squared, mean - squared, 1.0 - 2.0 * mean + squared];
+        let options = LoftOptions::default().parameters(vec![0.0, t, 1.0]);
+        let sections = [square(20.0, 0.0), round(10.0, 30.0 * t), square(20.0, 30.0)];
+        let b = loft_with(&sections, None, false, &options, "lf").unwrap();
+        assert_rounded(&b, 10.0, 30.0 * mean_area(10.0, means));
+        // A square nearer than that folds the sides past the corners.
+        if t >= 0.1 {
+            let sections = [round(10.0, 0.0), square(20.0, 30.0 * t), round(10.0, 30.0)];
+            let b = loft_with(&sections, None, false, &options, "lf").unwrap();
+            let [squared, mixed, rest] = means;
+            assert_rounded(&b, 10.0, 30.0 * mean_area(10.0, [rest, mixed, squared]));
+            let quadratics = b.edge_ids().filter(|&e| match &b.edge(e).curve {
+                Some(Curve::Nurbs(c)) => c.degree() == 2 && c.weights().is_some(),
+                _ => false,
+            });
+            assert_eq!(
+                quadratics.count(),
+                8,
+                "the ends' edges are the circles' own"
+            );
+        }
+    }
+}
+
+// Along a straight path the parameters are lengths, so the slices are those of the loft without it.
+#[test]
+fn a_loft_along_a_path_between_round_and_straight_sections_carries_their_points() {
+    let pts = [0.0, 1.0, 3.0, 10.0].map(|z| Vec3::Z * z).to_vec();
+    let knots = vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
+    let cubic = Curve::BSpline(crate::geom::BSpline::new(3, knots, pts).unwrap());
+    let options = LoftOptions::default().along(cubic, (0.0, 1.0));
+    let sections = [square(20.0, 0.0), round(10.0, 1.0), square(20.0, 10.0)];
+    let b = loft_with(&sections, None, false, &options, "lf").unwrap();
+    let k: f64 = 0.1 * 0.9;
+    let (mean, squared) = (1.0 / (6.0 * k), 1.0 / (30.0 * k * k));
+    let means = [squared, mean - squared, 1.0 - 2.0 * mean + squared];
+    assert_rounded(&b, 10.0, 10.0 * mean_area(10.0, means));
+}
+
+// The natural cubic spline through 0, 1, 0 at 0, t, 1 bends by −3/(t(1 − t)) at t, so up to it the
+// share is cx³ + (1 − c)x with x = v/t and c = −t/(2(1 − t)), and past it the same from the other end.
+#[test]
+fn a_natural_loft_between_round_and_straight_sections_carries_their_points() {
+    for t in [0.5, 0.1, 0.05] {
+        let (mut mean, mut squared): (f64, f64) = (0.0, 0.0);
+        for (t, rest) in [(t, 1.0 - t), (1.0 - t, t)] as [(f64, f64); 2] {
+            let c = -t / (2.0 * rest);
+            mean += t * (0.5 - c / 4.0);
+            squared += t * (c * c / 7.0 + 0.4 * c * (1.0 - c) + (1.0 - c).powi(2) / 3.0);
+        }
+        let means = [squared, mean - squared, 1.0 - 2.0 * mean + squared];
+        let options = LoftOptions::default()
+            .start(EndCondition::Natural)
+            .parameters(vec![0.0, t, 1.0]);
+        let sections = [square(20.0, 0.0), round(10.0, 30.0 * t), square(20.0, 30.0)];
+        let b = loft_with(&sections, None, false, &options, "lf").unwrap();
+        assert_rounded(&b, 10.0, 30.0 * mean_area(10.0, means));
+    }
+}
+
+// From square to round over a height H, or back, upright at both ends: the far end's share is
+// a = 3v² − 2v³ and the height climbs at Ha′ + D(1 − a′), D the mean length of the control points'
+// columns: of each side's three, H at the corners and √(H² + h²) in the middle. So the volume is
+// H − D of the mean slice by a, where the shares' means are 1/3, 1/6 and 1/3, and D of that by v,
+// where they are 13/35, 9/70 and 13/35.
+#[test]
+fn end_conditions_between_round_and_straight_sections_carry_their_points() {
+    let (h, height) = (10.0, 30.0f64);
+    let d = (2.0 * height + height.hypot(h)) / 3.0;
+    let want = (height - d) * mean_area(h, [1.0 / 3.0, 1.0 / 6.0, 1.0 / 3.0])
+        + d * mean_area(h, [13.0 / 35.0, 9.0 / 70.0, 13.0 / 35.0]);
+    let up = [square(2.0 * h, 0.0), round(h, height)];
+    let down = [round(h, 0.0), square(2.0 * h, height)];
+    let cylinder = Surface::Cylinder(crate::geom::Cylinder {
+        frame: Frame::WORLD,
+        radius: h * SQRT_2,
+    });
+    let beside = |s| normal_ends(1.0).start(tangent(vec![s]));
+    for (sections, options) in [
+        (&up, normal_ends(1.0)),
+        (&up, beside(square_sides(h, 0.0, 0.0))),
+        (&down, normal_ends(1.0)),
+        (&down, beside(vec![cylinder; 4])),
+    ] {
+        let b = loft_with(sections, None, false, &options, "lf").unwrap();
+        assert_rounded(&b, h, want);
+    }
+}
+
+// The radius (1 − v)(10 + 40v) is 10 at the start, 4.6 at v = 0.9 and 0 at the apex, and
+// ∫(1 − v)²(10 + 40v)² dv = 100/3 + 800/12 + 1600/30.
+#[test]
+fn circles_close_to_an_apex_loft_to_it_smoothly() {
+    let sections = [
+        sec(Profile::circle(Vec2::ZERO, 20.0), at_z(0.0)),
+        sec(Profile::circle(Vec2::ZERO, 9.2), at_z(9.0)),
+    ];
+    let options = LoftOptions::default().parameters(vec![0.0, 0.9, 1.0]);
+    let b = loft_with(&sections, Some(Vec3::Z * 10.0), false, &options, "lf").unwrap();
+    assert!(check::check(&b).is_empty());
+    let want = 10.0 * PI * (100.0 / 3.0 + 800.0 / 12.0 + 1600.0 / 30.0);
+    assert!(rel(volume(&b), want) < 1e-9, "{} vs {want}", volume(&b));
+}
+
+// A 20 × 10 rectangle whose long side bulges into an arc of a wider angle in each section after the
+// first. Slice v is Σ Lₖ(v)Cₖ, Lₖ Lagrange's polynomials at the even parameters, so the bulge adds
+// ½ΣΣ ∫LⱼLₖ dv ∫Cⱼ × Cₖ′ du to its mean area. Four sections' weights are shared exactly; nine would
+// take a degree of 17.
+#[test]
+fn a_smooth_loft_through_arcs_of_many_angles_carries_their_points() {
+    for n in [4, 9] {
+        let angle = |k: usize| 1.5 * k as f64 / (n - 1) as f64;
+        let sections: Vec<Section> = (0..n)
+            .map(|k| {
+                let (sin, cos) = (angle(k) / 2.0).sin_cos();
+                let (left, right) = (Vec2::new(-10.0, 0.0), Vec2::new(10.0, 0.0));
+                let bulge = if k == 0 {
+                    NamedSegment::line(right, left, "bulge")
+                } else {
+                    let radius = 10.0 / sin;
+                    let start = FRAC_PI_2 - angle(k) / 2.0;
+                    let center = Vec2::new(0.0, -radius * cos);
+                    NamedSegment::arc(center, radius, start, angle(k), "bulge")
+                };
+                let (low, down) = (Vec2::new(-10.0, -10.0), Vec2::new(10.0, -10.0));
+                let outline = vec![
+                    bulge,
+                    NamedSegment::line(left, low, "left"),
+                    NamedSegment::line(low, down, "low"),
+                    NamedSegment::line(down, right, "right"),
+                ];
+                sec(Profile::outline(outline), at_z(5.0 * k as f64))
+            })
+            .collect();
+        let even: Vec<f64> = (0..n).map(|k| k as f64).collect();
+        let options = LoftOptions::default().parameters(even.clone());
+        let b = loft_with(&sections, None, false, &options, "lf").unwrap();
+        assert!(check::check(&b).is_empty());
+
+        // The bulge's point and derivative: its quadratic's weights are 1, cos(a/2), 1.
+        let bulge = |k: usize, u: f64| {
+            let (sin, cos) = (angle(k) / 2.0).sin_cos();
+            let (q, dq) = (2.0 * u * (1.0 - u), 2.0 - 4.0 * u);
+            let p = Vec2::new(10.0 - 20.0 * u, 10.0 * sin * q);
+            let (w, dw) = (1.0 - (1.0 - cos) * q, -(1.0 - cos) * dq);
+            let dp = Vec2::new(-20.0, 10.0 * sin * dq);
+            (p * (1.0 / w), (dp * w - p * dw) * (1.0 / (w * w)))
+        };
+        let share = |k: usize, v: f64| -> f64 {
+            let others = even.iter().filter(|&&t| t != k as f64);
+            others.map(|t| (v - t) / (k as f64 - t)).product()
+        };
+        let mut added = 0.0;
+        for j in 0..n {
+            for k in 0..n {
+                let cross = &mut |u| bulge(j, u).0.cross(bulge(k, u).1);
+                let both = &mut |v| share(j, v) * share(k, v);
+                added += 0.5
+                    * gauss_fixed(cross, 0.0, 1.0, 24)
+                    * gauss_fixed(both, 0.0, (n - 1) as f64, 24)
+                    / (n - 1) as f64;
+            }
+        }
+        let want = 5.0 * (n - 1) as f64 * (200.0 + added);
+        assert!(rel(volume(&b), want) < 1e-9, "{} vs {want}", volume(&b));
+    }
+}
+
+// The middle square's side has weights 1, 2, 4: a straight side at another speed. The solid is
+// the square's prism, whose neighbouring sides must meet it along its corners all the same.
+#[test]
+fn a_smooth_loft_through_a_side_with_uneven_end_weights_meets_its_neighbours() {
+    let mut middle = square(10.0, 1.0);
+    middle.profile.loops[0].segments[1].segment = crate::profile::Segment::Bezier {
+        ctrl: [-5.0, 0.0, 5.0].map(|y| Vec2::new(5.0, y)).to_vec(),
+        weights: vec![1.0, 2.0, 4.0],
+    };
+    let sections = [square(10.0, 0.0), middle, square(10.0, 10.0)];
+    let b = loft(&sections, false, "lf").unwrap();
+    assert!(check::check(&b).is_empty());
+    assert!(rel(volume(&b), 1000.0) < 1e-9, "{}", volume(&b));
 }
