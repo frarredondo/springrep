@@ -2,13 +2,14 @@
 //! checked valid and watertight, with the blend faces named by the operation.
 
 mod common;
-use std::f64::consts::{FRAC_PI_2, PI};
+use std::f64::consts::{FRAC_PI_2, FRAC_PI_8, PI, SQRT_2};
 
 use springrep::{
     Error,
     blend::{chamfer, fillet, fillet_edges, fillet_variable},
     boolean::{difference, intersection, union},
     check,
+    distance::Nearest,
     geom::Surface,
     math::{Frame, Point3, Vec2, Vec3},
     measure,
@@ -26,6 +27,10 @@ fn at_z(z: f64) -> Frame {
     Frame::new(Vec3::new(0.0, 0.0, z), Vec3::Z, Vec3::X).unwrap()
 }
 
+fn along_x(origin: Point3) -> Frame {
+    Frame::new(origin, Vec3::X, Vec3::Y).unwrap()
+}
+
 fn block(id: &str, w: f64, d: f64, h: f64) -> Brep {
     extrude(
         &Profile::rect(Vec2::new(w / 2.0, d / 2.0), w, d),
@@ -40,9 +45,17 @@ fn disc(id: &str, z: f64, diameter: f64, h: f64) -> Brep {
     extrude(&Profile::circle(Vec2::ZERO, diameter), &at_z(z), h, id).unwrap()
 }
 
-fn assert_solid(b: &Brep, volume: f64, area: f64) {
+fn assert_valid(b: &Brep) {
     let issues = check::check(b);
     assert!(issues.is_empty(), "{issues:?}");
+    let m = mesh::tessellate(b, &COARSE).unwrap();
+    for s in b.solid_ids() {
+        assert!(mesh::report(b, &m, s).watertight());
+    }
+}
+
+fn assert_solid(b: &Brep, volume: f64, area: f64) {
+    assert_valid(b);
     let v = measure::volume(b);
     let a = measure::area(b);
     assert!(
@@ -50,9 +63,19 @@ fn assert_solid(b: &Brep, volume: f64, area: f64) {
         "volume {v} vs {volume}"
     );
     assert!((a - area).abs() <= 1e-9 * area, "area {a} vs {area}");
-    let m = mesh::tessellate(b, &COARSE).unwrap();
-    for s in b.solid_ids() {
-        assert!(mesh::report(b, &m, s).watertight());
+}
+
+/// The distance from the old edge to the round along the section's bisector.
+fn assert_setback(b: &Brep, points: &[Point3], want: f64) {
+    assert_valid(b);
+    assert_eq!(b.solid_ids().count(), 1);
+    let boundary = Nearest::boundary(b).unwrap();
+    for &p in points {
+        let got = boundary.to(p).unwrap().distance;
+        assert!(
+            (got - want).abs() <= tol::LINEAR,
+            "at {p:?}, got {got} vs {want}"
+        );
     }
 }
 
@@ -700,7 +723,7 @@ fn rounded(w: f64, d: f64, r: f64) -> Profile {
 }
 
 #[test]
-fn a_chamfer_follows_a_tangent_chain_round_a_pocket() {
+fn a_chamfer_and_a_round_at_its_foot_follow_a_tangent_chain_round_a_pocket() {
     // A rounded-rectangle pocket through a plate: picking two opposite sides takes the corner arcs
     // and the other sides with them, so the whole rim is bevelled, the arcs as cones.
     let plate = extrude(
@@ -723,6 +746,74 @@ fn a_chamfer_follows_a_tangent_chain_round_a_pocket() {
     assert_solid(&b, volume, area);
     assert_eq!(kinds(&b, "cone"), 4);
     assert_eq!(names(&b, "ch.bevel_0") + names(&b, "ch.bevel_1"), 8);
+
+    // Both faces change at each joint. Check a unit round in the 135° corner
+    // on a straight, at the joint and halfway round the arc.
+    let z = 10.0 - d;
+    let foot: Vec<_> = b
+        .edge_ids()
+        .filter(|&e| {
+            let edge = b.edge(e);
+            [edge.start, edge.end]
+                .iter()
+                .all(|&v| (b.vertex(v).point.z - z).abs() <= tol::LINEAR)
+        })
+        .collect();
+    assert_eq!(foot.len(), 8);
+    let round = fillet_edges(&b, &foot, 1.0, "round").unwrap();
+    let q = 5.0 / SQRT_2;
+    let points = [
+        Vec3::new(0.0, -6.0, z),
+        Vec3::new(10.0, -6.0, z),
+        Vec3::new(10.0 + q, -1.0 - q, z),
+    ];
+    assert_setback(&round, &points, FRAC_PI_8.cos().recip() - 1.0);
+}
+
+#[test]
+fn an_inside_round_dies_out_where_a_tangent_cut_meets_a_second_cylinder() {
+    let p = Vec3::new;
+    let at = |x, y, z| Frame::WORLD.translated(p(x, y, z));
+    let wall = primitive::block(&at(-2.0, -1.0, -2.0), p(2.0, 2.0, 5.0), "wall").unwrap();
+    let ledge = primitive::block(&at(-1.0, -1.0, 0.0), p(2.0, 2.0, 3.0), "ledge").unwrap();
+    let stock = union(&wall, &ledge).unwrap();
+    // Both cuts pass through the origin. Only the upright one is tangent to x = 0.
+    let roof = primitive::cylinder(&along_x(p(-3.0, -3.0, 4.0)), 5.0, 5.0, "roof").unwrap();
+    let radius = 1.25;
+    let cut = primitive::cylinder(&at(radius, 0.0, -3.0), radius, 7.0, "cut").unwrap();
+    let stock = difference(&stock, &roof).unwrap();
+    let stock = difference(&stock, &cut).unwrap();
+    let r = 0.2;
+    let round = fillet(&stock, &[("wall.u_max", "ledge.start")], r, "root").unwrap();
+    // The taper lies on the upright cut in xy and the round about (r, -r) in xz.
+    let y = 0.35;
+    let x = radius - (radius * radius - y * y).sqrt();
+    let z = (r * r - (r - x).powi(2)).sqrt() - r;
+    let (_, gap) = measure::edge_at(&round, p(x, y, z)).unwrap();
+    assert!(gap <= tol::LINEAR, "gap at the taper {gap}");
+    assert_setback(&round, &[p(0.0, 0.9, 0.0)], r * (SQRT_2 - 1.0));
+}
+
+#[test]
+fn the_foot_of_a_crosswise_hub_runs_onto_the_rounded_corners_of_its_base() {
+    let base = extrude(&rounded(20.0, 12.0, 5.0), &at_z(-5.0), 5.0, "base").unwrap();
+    let base = fillet(&base, &[("base.end", "base.s0")], 2.0, "rim").unwrap();
+    // Offset the hub so that fitting a full quarter radius past the trim would cross a face.
+    let axis = along_x(Vec3::new(-6.0, 1.0, 2.0));
+    let hub = primitive::cylinder(&axis, 6.0, 12.0, "hub").unwrap();
+    let stock = union(&base, &hub).unwrap();
+    let ends = [("base.end", "hub.start"), ("base.end", "hub.end")];
+    let r = 1.75;
+    let round = fillet(&stock, &ends, r, "foot").unwrap();
+    assert!(measure::volume(&round) > measure::volume(&stock));
+    // The contact leaves the flat on the radius 3 arc about (5, 1), at x = 6 + r.
+    let y = 1.0 + (9.0 - (1.0 + r).powi(2)).sqrt();
+    let points = [
+        Vec3::new(6.0, 0.0, 0.0),
+        Vec3::new(6.0, y, 0.0),
+        Vec3::new(-6.0, -y, 0.0),
+    ];
+    assert_setback(&round, &points, r * (SQRT_2 - 1.0));
 }
 
 #[test]

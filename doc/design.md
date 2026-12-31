@@ -1434,7 +1434,9 @@ in volume (a notch's chamfer) and 4.9e-11 and 1.4e-10 (the notch's round).
 Each piece ends where its edge does, in one of ten ways:
 
 - **On a neighbour's section.** Pieces whose edges continue each other tangentially share their end
-  section exactly. They are glued into one tool along it without a boolean: the two blend surfaces
+  section exactly. Both faces can change at once, as at the foot of a chamfer passing from a flat
+  wall onto a cylinder, if the edges are both convex or both concave and the sections match.
+  The pieces are glued into one tool along that section without a boolean: the two blend surfaces
   touch tangentially there, which intersection cannot resolve.
 - **On a miter.** Two pieces on one face whose other faces are planes mirrored across the plane
   between them, where that mirror also takes the shared face onto itself: a plane square to it (a
@@ -1529,7 +1531,9 @@ its own edge does not meet, is refused: the face's boundary would cross itself.
   them at the crease, above.
 - **On another face.** A piece whose edge runs into exactly one other face ends square on it when
   that face is a plane square to the edge; otherwise it runs past and is trimmed by that face's
-  plane, cylinder or cone, keeping the side its edge lies on. A straight convex piece whose edge
+  plane, cylinder or cone, keeping the side its edge lies on. An inside round can taper out between
+  two cylinders if exactly one is tangent to a support. That cylinder trims the round.
+  A straight convex piece whose edge
   runs into a corner of several other planes, every edge there convex (an octahedron's apex, or a
   corner earlier chamfers have cut), runs past it and is trimmed by each of those planes: the body
   there is the region inside all of them. The tools cut such a piece; chamfering a solid's edges
@@ -1741,6 +1745,9 @@ across several segments, leaving a crescent of one where it touches a section ar
 loses the corner the blend takes: along its boundary on each side, its edges are dropped up to the
 one the contact ends on, which is cut back; where the face turns past a half turn at the vertex, its
 first edge (a line, circle or ellipse) runs on past the vertex instead, and the face gains the area.
+For an inside round the first edge can also be an intersection curve. A short continuation in
+the outgoing direction is fitted on both surfaces using the old knots and the new contact.
+The fit must reach both the contact and the far vertex.
 Where the chain run on along its end edges' curves refuses (a curve carried on past its range can
 curl too sharply, within the reach of the trim, for the sections to fit), the fillet is made again
 running on straight along the tangent at each end, the ends cut, as it was made before it followed

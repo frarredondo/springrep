@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+A fillet can follow the foot of a chamfer from a straight wall onto a round
+wall when both supports change together. An inside fillet can taper out
+between two cylinders where one continues its support tangentially. A ball
+rolling onto a rounded rim follows the trimmed arc and can extend a short
+intersection edge to the end of its contact.
+
 Offsetting a body beside a face narrower than the distance, as the riser of a
 step lower than it or a narrow shoulder round a shaft, keeps the round about
 the edge it belongs to and cuts it off at the face past the narrow one.
