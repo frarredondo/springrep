@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 2.7.0
+
 STEP export now rotates non-slit `EDGE_LOOP`s that omit degenerate pole edges to
 start immediately after a degenerate edge and orders `SEAM_CURVE` pcurves
 consistently forward then reversed, preventing multi-segment meridian seams on
