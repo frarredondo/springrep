@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+STEP export now trims stored 2-D spline pcurves to their edge's parameter
+range when any uncovered endpoint shortfall lies within the edge's tolerance,
+and projects and fits a new full-range pcurve when a stored spline pcurve falls
+further short instead of writing an under-covering pcurve or omitting it.
+
 Fillets at the foot of a boss or along a pocket's floor meet where a straight side
 and an arc, or two arcs, close round them in an inward corner: at any angle where
 the walls are upright, and at most angles where they lean alike. A straight side's

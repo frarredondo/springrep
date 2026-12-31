@@ -1967,6 +1967,87 @@ const MAX_PCURVE_SAMPLES: usize = 4096;
 /// bounds it.
 const PCURVE_FIT: f64 = 0.45 * tol::LINEAR;
 
+/// Trims a stored 2-D spline pcurve to `range` when its knot domain `[a, b]` covers `range` within
+/// `edge_tol` in space along `curve` (and covers at least half of `range`'s parameter span).
+/// Returns `None` when the domain is invalid, collapsed, or falls short of `range` by more than
+/// `edge_tol`, so [`pcurve`] projects and fits a new pcurve over the whole edge instead.
+fn trim_pcurve_spline(
+    degree: usize,
+    knots: &[f64],
+    ctrl: &[Point3],
+    curve: &Curve,
+    range: (f64, f64),
+    edge_tol: f64,
+    placed: impl Fn(Vec2) -> Vec2,
+) -> Option<Curve2> {
+    if degree >= knots.len() || !(range.0.is_finite() && range.1.is_finite() && range.0 < range.1) {
+        return None;
+    }
+    let (a, b) = (knots[degree], knots[knots.len() - 1 - degree]);
+    if !(a.is_finite() && b.is_finite() && a < b) {
+        return None;
+    }
+    let held = edge_tol.max(tol::LINEAR);
+    if range.0 < a {
+        if a >= range.1 {
+            return None;
+        }
+        let pa = curve.eval(a);
+        if ![range.0, 0.5 * (range.0 + a)]
+            .into_iter()
+            .all(|t| tol::within(curve.eval(t).dist(pa), held, pa))
+        {
+            return None;
+        }
+    }
+    if range.1 > b {
+        if b <= range.0 {
+            return None;
+        }
+        let pb = curve.eval(b);
+        if ![range.1, 0.5 * (b + range.1)]
+            .into_iter()
+            .all(|t| tol::within(curve.eval(t).dist(pb), held, pb))
+        {
+            return None;
+        }
+    }
+    let span = b - a;
+    let mag = a.abs().max(b.abs());
+    let slack = 1e-12 * span.max(mag);
+    let snap = |t: f64| {
+        let t = t.clamp(a, b);
+        knots[degree..knots.len() - degree]
+            .iter()
+            .copied()
+            .find(|k| (k - t).abs() <= slack)
+            .unwrap_or(t)
+    };
+    let (t0, t1) = (snap(range.0), snap(range.1));
+    if !(t0 < t1 && (t1 - t0) >= 0.5 * (range.1 - range.0)) {
+        return None;
+    }
+    if t0 <= a && t1 >= b {
+        return Some(Curve2::Spline {
+            degree,
+            knots: knots.to_vec(),
+            ctrl: ctrl.iter().map(|p| placed(Vec2::new(p.x, p.y))).collect(),
+            weights: None,
+        });
+    }
+    let row = homogeneous(ctrl, None);
+    let (out_knots, pts) = crate::geom::spline_piece(degree, knots, &row, (t0, t1));
+    Some(Curve2::Spline {
+        degree,
+        knots: out_knots,
+        ctrl: cartesian(&pts)
+            .into_iter()
+            .map(|p| placed(Vec2::new(p.x, p.y)))
+            .collect(),
+        weights: None,
+    })
+}
+
 /// The circle or ellipse `curve`, where it lies in the plane `pl` and turns the way the plane's
 /// parameters do, in those parameters: its tilt from the plane across its reach, its centre's
 /// height off the plane and the shortening of its axis laid in the plane come to no more than
@@ -2076,14 +2157,15 @@ pub(super) fn pcurves_sought() -> usize {
 }
 
 /// Coedge `c`'s pcurve in its face's STEP surface parameters. An affine pcurve is a line and a
-/// spline one its spline; on a plane a line or a spline is mapped exactly onto it, and a circle or
-/// an ellipse turning the plane's way is that conic. A curve that is a parameter line of its
-/// surface by its geometry ([`steady_rate`]) is the line it follows, from the coedge's own
-/// parameters where it starts. Any other is a cubic through the coedge's own parameter-plane
-/// points, at enough of them that the surface over it stays within [`PCURVE_FIT`] of the edge's
-/// curve (or within `0.01 * edge_tol` of the curve's foot on the surface for a locally tolerant
-/// edge). `None` where no such pcurve is found, or the surface's STEP form has other parameters
-/// than the kernel's that no affine map gives.
+/// spline one its spline trimmed to the edge's range where its domain covers that range within the
+/// edge's tolerance (otherwise projected and fitted over the whole edge); on a plane a line or a
+/// spline is mapped exactly onto it, and a circle or an ellipse turning the plane's way is that
+/// conic. A curve that is a parameter line of its surface by its geometry ([`steady_rate`]) is the
+/// line it follows, from the coedge's own parameters where it starts. Any other is a cubic through
+/// the coedge's own parameter-plane points, at enough of them that the surface over it stays
+/// within [`PCURVE_FIT`] of the edge's curve (or within `0.01 * edge_tol` of the curve's foot on
+/// the surface for a locally tolerant edge). `None` where no such pcurve is found, or the
+/// surface's STEP form has other parameters than the kernel's that no affine map gives.
 pub(super) fn pcurve(b: &Brep, c: CoedgeId) -> Option<Curve2> {
     let co = b.coedge(c);
     let edge = b.edge(co.edge);
@@ -2104,17 +2186,43 @@ pub(super) fn pcurve(b: &Brep, c: CoedgeId) -> Option<Curve2> {
             dir: scaled(*dir),
         });
     }
+    let edge_tol = b.edge_tolerance(co.edge);
+    let mut project_seed = None;
     if let PCurve::Spline { uv } = &co.pcurve {
-        return Some(Curve2::Spline {
-            degree: uv.degree(),
-            knots: uv.knots().to_vec(),
-            ctrl: uv
-                .control_points()
-                .iter()
-                .map(|p| placed(Vec2::new(p.x, p.y)))
-                .collect(),
-            weights: None,
-        });
+        if let Some(c2) = trim_pcurve_spline(
+            uv.degree(),
+            uv.knots(),
+            uv.control_points(),
+            curve,
+            edge.range,
+            edge_tol,
+            placed,
+        ) {
+            return Some(c2);
+        }
+        let (t0, t1) = edge.range;
+        let t_start = if co.reversed { t1 } else { t0 };
+        let (a, z) = uv.domain();
+        let held = edge_tol.max(tol::LINEAR);
+        let seed = if a.is_finite() && z.is_finite() && a <= z && a <= t1 && z >= t0 {
+            let t_in = t_start.clamp(a, z);
+            let uv_in = crate::topo::pcurve::spline_uv(uv, t_in);
+            let on_in = tol::within(
+                s.eval(uv_in.x, uv_in.y).dist(curve.eval(t_in)),
+                held,
+                curve.eval(t_in),
+            );
+            if !on_in {
+                s.project(curve.eval(t_start))
+            } else if (t_in - t_start).abs() <= 1e-15 {
+                uv_in
+            } else {
+                crate::topo::pcurve::follow(s, curve, (t_in, t_start), uv_in, &|_| 0.0)
+            }
+        } else {
+            s.project(curve.eval(t_start))
+        };
+        project_seed = Some(seed);
     }
     if let Surface::Plane(pl) = s {
         let local = |p: Point3| {
@@ -2166,13 +2274,18 @@ pub(super) fn pcurve(b: &Brep, c: CoedgeId) -> Option<Curve2> {
         }
     }
     let (t0, t1) = edge.range;
-    // Sampled the way the coedge runs, so periodic parameters continue from its own start.
+    // Sampled the way the coedge runs, so periodic parameters continue from its own start. When a
+    // stored `PCurve::Spline` fell short of `edge.range` by more than `edge_tol`, project `curve`
+    // onto `s` from `project_seed` instead of evaluating the clamped spline.
     let sampled = |ts: &[f64]| {
         let mut run = ts.to_vec();
         if co.reversed {
             run.reverse();
         }
-        let mut uvs = b.coedge_uvs(c, &run);
+        let mut uvs = match project_seed {
+            Some(seed) => b.projected_coedge_uvs(c, seed, &run),
+            None => b.coedge_uvs(c, &run),
+        };
         if co.reversed {
             uvs.reverse();
         }
@@ -2192,7 +2305,6 @@ pub(super) fn pcurve(b: &Brep, c: CoedgeId) -> Option<Curve2> {
             });
         }
     }
-    let edge_tol = b.edge_tolerance(co.edge);
     let fit_budget = fit_budget_for(edge_tol);
     let off = |t: f64, uv: Vec2| surface_off_curve(s, curve.eval(t), uv, edge_tol, fit_budget);
     let between = |uvs: &[Vec2]| {
@@ -3292,5 +3404,323 @@ mod tests {
             form3.pcurves.is_empty() && form3.shift.is_empty(),
             "mid-loop wrap exit must not emit partial pcurves for earlier loops"
         );
+    }
+
+    #[test]
+    fn trim_pcurve_spline_checks_mm_shortfall_and_refits_when_too_short() {
+        use crate::geom::{BSpline, Cone, Cylinder, Ellipse, Line};
+        use crate::topo::{CoedgeSpec, PCurve};
+        use std::f64::consts::TAU;
+
+        let line10 = Curve::Line(Line {
+            origin: Point3::ZERO,
+            dir: Vec3::X * 10.0,
+        });
+        let knots = [0.2, 0.2, 0.8, 0.8];
+        let ctrl = [Point3::new(0.0, 0.0, 0.0), Point3::new(1.0, 0.0, 0.0)];
+
+        // 1. Full-domain coverage returns the spline unchanged.
+        let full =
+            trim_pcurve_spline(1, &knots, &ctrl, &line10, (0.2, 0.8), tol::LINEAR, |q| q).unwrap();
+        let Curve2::Spline {
+            knots: fk,
+            ctrl: fc,
+            ..
+        } = full
+        else {
+            panic!("expected spline");
+        };
+        assert_eq!(fk, knots);
+        assert_eq!(fc, vec![Vec2::new(0.0, 0.0), Vec2::new(1.0, 0.0)]);
+
+        // 2. Interior sub-range trims control points and knot domain to `edge.range`.
+        let sub = trim_pcurve_spline(1, &knots, &ctrl, &line10, (0.35, 0.65), tol::LINEAR, |q| q)
+            .unwrap();
+        let Curve2::Spline {
+            knots: sk,
+            ctrl: sc,
+            ..
+        } = sub
+        else {
+            panic!("expected trimmed spline");
+        };
+        assert!((sk[1] - 0.35).abs() < 1e-12 && (sk[sk.len() - 2] - 0.65).abs() < 1e-12);
+        assert!((sc.first().unwrap().x - 0.25).abs() < 1e-12);
+        assert!((sc.last().unwrap().x - 0.75).abs() < 1e-12);
+
+        // 3. Unclamped outer knots outside [a, b] must never be snapped to.
+        let unclamped_knots = [0.0, 1e-13, 0.5, 1.0, 1.0];
+        let unclamped_ctrl = [
+            Point3::new(0.0, 0.0, 0.0),
+            Point3::new(0.5, 0.0, 0.0),
+            Point3::new(1.0, 0.0, 0.0),
+        ];
+        let got_unclamped = trim_pcurve_spline(
+            1,
+            &unclamped_knots,
+            &unclamped_ctrl,
+            &line10,
+            (1e-13, 0.5),
+            tol::LINEAR,
+            |q| q,
+        )
+        .unwrap();
+        let Curve2::Spline { knots: uk, .. } = got_unclamped else {
+            panic!("expected trimmed unclamped spline");
+        };
+        assert!(uk[1] >= 1e-13 && (uk[uk.len() - 2] - 0.5).abs() < 1e-12);
+
+        // 4. Shortfall comparison in mm against `edge_tol`:
+        // On `line10` (speed 10 mm/unit), a 2e-6 parameter shortfall at each end is 2e-5 mm:
+        // - rejected on an exact edge (`edge_tol = tol::LINEAR = 1e-7 mm`),
+        // - kept on a locally tolerant edge (`edge_tol = 1e-4 mm`),
+        // while a 5e-9 parameter shortfall (5e-8 mm <= tol::LINEAR) is kept even on an exact edge.
+        assert!(
+            trim_pcurve_spline(
+                1,
+                &knots,
+                &ctrl,
+                &line10,
+                (0.2 - 5e-9, 0.8 + 5e-9),
+                tol::LINEAR,
+                |q| q
+            )
+            .is_some()
+        );
+        assert!(
+            trim_pcurve_spline(
+                1,
+                &knots,
+                &ctrl,
+                &line10,
+                (0.2 - 2e-6, 0.8 + 2e-6),
+                tol::LINEAR,
+                |q| q
+            )
+            .is_none()
+        );
+        assert!(
+            trim_pcurve_spline(
+                1,
+                &knots,
+                &ctrl,
+                &line10,
+                (0.2 - 2e-6, 0.8 + 2e-6),
+                1e-4,
+                |q| q
+            )
+            .is_some()
+        );
+
+        // 5. Micro-edge mostly outside [a, b], non-finite, inverted, or collapsed spans return None.
+        assert!(
+            trim_pcurve_spline(
+                1,
+                &knots,
+                &ctrl,
+                &line10,
+                (0.2 - 5e-6, 0.2 + 1e-6),
+                1e-3,
+                |q| q
+            )
+            .is_none()
+        );
+        assert!(
+            trim_pcurve_spline(
+                1,
+                &knots,
+                &ctrl,
+                &line10,
+                (f64::NAN, 0.8),
+                tol::LINEAR,
+                |q| q
+            )
+            .is_none()
+        );
+        assert!(
+            trim_pcurve_spline(1, &knots, &ctrl, &line10, (0.6, 0.4), tol::LINEAR, |q| q).is_none()
+        );
+        assert!(
+            trim_pcurve_spline(
+                1,
+                &knots,
+                &ctrl,
+                &line10,
+                (0.2, 0.2 + 1e-14),
+                tol::LINEAR,
+                |q| q
+            )
+            .is_none()
+        );
+
+        // 6. Brep-level `write::pcurve` on a cone (`step_affine` scales `v` by cos(half_angle)):
+        //    - sub-range spline is trimmed and scaled;
+        //    - tiny shortfall within `edge_tol` keeps the stored spline;
+        //    - shortfall larger than `edge_tol` refits a full-range pcurve instead of returning None.
+        let cone = Cone {
+            frame: Frame::WORLD,
+            radius: 5.0,
+            half_angle: std::f64::consts::FRAC_PI_4,
+        };
+        let mut b = Brep::new();
+        let v0 = b.add_vertex(Point3::new(5.0, 0.0, 0.0));
+        let v1 = b.add_vertex(Point3::new(6.0, 0.0, 1.0));
+        let ruling = Curve::Line(Line {
+            origin: Point3::new(5.0, 0.0, 0.0),
+            dir: Vec3::new(
+                std::f64::consts::FRAC_1_SQRT_2,
+                0.0,
+                std::f64::consts::FRAC_1_SQRT_2,
+            ),
+        });
+        let e_trim = b.add_edge(ruling.clone(), (0.25, 0.75), v0, v1);
+        let e_tiny = b.add_edge(ruling.clone(), (0.0, 1.0), v0, v1);
+        b.set_edge_tolerance(e_tiny, 1e-4);
+        let e_short = b.add_edge(ruling, (0.0, 1.0), v0, v1);
+
+        let pc_full = BSpline::new(
+            1,
+            vec![0.0, 0.0, 1.0, 1.0],
+            vec![Point3::new(0.0, 0.0, 0.0), Point3::new(0.0, 2.0, 0.0)],
+        )
+        .unwrap();
+        // Falls short by 2e-6 of span (2e-6 mm <= edge_tol = 1e-4 mm on `e_tiny`).
+        let pc_tiny_short = BSpline::new(
+            1,
+            vec![2e-6, 2e-6, 1.0, 1.0],
+            vec![Point3::new(0.0, 4e-6, 0.0), Point3::new(0.0, 2.0, 0.0)],
+        )
+        .unwrap();
+        // Falls short by 0.05 mm (>> tol::LINEAR on `e_short`) -> must refit over (0.0, 1.0).
+        let pc_too_short = BSpline::new(
+            1,
+            vec![0.05, 0.05, 1.0, 1.0],
+            vec![
+                Point3::new(0.0, 0.05 * std::f64::consts::SQRT_2, 0.0),
+                Point3::new(0.0, std::f64::consts::SQRT_2, 0.0),
+            ],
+        )
+        .unwrap();
+        let f_cone = b.add_face(Surface::Cone(cone), false, []);
+        let lp_cone = b.add_loop(
+            f_cone,
+            vec![
+                CoedgeSpec {
+                    edge: e_trim,
+                    reversed: false,
+                    pcurve: PCurve::Spline { uv: pc_full },
+                },
+                CoedgeSpec {
+                    edge: e_tiny,
+                    reversed: false,
+                    pcurve: PCurve::Spline { uv: pc_tiny_short },
+                },
+                CoedgeSpec {
+                    edge: e_short,
+                    reversed: true,
+                    pcurve: PCurve::Spline { uv: pc_too_short },
+                },
+            ],
+        );
+        let cs = b.lp(lp_cone).coedges.clone();
+        let cos_a = std::f64::consts::FRAC_PI_4.cos();
+
+        let Curve2::Spline {
+            knots: gk,
+            ctrl: gc,
+            ..
+        } = pcurve(&b, cs[0]).expect("trimmed cone spline pcurve")
+        else {
+            panic!("expected trimmed spline");
+        };
+        assert!((gk[1] - 0.25).abs() < 1e-12 && (gk[gk.len() - 2] - 0.75).abs() < 1e-12);
+        assert!((gc.first().unwrap().y - 0.5 * cos_a).abs() < 1e-12);
+        assert!((gc.last().unwrap().y - 1.5 * cos_a).abs() < 1e-12);
+
+        let Curve2::Spline { knots: tk, .. } =
+            pcurve(&b, cs[1]).expect("tiny-shortfall tolerant pcurve kept")
+        else {
+            panic!("expected kept spline for tiny shortfall within edge_tol");
+        };
+        assert!((tk[1] - 2e-6).abs() < 1e-15 && (tk[tk.len() - 2] - 1.0).abs() < 1e-15);
+
+        let refit_ruling = pcurve(&b, cs[2]).expect("too-short cone ruling must refit, not omit");
+        for i in 0..=16 {
+            let t = i as f64 / 16.0;
+            let uv_step = refit_ruling.track(&[t])[0];
+            let uv_kern = Vec2::new(uv_step.x, uv_step.y / cos_a);
+            let d = b
+                .face(f_cone)
+                .surface
+                .eval(uv_kern.x, uv_kern.y)
+                .dist(b.edge(e_short).curve.as_ref().unwrap().eval(t));
+            assert!(d <= PCURVE_FIT, "cone refit off at t={t}: {d}");
+        }
+
+        // 7. Curved non-parameter-line edge (45-deg elliptical section of a cylinder, exact on the
+        //    cylinder everywhere) whose stored `PCurve::Spline` sits on the +TAU periodic branch
+        //    and falls 25% short (`[0.2, 0.8]` vs `(0.0, 0.8)`): `write::pcurve` must refit a
+        //    full-range cubic `Curve2::Spline` via `fitted`, preserving the +TAU branch.
+        let cyl = Surface::Cylinder(Cylinder {
+            frame: Frame::WORLD,
+            radius: 5.0,
+        });
+        let s2 = std::f64::consts::FRAC_1_SQRT_2;
+        let ell_frame = Frame::new(
+            Point3::ZERO,
+            Vec3::new(-s2, 0.0, s2),
+            Vec3::new(s2, 0.0, s2),
+        )
+        .unwrap();
+        let section = Curve::Ellipse(Ellipse {
+            frame: ell_frame,
+            major: 5.0 * std::f64::consts::SQRT_2,
+            minor: 5.0,
+        });
+        let (r0, r1) = (0.0, 0.8);
+        let t_cut = 0.2;
+        let short_uv = BSpline::new(
+            1,
+            vec![t_cut, t_cut, r1, r1],
+            vec![
+                Point3::new(TAU + t_cut, 5.0 * t_cut.cos(), 0.0),
+                Point3::new(TAU + r1, 5.0 * r1.cos(), 0.0),
+            ],
+        )
+        .unwrap();
+        let vs0 = b.add_vertex(section.eval(r0));
+        let vs1 = b.add_vertex(section.eval(r1));
+        let e_sec = b.add_edge(section.clone(), (r0, r1), vs0, vs1);
+        let f_cyl = b.add_face(cyl.clone(), false, []);
+        let lp_cyl = b.add_loop(
+            f_cyl,
+            vec![CoedgeSpec {
+                edge: e_sec,
+                reversed: false,
+                pcurve: PCurve::Spline { uv: short_uv },
+            }],
+        );
+        let c_sec = b.lp(lp_cyl).coedges[0];
+        let refit_sec = pcurve(&b, c_sec).expect("too-short curved spline must refit via fitted()");
+        let Curve2::Spline { knots: rk, .. } = &refit_sec else {
+            panic!("expected fitted cubic spline on elliptical cylinder section");
+        };
+        assert!(
+            (rk[3] - r0).abs() < 1e-12 && (rk[rk.len() - 4] - r1).abs() < 1e-12,
+            "refitted spline domain must cover full (r0, r1): {rk:?}"
+        );
+        for i in 0..=32 {
+            let t = r0 + (r1 - r0) * i as f64 / 32.0;
+            let uv = refit_sec.track(&[t])[0];
+            if i == 0 {
+                assert!(
+                    (uv.x - TAU).abs() < 1e-9,
+                    "refitted pcurve must preserve +TAU branch seed, got u={}",
+                    uv.x
+                );
+            }
+            let d = cyl.eval(uv.x, uv.y).dist(section.eval(t));
+            assert!(d <= PCURVE_FIT, "section refit off at i={i} (t={t}): {d}");
+        }
     }
 }

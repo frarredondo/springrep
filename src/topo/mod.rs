@@ -1006,179 +1006,187 @@ impl Brep {
     /// [`pcurve::lift_onto`] leaves it, as a plane has no axis. So `flat` gives the same points.
     fn coedge_uvs_along(&self, c: CoedgeId, ts: &[f64], flat: bool) -> Vec<Vec2> {
         let co = self.coedge(c);
-        let edge = self.edge(co.edge);
         match &co.pcurve {
             PCurve::Affine { origin, dir } => ts.iter().map(|&t| *origin + *dir * t).collect(),
             PCurve::Spline { uv } => ts.iter().map(|&t| pcurve::spline_uv(uv, t)).collect(),
-            PCurve::Projected { seed } => {
-                let f = self.coedge_face(c);
-                let surface = &self.face(f).surface;
-                let flat = flat
-                    && matches!(surface, Surface::Plane(p)
-                        if p.frame.x.norm() > tol::LINEAR && p.frame.y.norm() > tol::LINEAR);
-                let past_pole = |at: Vec2| self.past_pole(f, at);
-                let mut hint = *seed;
-                let mut out = Vec::with_capacity(ts.len());
-                // Whether the foot before lay within the linear tolerance of its point. The seed's
-                // is not weighed: a walk has a track to lose only once it has a foot on the curve.
-                let mut on_track = false;
-                for (i, &t) in ts.iter().enumerate() {
-                    let beside = if i == 0 { ts.get(1) } else { ts.get(i - 1) };
-                    let inside = t > edge.range.0 && t < edge.range.1;
-                    if flat
-                        && inside
-                        && i > 0
-                        && let Some(curve) = &edge.curve
-                    {
-                        let uv = surface.project(curve.eval(t));
-                        hint = uv;
-                        out.push(uv);
-                        continue;
-                    }
-                    let uv = match (&edge.curve, beside) {
-                        (Some(curve), Some(&b)) if inside && i > 0 => {
-                            pcurve::follow(surface, curve, (b, t), hint, &past_pole)
-                        }
-                        (Some(curve), Some(&b)) => {
-                            // An end reached from a point before it is reached along the curve,
-                            // which may pass a pole on the way, up to just short of it, where the
-                            // curve may meet a pole itself.
-                            let hint = if i > 0 && b != t {
-                                let short = b + (t - b) * (1.0 - 1.0 / 1048576.0);
-                                pcurve::follow(surface, curve, (b, short), hint, &past_pole)
-                            } else {
-                                hint
-                            };
-                            let uv = pcurve::project_on(surface, curve, t, b, hint);
-                            let p = curve.eval(t);
-                            // Where the coedge beside has no exact image of the vertex, the seed
-                            // is the one the coedge was given there, at its start, where the
-                            // coedge before ends too. Beside a point where the surface's map
-                            // drops rank, as at the corner where a swing's contact turns back
-                            // along its edge, a point a fraction of a tolerance off has its foot
-                            // as far as the root of that away, and the two images would leave the
-                            // loop open in the parameter plane: the seed is kept there, where it
-                            // lies on the point. Elsewhere the foot is nearer, and is taken; so
-                            // is a foot on a pole, where one parameter stands still along the
-                            // line and the foot's is the limit the curve comes to it by.
-                            let on_pole = || {
-                                let (_, su, sv) = surface.d1(uv.x, uv.y);
-                                let (a, b) = (su.norm(), sv.norm());
-                                a <= 1e-9 * b || b <= 1e-9 * a
-                            };
-                            let seeded = (i == 0
-                                && surface.eval(seed.x, seed.y).dist(p) <= tol::LINEAR
-                                && crate::check::parameter_gap(surface, *seed, uv)
-                                    > crate::check::LOOP_GAP
-                                && !on_pole())
-                            .then_some(*seed);
-                            self.exact_beside(c, i == 0, p, uv).or(seeded).unwrap_or(uv)
-                        }
-                        (Some(curve), None) => surface.project_near(curve.eval(t), hint),
-                        (None, _) => surface.project_near(self.vertex(edge.start).point, hint),
-                    };
-                    // On a spline a walk can be held to a side of the domain, or settle on a ridge,
-                    // where the surface's map nearly drops rank and passes near the curve at feet
-                    // far apart along its kernel, and slide on there while the curve runs on just
-                    // inside. A foot past the linear tolerance is weighed against the nearest point
-                    // the global search certifies, and the walk goes on from that one where it is
-                    // nearer by half: a curve on the surface lies on its own track there. Only a
-                    // walk leaving the tolerance is searched, where it loses its track: a curve
-                    // that runs off its surface by more is searched once on its way off, not at
-                    // every point.
-                    //
-                    // The track it lost it had left earlier, at a point the two tracks share, as
-                    // the corner of the domain a curve starts from, and rode the other within the
-                    // tolerance since. Left so, the image leaps from one to the other in the
-                    // parameter plane, and a loop with a leap in it bounds another region. So the
-                    // curve's own track is walked back from the foot found, and its feet replace
-                    // the ones before for as long as they lie on the curve and until the two
-                    // tracks meet: the image is then one curve.
-                    let uv = match (&edge.curve, surface) {
-                        (Some(curve), Surface::Nurbs(_)) => {
-                            let p = curve.eval(t);
-                            let off = surface.eval(uv.x, uv.y).dist(p);
-                            // A foot within the edge's own tolerance is on the edge.
-                            let held = self.edge_tolerance(co.edge).max(tol::LINEAR);
-                            let walked = (uv, off);
-                            let (mut uv, mut off, found) = if off > held && on_track {
-                                let near = surface.project(p);
-                                let d = surface.eval(near.x, near.y).dist(p);
-                                if d < 0.5 * off {
-                                    (near, d, true)
-                                } else {
-                                    (uv, off, false)
-                                }
-                            } else {
-                                (uv, off, false)
-                            };
-                            if found && off <= tol::LINEAR {
-                                let before = out.clone();
-                                let (mut back, mut whole) = (uv, true);
-                                for k in (1..i).rev() {
-                                    let step = (ts[k + 1], ts[k]);
-                                    let foot =
-                                        pcurve::follow(surface, curve, step, back, &past_pole);
-                                    let q = curve.eval(ts[k]);
-                                    let met = foot.dist(out[k]) <= 1e-12 * (1.0 + foot.norm());
-                                    if met || surface.eval(foot.x, foot.y).dist(q) > tol::LINEAR {
-                                        whole = false;
-                                        break;
-                                    }
-                                    out[k] = foot;
-                                    back = foot;
-                                }
-                                // Walked back the whole way, the track must be the one the
-                                // coedge starts on: its first foot the coedge's, as the surface
-                                // carries the step between them. Where a spline passes through itself the
-                                // curve has an image on each sheet, the other's as near or
-                                // nearer, and the coedge keeps the one it started on.
-                                if whole && i > 0 {
-                                    let first = pcurve::follow(
-                                        surface,
-                                        curve,
-                                        (ts[1], ts[0]),
-                                        back,
-                                        &past_pole,
-                                    );
-                                    let apart = crate::check::carried(surface, first, out[0]);
-                                    if apart > 10.0 * tol::LINEAR + 2.0 * (held - tol::LINEAR) {
-                                        out = before;
-                                        (uv, off) = walked;
-                                    }
-                                }
-                            }
-                            on_track = off <= held;
-                            uv
-                        }
-                        _ => uv,
-                    };
-                    // Continuation reads a step that turns the angle about the surface's axis by
-                    // over three quarters of a period, as one beside a pole can, as a short turn
-                    // back. The angle is followed exactly from the point before where it can be,
-                    // and the step's image moved by the whole periods it lost.
-                    let uv = match (&edge.curve, i.checked_sub(1)) {
-                        (Some(curve), Some(k)) => {
-                            pcurve::lift_onto_or_keep(surface, curve, (ts[k], out[k]), t, uv)
-                        }
-                        _ => uv,
-                    };
-                    hint = uv;
-                    out.push(uv);
-                }
-                if let (Some(curve), Surface::Nurbs(n)) = (&edge.curve, surface)
-                    && ts.len() >= 3
-                    && n.u_period().is_none()
-                    && n.v_period().is_none()
-                {
-                    pcurve::leave_fold(surface, curve, ts, &mut out, self.edge_tolerance(co.edge));
-                }
-                out
-            }
+            PCurve::Projected { seed } => self.projected_coedge_uvs_along(c, *seed, ts, flat),
         }
     }
 
-    /// Puts a point into a walk of [`Brep::coedge_uvs`] along coedge `c`: from two points next to
+    /// Projects coedge `c`'s 3-D curve onto its face's surface at `ts`, continuing periodic and
+    /// multi-sheet parameters from `seed` as [`PCurve::Projected`] does.
+    pub(crate) fn projected_coedge_uvs(&self, c: CoedgeId, seed: Vec2, ts: &[f64]) -> Vec<Vec2> {
+        self.projected_coedge_uvs_along(c, seed, ts, true)
+    }
+
+    fn projected_coedge_uvs_along(
+        &self,
+        c: CoedgeId,
+        seed: Vec2,
+        ts: &[f64],
+        flat: bool,
+    ) -> Vec<Vec2> {
+        let co = self.coedge(c);
+        let edge = self.edge(co.edge);
+        let f = self.coedge_face(c);
+        let surface = &self.face(f).surface;
+        let flat = flat
+            && matches!(surface, Surface::Plane(p)
+                        if p.frame.x.norm() > tol::LINEAR && p.frame.y.norm() > tol::LINEAR);
+        let past_pole = |at: Vec2| self.past_pole(f, at);
+        let mut hint = seed;
+        let mut out = Vec::with_capacity(ts.len());
+        // Whether the foot before lay within the linear tolerance of its point. The seed's
+        // is not weighed: a walk has a track to lose only once it has a foot on the curve.
+        let mut on_track = false;
+        for (i, &t) in ts.iter().enumerate() {
+            let beside = if i == 0 { ts.get(1) } else { ts.get(i - 1) };
+            let inside = t > edge.range.0 && t < edge.range.1;
+            if flat
+                && inside
+                && i > 0
+                && let Some(curve) = &edge.curve
+            {
+                let uv = surface.project(curve.eval(t));
+                hint = uv;
+                out.push(uv);
+                continue;
+            }
+            let uv = match (&edge.curve, beside) {
+                (Some(curve), Some(&b)) if inside && i > 0 => {
+                    pcurve::follow(surface, curve, (b, t), hint, &past_pole)
+                }
+                (Some(curve), Some(&b)) => {
+                    // An end reached from a point before it is reached along the curve,
+                    // which may pass a pole on the way, up to just short of it, where the
+                    // curve may meet a pole itself.
+                    let hint = if i > 0 && b != t {
+                        let short = b + (t - b) * (1.0 - 1.0 / 1048576.0);
+                        pcurve::follow(surface, curve, (b, short), hint, &past_pole)
+                    } else {
+                        hint
+                    };
+                    let uv = pcurve::project_on(surface, curve, t, b, hint);
+                    let p = curve.eval(t);
+                    // Where the coedge beside has no exact image of the vertex, the seed
+                    // is the one the coedge was given there, at its start, where the
+                    // coedge before ends too. Beside a point where the surface's map
+                    // drops rank, as at the corner where a swing's contact turns back
+                    // along its edge, a point a fraction of a tolerance off has its foot
+                    // as far as the root of that away, and the two images would leave the
+                    // loop open in the parameter plane: the seed is kept there, where it
+                    // lies on the point. Elsewhere the foot is nearer, and is taken; so
+                    // is a foot on a pole, where one parameter stands still along the
+                    // line and the foot's is the limit the curve comes to it by.
+                    let on_pole = || {
+                        let (_, su, sv) = surface.d1(uv.x, uv.y);
+                        let (a, b) = (su.norm(), sv.norm());
+                        a <= 1e-9 * b || b <= 1e-9 * a
+                    };
+                    let seeded = (i == 0
+                        && surface.eval(seed.x, seed.y).dist(p) <= tol::LINEAR
+                        && crate::check::parameter_gap(surface, seed, uv) > crate::check::LOOP_GAP
+                        && !on_pole())
+                    .then_some(seed);
+                    self.exact_beside(c, i == 0, p, uv).or(seeded).unwrap_or(uv)
+                }
+                (Some(curve), None) => surface.project_near(curve.eval(t), hint),
+                (None, _) => surface.project_near(self.vertex(edge.start).point, hint),
+            };
+            // On a spline a walk can be held to a side of the domain, or settle on a ridge,
+            // where the surface's map nearly drops rank and passes near the curve at feet
+            // far apart along its kernel, and slide on there while the curve runs on just
+            // inside. A foot past the linear tolerance is weighed against the nearest point
+            // the global search certifies, and the walk goes on from that one where it is
+            // nearer by half: a curve on the surface lies on its own track there. Only a
+            // walk leaving the tolerance is searched, where it loses its track: a curve
+            // that runs off its surface by more is searched once on its way off, not at
+            // every point.
+            //
+            // The track it lost it had left earlier, at a point the two tracks share, as
+            // the corner of the domain a curve starts from, and rode the other within the
+            // tolerance since. Left so, the image leaps from one to the other in the
+            // parameter plane, and a loop with a leap in it bounds another region. So the
+            // curve's own track is walked back from the foot found, and its feet replace
+            // the ones before for as long as they lie on the curve and until the two
+            // tracks meet: the image is then one curve.
+            let uv = match (&edge.curve, surface) {
+                (Some(curve), Surface::Nurbs(_)) => {
+                    let p = curve.eval(t);
+                    let off = surface.eval(uv.x, uv.y).dist(p);
+                    // A foot within the edge's own tolerance is on the edge.
+                    let held = self.edge_tolerance(co.edge).max(tol::LINEAR);
+                    let walked = (uv, off);
+                    let (mut uv, mut off, found) = if off > held && on_track {
+                        let near = surface.project(p);
+                        let d = surface.eval(near.x, near.y).dist(p);
+                        if d < 0.5 * off {
+                            (near, d, true)
+                        } else {
+                            (uv, off, false)
+                        }
+                    } else {
+                        (uv, off, false)
+                    };
+                    if found && off <= tol::LINEAR {
+                        let before = out.clone();
+                        let (mut back, mut whole) = (uv, true);
+                        for k in (1..i).rev() {
+                            let step = (ts[k + 1], ts[k]);
+                            let foot = pcurve::follow(surface, curve, step, back, &past_pole);
+                            let q = curve.eval(ts[k]);
+                            let met = foot.dist(out[k]) <= 1e-12 * (1.0 + foot.norm());
+                            if met || surface.eval(foot.x, foot.y).dist(q) > tol::LINEAR {
+                                whole = false;
+                                break;
+                            }
+                            out[k] = foot;
+                            back = foot;
+                        }
+                        // Walked back the whole way, the track must be the one the
+                        // coedge starts on: its first foot the coedge's, as the surface
+                        // carries the step between them. Where a spline passes through itself the
+                        // curve has an image on each sheet, the other's as near or
+                        // nearer, and the coedge keeps the one it started on.
+                        if whole && i > 0 {
+                            let first =
+                                pcurve::follow(surface, curve, (ts[1], ts[0]), back, &past_pole);
+                            let apart = crate::check::carried(surface, first, out[0]);
+                            if apart > 10.0 * tol::LINEAR + 2.0 * (held - tol::LINEAR) {
+                                out = before;
+                                (uv, off) = walked;
+                            }
+                        }
+                    }
+                    on_track = off <= held;
+                    uv
+                }
+                _ => uv,
+            };
+            // Continuation reads a step that turns the angle about the surface's axis by
+            // over three quarters of a period, as one beside a pole can, as a short turn
+            // back. The angle is followed exactly from the point before where it can be,
+            // and the step's image moved by the whole periods it lost.
+            let uv = match (&edge.curve, i.checked_sub(1)) {
+                (Some(curve), Some(k)) => {
+                    pcurve::lift_onto_or_keep(surface, curve, (ts[k], out[k]), t, uv)
+                }
+                _ => uv,
+            };
+            hint = uv;
+            out.push(uv);
+        }
+        if let (Some(curve), Surface::Nurbs(n)) = (&edge.curve, surface)
+            && ts.len() >= 3
+            && n.u_period().is_none()
+            && n.v_period().is_none()
+        {
+            pcurve::leave_fold(surface, curve, ts, &mut out, self.edge_tolerance(co.edge));
+        }
+        out
+    }
+
+    /// Puts a point into a projected surface walk along coedge `c`: from two points next to
     /// each other in it, in the coedge's own direction, and an edge parameter between theirs, the
     /// point a walk through all three gives there. It gives none where that walk would leave the
     /// edge by more than its tolerance, where it looks for the track it lost, or would not come
@@ -1193,7 +1201,7 @@ impl Brep {
         let co = self.coedge(c);
         let surface = &self.face(self.coedge_face(c)).surface;
         let curve = self.edge(co.edge).curve.as_ref()?;
-        if !matches!(co.pcurve, PCurve::Projected { .. })
+        if !matches!(co.pcurve, PCurve::Projected { .. } | PCurve::Spline { .. })
             || surface.u_period().is_some()
             || surface.v_period().is_some()
             || !pcurve::off_fold(surface, start)
