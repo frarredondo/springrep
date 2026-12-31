@@ -29,7 +29,7 @@ use std::collections::BTreeSet;
 
 use super::{
     Kind, Picked, RimOther, Rims, SIDE_MARK, faces_at, leaving, outward, rim_spills, rolling, run,
-    shared_edges, sides_on_body, spilled,
+    shared_edges, sides_on_body, spilled, stray_face,
 };
 use crate::{
     Error, Result, boolean,
@@ -395,6 +395,9 @@ pub(super) fn blend(
     let problems = check::check(&out);
     if !problems.is_empty() {
         return unsupported(&format!("whose result does not check: {}", problems[0]));
+    }
+    if runs.len() > 1 && stray_face(body, &out).is_some() {
+        return unsupported("whose round shows the end of a run");
     }
     Ok(Some(out))
 }

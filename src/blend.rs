@@ -1760,6 +1760,25 @@ fn blend_picked(
     })
 }
 
+/// A point well inside a face of `out`, a blend of `body`, that has no name and lies on no face of
+/// `body`: an end of one of the blend's pieces, which runs on past a corner for its neighbour or
+/// a wall to take in, or what lies behind that piece, left standing where neither does. A blend's
+/// own faces have its names, and what it leaves of a face without one lies on that face.
+fn stray_face(body: &Brep, out: &Brep) -> Option<Point3> {
+    let holds = |f: FaceId, p: Point3| {
+        let reach = crate::measure::face_box(body, f);
+        (0..3).all(|k| (reach.min[k] - tol::LINEAR..=reach.max[k] + tol::LINEAR).contains(&p[k]))
+            && boolean::face_domain(body, f).locate(p) != boolean::domain::Where::Outside
+    };
+    out.face_ids()
+        .filter(|&f| out.face(f).names.is_empty())
+        .find_map(|f| {
+            let uv = boolean::face_domain(out, f).interior_point()?;
+            let p = out.face(f).surface.eval(uv.x, uv.y);
+            (!body.face_ids().any(|own| holds(own, p))).then_some(p)
+        })
+}
+
 /// A vertex where two of the `picked` convex edges meet at a kink toward their material, between
 /// walls that are not tangent there by the tangency tolerance, the rounds sharing one face: as
 /// [`kinked_into_air`] finds, short of the kinks it reads at a blend's size.
@@ -2524,6 +2543,37 @@ fn blend_settled(
         }
     }
     check_apart(body, &picked, &sections, &outlines)?;
+    // A straight and a circular foot can each be swept, yet their walls close the groove without
+    // mirroring one another. Each run is rolled into the other wall, as for a groove with a
+    // leaning wall.
+    let rolled_apart = |(i, j): (usize, usize)| -> Result<Option<Brep>> {
+        let straight = |k: usize| matches!(sections[k].path, Path::Prism { .. });
+        let Kind::Fillet { radius } = kind else {
+            return Ok(None);
+        };
+        let [group] = groups.as_slice() else {
+            return Ok(None);
+        };
+        if !spines.is_empty()
+            || sections[i].convex
+            || sections[j].convex
+            || straight(i) == straight(j)
+        {
+            return Ok(None);
+        }
+        let made = rolled_mixed::blend(ctx, body, &picked, group, radius, kind, pairs.2, feature);
+        // One whose every end runs on into the walls there is [`rolled_into`]'s.
+        let made = match made {
+            Ok(None) => {
+                rolled_into::blend(ctx, body, &picked, group, radius, kind, pairs.2, feature)
+            }
+            made => made,
+        };
+        match made {
+            Err(Error::Canceled) => Err(Error::Canceled),
+            made => Ok(made.ok().flatten()),
+        }
+    };
 
     let mut ends = vec![[End::Exact; 2]; picked.len()];
     // The end faces of runs no trim ends, which the blend must not leave on the body.
@@ -2541,6 +2591,8 @@ fn blend_settled(
     let mut miters: Vec<[(usize, usize); 2]> = Vec::new();
     // The ends of each two pieces that cross past a corner.
     let mut crossings: Vec<[(usize, usize); 2]> = Vec::new();
+    // The first two fills that cross inside a corner their walls close round.
+    let mut closed: Option<(usize, usize)> = None;
     // The ends that cross an earlier fillet's round past a corner, each with that round.
     let mut met_earlier: Vec<(usize, usize, usize)> = Vec::new();
     let mut beyonds: Vec<[std::result::Result<run::Beyond, String>; 2]> =
@@ -2735,7 +2787,11 @@ fn blend_settled(
                 }
                 let walls = [(*i, *j), (*j, *i)]
                     .map(|(a, b)| wall_plane(body, &picked[a], &picked[b], body.vertex(v).point));
-                let past = bend_between(body, &picked, (*i, *j), v) != Some(sections[*i].convex);
+                // Their sections there part by more than the tolerance ([`continues`]), so however
+                // slightly the walls turn, a corner lies between the two.
+                let size = outlines[*i].radius.max(outlines[*j].radius);
+                let bend = kink_between(body, &picked, (*i, *j), v, Some(2.0 * size));
+                let past = bend.is_none_or(|(convex, _)| convex != sections[*i].convex);
                 let cross = |k: usize, mirror: Option<(Point3, Vec3)>| {
                     let (other, end) = if k == 0 { (*j, ej) } else { (*i, ei) };
                     walls[k].map(|wall| strip::Close::Cross {
@@ -2852,7 +2908,6 @@ fn blend_settled(
                 // and the pieces cut one after the other take the deeper of the two there, which
                 // is the two trimmed against each other; what either would take past its own end
                 // lies in the air beyond the other's wall.
-                let size = outlines[*i].radius.max(outlines[*j].radius);
                 if let Some(upright) = kinked_into_air(body, &picked, &sections, (*i, *j), v, size)
                 {
                     ends[*i][ei] = End::Trim(own_end(body, &picked[*i], v)?);
@@ -2952,6 +3007,26 @@ fn blend_settled(
                     ));
                     continue;
                 }
+                // Two fills over an edge that closes their groove, between walls that are not both
+                // planes, cross inside the corner, on a curve from the point both come to that
+                // edge at. Neither goes farther than its own edge's end, or than the edge between
+                // leaning walls runs on past it: beyond that a wall that bends away from the other
+                // piece would leave the piece standing in front of it.
+                if let Some(upright) = closed_by_walls(body, &picked, &sections, (*i, *j), v, size)
+                {
+                    for (k, end, other, theirs) in [(*i, ei, *j, ej), (*j, ej, *i, ei)] {
+                        let clip =
+                            end_past_upright(body, &picked[k], &sections[k], v, upright, size)?;
+                        ends[k][end] = End::Trim(clip);
+                        closes[k][end] = Some(strip::Close::Kink {
+                            other,
+                            end: theirs,
+                            upright,
+                        });
+                    }
+                    closed.get_or_insert((*i, *j));
+                    continue;
+                }
                 // Across a sharp edge between walls that are not both planes, bent the other way
                 // from the pieces, the two blend surfaces cross on a curve of their own too, from
                 // the point both come to that edge at.
@@ -2983,25 +3058,8 @@ fn blend_settled(
                     continue;
                 }
                 {
-                    // A straight and a circular foot can each be swept,
-                    // yet their walls close the groove without mirroring
-                    // one another. Roll each run into the other wall as
-                    // for a groove with a leaning wall.
-                    if let Kind::Fillet { radius } = kind
-                        && spines.is_empty()
-                        && let [group] = groups.as_slice()
-                        && !sections[*i].convex
-                        && !sections[*j].convex
-                        && matches!(sections[*i].path, Path::Prism { .. })
-                            != matches!(sections[*j].path, Path::Prism { .. })
-                    {
-                        match rolled_mixed::blend(
-                            ctx, body, &picked, group, radius, kind, pairs.2, feature,
-                        ) {
-                            Ok(Some(out)) => return Ok(out),
-                            Ok(None) | Err(Error::Unsupported(_)) => {}
-                            Err(e) => return Err(e),
-                        }
+                    if let Some(out) = rolled_apart((*i, *j))? {
+                        return Ok(out);
                     }
                     let at = body.vertex(v).point;
                     let walls = |pk: &Picked| {
@@ -3199,6 +3257,13 @@ fn blend_settled(
             sew::sewn_strips(body, &picked, strips, &hosts, &convex, &names, feature)
         })
     });
+    // Walls that lean differently bring the two to the edge between them at different points,
+    // where no one curve parts them: they are rolled a run at a time.
+    if let (Some(Err(_)), Some(pair)) = (&outright, closed)
+        && let Some(out) = rolled_apart(pair)?
+    {
+        return Ok(out);
+    }
     // A miter's own tool, where it is not sewn, with the two pieces it lies between.
     let mut miter_tools: Vec<(usize, usize, Brep)> = Vec::new();
     if let Some(&[(first, _), _]) = miters.first()
@@ -3542,7 +3607,19 @@ fn blend_settled(
             }
             tooled(tools)
         }
-    }?;
+    };
+    // Where the crease between two fills in a corner is not found, neither may a cut find it.
+    let uncrossed = |why: String| {
+        Error::Unsupported(format!(
+            "{} that cross inside a corner their walls close round: {why}",
+            plural(kind)
+        ))
+    };
+    let out = match (out, closed) {
+        (Err(Error::Numerical(why)), Some(_)) => return Err(uncrossed(why)),
+        (Err(Error::InvalidResult(issues)), Some(_)) => return Err(uncrossed(issues.join("; "))),
+        (out, _) => out?,
+    };
     if across.iter().flat_map(|(_, _, walls)| walls).any(|&wall| {
         let ((n, a), (m, b)) = (facing(&out, wall), facing(body, wall));
         n > m || a > b + tol::LINEAR * (1.0 + b)
@@ -3554,6 +3631,12 @@ fn blend_settled(
             "a blend on a circle whose end section never clears the cylinder or cone it ends on"
                 .into(),
         ));
+    }
+    if closed.is_some()
+        && let Some(p) = stray_face(body, &out)
+    {
+        let at = format!("({:.3}, {:.3}, {:.3})", p.x, p.y, p.z);
+        return Err(uncrossed(format!("an end of one is left standing at {at}")));
     }
     if bared(
         body,
@@ -7515,6 +7598,31 @@ fn meets_over_hollow(
     }
 }
 
+/// The edge between the walls of concave blends `i` and `j`, which share one face at a vertex of
+/// exactly three faces, where that edge is concave too, read at the blends' `size`: the walls
+/// close round the two fills there, as a boss's straight side and a bump beside it do.
+fn closed_by_walls(
+    body: &Brep,
+    picked: &[Picked],
+    sections: &[Section],
+    (i, j): (usize, usize),
+    v: VertexId,
+    size: f64,
+) -> Option<EdgeId> {
+    let shared = picked[i]
+        .faces
+        .iter()
+        .filter(|f| picked[j].faces.contains(f))
+        .count();
+    if sections[i].convex || sections[j].convex || faces_at(body, v).len() != 3 || shared != 1 {
+        return None;
+    }
+    match kink_between(body, picked, (i, j), v, Some(2.0 * size)) {
+        Some((false, upright)) => Some(upright),
+        _ => None,
+    }
+}
+
 /// At a concave wall junction the ball rounding the convex rim has to
 /// reach the upright on each wall before turning about it. Its centre
 /// then lies on the upright shifted one radius into the material, and on
@@ -7682,6 +7790,43 @@ fn own_end(body: &Brep, pk: &Picked, v: VertexId) -> Result<Clip> {
         .ok_or_else(|| Error::Numerical("an edge with no tangent".into()))?;
     Ok(Clip::Plane {
         origin: body.vertex(v).point,
+        keep,
+    })
+}
+
+/// [`own_end`] beside an `upright` between the piece's wall and the next one's, moved on to
+/// where that edge comes within a depth of `size`. An upright between walls that lean outward runs
+/// on past the plane through `v`, and two pieces ending on theirs would leave the wedge between.
+fn end_past_upright(
+    body: &Brep,
+    pk: &Picked,
+    s: &Section,
+    v: VertexId,
+    upright: EdgeId,
+    size: f64,
+) -> Result<Clip> {
+    let end = own_end(body, pk, v)?;
+    let Clip::Plane { origin, keep } = end else {
+        unreachable!("an edge's own end is a plane");
+    };
+    // Twice what its tangent runs on by, as it may curve.
+    let past = 2.0 * size * leaving(body, upright, v).map_or(0.0, |along| -along.dot(keep));
+    if past <= tol::LINEAR {
+        return Ok(end);
+    }
+    // Round an arc the piece stops at once on a plane through its axis, where on any other it runs
+    // past and is trimmed, which one that is most of a circle has no room for.
+    if let Path::Ring { circle, .. } = s.path {
+        let k = end_index(body, pk.edge, v);
+        let origin = ring_point(s, k, past / s.p.x, s.p);
+        let onward = circle.z.cross(origin - circle.origin).unit_or_zero();
+        return Ok(Clip::Plane {
+            origin,
+            keep: if k == 1 { -onward } else { onward },
+        });
+    }
+    Ok(Clip::Plane {
+        origin: origin - keep * past,
         keep,
     })
 }

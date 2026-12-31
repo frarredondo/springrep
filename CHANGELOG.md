@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+Fillets at the foot of a boss or along a pocket's floor meet where a straight side
+and an arc, or two arcs, close round them in an inward corner: at any angle where
+the walls are upright, and at most angles where they lean alike. A straight side's
+fillet could come out again beyond an arc that bends back across it, a bar of
+material on the plate that `check` passes, and at most slighter corners the fillet
+was refused. Chamfers that fill such a corner beside a straight side are built too.
+Where the walls lean differently, a pocket's floor is filled in more cases, a fillet
+that would leave an end of one of its pieces standing is refused, and one along edges
+with a sharp corner no longer lacks its tip, there or in the far corner of an arc that
+bends back across the next side's wall. A round along edges that turn slightly no
+longer cuts a shallow groove past the turn.
+
+The rim of a straight side and a spline is rounded where the spline comes back across the
+line of the side carried on. It was refused, as the round was cut there short of the rim.
+
 A fillet can follow the foot of a chamfer from a straight wall onto a round
 wall when both supports change together. An inside fillet can taper out
 between two cylinders where one continues its support tangentially. A ball

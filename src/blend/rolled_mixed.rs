@@ -14,13 +14,15 @@
 //!   crease [`super::rolled_cross`] leaves: the runs pass each other, each run on, over its own
 //!   two faces continued, only to the plane halving the corner, beyond which the other's ball cuts
 //!   deeper. A gunwale's top round passes so where the transom meets the rounds of the sides, the
-//!   plan turning only a few degrees there.
+//!   plan turning only a few degrees there. Runs that add material go no farther either, as at the
+//!   foot of a boss's side and of a bump that bends back in front of it.
 //! - **Across a crease** ([`super::rolled_cross`]), where the two runs share one face and their
 //!   walls meet at an edge that bends the other way from the chain's, each wall a plane, a
 //!   cylinder, or a spline surface or a spline stood along a line: each run stops on the other's
 //!   wall, cut by that wall's own surface (a spline's by the solid made beside it, [`beside`],
-//!   the surface carried on past its edges where the run passes them, [`carried_on`]), and what
-//!   both share past both walls is joined to the first. A rod's foot round crosses so where the rod stands through
+//!   the surface carried on past its edges where the run passes them, [`carried_on`]), though no
+//!   farther back than it stands farthest behind that wall, as a run that bends can come out in
+//!   front of it again, and what both share past both walls is joined to the first. A rod's foot round crosses so where the rod stands through
 //!   a plane wall into a cylindrical deck above it.
 //!   Adding material, that is an eave's corner, under a house's convex corner; taking it away it is
 //!   the same turned inside out, a rim round over a concave corner of its walls. Where one run's
@@ -37,8 +39,9 @@
 //!
 //! Each piece is checked, as those modules check theirs, to lie behind its contacts on the side of
 //! the body's faces the boolean takes in, and, past an end run on into walls that close round the
-//! groove, to roll no ball the walls do not stop. A chain whose ends all run on into such walls is
-//! [`super::rolled_into`]'s alone, and is left to it.
+//! groove, to roll no ball the walls do not stop. A result with a face that is neither the blend's
+//! nor on the body shows a run's end that nothing took in, and is refused. A chain whose ends all
+//! run on into such walls is [`super::rolled_into`]'s alone, and is left to it.
 
 use std::collections::BTreeSet;
 
@@ -46,7 +49,7 @@ use super::{
     Clip, Kind, Picked, Rims, SIDE_MARK, bend_between, clipped, cuts_along, faces_at, leaving,
     outward, remains,
     rolled_into::{contacts_on_body, patches},
-    rolling, run, shared_edges, sides_on_body,
+    rolling, run, shared_edges, sides_on_body, stray_face,
 };
 use crate::{
     Error, Result, boolean,
@@ -588,6 +591,16 @@ pub(super) fn blend(
             .clamp(-1.0, 1.0);
         radius * (0.5 * c.acos()).tan().min(4.0)
     };
+    // How far the edges at `v` off the chain run on past picked edge `i`'s end there, for each
+    // unit along them.
+    let leans = |i: usize, v: VertexId| {
+        let along = leaving(body, picked[i].edge, v).expect("checked above");
+        body.edge_ids()
+            .filter(|e| !chain_edges.contains(e))
+            .filter(|&e| [body.edge(e).start, body.edge(e).end].contains(&v))
+            .filter_map(|e| leaving(body, e, v))
+            .fold(0.0f64, |m, d| m.max(-d.dot(along)))
+    };
     // How far a piece is carried off its faces behind its contacts, at least.
     let lift = 0.1 * radius;
     let names_of = |i: usize| -> BTreeSet<FaceName> {
@@ -655,29 +668,34 @@ pub(super) fn blend(
             _ => None,
         };
         let mut far = 0.0f64;
-        // A boss's cylinder at a free end runs on tangentially from the round at its foot: past
-        // there the ball rolls over that round only as far as the two radii reach. That end runs
-        // on just as far as its own cut needs, the ball rolling on the run's own faces continued
-        // rather than onto the cylinder.
+        // The ends that run on just as far as they need, whatever the others take.
         let mut run_at: Vec<(VertexId, f64)> = Vec::new();
+        // A boss's cylinder at a free end runs on tangentially from the round at its foot: past
+        // there the ball rolls over that round only as far as the two radii reach. The ball then
+        // rolls on the run's own faces continued rather than onto the cylinder.
+        let mut onto_boss = false;
         for (i, v, end) in ends_of(members) {
             let along = leaving(body, picked[i].edge, v).expect("checked above");
             let p = point(v);
             match end {
                 End::Into | End::Past => {
-                    // Past a corner the runs pass, this run's ball cuts no deeper than the next
-                    // run's beyond the plane bisecting the corner, the two rolling on the face
-                    // they share: across its strip this run need reach only that plane, which
-                    // where the chain turns slightly lies close past the corner.
-                    let bisector = match end {
-                        End::Past => at_v[&v]
-                            .iter()
-                            .find(|&&j| j != i)
-                            .and_then(|&j| leaving(body, picked[j].edge, v))
-                            .map(|next| {
-                                let turn = (-along.dot(next)).clamp(-1.0, 1.0).acos();
-                                1.25 * (width(i, p) + 2.0 * lift) * (0.5 * turn).tan()
-                            }),
+                    // Past a corner the runs pass, this run's ball cuts, or fills, no deeper than
+                    // the next run's beyond the plane bisecting the corner, the two rolling on the
+                    // face they share: across its strip this run need reach only that plane, which
+                    // where the chain turns slightly lies close past the corner, or as far past it
+                    // as the edge between walls that lean runs on: twice that, as it may curve. A
+                    // wall there that bends back would leave a fill run on farther standing in
+                    // front of it.
+                    let bisector = match at_v[&v][..] {
+                        [a, b] if faces_at(body, v).len() == 3 => {
+                            let next = picked[if a == i { b } else { a }].edge;
+                            leaving(body, next, v).map(|on| {
+                                let turn = (-along.dot(on)).clamp(-1.0, 1.0).acos();
+                                let level = 1.25 * (width(i, p) + 2.0 * lift) * (0.5 * turn).tan();
+                                let reach = level + 2.0 * width(i, p) * leans(i, v);
+                                (reach, measure::edge_length(body, next))
+                            })
+                        }
                         _ => None,
                     };
                     let mut behind = 0.0f64;
@@ -698,22 +716,42 @@ pub(super) fn blend(
                         };
                         behind = behind.max(reach * (width(i, p) + 2.0 * lift) / sine);
                     }
-                    far = far.max(bisector.map_or(behind, |b| b.min(behind)));
+                    // No farther there than that, where the run's other end takes more: at a
+                    // slight kink it would come out again beyond what the next run takes in. Nor
+                    // past the next edge's own end, short of which the plane lies: from there the
+                    // next run's ball may roll on another face than the one the two share.
+                    match bisector {
+                        Some((b, next)) => {
+                            let least = b.min(behind);
+                            let spare = (0.5 * (next - least)).max(0.0);
+                            let run = least + spare.min(0.25 * radius);
+                            // A chain that comes round to one corner ends there twice.
+                            match run_at.iter_mut().find(|(w, _)| *w == v) {
+                                Some((_, other)) => *other = run.max(*other),
+                                None => run_at.push((v, run)),
+                            }
+                        }
+                        None => far = far.max(behind),
+                    }
                 }
                 End::Cross(j) => {
                     // What the two share past both walls reaches along the crease as far as
                     // the next run's strip takes to cross this one's wall, which is long where
                     // the walls meet at a slight angle: each run must reach that far, or the
-                    // corner is cut short.
-                    let n = outward(body, wall(j, i).expect("checked above"), p);
+                    // corner is cut short. Round an acute corner this run's own width leans out
+                    // from the other's wall, and its far side has that much farther to go.
+                    let [own, n] = [(i, j), (j, i)]
+                        .map(|(a, b)| outward(body, wall(a, b).expect("checked above"), p));
                     let sine = along.dot(n).abs().max(0.05);
-                    far = far.max((width(j, p) + 2.0 * lift) / sine);
+                    let [mine, theirs] = [i, j].map(|k| width(k, p) + 2.0 * lift);
+                    far = far.max((theirs + mine * (-own.dot(n)).max(0.0)) / sine);
                 }
                 End::Cut(f) => {
                     let cut = 2.0 * (width(i, p) + 2.0 * lift);
                     if plane(f) {
                         far = far.max(cut);
                     } else {
+                        onto_boss = true;
                         run_at.push((v, cut + 0.25 * radius));
                     }
                 }
@@ -730,8 +768,7 @@ pub(super) fn blend(
             // Past a corner the runs pass the ball rolls on the run's own two faces continued,
             // only as far as the plane halving the corner: the faces beyond are the next run's,
             // whose ball cuts deeper there. So it does past a cut at a cylinder, as above.
-            own_past: !run_at.is_empty()
-                || ends_of(members).iter().any(|&(_, _, e)| e == End::Past),
+            own_past: onto_boss || ends_of(members).iter().any(|&(_, _, e)| e == End::Past),
             run_at,
             against: Vec::new(),
             found: None,
@@ -881,8 +918,6 @@ pub(super) fn blend(
     let mut pieces: Vec<Brep> = Vec::with_capacity(runs.len());
     // The creases whose first run's piece holds what the two runs share past them.
     let mut whole: BTreeSet<VertexId> = BTreeSet::new();
-    // Whether a run crosses one along a spline's wall.
-    let mut beside_spline = false;
     for (r, members) in runs.iter().enumerate() {
         let mut piece = tools[r].clone();
         for (i, v, end) in ends_of(members) {
@@ -968,20 +1003,32 @@ pub(super) fn blend(
                         _ => {
                             let trim = |x: &Brep| clip_at_wall(x, f, p, -side);
                             let cut = trim(&piece).map_err(|e| refused("its piece", v, e))?;
-                            // A spline's wall, run on behind the corner, can cut a run past the
-                            // other run's end, where nothing the two share puts it back: a
-                            // straight run, or one whose wall meets it at so slight a kink that
-                            // it stays within the run's strip that far. The run is then cut only
-                            // half as far back.
+                            // A wall run on behind the corner can cut a run past the other
+                            // run's end, where nothing the two share puts it back: a spline's a
+                            // straight run, or any whose wall meets the run at so slight a kink
+                            // that it stays within the run's strip that far. A flat or a round
+                            // wall cuts one that comes out in front of it again, about twice as
+                            // far on as it stands farthest behind. The run is then cut only half
+                            // as far back.
                             let back = leaving(body, picked[i].edge, v).expect("checked above");
-                            let end = plans[run_index(j)].2.run;
-                            let beyond = |x: &Brep| {
-                                let off = |w| (x.vertex(w).point - p).dot(back);
-                                x.vertex_ids().filter(|&w| off(w) > end).count()
+                            let mut end = plans[run_index(j)].2.run;
+                            let keep = outward(body, f, p) * -side;
+                            if !spline(f)
+                                && let Some(turn) =
+                                    farthest_behind(body, picked, members, f, p, keep)
+                            {
+                                let off = (turn - p).dot(back);
+                                if off > tol::LINEAR {
+                                    end = end.min(2.0 * off);
+                                }
+                            }
+                            let beyond = |x: &Brep| -> Vec<Point3> {
+                                let points = x.vertex_ids().map(|w| x.vertex(w).point);
+                                points.filter(|&w| (w - p).dot(back) > end).collect()
                             };
-                            let here = spline(f);
-                            beside_spline |= here;
-                            if here && beyond(&cut) != beyond(&piece) {
+                            let (had, has) = (beyond(&piece), beyond(&cut));
+                            let kept = |w: &Point3| has.iter().any(|h| h.dist(*w) <= tol::LINEAR);
+                            if had.len() != has.len() || !had.iter().all(kept) {
                                 let o = p + back * (0.5 * end);
                                 clip(&piece, o, -back)
                                     .and_then(|near| trim(&near))
@@ -1333,23 +1380,46 @@ pub(super) fn blend(
     if !problems.is_empty() {
         return unsupported(&format!("whose result does not check: {}", problems[0]));
     }
-    // Where the two bend across each other again, the end of a run can be left showing: a face
-    // neither the blend's nor the body's. One in a wall's plane but clear of the wall is left too.
-    let left_over = |f: FaceId| {
-        let (face, reach) = (out.face(f), measure::face_box(&out, f));
-        let holds = |b: FaceId| {
-            let wall = measure::face_box(body, b);
-            (0..3).all(|k| {
-                wall.min[k] <= reach.max[k] + tol::LINEAR
-                    && reach.min[k] <= wall.max[k] + tol::LINEAR
-            }) && boolean::same_domain(&body.face(b).surface, &face.surface)
-        };
-        face.names.is_empty() && !body.face_ids().any(holds)
-    };
-    if beside_spline && out.face_ids().any(left_over) {
-        return unsupported("whose round shows the end of a run");
+    // Where two runs bend across each other again, the end of one can be left showing.
+    if runs.len() > 1
+        && let Some(p) = stray_face(body, &out)
+    {
+        return unsupported(&format!("whose round shows the end of a run at {}", at(p)));
     }
     Ok(Some(out))
+}
+
+/// Where the edges `picked` of a run, its `members`, stand farthest behind wall `f`, a plane or a
+/// cylinder through `p`, on the side `keep` points to there.
+fn farthest_behind(
+    body: &Brep,
+    picked: &[Picked],
+    members: &[usize],
+    f: FaceId,
+    p: Point3,
+    keep: Vec3,
+) -> Option<Point3> {
+    let behind = |q: Point3| match &body.face(f).surface {
+        Surface::Cylinder(c) => {
+            let out = |q: Point3| {
+                let d = q - c.frame.origin;
+                d - c.frame.z * d.dot(c.frame.z)
+            };
+            (out(q).norm() - c.radius) * out(p).dot(keep).signum()
+        }
+        _ => (q - p).dot(keep),
+    };
+    members
+        .iter()
+        .filter_map(|&m| {
+            let x = body.edge(picked[m].edge);
+            let (a, b) = x.range;
+            let curve = x.curve.as_ref()?;
+            (0..=32)
+                .map(|k| curve.eval(a + (b - a) * k as f64 / 32.0))
+                .max_by(|&q, &r| behind(q).total_cmp(&behind(r)))
+        })
+        .max_by(|&q, &r| behind(q).total_cmp(&behind(r)))
 }
 
 /// The centre of the circle through `a`, `b` and `c`, or none where they lie on a line.
@@ -1659,6 +1729,8 @@ mod tests {
         force_rolling(false);
         let out = out.unwrap();
         sound(&out);
+        // No end of a run is left in the top, 0.1 past the corner, where it is flat again.
+        assert!(out.face_ids().all(|f| !out.face(f).names.is_empty()));
         // A ball's centre is `r` under the top, flat or round, and `r` in from a wall: a flat
         // one or a corner's round.
         let off_top = |c: Point3| {

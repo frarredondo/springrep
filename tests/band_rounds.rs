@@ -62,7 +62,9 @@ fn band(cx: f64, kink: f64, xk: f64) -> Brep {
     intersection(&across, &plan).unwrap()
 }
 
-/// The band's outer underside edge rounded R0.2 all along: valid, and less than the band.
+/// The band's outer underside edge rounded R0.2 all along: valid, less than the band, and with no
+/// face but the band's and the round's, as the end of a run left in a groove past the kink would
+/// be.
 fn rounded(band: &Brep) -> Brep {
     let out = fillet(
         band,
@@ -78,6 +80,7 @@ fn rounded(band: &Brep) -> Brep {
     .unwrap();
     assert!(check::check(&out).is_empty(), "{:?}", check::check(&out));
     assert!(measure::volume(&out) < measure::volume(band));
+    assert!(out.face_ids().all(|f| !out.face(f).names.is_empty()));
     out
 }
 

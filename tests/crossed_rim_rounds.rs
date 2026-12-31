@@ -193,6 +193,27 @@ fn rim_rounds_cross_past_a_sharp_corner_between_curved_walls() {
 
 const KINK: f64 = 3.0 * PI / 180.0;
 
+/// What a round of 0.3 removes along two top rims square to the sides at their ends: a line 20
+/// long and past a kink outward by `kink` the cubic on `ctrl`. The round's section has area
+/// r²(1 − π/4) and first moment r³(5/6 − π/4) about the wall, and runs outward round the kink and
+/// the cubic's turn. The cubic's length is Simpson's rule's.
+fn along_both(kink: f64, ctrl: [Vec2; 4]) -> f64 {
+    let [a, b, c, d] = [(0, 1), (1, 2), (2, 3), (0, 3)].map(|(i, j)| ctrl[j] - ctrl[i]);
+    let speed = |t: f64| {
+        let u = 1.0 - t;
+        3.0 * (a * (u * u) + b * (2.0 * u * t) + c * (t * t)).norm()
+    };
+    let panel = |k: usize| {
+        let [t0, t1] = [k, k + 1].map(|k| k as f64 / 100.0);
+        (speed(t0) + 4.0 * speed(0.5 * (t0 + t1)) + speed(t1)) / 600.0
+    };
+    let length: f64 = (0..100).map(panel).sum();
+    assert!(length >= d.norm());
+    // The two rounds meet in a miter at the kink.
+    let turn = 2.0 * (0.5 * kink).tan() + a.y.atan2(a.x) - c.y.atan2(c.x);
+    0.09 * (1.0 - PI / 4.0) * (20.0 + length) + 0.027 * (5.0 / 6.0 - PI / 4.0) * turn
+}
+
 /// What a round of 0.3 removes along two top rims of a plate: a line 20 long, and past a kink away
 /// from the plate the cubic from the origin along x on the control points `ctrl`.
 fn line_and_spline(ctrl: [Vec2; 3]) -> Result<f64> {
@@ -237,16 +258,17 @@ fn a_straight_rim_beside_a_spline_s_is_rounded_whole() {
 }
 
 #[test]
-fn a_round_that_shows_the_end_of_a_run_is_refused() {
+fn a_spline_s_rim_is_rounded_whole_where_the_line_carried_on_runs_back_across_it() {
     // The line carried on runs within the round's width of the spline: all along the first, and
-    // at the far end of the second, whose round its plane cuts there short of the rim.
+    // at the far end of the second, whose round its plane cut there short of the rim.
     let q = Vec2::new;
     for ctrl in [
         [q(8.0, 0.0), q(16.0, 0.6), q(24.0, 1.2)],
         [q(8.0, 0.0), q(16.0, 0.0), q(24.0, 1.1)],
     ] {
-        let removed = line_and_spline(ctrl);
-        assert!(matches!(removed, Err(Error::Unsupported(_))), "{removed:?}");
+        let removed = line_and_spline(ctrl).unwrap();
+        let expected = along_both(KINK, [Vec2::ZERO, ctrl[0], ctrl[1], ctrl[2]]);
+        assert!((removed - expected).abs() < 1e-7, "{removed} {expected}");
     }
 }
 
@@ -256,17 +278,18 @@ fn rim_rounds_cross_past_a_sharp_corner_between_walls_that_bulge_unlike() {
 }
 
 #[test]
-fn a_round_refuses_a_spline_rim_that_crosses_back_through_the_cut_plane() {
+fn a_spline_rim_that_crosses_back_through_the_cut_plane_is_rounded_to_its_end() {
     // The spline starts below the line continued past the kink and ends above it.
-    // Cutting at the whole plane leaves the far part of the spline rim sharp.
+    // Cutting at the whole plane left the far part of the spline rim sharp.
     let (s, c) = 5.5_f64.to_radians().sin_cos();
     let start = Vec2::new(-c, -s) * 20.0;
     let back = start + Vec2::new(-s, c) * 20.0;
     let q = Vec2::new;
     let end = q(23.5, 6.0);
     let right = end + q(-8.0, 15.0);
+    let ctrl = [Vec2::ZERO, q(8.0, 0.0), q(16.0, 2.0), end];
     let spline = Segment::Bezier {
-        ctrl: vec![Vec2::ZERO, q(8.0, 0.0), q(16.0, 2.0), end],
+        ctrl: ctrl.to_vec(),
         weights: vec![1.0; 4],
     };
     let plan = Profile::outline(vec![
@@ -277,12 +300,13 @@ fn a_round_refuses_a_spline_rim_that_crosses_back_through_the_cut_plane() {
         NamedSegment::line(back, start, "left"),
     ]);
     let plate = extrude(&plan, &Frame::WORLD, 10.0, "b").unwrap();
-    // Cut where the two rounds cross, and where the spline's alone ends.
     let rims = [("b.end", "b.line"), ("b.end", "b.spline")];
-    for edges in [&rims[..], &rims[1..]] {
-        assert!(
-            matches!(fillet(&plate, edges, 0.3, "f"), Err(Error::Unsupported(_))),
-            "{edges:?}"
-        );
-    }
+    let out = fillet(&plate, &rims, 0.3, "f").unwrap();
+    assert!(check::check(&out).is_empty());
+    let removed = measure::volume(&plate) - measure::volume(&out);
+    let expected = along_both(5.5_f64.to_radians(), ctrl);
+    assert!((removed - expected).abs() < 1e-7, "{removed} {expected}");
+    // The spline's alone, which that plane ends, is not yet built.
+    let alone = fillet(&plate, &rims[1..], 0.3, "f");
+    assert!(matches!(alone, Err(Error::Unsupported(_))));
 }
