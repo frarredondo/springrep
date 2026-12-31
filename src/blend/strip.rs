@@ -58,9 +58,9 @@ pub(super) enum Close {
         past: bool,
     },
     /// At a corner with end `end` of piece `other`, across the edge `upright` between their two
-    /// walls. At a slight kink or a cylindrical wall the two rounds cross on a
-    /// crease from where both wall contacts come to `upright` to where their contacts on the face
-    /// they share meet.
+    /// walls. At a slight kink or a cylindrical wall, or where walls that are not both planes meet
+    /// at a convex edge, the two blends cross on a crease from where both wall contacts come to
+    /// `upright` to where their contacts on the face they share meet.
     Kink {
         other: usize,
         end: usize,
@@ -78,7 +78,8 @@ pub(super) enum Close {
     },
     /// At a corner with end `end` of piece `other`, on the plane through `origin` square to
     /// `normal`, where the two strips' sections are one within the tolerance: both pieces run on
-    /// to it, as round a sharp edge the ball swings too little to part from them.
+    /// to it, as round a sharp edge the ball swings too little to part from them, or across a kink
+    /// so slight that where the two surfaces cross cannot be told.
     Miter {
         other: usize,
         end: usize,
@@ -565,6 +566,23 @@ fn crossing(
     // starts from the chord between those, which lies on the crease's own side where a seed off
     // the fit so far, swinging between its points, can fall nearer another curve.
     let taken = std::cell::RefCell::new(vec![(0.0, a), (1.0, b)]);
+    // How far off `a`, on the line across the strip there, the two surfaces cross. Where they part
+    // at a slight angle, that is far more than `a` lies off either: a corner's edge that lies
+    // 1e-8 mm off one of its walls, kinked by 1e-3, puts the crossing 1e-5 mm away. The curve
+    // still starts at `a`, and comes over to the crossing bit by bit, in the band where the two
+    // are one within the tolerance: a jump there would take it across the contact it starts on.
+    let astray = {
+        let q = |u: f64| fa + square * u;
+        let gap = |u: f64| signed_distance(other, lane.point(q(u).x / across, q(u).y / along));
+        nearest_root(gap, 0.0, (-length, length), length)
+            .filter(|u| u.abs() > tol::LINEAR)
+            .filter(|u| {
+                [0.0, 0.5 * u]
+                    .iter()
+                    .all(|&x| gap(x).abs() < 0.5 * tol::LINEAR)
+            })
+            .unwrap_or(0.0)
+    };
     let sample = |s: f64, near: Option<Point3>| -> Point3 {
         if s <= 0.0 {
             last.set(Some(a));
@@ -646,10 +664,12 @@ fn crossing(
             let u = nearest_touch(|u| gap(u).abs(), (u0 - pad, u0 + pad));
             (gap(u).abs() <= tol::LINEAR).then_some(u)
         });
-        let p = found.map(at).unwrap_or_else(|| {
-            lost.set(true);
-            a.lerp(b, s)
-        });
+        let p = found
+            .map(|u| at(u - astray * (1.0 - s)))
+            .unwrap_or_else(|| {
+                lost.set(true);
+                a.lerp(b, s)
+            });
         last.set(Some(p));
         if !lost.get() {
             taken.borrow_mut().push((s, p));
@@ -918,6 +938,18 @@ fn corner(
     })
 }
 
+/// Where a line along x and a circle about the origin, which cross at `corner`, cross once both have
+/// moved by `d` toward +y there: how far along x past the corner, and the circle's new radius. Of
+/// the two crossings it is the one that grows out of the corner. None where they part.
+fn moved_crossing(corner: Vec2, d: f64) -> Option<(f64, f64)> {
+    // The line is at y + d and the circle has the signed radius R + d. Thus X² = x² + 2d(R − y)
+    // = x²(1 + 2d/(R + y)), even when R and y round to the same number.
+    let (x, y) = (corner.x, corner.y);
+    let r = x.hypot(y).copysign(y);
+    let grown = 1.0 + 2.0 * d / (r + y);
+    (grown >= 0.0).then(|| (x * (grown.sqrt() - 1.0), (r + d).abs()))
+}
+
 /// The crease of equal rounds along a line and an arc on a flat face, over square walls.
 fn line_arc_crease(line: &Lane, wall: usize, arc: &Lane, at: Point3) -> Option<Run> {
     let (Surface::Cylinder(c), Surface::Torus(t)) = (line.surface(), arc.surface()) else {
@@ -934,22 +966,19 @@ fn line_arc_crease(line: &Lane, wall: usize, arc: &Lane, at: Point3) -> Option<R
     let section = |s: f64| line.point(if wall == 0 { s } else { 1.0 - s }, f);
     let a = section(0.0);
 
-    // In plan, put the circle's centre at the origin and the upright at (x,y).
-    // At signed offset d the line is at y+d and the circle has signed radius R+d.
-    // Thus the crossing on the upright's side has X² = x² + 2d(R-y)
-    // = x²(1 + 2d/(R+y)), even when R and y round to the same number.
+    // In plan, with the circle's centre at the origin and the upright at `corner`.
     let across = up.cross(along);
     let v = a - t.frame.origin;
-    let (x, y) = (v.dot(along), v.dot(across));
-    let r = x.hypot(y).copysign(y);
-    let d = (section(1.0) - a).dot(across);
-    if ((r + d).abs() - t.major).abs() > tol::LINEAR || 1.0 + 2.0 * d / (r + y) < 0.0 {
+    let corner = Vec2::new(v.dot(along), v.dot(across));
+    let (_, radius) = moved_crossing(corner, (section(1.0) - a).dot(across))?;
+    if (radius - t.major).abs() > tol::LINEAR {
         return None;
     }
     let sample = |s| {
         let p = section(s);
-        let d = (p - a).dot(across);
-        p + along * (x * ((1.0 + 2.0 * d / (r + y)).sqrt() - 1.0))
+        // It crosses at every offset short of the last, where it does.
+        let past = moved_crossing(corner, (p - a).dot(across)).map_or(0.0, |(past, _)| past);
+        p + along * past
     };
     let curve = IntersectionCurve::fit_sampled(
         &sample,
@@ -1006,7 +1035,11 @@ fn kink_corner(
     };
     let far = match (lanes[i].contact(ci).0, lanes[j].contact(cj).0) {
         (Curve::Circle(a), Curve::Circle(b)) => circles_crossing(a, b, at),
-        _ => direct.as_ref().map(|c| c.to),
+        (Curve::Line(l), Curve::Circle(c)) | (Curve::Circle(c), Curve::Line(l)) => direct
+            .as_ref()
+            .map(|c| c.to)
+            .or_else(|| line_crossing_from(l, c, at)),
+        _ => None,
     };
     let far = match far {
         Some(p) => p,
@@ -1294,6 +1327,28 @@ fn line_crossing(l: &Line, c: &Circle, side: Point3) -> Option<Point3> {
     Some(foot + l.dir * (sign * off2.sqrt()))
 }
 
+/// Where line `l` and circle `c`, in one plane, each moved off the corner `at` by the same distance,
+/// cross: the crossing that grows out of the corner. Across a slight kink the two cross a second
+/// time close by and are one within the tolerance between, so a search for where they meet finds the
+/// point halfway, past which each runs on through the other. None where they were moved by
+/// different distances, or do not cross.
+fn line_crossing_from(l: &Line, c: &Circle, at: Point3) -> Option<Point3> {
+    let z = c.frame.z;
+    let flat = l.dir.dot(z).abs() <= tol::ANGULAR
+        && [l.origin, at]
+            .iter()
+            .all(|&p| (p - c.frame.origin).dot(z).abs() <= tol::LINEAR);
+    if !flat {
+        return None;
+    }
+    let across = z.cross(l.dir);
+    let from = at - c.frame.origin;
+    let corner = Vec2::new(from.dot(l.dir), from.dot(across));
+    let moved = (l.origin - at).dot(across);
+    let (past, radius) = moved_crossing(corner, moved)?;
+    ((radius - c.radius).abs() <= tol::LINEAR).then(|| at + across * moved + l.dir * past)
+}
+
 /// The direction piece `i`'s edge runs on in past its end `k`.
 /// The wall a piece's end `k` crosses past at a corner: the other piece's, as a point and a
 /// normal toward the side the piece's edge lies on, and how far past it the strip runs, the
@@ -1493,6 +1548,17 @@ fn reaches(
 ) -> Result<[f64; 2], String> {
     let mut reach = [0.0; 2];
     for k in 0..2 {
+        // Straight contacts meet r cot(a/2) past the vertex at angle a, next to nothing at a
+        // slight kink, however nearly along the other's wall each edge runs.
+        // Two circular contacts can bend away from their tangents before they meet.
+        let past_turn = |other: usize, end: usize| -> Result<f64, String> {
+            let a = onward(body, picked, i, k)?;
+            let b = onward(body, picked, other, end)?;
+            let r = outlines[i].radius.max(outlines[other].radius);
+            let straight = r * ((1. + a.dot(b)) / a.cross(b).norm().max(super::GLANCING)).max(1.);
+            let round = circular_reach(picked, sections, outlines, (i, k), other);
+            Ok(straight.max(round.unwrap_or(0.)))
+        };
         if let Some(run) = run_to_tip(body, picked, sections, outlines, closes, i, k) {
             reach[k] = run;
             continue;
@@ -1508,18 +1574,8 @@ fn reaches(
                     .map_err(|e| e.to_string())?
                     .1
             }
-            // Straight contacts meet r cot(a/2) past the vertex at angle a.
-            // Two circular contacts can bend away from their tangents before they meet.
-            Close::Kink { other, end, .. } => {
-                let a = onward(body, picked, i, k)?;
-                let b = onward(body, picked, other, end)?;
-                let r = outlines[i].radius.max(outlines[other].radius);
-                let straight =
-                    r * ((1. + a.dot(b)) / a.cross(b).norm().max(super::GLANCING)).max(1.);
-                straight
-                    .max(circular_reach(picked, sections, outlines, (i, k), other).unwrap_or(0.))
-            }
-            Close::Hollow { other, .. } => {
+            Close::Kink { other, end, .. } => past_turn(other, end)?,
+            Close::Hollow { other, end, .. } => {
                 // Past the other piece's wall by all of both sections, at the angle the edge
                 // meets that wall where it ends.
                 let along = onward(body, picked, i, k)?;
@@ -1534,12 +1590,15 @@ fn reaches(
                     .dot(along)
                     .abs();
                 if c < super::GLANCING {
-                    return Err("blends that meet at a corner at a glancing angle".into());
+                    past_turn(other, end)?
+                } else {
+                    let size = outlines[i].radius.max(outlines[other].radius);
+                    1.25 * size * (1.0 + (1.0 - c * c).max(0.0).sqrt()) / c + 0.25 * size
                 }
-                let size = outlines[i].radius.max(outlines[other].radius);
-                1.25 * size * (1.0 + (1.0 - c * c).max(0.0).sqrt()) / c + 0.25 * size
             }
-            Close::Cross { other, end, .. } => {
+            Close::Cross {
+                other, end, mirror, ..
+            } => {
                 // Past the other piece's wall by all of both sections, at the angle the edge
                 // meets that wall.
                 let along = onward(body, picked, i, k)?;
@@ -1547,11 +1606,15 @@ fn reaches(
                     return Err("a corner one of its two blends does not know".into());
                 };
                 let c = wall.1.dot(along).abs();
-                if c < super::GLANCING {
+                if c >= super::GLANCING {
+                    let size = outlines[i].radius.max(outlines[other].radius);
+                    1.25 * size * (1.0 + (1.0 - c * c).max(0.0).sqrt()) / c + 0.25 * size
+                } else if mirror.is_some() {
+                    past_turn(other, end)?
+                } else {
+                    // Not mirror images, they may run on along each other without bound.
                     return Err("blends that meet at a corner at a glancing angle".into());
                 }
-                let size = outlines[i].radius.max(outlines[other].radius);
-                1.25 * size * (1.0 + (1.0 - c * c).max(0.0).sqrt()) / c + 0.25 * size
             }
         };
     }

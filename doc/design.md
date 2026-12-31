@@ -1304,9 +1304,9 @@ blend face carries the names of the pair that reached it. At a kink the two piec
 corner of two named edges: the pieces meet in a miter by default. Kinked away from their
 material over a concave upright, two rounds run past it to their common crease; with
 `corner_other: Sweep` the ball turns around the upright instead. Kinked toward their material,
-each piece ends on its own section at the vertex and the two cut one after the other, so the
-solid loses the larger cut where they overlap. Two fills whose walls close round them end so
-too, or past it where the edge between leaning walls runs on past that section: one run on
+each piece ends on its own section at the vertex, or past it where the edge between leaning
+walls runs on past that section, and the two cut one after the other, so the solid loses the
+larger cut where they overlap. Two fills whose walls close round them end so too: one run on
 behind the other's wall would stand in front of it where that wall bends back, as a bump's does
 from the straight side of a boss. An edge two
 pairs pick is blended once, its face named for both. An exact pair takes only the edges where faces
@@ -1434,7 +1434,7 @@ was run over, every sewn blend agrees to 3e-16, except the two whose ends are tr
 edge, where both ways intersect a cone or cylinder with a traced curve: 1.8e-12 in area and 5.3e-12
 in volume (a notch's chamfer) and 4.9e-11 and 1.4e-10 (the notch's round).
 
-Each piece ends where its edge does, in one of ten ways:
+Each piece ends where its edge does, in one of eleven ways:
 
 - **On a neighbour's section.** Pieces whose edges continue each other tangentially share their end
   section exactly. Both faces can change at once, as at the foot of a chamfer passing from a flat
@@ -1456,9 +1456,21 @@ Each piece ends where its edge does, in one of ten ways:
   the face's boundary for crossings of these limits and for loops wholly inside,
   skipping seams. A rim or hole can interrupt the miter even when both strips fit
   and the tip lies on the face.
+- **Halfway round a slight kink.** Two pieces kinked by `θ`, a line's and one along an arc of radius
+  `r`, have contacts a width `w` off their edges that cross the plane halfway between them `θ²w²/8r`
+  apart. Where both contacts of the one cross it where the other's do, within the tolerance, the
+  sections there are one, and both pieces run on to that plane and end on it. The plane goes through
+  where the edge between the walls comes to the contacts on them, as that edge bends off the plane
+  between leaning walls. So slight a kink, up to 1e-3 rad for a blend 1 wide, lets the two blend
+  surfaces run too close together to tell where they cross. Kinked toward their material between
+  upright walls they are sewn on their crease all the same, both of whose ends are known outright.
 - **On a cylindrical wall.** Where the walls are square to a flat face and one or both are
   cylinders, the two wall contacts meet on the upright one radius from the face. The contacts
   on the flat face are lines or circles. Their intersection gives the other end of the crease.
+  A line and a circle kinked by `θ` cross twice, some `2rθ` apart, and lie within the tolerance
+  of each other between: a search for where they meet finds the point halfway, past which each
+  contact would run on through the other. The crossing is worked out from the corner instead,
+  which both rims pass through, as the one that grows out of it as the setback grows from none.
   Sweep each strip past the upright just as far as its contact runs to that intersection, a
   chamfer's as well: past an inward corner between bumps the contacts turn away from each other
   and meet farther on than lines at the corner's angle would, and a ring swept much farther than
@@ -1485,11 +1497,19 @@ Each piece ends where its edge does, in one of ten ways:
   from the edge to it. Between its ends the crease is held on both surfaces, through points each
   solved on a line across the lower piece's strip laid flat, within the box the two ends are
   corners of: the two surfaces cross a second time through the far end, where they touch, and
-  that second curve lies outside the box. Two rounds that come to the edge within 1.5e-7 of each
+  that second curve lies outside the box. The corner the crease starts at can lie off either
+  surface by what the edge between two leaning walls lies off a wall, 1e-8, and where the surfaces
+  part at a slight angle `θ` they then cross `1e-8/θ` beside it. The crease starts at the corner all
+  the same and comes over to the crossing on its way, in the band where the two are one within the
+  tolerance. Two rounds that come to the edge within 1.5e-7 of each
   other share one corner there, the point between the two, which lies on both surfaces since
   each is tangent to its wall; other blends do so only within the tolerance. On a post 5 by 3
   off the middle of a ball, rounded at 0.5 to 12, the solid holds the volume and area worked by
   hand to 8e-12, each corner's volume being worked two ways that agree to 1e-10.
+  Each strip runs on past the corner until all of it is past the other's wall, which grows without
+  bound as its edge comes to run along that wall. Below 0.05 rad it runs as far as the contacts
+  need to meet, `r·cot(a/2)` at an angle `a`, where they do meet: between mirror images, and where
+  both come to the edge between their walls at one point.
   Two convex pieces across a concave edge between walls that are not both planes (chamfers of
   the face on top of a cylinder and a block on its side, the rim's cone against the plane along
   the block's side) cross the same way where both come to that edge at one point, found on the
@@ -1500,6 +1520,10 @@ Each piece ends where its edge does, in one of ten ways:
   block on its side, the wall and the block's sides leaning out by one angle, the rim's torus
   and each side's cylinder come to the curved edge between the walls at one point, and rounded
   at 0.5 to 2 the solid holds the volume its sections give to 1e-6.
+  Two convex pieces across a convex edge between such walls cross on a crease from that one point as
+  well, at any angle, whether each runs through the other's wall into air or ends at its own
+  edge's end. So a sharp corner where an arc meets a line does not keep the rest of its rim from
+  being sewn.
   Two fills across a concave edge between such walls, at the foot of a boss's straight side and of
   a bump beside it, cross the same way: kinked by 5e-8 to 0.9 rad and filled at 0.2 and 1, the
   solid holds the volume its sections give to 1e-9. Where walls that lean differently bring the
@@ -1538,7 +1562,10 @@ its own edge does not meet, is refused: the face's boundary would cross itself.
   edge runs on past the vertex through the other's wall into air (a tower's rim where a square side
   meets a leaning cut), each run past the vertex and clear of that wall. Cutting both leaves the
   crease where their blend surfaces meet, as no material lies past either wall to lose; sewing joins
-  them at the crease, above.
+  them at the crease, above. A blend round an arc turns away from a wall it leaves at a small
+  angle, and a hollow wall bends back across a straight blend: run on until the wall's tangent
+  plane is clear of it, either can come back through that wall. Where one would, the two end at
+  their own edges' ends, as at a slighter kink toward their material.
 - **On another face.** A piece whose edge runs into exactly one other face ends square on it when
   that face is a plane square to the edge; otherwise it runs past and is trimmed by that face's
   plane, cylinder or cone, keeping the side its edge lies on. An inside round can taper out between

@@ -22,6 +22,34 @@ longer cuts a shallow groove past the turn.
 The rim of a straight side and a spline is rounded where the spline comes back across the
 line of the side carried on. It was refused, as the round was cut there short of the rim.
 
+A rim with a slight kink is filleted and chamfered where it also has a sharp corner
+between an arc and a line or another arc. Blends that cross past a kink have to be
+sewn, and such a corner could only be cut.
+
+Fillets and chamfers meet at a slight inward kink between walls that lean alike. Below
+0.05 rad they were refused as meeting at a glancing angle. Between leaning walls kinked by
+1e-3 to 1e-2 rad, either way, they were refused where the crease between the two
+started beside its corner and not at it. At slighter kinks still, from 1e-7 rad, where
+two blends cross often cannot be told: they now end on the plane halfway round, where
+their sections are one within the tolerance. The fillets that were built there between
+leaning walls took up to ten seconds.
+
+Chamfers of a line and an arc mesh across the slightest kinks, from 1e-7 to 1e-4 rad, on
+a rim and along a pocket's floor. Some failed with "face boundaries cross" though `check`
+passed them: the crease between the two bevels ended halfway between the two points where
+their edges cross, up to 1e-3 mm off, and not at the first of them.
+
+Fillets and chamfers are built along a rim where an arc meets a line or another arc at
+an outward kink of about 0.05 to 0.5 rad, as round what two discs have in common. They
+were refused, as a blend whose section runs on round its circle under the face it ends
+on, or came back through the wall they leave by and took a bite out of the solid that
+`check` passes.
+
+A fillet or chamfer along a rim that kinks slightly toward its material, between
+walls that lean out, takes the whole corner. Past the end of the rim a wedge as deep as
+the blend and up to a few hundredths of a mm wide was left standing, in a solid that
+`check` passes.
+
 A fillet can follow the foot of a chamfer from a straight wall onto a round
 wall when both supports change together. An inside fillet can taper out
 between two cylinders where one continues its support tangentially. A ball

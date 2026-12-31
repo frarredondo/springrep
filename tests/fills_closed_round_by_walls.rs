@@ -16,6 +16,7 @@ use springrep::{
     check, edit,
     math::{Frame, Vec2, Vec3},
     measure,
+    mesh::{self, MeshOptions},
     profile::{NamedSegment, Profile, Segment},
     sweep::extrude,
     topo::Brep,
@@ -117,6 +118,9 @@ fn each_moved_in(outline: &[Segment], x: impl Fn(usize) -> f64) -> f64 {
             for _ in 0..50 {
                 let ((da, na), (db, nb)) = (inside(a, p), inside(b, p));
                 let (ra, rb) = (xa - da, xb - db);
+                if ra.abs().max(rb.abs()) < 1e-12 {
+                    break; // Across the slightest kinks, `turn` is next to nothing here.
+                }
                 let turn = na.cross(nb);
                 p = p + Vec2::new(ra * nb.y - rb * na.y, rb * na.x - ra * nb.x) * (1.0 / turn);
             }
@@ -192,11 +196,18 @@ fn rims(outline: &[Segment], faces: &[&'static str]) -> Vec<(&'static str, Strin
         .collect()
 }
 
-/// Asserts that `out` is sound, has `faces` faces and holds `volume`.
+/// Asserts that `out` is sound, meshes, has `faces` faces and holds `volume`.
 fn assert_holds(what: &str, out: springrep::Result<Brep>, faces: usize, volume: f64) {
     let out = out.unwrap_or_else(|e| panic!("{what}: {e}"));
     assert!(check::check(&out).is_empty(), "{what}");
     assert_eq!(out.face_count(), faces, "{what}");
+    let solid = out.solid_ids().next().unwrap();
+    for within in [0.1, 0.01] {
+        let mesh = mesh::tessellate(&out, &MeshOptions::within(within))
+            .unwrap_or_else(|e| panic!("{what}, meshed within {within}: {e}"));
+        let report = mesh::report(&out, &mesh, solid);
+        assert!(report.watertight(), "{what}, meshed within {within}");
+    }
     let got = measure::volume(&out);
     assert!(
         (got - volume).abs() <= 1e-9 * volume,
@@ -348,6 +359,30 @@ fn chamfers_that_fill_end_where_the_walls_close_round_them() {
                     chamfer(&body, &rims, (a, b)),
                     body.face_count() + rims.len(),
                     measure::volume(&body) - between(&outline, (-a, b)),
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn chamfers_along_a_pocket_s_floor_mesh_across_the_slightest_kinks() {
+    // The bevels' two edges on the floor cross twice beside the corner, closer together than the
+    // tolerance tells apart, and their crease ends where they cross first.
+    for kink in [1e-7, 3e-7, 1e-6, 3e-6, 1e-5, 3e-5, 1e-4] {
+        for (radius, sweep) in [(10.0, 0.5), (10.0, -0.5), (3.0, 1.2), (400.0, 0.02)] {
+            let arc = Arc(radius, sweep);
+            let sides = [(0.0, Line(10.0)), (-kink, arc), (-kink, Line(8.0))];
+            let outline = outline(&sides, 6.0);
+            let pocket = difference(&slab(-5.0, 5.0 + HEIGHT), &plate(&outline, &Frame::WORLD));
+            let body = pocket.unwrap();
+            let rims = rims(&outline, &["p.start"]);
+            for (a, b) in [(0.5, 0.5), (1.5, 0.4)] {
+                assert_holds(
+                    &format!("an arc of {radius} by {sweep} kinked by {kink:e}, {a} by {b}"),
+                    chamfer(&body, &rims, (a, b)),
+                    body.face_count() + rims.len(),
+                    measure::volume(&body) + between(&outline, (a, b)),
                 );
             }
         }

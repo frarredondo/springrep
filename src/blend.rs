@@ -2802,6 +2802,13 @@ fn blend_settled(
                         past,
                     })
                 };
+                let creased = |upright: EdgeId| {
+                    [(*j, ej), (*i, ei)].map(|(other, end)| strip::Close::Kink {
+                        other,
+                        end,
+                        upright,
+                    })
+                };
                 // Pieces that meet at an angle stay separate tools, cut one after the other: the
                 // second cut meets the first's blend surface across it and leaves their crease,
                 // where a union of the two would have to resolve their shared faces at a seam.
@@ -2871,7 +2878,7 @@ fn blend_settled(
                     && let edge = body.edge(picked[b].edge)
                     && (edge.start == far || edge.end == far)
                     && by_vertex.get(&far).is_some_and(|at| at.len() == 2)
-                    && let Ok(tb) = through(body, &picked[b], &outlines[b], v)
+                    && let Ok(tb) = through(body, &picked[b], &sections[b], &outlines[b], v)
                 {
                     ends[a][ea] = End::Trim(clip);
                     beyonds[a][ea] = Ok(run::Beyond {
@@ -2889,42 +2896,45 @@ fn blend_settled(
                 }
                 if into_air
                     && let (Ok(ti), Ok(tj)) = (
-                        through(body, &picked[*i], &outlines[*i], v),
-                        through(body, &picked[*j], &outlines[*j], v),
+                        through(body, &picked[*i], &sections[*i], &outlines[*i], v),
+                        through(body, &picked[*j], &sections[*j], &outlines[*j], v),
                     )
                 {
                     ends[*i][ei] = ti;
                     ends[*j][ej] = tj;
                     creases.push([(*i, ei), (*j, ej)]);
-                    // Between plane walls the two blend faces can be built outright as well.
-                    closes[*i][ei] = cross(0, None);
-                    closes[*j][ej] = cross(1, None);
+                    // The two blend faces can be built outright as well.
+                    if walls.iter().all(Option::is_some) {
+                        closes[*i][ei] = cross(0, None);
+                        closes[*j][ej] = cross(1, None);
+                    } else if let Some((_, upright)) =
+                        kink_between(body, &picked, (*i, *j), v, None)
+                    {
+                        [closes[*i][ei], closes[*j][ej]] = creased(upright).map(Some);
+                    }
                     continue;
                 }
                 // Convex pieces over a convex edge between their walls, at a kink too slight for
                 // either to run on through the other's wall by a measure its tangent plane gives:
                 // each runs to its own edge's end, on the plane through the vertex square to its
-                // edge, its section's own plane there. Past the kink the two half-spaces overlap,
-                // and the pieces cut one after the other take the deeper of the two there, which
-                // is the two trimmed against each other; what either would take past its own end
-                // lies in the air beyond the other's wall.
+                // edge, its section's own plane there, or as far past it as the edge between
+                // leaning walls runs on. Past the kink the two half-spaces overlap, and the pieces
+                // cut one after the other take the deeper of the two there, which is the two
+                // trimmed against each other; what either would take past its own end lies in the
+                // air beyond the other's wall. Between leaning walls their crease is searched for,
+                // which takes seconds where the two are one halfway round the kink: there they end
+                // on that plane, below.
+                let halfway = || halfway(body, &picked, (&sections, &outlines), (*i, *j), v);
                 if let Some(upright) = kinked_into_air(body, &picked, &sections, (*i, *j), v, size)
+                    && (stands_square(body, &picked[*i], v, upright) || halfway().is_none())
                 {
-                    ends[*i][ei] = End::Trim(own_end(body, &picked[*i], v)?);
-                    ends[*j][ej] = End::Trim(own_end(body, &picked[*j], v)?);
-                    // Below a glancing angle the two rounds' crease can be built outright too.
-                    if glancing(body, &picked, (*i, *j), v) {
-                        closes[*i][ei] = Some(strip::Close::Kink {
-                            other: *j,
-                            end: ej,
-                            upright,
-                        });
-                        closes[*j][ej] = Some(strip::Close::Kink {
-                            other: *i,
-                            end: ei,
-                            upright,
-                        });
-                    }
+                    let end = |k: usize| {
+                        end_past_upright(body, &picked[k], &sections[k], v, upright, size)
+                    };
+                    ends[*i][ei] = End::Trim(end(*i)?);
+                    ends[*j][ej] = End::Trim(end(*j)?);
+                    // The two blends' crease can be built outright too.
+                    [closes[*i][ei], closes[*j][ej]] = creased(upright).map(Some);
                     continue;
                 }
                 let corner_size = match kind {
@@ -2933,9 +2943,11 @@ fn blend_settled(
                 };
                 // Where the swing round the upright stays within tolerance of both pieces,
                 // their sections agree on the plane halfway round, even when the two offset
-                // curves run too close together to tell where they cross.
-                if let Some(radius) = corner_size
-                    && let Some((origin, normal)) = corner::slight_swing(body, &picked, v, radius)
+                // curves run too close together to tell where they cross. So they may between
+                // walls no such swing is worked out for, as leaning ones.
+                if let Some((origin, normal)) = corner_size
+                    .and_then(|radius| corner::slight_swing(body, &picked, v, radius))
+                    .or_else(halfway)
                 {
                     for (k, end, other, theirs) in [(*i, ei, *j, ej), (*j, ej, *i, ei)] {
                         let keep = corner::keeping(body, picked[k].edge, v, normal);
@@ -7572,6 +7584,104 @@ fn crosses_past(
     plane(wa) && plane(wb) && bend_between(body, picked, (i, j), v).is_some()
 }
 
+/// The plane through `v` halfway between the edges of blends `i` and `j`, as a point of it and its
+/// normal, where their sections on it are one within the tolerance: both contacts of the one cross
+/// it where the other's do. So they are across a slight kink, whatever the walls: contacts a width
+/// w off a line and a circle of radius r, kinked by θ, cross it about θ²w²/8r apart. The two blend
+/// surfaces all but touch there, and where they cross cannot always be told.
+fn halfway(
+    body: &Brep,
+    picked: &[Picked],
+    (sections, outlines): (&[Section], &[Outline]),
+    (i, j): (usize, usize),
+    v: VertexId,
+) -> Option<(Point3, Vec3)> {
+    let (ci, cj) = shares_one(body, picked, sections, (i, j), v)?;
+    // A ring runs on past the plane to be cut on it, for which one round all but its whole circle
+    // has no room.
+    let room = |k: usize| !matches!(sections[k].path, Path::Ring { span, .. } if span > TAU - 0.05);
+    if !(room(i) && room(j)) {
+        return None;
+    }
+    let origin = body.vertex(v).point;
+    let from = |k: usize| leaving(body, picked[k].edge, v);
+    let on = |a: usize, k: usize, normal: Vec3| {
+        let end = end_index(body, picked[a].edge, v);
+        contact_on_plane(&sections[a], &outlines[a], k, end, (origin, normal))
+    };
+    let between = (from(i)? - from(j)?).unit()?;
+    let (far, wall) = (on(i, ci, between)?, on(i, 1 - ci, between)?);
+    // The edge between leaning walls bends off that plane by as much as the sections part on it,
+    // so the plane is taken through where that edge comes to the contacts on them.
+    let near = on_upright(body, [&picked[i], &picked[j]], v, wall)?;
+    let normal = (far - origin).cross(near - origin).unit()?;
+    let met = |a: usize, k: usize, p: Point3| {
+        on(a, k, normal).is_some_and(|q| tol::within(q.dist(p), tol::LINEAR, p))
+    };
+    (met(i, ci, far) && met(j, cj, far) && met(i, 1 - ci, near) && met(j, 1 - cj, near))
+        .then_some((origin, normal))
+}
+
+/// The side of blend `i` and of blend `j` on the one face they share, both convex or both concave
+/// and meeting at a vertex of exactly three faces.
+fn shares_one(
+    body: &Brep,
+    picked: &[Picked],
+    sections: &[Section],
+    (i, j): (usize, usize),
+    v: VertexId,
+) -> Option<(usize, usize)> {
+    let shared = |a: usize, b: usize| {
+        let mut both = (0..2).filter(|&k| picked[b].faces.contains(&picked[a].faces[k]));
+        both.next().filter(|_| both.next().is_none())
+    };
+    let sides = (shared(i, j)?, shared(j, i)?);
+    (sections[i].convex == sections[j].convex && faces_at(body, v).len() == 3).then_some(sides)
+}
+
+/// Where the contact of a piece on its face `k` crosses the plane through `origin` square to
+/// `normal`, beside its end `end`.
+fn contact_on_plane(
+    s: &Section,
+    o: &Outline,
+    k: usize,
+    end: usize,
+    (origin, normal): (Point3, Vec3),
+) -> Option<Point3> {
+    let (dir, width) = o.reach[k];
+    let q = s.p + dir * width;
+    match s.path {
+        Path::Prism { frame, .. } => {
+            let p = s.path.place(q, end == 1);
+            Some(p + frame.z * ((origin - p).dot(normal) / frame.z.dot(normal)))
+        }
+        Path::Ring {
+            circle, t0, span, ..
+        } => {
+            // At the turn `a` the contact is `h + q.x·m·cos(a − mid)` off the plane.
+            let h = (circle.origin + circle.z * q.y - origin).dot(normal);
+            let (x, y) = (circle.x.dot(normal), circle.y.dot(normal));
+            let (m, mid) = (x.hypot(y), y.atan2(x));
+            let turn = (-h / (q.x * m)).acos();
+            let at = if end == 1 { t0 + span } else { t0 };
+            let off = (at - mid + PI).rem_euclid(TAU) - PI;
+            let a = mid + turn.copysign(off);
+            turn.is_finite()
+                .then(|| circle.origin + circle.radial(a) * q.x + circle.z * q.y)
+        }
+    }
+}
+
+/// The point nearest `p` of the edge at `v` that is neither of the edges `picked` there.
+fn on_upright(body: &Brep, picked: [&Picked; 2], v: VertexId, p: Point3) -> Option<Point3> {
+    let upright = body.coedge_ids().find_map(|c| {
+        let e = body.coedge(c).edge;
+        (body.coedge_start(c) == v && picked.iter().all(|pk| pk.edge != e)).then(|| body.edge(e))
+    })?;
+    let (curve, (t0, t1)) = (upright.curve.as_ref()?, upright.range);
+    Some(curve.eval(curve.project(p, t0, t1)))
+}
+
 /// The edge between the walls of convex blends `i` and `j`, which share one face at a vertex of
 /// exactly three faces, where that edge is concave and so bends the other way from them: a
 /// block's side against a cylinder's wall, under chamfers of the face on top of both, or a
@@ -7692,8 +7802,9 @@ fn kink_between(
 }
 
 /// An end that runs on through the one other face at `v` into the air past it and stops square to
-/// its edge, clear of that face: the piece crosses the face rather than lying on it.
-fn through(body: &Brep, pk: &Picked, o: &Outline, v: VertexId) -> Result<End> {
+/// its edge, clear of that face: the piece crosses the face rather than lying on it. Refused where
+/// it would come back through that face ([`leaves_for_good`]).
+fn through(body: &Brep, pk: &Picked, s: &Section, o: &Outline, v: VertexId) -> Result<End> {
     let End::Trim(wall) = free_end(body, pk, o, v)? else {
         return Ok(End::Exact);
     };
@@ -7701,10 +7812,66 @@ fn through(body: &Brep, pk: &Picked, o: &Outline, v: VertexId) -> Result<End> {
     let onward = -leaving(body, pk.edge, v)
         .ok_or_else(|| Error::Numerical("an edge with no tangent".into()))?;
     let past = overrun(o, &wall, at, onward)?;
+    if !leaves_for_good(s, o, &wall, end_index(body, pk.edge, v), (at, onward, past)) {
+        return Err(Error::Unsupported(
+            "a blend that comes back through the face it runs on through".into(),
+        ));
+    }
     Ok(End::Trim(Clip::Plane {
         origin: at + onward * past,
         keep: -onward,
     }))
+}
+
+/// Whether end `k` of a piece, run on `past` the vertex `at` along `onward` through the face
+/// `wall` lies on, comes out through it once and is clear of it where it stops. A piece along an
+/// arc turns away from a face it leaves at a small angle, and a round face may bend back across a
+/// straight one: either would then cut the body beyond that face.
+fn leaves_for_good(
+    s: &Section,
+    o: &Outline,
+    wall: &Clip,
+    k: usize,
+    (at, onward, past): (Point3, Vec3, f64),
+) -> bool {
+    const STEPS: usize = 64;
+    let turn = match s.path {
+        Path::Prism { .. } => 0.0,
+        Path::Ring {
+            circle, t0, span, ..
+        } => {
+            let stop = Clip::Plane {
+                origin: at + onward * past,
+                keep: -onward,
+            };
+            match ring_turn(&circle, (t0, span), k, &o.profile, &stop, 0.0) {
+                Some([need, ..]) => need,
+                None => return false,
+            }
+        }
+    };
+    cap_points(o).into_iter().all(|q| {
+        let mut out = false;
+        for i in 1..=STEPS {
+            let f = i as f64 / STEPS as f64;
+            let p = match s.path {
+                Path::Prism { .. } => s.path.place(q, k == 1) + onward * (past * f),
+                Path::Ring { .. } => ring_point(s, k, turn * f, q),
+            };
+            if (p - at).dot(onward) > past {
+                break;
+            }
+            let beyond = match *wall {
+                Clip::Plane { origin, keep } => (p - origin).dot(keep) < -tol::LINEAR,
+                Clip::About { .. } => clip_takes(wall, p),
+            };
+            if out && !beyond {
+                return false;
+            }
+            out = beyond;
+        }
+        out
+    })
 }
 
 /// Whether convex blends `i` and `j`, sharing one face at a vertex of exactly three faces, each run
@@ -7781,6 +7948,14 @@ fn glancing(body: &Brep, picked: &[Picked], (i, j): (usize, usize), v: VertexId)
         };
         onward.dot(outward(body, w, at)).abs() < GLANCING
     })
+}
+
+/// Whether `upright`, an edge at `v` between one of `pk`'s faces and another's wall, leaves `v`
+/// square to `pk`'s other face.
+fn stands_square(body: &Brep, pk: &Picked, v: VertexId, upright: EdgeId) -> bool {
+    let at = body.vertex(v).point;
+    let along = leaving(body, upright, v);
+    along.is_some_and(|d| pk.faces.iter().any(|&f| parallel(d, outward(body, f, at))))
 }
 
 /// The end of `pk` at its edge's end `v`: the plane through `v` square to the edge there, keeping
