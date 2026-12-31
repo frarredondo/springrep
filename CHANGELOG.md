@@ -358,6 +358,15 @@ the curve where the patches cross at a shallow angle (#1021).
 Drawing outlines and evaluating surface derivatives on NURBS and other curved
 faces is faster (#1070).
 
+`draw::scene` and `draw::hidden_lines` draw the outline of a cylinder or cone
+that runs along the face's seam. A boolean can leave the seam a rounding away
+from where the face's angle starts, and an outline exactly there counted as off
+the face: a bolt seen from the front had one side of its shank missing.
+
+`draw::scene` and `draw::hidden_lines` draw the outlines of a torus whose tube
+reaches its axis or passes it, as they do a ring torus's. They drew none, so a
+dome turned from an arc centred just off its axis had no outline at all.
+
 Drawings find where lines, circles and ellipses cross from their equations,
 not from their chords. A short stretch of an edge that a curved edge just
 covers is no longer drawn as visible, and many concentric rims seen face on

@@ -16,7 +16,7 @@ use springrep::{
     math::{Frame, Point3, Vec2, Vec3},
     measure::edge_at,
     pick::{edges_named, faces_named},
-    primitive::{block, cone, cylinder, sphere, torus},
+    primitive::{block, cone, cylinder, horn_torus, sphere, spindle_torus, torus},
     profile::{NamedSegment, Profile, Segment},
     sew::{Piece as SewPiece, Span, sew},
     sheet::{self, fill, flipped, from_faces},
@@ -749,6 +749,194 @@ fn a_view_just_outside_aligned_draws_what_one_just_inside_draws_with_about_as_ma
             }
         }
         assert!(2 * points(&outside) <= 3 * points(&inside));
+    }
+}
+
+/// The solid torus about `frame` whose tube reaches the axis or passes it.
+fn dimpled(frame: &Frame, major: f64, minor: f64) -> Brep {
+    if major == minor {
+        horn_torus(frame, major, "tyre").unwrap()
+    } else {
+        spindle_torus(frame, major, minor, "tyre").unwrap()
+    }
+}
+
+/// Tubes as wide as their centre circle, and wider.
+const DIMPLED: [(f64, f64); 3] = [(3.0, 3.0), (2.0, 3.0), (0.5, 4.0)];
+
+fn tilted() -> Frame {
+    let origin = Point3::new(3.0, -2.0, 5.0);
+    Frame::new(origin, Vec3::new(1.0, 2.0, 3.0), Vec3::X).unwrap()
+}
+
+#[test]
+fn a_torus_that_reaches_its_axis_seen_along_it_draws_its_outer_rim() {
+    for (major, minor) in DIMPLED {
+        for frame in [Frame::WORLD, tilted()] {
+            let drawing = hidden_lines(&dimpled(&frame, major, minor), frame.z, CHORD).unwrap();
+            let rim = Arc::circle(frame.origin, frame.x, frame.y, major + minor);
+            assert_drawn(&drawing.visible, &[rim]);
+            assert!(drawing.hidden.is_empty(), "{:?}", drawing.hidden);
+        }
+    }
+}
+
+#[test]
+fn a_torus_that_reaches_its_axis_seen_square_to_it_hides_the_sides_of_its_dimples() {
+    for (major, minor) in DIMPLED {
+        for (frame, turn) in [(Frame::WORLD, 0.0), (Frame::WORLD, 0.3), (tilted(), 1.2)] {
+            let d = frame.radial(turn);
+            let drawing = hidden_lines(&dimpled(&frame, major, minor), d, CHORD).unwrap();
+            let across = frame.z.cross(d).unit().unwrap();
+            let (mut seen, mut unseen) = (Vec::new(), Vec::new());
+            for up in [-1.0, 1.0] {
+                let top = frame.origin + frame.z * (up * minor);
+                seen.push(Arc::circle(top, frame.x, frame.y, major));
+                for side in [-1.0, 1.0] {
+                    // From the tube's top: down its outside to its widest, and inward to the axis.
+                    let quarter = |outward: f64, sweep: f64| Arc {
+                        centre: frame.origin + across * (side * major),
+                        x: frame.z * up,
+                        y: across * (side * outward),
+                        radius: minor,
+                        sweep,
+                    };
+                    seen.push(quarter(1.0, FRAC_PI_2));
+                    unseen.push(quarter(-1.0, (major / minor).asin()));
+                }
+            }
+            assert_drawn(&drawing.visible, &seen);
+            assert_drawn(&drawing.hidden, &unseen);
+        }
+    }
+}
+
+#[test]
+fn a_torus_that_reaches_its_axis_seen_obliquely_draws_the_outline_of_its_outer_sheet() {
+    for (major, minor) in DIMPLED {
+        for (frame, degrees) in [(Frame::WORLD, 20.0), (Frame::WORLD, 50.0), (tilted(), 80.0)] {
+            let d = frame.dir_to_world(below_the_world_plane(degrees));
+            let drawing = hidden_lines(&dimpled(&frame, major, minor), d, CHORD).unwrap();
+            let lines = [drawing.visible, drawing.hidden].concat();
+            for p in lines.iter().flatten() {
+                let local = frame.to_local(*p);
+                let rho = local.x.hypot(local.y);
+                assert!(((rho - major).hypot(local.z) - minor).abs() <= tol::LINEAR);
+            }
+            for k in 0..64 {
+                let u = TAU * f64::from(k) / 64.0;
+                for p in grazing_points(&frame, major, minor, d, u) {
+                    // Past the axis the tube is inside the solid.
+                    let out = (p - frame.origin).dot(frame.radial(u));
+                    let gap = distance(&lines, p);
+                    assert!(
+                        out < CHORD || gap <= CHORD,
+                        "{major} {minor} {degrees}: {p:?}"
+                    );
+                    assert!(
+                        out > -3.0 * CHORD || gap > CHORD,
+                        "{major} {minor}: {p:?} is inside"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_post_whose_dome_turns_an_arc_centred_just_off_its_axis_draws_the_domes_outline() {
+    // The dome runs up from the post's side at radius 3 to a small flat of radius 0.2.
+    let (major, minor) = (1e-3, 5.0);
+    let up = |x: f64| (minor * minor - (x - major) * (x - major)).sqrt();
+    let angle = |x: f64| up(x).atan2(x - major);
+    let (foot, rim, flat) = (-9.0, Vec2::new(3.0, up(3.0)), Vec2::new(0.2, up(0.2)));
+    let at = Vec2::new;
+    let half = Profile::outline(vec![
+        NamedSegment::line(at(0.0, foot), at(3.0, foot), "foot"),
+        NamedSegment::line(at(3.0, foot), rim, "side"),
+        NamedSegment::arc(
+            at(major, 0.0),
+            minor,
+            angle(3.0),
+            angle(0.2) - angle(3.0),
+            "dome",
+        ),
+        NamedSegment::line(flat, at(0.0, flat.y), "flat"),
+        NamedSegment::line(at(0.0, flat.y), at(0.0, foot), "axis"),
+    ]);
+    let upright = Frame::new(Point3::ZERO, -Vec3::Y, Vec3::X).unwrap();
+    let post = revolve(&half, &upright, Point3::ZERO, Vec3::Z, TAU, "post").unwrap();
+    let dome = |piece: &&Piece| match piece.source {
+        Source::Outline(f) => matches!(post.face(f).surface, Surface::Torus(_)),
+        _ => false,
+    };
+
+    let pieces = scene(&[&post], Vec3::Y, CHORD, false).unwrap();
+    let lines: Vec<_> = pieces
+        .iter()
+        .filter(dome)
+        .map(|p| p.points.clone())
+        .collect();
+    assert!(pieces.iter().filter(dome).all(|p| p.visible));
+    let sides = [-1.0, 1.0].map(|side| Arc {
+        centre: Vec3::X * (side * major),
+        x: Vec3::X * (side * angle(3.0).cos()) + Vec3::Z * angle(3.0).sin(),
+        y: Vec3::X * (side * -angle(3.0).sin()) + Vec3::Z * angle(3.0).cos(),
+        radius: minor,
+        sweep: angle(0.2) - angle(3.0),
+    });
+    assert_drawn(&lines, &sides);
+
+    // Seen from above, the line of sight grazes the dome across its back only, between two points
+    // of its rim.
+    let d = Vec3::new(-1.0, 1.0, -1.0).unit().unwrap();
+    let pieces = scene(&[&post], d, CHORD, false).unwrap();
+    let lines: Vec<_> = pieces
+        .iter()
+        .filter(dome)
+        .map(|p| p.points.clone())
+        .collect();
+    assert_eq!(lines.len(), 1);
+    assert!(pieces.iter().filter(dome).all(|p| p.visible));
+    assert!(lines.iter().flatten().all(|p| p.z > rim.y - tol::LINEAR));
+    let mut grazed = 0;
+    for k in 0..720 {
+        let u = TAU * f64::from(k) / 720.0;
+        let [p, _] = grazing_points(&Frame::WORLD, major, minor, d, u);
+        if p.z > rim.y {
+            assert!(distance(&lines, p) <= CHORD, "{p:?} is not drawn");
+            grazed += 1;
+        }
+    }
+    // A line of sight down at the slope of a cube's diagonal grazes the tube at `tan v = √2 cos u`.
+    let half_width = (angle(3.0).tan() / 2f64.sqrt()).acos();
+    let expected = 2.0 * half_width * 720.0 / TAU;
+    assert!((f64::from(grazed) - expected).abs() <= 1.0, "{grazed}");
+}
+
+#[test]
+fn a_screw_seen_from_any_side_draws_both_generators_of_its_rod_and_head() {
+    // A boolean leaves a round side's seam a rounding away from where its angle starts, and a
+    // generator may lie on either.
+    let head = cylinder(&Frame::WORLD, 9.0, 5.0, "head").unwrap();
+    let up = Frame::new(Vec3::new(0.0, 0.0, 5.0), Vec3::Z, Vec3::X).unwrap();
+    let screw = union(&head, &cylinder(&up, 5.0, 20.0, "rod").unwrap()).unwrap();
+    for quarters in 0..4 {
+        let d = Frame::WORLD.radial(f64::from(quarters) * FRAC_PI_2);
+        let across = Vec3::Z.cross(d);
+        let drawing = hidden_lines(&screw, d, CHORD).unwrap();
+        for (radius, from, to) in [(9.0, 0.0, 5.0), (5.0, 5.0, 25.0)] {
+            for side in [-1.0, 1.0] {
+                let at = |z: f64| across * (side * radius) + Vec3::Z * z;
+                let is_whole = |line: &Vec<Point3>| {
+                    let (a, z) = (line[0], line[line.len() - 1]);
+                    let near = |p: Point3, q: Point3| p.dist(q) <= tol::LINEAR;
+                    near(a, at(from)) && near(z, at(to)) || near(a, at(to)) && near(z, at(from))
+                };
+                let drawn = drawing.visible.iter().filter(|line| is_whole(line)).count();
+                assert_eq!(drawn, 1, "{quarters} {radius} {side}");
+            }
+        }
     }
 }
 

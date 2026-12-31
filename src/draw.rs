@@ -1496,7 +1496,6 @@ fn outline_ends(a: &Stroke, b: &Stroke) -> Vec<Point3> {
 fn face_may_have_outlines(s: &Surface, d: Vec3) -> bool {
     match s {
         Surface::Plane(_) => false,
-        Surface::Torus(t) => t.major > t.minor,
         Surface::Cylinder(c) => grazing_angles(c.frame.dir_to_local(d), 0.0).is_some(),
         Surface::Cone(c) => grazing_angles(c.frame.dir_to_local(d), c.half_angle).is_some(),
         _ => true,
@@ -1529,17 +1528,17 @@ fn face_outlines(
         let first = out.len();
         let on = |t: f64| {
             let (p, along, maybe_uv) = curve.d1_uv(t);
-            let on_face = match maybe_uv {
+            let on_face = match (maybe_uv, s) {
+                (None, Surface::Revolution(_)) => true,
                 // A face's seam or edge lies on its loops, where the winding is moot.
-                Some(uv) => [(0.0, 0.0), (1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)]
-                    .into_iter()
-                    .any(|(x, y)| {
-                        let nudge = Vec2::new(x, y) * tol::ANGULAR;
-                        in_face_in_bounds(s, &polys, bounds, uv + nudge).is_some()
-                    }),
-                None => {
-                    matches!(s, Surface::Revolution(_))
-                        || in_face_in_bounds(s, &polys, bounds, s.project(p)).is_some()
+                _ => {
+                    let uv = maybe_uv.unwrap_or_else(|| s.project(p));
+                    [(0.0, 0.0), (1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)]
+                        .into_iter()
+                        .any(|(x, y)| {
+                            let nudge = Vec2::new(x, y) * tol::ANGULAR;
+                            in_face_in_bounds(s, &polys, bounds, uv + nudge).is_some()
+                        })
                 }
             };
             on_face && !runs_along(p, along, &face_edges)
@@ -1836,11 +1835,11 @@ fn grazing_angles(view: Vec3, half_angle: f64) -> Option<[f64; 2]> {
 
 /// The curves on face `f`'s surface where the line of sight along `d` grazes it, each over a
 /// parameter range that covers the face: generators of a cylinder, cone or extrusion cut where
-/// the face's loops cross them, the great circle of a ball, circles of a ring torus seen along or
+/// the face's loops cross them, the great circle of a ball, circles of a torus seen along or
 /// square to its axis within `tol::ANGULAR` and its two branches from any other view, parallels
 /// and meridians of a revolution seen along or square to its axis within `tol::ANGULAR` and its
 /// branches from any other view, the rulings and branches of a ruled face, and the branches, loops
-/// and creases of a spline face. Spindle and horn tori and planes have none drawn.
+/// and creases of a spline face. Planes have none.
 fn outlines(
     ctx: &Ctx,
     b: &Brep,
@@ -1866,7 +1865,7 @@ fn outlines(
             };
             return Ok(vec![(StrokeCurve::Kernel(Curve::Circle(circle)), 0.0, TAU)]);
         }
-        Surface::Torus(t) if t.major > t.minor => return Ok(torus_outlines(t, d)),
+        Surface::Torus(t) => return Ok(torus_outlines(t, d)),
         Surface::Revolution(r) => return revolution_outlines(s, r, polys, d),
         Surface::Ruled(r) => return ruled_outlines(s, r, polys, d),
         Surface::Nurbs(n) => return spline::outlines(ctx, s, n, polys, d),
@@ -2373,6 +2372,8 @@ fn ruled_end_roots(r: &Ruled, d: Vec3, stretches: &[f64]) -> Option<Vec<f64>> {
     Some(out)
 }
 
+/// A tube wider than its centre circle passes its axis, and turns over there. The curves are those
+/// of the whole tube, its far sheet's too, and the face's loops hold what is on the face.
 fn torus_outlines(t: &Torus, d: Vec3) -> Vec<(StrokeCurve, f64, f64)> {
     let axis = t.frame.z;
     let whole = |frame, radius| {
@@ -2380,10 +2381,12 @@ fn torus_outlines(t: &Torus, d: Vec3) -> Vec<(StrokeCurve, f64, f64)> {
         (StrokeCurve::Kernel(circle), 0.0, TAU)
     };
     if axis.cross(d).norm() <= tol::ANGULAR {
-        return vec![
-            whole(t.frame, t.major + t.minor),
-            whole(t.frame, t.major - t.minor),
-        ];
+        // A tube as wide as its centre circle meets the axis at a point.
+        return [t.major + t.minor, (t.major - t.minor).abs()]
+            .into_iter()
+            .filter(|&radius| radius > tol::LINEAR)
+            .map(|radius| whole(t.frame, radius))
+            .collect();
     }
     if axis.dot(d).abs() > tol::ANGULAR {
         return oblique_torus_outlines(t, d);
