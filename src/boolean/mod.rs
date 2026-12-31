@@ -1676,12 +1676,24 @@ impl<'a> Work<'a> {
         self.split_curves();
         self.imprint_on_faces();
         self.dedup();
-        match self.assemble_pieces(op) {
+        let result = match self.assemble_pieces(op) {
             Err(e @ Error::InvalidResult(_)) if self.restore_cuts() => self
                 .assemble_pieces(op)
                 .map_err(crate::error::unless_canceled(e)),
             result => result,
+        };
+        let Err(first @ Error::InvalidResult(_)) = result else {
+            return result;
+        };
+        // An intersection curve can connect two input edges that do not coincide.
+        let merged = std::mem::take(&mut self.canon);
+        self.canon = self.representatives(|_, _| true);
+        self.restore_cuts();
+        if self.canon == merged {
+            return Err(first);
         }
+        self.assemble_pieces(op)
+            .map_err(crate::error::unless_canceled(first))
     }
 
     fn assemble_pieces(&mut self, op: Op) -> Result<Brep> {
@@ -3656,6 +3668,11 @@ impl<'a> Work<'a> {
 
     /// Step 2b: pieces that run along each other become one, the lowest-ranked.
     fn dedup(&mut self) {
+        self.canon = self.representatives(|a, b| a == b);
+    }
+
+    /// `require_coincidence` selects the pairs of solids whose edges must coincide directly to merge.
+    fn representatives(&self, require_coincidence: impl Fn(usize, usize) -> bool) -> Vec<usize> {
         let n = self.pieces.len();
         let mut parent: Vec<usize> = (0..n).collect();
         fn find(p: &mut [usize], i: usize) -> usize {
@@ -3699,7 +3716,9 @@ impl<'a> Work<'a> {
                 return false;
             }
             match (self.bases[ba].kind, self.bases[bb].kind) {
-                (BaseKind::Edge(sa), BaseKind::Edge(sb)) if sa == sb => exact_coincident(a, b),
+                (BaseKind::Edge(sa), BaseKind::Edge(sb)) if require_coincidence(sa, sb) => {
+                    exact_coincident(a, b)
+                }
                 _ => true,
             }
         };
@@ -3751,7 +3770,7 @@ impl<'a> Work<'a> {
                 members[root].extend(moved);
             }
         }
-        self.canon = (0..n).map(|i| find(&mut parent, i)).collect();
+        (0..n).map(|i| find(&mut parent, i)).collect()
     }
 
     /// Each intersection curve held, where a kept piece of it runs on at a vertex into another

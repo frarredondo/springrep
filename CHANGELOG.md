@@ -78,6 +78,9 @@ reach the other surface in the region of interest (#1129).
 The union, the intersection and the difference now make a correct solid if
 there is a thin lens between two curved walls (#1143).
 
+If a cap touches the end of a curved wall, the intersection and the
+difference keep the two edges of the thin lens (#1149).
+
 STEP export now fits projected pcurves on locally tolerant curved edges to
 their feet on the face's surface within a budget scaled to the edge's local
 tolerance (rejecting wrong-sheet local minima) instead of exhausting the

@@ -47,7 +47,7 @@ fn two_flanks_that_graze_share_the_same_sliver_whichever_is_first() {
 
 #[test]
 fn a_thin_lens_between_parabolic_walls_keeps_both_edges_of_each_cap() {
-    let wall = |s: f64, h: f64| {
+    let wall = |s: f64, bottom: f64, top: f64| {
         let curve =
             BSpline::interpolate(&[Vec3::new(-s, s, 0.), Vec3::ZERO, Vec3::new(s, s, 0.)]).unwrap();
         let p = Profile::outline(vec![
@@ -60,15 +60,21 @@ fn a_thin_lens_between_parabolic_walls_keeps_both_edges_of_each_cap() {
             ),
             NamedSegment::line(Vec2::new(s, s), Vec2::new(-s, s), "back"),
         ]);
-        let f = Frame::WORLD.translated(Vec3::new(0., -s * 6.25e-8, -h));
-        extrude(&p, &f, 2. * h, "part").unwrap()
+        let f = Frame::WORLD.translated(Vec3::new(0., -s * 6.25e-8, bottom));
+        extrude(&p, &f, top - bottom, "part").unwrap()
     };
-    let lens = intersection(&wall(1., 1.), &wall(-1., 2.)).unwrap();
+    let lens = intersection(&wall(1., -1., 1.), &wall(-1., -2., 2.)).unwrap();
     // For |x| ≤ 0.00025, the gap is 1.25e-7 − 2x². The area is 2/3 of the maximum gap,
     // multiplied by the width.
-    let expected = 2. / 3. * 0.0005 * 1.25e-7 * 2.;
+    let area = 2. / 3. * 0.0005 * 1.25e-7;
     let v = measure::volume(&lens);
-    assert!((v - expected).abs() < 1e-6 * expected, "{v}");
+    assert!((v - 2. * area).abs() < 1e-6 * 2. * area, "{v}");
+
+    let cap = primitive::cylinder(&Frame::WORLD, 0.5, 1., "cap").unwrap();
+    let capped = union(&wall(1., -2., 0.), &cap).unwrap();
+    let lens = intersection(&capped, &wall(-1., -1., 0.)).unwrap();
+    let v = measure::volume(&lens);
+    assert!((v - area).abs() < 1e-6 * area, "{v}");
 }
 
 #[test]
