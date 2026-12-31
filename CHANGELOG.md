@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+STEP export now rotates non-slit `EDGE_LOOP`s that omit degenerate pole edges to
+start immediately after a degenerate edge and orders `SEAM_CURVE` pcurves
+consistently forward then reversed, preventing multi-segment meridian seams on
+closed surfaces from emitting mid-seam figure-8 sub-loops.
+
 STEP export now trims stored 2-D spline pcurves to their edge's parameter
 range when any uncovered endpoint shortfall lies within the edge's tolerance,
 and projects and fits a new full-range pcurve when a stored spline pcurve falls

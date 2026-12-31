@@ -1603,9 +1603,13 @@ impl Writer {
             None => self.curve(curve)?,
         };
         // The curve with its pcurve on each face that uses it, which other kernels integrate
-        // and check along instead of projecting the curve themselves. A seam needs both.
+        // and check along instead of projecting the curve themselves. A seam needs both, ordered
+        // forward then reversed so consecutive segments along one seam agree on which side is first.
+        let seam = mate != co && b.coedge_face(co) == b.coedge_face(mate);
         let uses: Vec<CoedgeId> = if mate == co {
             vec![co]
+        } else if seam && b.coedge(first).reversed && !b.coedge(co.max(mate)).reversed {
+            vec![co.max(mate), first]
         } else {
             vec![first, co.max(mate)]
         };
@@ -1616,7 +1620,6 @@ impl Writer {
                 pcurves.push(pc);
             }
         }
-        let seam = uses.len() == 2 && b.coedge_face(uses[0]) == b.coedge_face(uses[1]);
         let geometry = match (pcurves.len(), seam) {
             (0, _) | (1, true) => c,
             (2, true) => self.add(format!("SEAM_CURVE('',#{c},{},.CURVE_3D.)", refs(&pcurves))),
@@ -1660,7 +1663,19 @@ impl Writer {
             let mut stack: Vec<Vec<usize>> = vec![Vec::new()];
             let mut parts: Vec<(bool, Vec<usize>)> = Vec::new();
             let mut opened = crate::hash::HashSet::default();
-            for &c in &b.lp(lp).coedges {
+            let cs = &b.lp(lp).coedges;
+            // When degenerate pole edges are omitted from a STEP loop, begin right after one so a
+            // split pole-to-pole seam emits all segments one way and then all segments back rather
+            // than wrapping mid-seam and closing a sub-loop at an interior seam vertex.
+            let start = if cs.iter().any(|&c| slit_mate(b, c).is_some()) {
+                0
+            } else {
+                cs.iter()
+                    .position(|&c| b.edge(b.coedge(c).edge).is_degenerate())
+                    .map(|k| (k + 1) % cs.len())
+                    .unwrap_or(0)
+            };
+            for &c in cs[start..].iter().chain(&cs[..start]) {
                 let co = b.coedge(c);
                 if b.edge(co.edge).is_degenerate() {
                     continue;

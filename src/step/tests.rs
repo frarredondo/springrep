@@ -9419,3 +9419,164 @@ fn tolerant_curved_edge_keeps_its_pcurve_on_step_write() {
         measure::volume(&combined)
     );
 }
+
+#[test]
+fn split_sphere_seam_loop_starts_at_pole_with_consistent_seam_pcurves() {
+    use super::part21::Param;
+    use crate::geom::{Circle, Sphere};
+    use crate::topo::{CoedgeSpec, FaceName, PCurve};
+
+    let r = 8.0;
+    let mut b = Brep::new();
+    let vs = b.add_vertex(Vec3::new(0.0, 0.0, -r));
+    let ve = b.add_vertex(Vec3::new(r, 0.0, 0.0));
+    let vn = b.add_vertex(Vec3::new(0.0, 0.0, r));
+    let meridian = Circle {
+        frame: Frame::new(Vec3::ZERO, -Vec3::Y, Vec3::X).unwrap(),
+        radius: r,
+    };
+    let e_south = b.add_edge(Curve::Circle(meridian.clone()), (-PI / 2.0, 0.0), vs, ve);
+    let e_north = b.add_edge(Curve::Circle(meridian), (0.0, PI / 2.0), ve, vn);
+    let e_deg_s = b.add_degenerate_edge(vs, (0.0, TAU));
+    let e_deg_n = b.add_degenerate_edge(vn, (0.0, TAU));
+
+    let face = b.add_face(
+        Surface::Sphere(Sphere {
+            frame: Frame::WORLD,
+            radius: r,
+        }),
+        false,
+        [FaceName::new("sphere", "skin")],
+    );
+    // Deliberately start mid-seam at the equator (`e_south` reversed -> South pole -> `e_south`
+    // forward -> `e_north` forward -> North pole -> `e_north` reversed), which also allocates
+    // `e_south`'s reversed coedge before its forward one while `e_north` is forward-first.
+    let line_u0 = PCurve::Affine {
+        origin: Vec2::ZERO,
+        dir: Vec2::new(0.0, 1.0),
+    };
+    let line_u2pi = PCurve::Affine {
+        origin: Vec2::new(TAU, 0.0),
+        dir: Vec2::new(0.0, 1.0),
+    };
+    b.add_loop(
+        face,
+        vec![
+            CoedgeSpec {
+                edge: e_south,
+                reversed: true,
+                pcurve: line_u0.clone(),
+            },
+            CoedgeSpec {
+                edge: e_deg_s,
+                reversed: false,
+                pcurve: PCurve::Affine {
+                    origin: Vec2::new(0.0, -PI / 2.0),
+                    dir: Vec2::new(1.0, 0.0),
+                },
+            },
+            CoedgeSpec {
+                edge: e_south,
+                reversed: false,
+                pcurve: line_u2pi.clone(),
+            },
+            CoedgeSpec {
+                edge: e_north,
+                reversed: false,
+                pcurve: line_u2pi,
+            },
+            CoedgeSpec {
+                edge: e_deg_n,
+                reversed: false,
+                pcurve: PCurve::Affine {
+                    origin: Vec2::new(TAU, PI / 2.0),
+                    dir: Vec2::new(-1.0, 0.0),
+                },
+            },
+            CoedgeSpec {
+                edge: e_north,
+                reversed: true,
+                pcurve: line_u0,
+            },
+        ],
+    );
+    let sh = b.add_shell(vec![face]);
+    b.add_solid(vec![sh]);
+    b.pair_radial();
+    assert_eq!(check::check(&b), []);
+
+    let text = write(&b, "split_seam_sphere").unwrap();
+    let file = super::part21::parse(text.as_bytes()).unwrap();
+    let [el_id] = step_ids(&file, "EDGE_LOOP")[..] else {
+        panic!("expected one EDGE_LOOP");
+    };
+    let el = file.get(el_id).unwrap();
+    let Param::List(oe_vals) = &el.parts[0].1[1] else {
+        panic!("EDGE_LOOP edge list");
+    };
+    let mut seq = Vec::new();
+    for v in oe_vals {
+        let Param::Ref(oe_id) = v else {
+            panic!("ORIENTED_EDGE ref");
+        };
+        let oe = file.get(*oe_id).unwrap();
+        let Param::Ref(ec_id) = oe.parts[0].1[3] else {
+            panic!("EDGE_CURVE ref");
+        };
+        let Param::Enum(ori) = &oe.parts[0].1[4] else {
+            panic!("orientation enum");
+        };
+        seq.push((ec_id, ori.as_str()));
+    }
+    // Must start at a pole so both forward seam segments precede both reversed segments
+    // (never `[e0(.F.), e0(.T.), e1(.T.), e1(.F.)]` which closes a sub-loop at the equator).
+    assert_eq!(seq.len(), 4);
+    assert_ne!(seq[0].0, seq[1].0, "loop wrapped mid-seam: {seq:?}");
+    assert_eq!(seq[0].0, seq[3].0, "expected palindrome seam loop: {seq:?}");
+    assert_eq!(seq[1].0, seq[2].0, "expected palindrome seam loop: {seq:?}");
+    assert_eq!(seq[0].1, seq[1].1);
+    assert_eq!(seq[2].1, seq[3].1);
+    assert_ne!(seq[0].1, seq[2].1);
+
+    // Both SEAM_CURVEs must agree on PCURVE order (forward u=2pi first, reversed u=0 second).
+    let seam_ids = step_ids(&file, "SEAM_CURVE");
+    assert_eq!(seam_ids.len(), 2);
+    let mut first_us = Vec::new();
+    for sid in seam_ids {
+        let sc = file.get(sid).unwrap();
+        let Param::List(pcs) = &sc.parts[0].1[2] else {
+            panic!("SEAM_CURVE pcurves");
+        };
+        let Param::Ref(pc0) = pcs[0] else {
+            panic!("PCURVE ref");
+        };
+        let pc = file.get(pc0).unwrap();
+        let Param::Ref(rep_id) = pc.parts[0].1[2] else {
+            panic!("DEFINITIONAL_REPRESENTATION ref");
+        };
+        let rep = file.get(rep_id).unwrap();
+        let Param::List(items) = &rep.parts[0].1[1] else {
+            panic!("rep items");
+        };
+        let Param::Ref(line_id) = items[0] else {
+            panic!("2D curve ref");
+        };
+        let line = file.get(line_id).unwrap();
+        let Param::Ref(pt_id) = line.parts[0].1[1] else {
+            panic!("LINE point ref");
+        };
+        let pt = file.get(pt_id).unwrap();
+        let Param::List(coords) = &pt.parts[0].1[1] else {
+            panic!("point coords");
+        };
+        let u = coords[0].as_f64().expect("u coord");
+        first_us.push(u);
+    }
+    assert!(
+        (first_us[0] - first_us[1]).abs() < 1e-9,
+        "SEAM_CURVEs disagree on pcurve order: {first_us:?}"
+    );
+
+    assert_pcurves_follow(&b);
+    round_trip(&b);
+}
