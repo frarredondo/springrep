@@ -1325,7 +1325,12 @@ one of them: an edge is defined by the surfaces its faces lie on. Each picked ed
 edge that continues it tangentially between faces that continue its own, so a fillet takes the whole
 tangent chain, and every edge it runs on into at a kink of at most the chain angle (5° by default,
 0 for tangent edges only) over a face the two share, both convex or both concave; such an edge's
-blend face carries the names of the pair that reached it. At a kink the two pieces meet as at any
+blend face carries the names of the pair that reached it. Both faces of an edge can also give way at
+one vertex to planes or cylinders tangent to them, as a block's top and side do to the equal rounds
+of its end's edges. The crease between those runs straight on from the edge, though it shares
+neither face with it, so the chain runs on over it, and past it as from any other edge. A crease
+beside a cylinder that curves toward a fillet's ball as tightly as the ball or more tightly is left:
+the ball does not roll down it. At a kink the two pieces meet as at any
 corner of two named edges: the pieces meet in a miter by default. Kinked away from their
 material over a concave upright, two rounds run past it to their common crease; with
 `corner_other: Sweep` the ball turns around the upright instead. Kinked toward their material,

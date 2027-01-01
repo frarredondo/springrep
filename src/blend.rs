@@ -7,7 +7,10 @@
 //! Every form runs on from each edge it is given into every edge that continues it within the chain
 //! angle (5° by default), over a face the two share and with the same convexity, and so round the
 //! whole chain: tangent, or kinked that slightly. At such a kink the two pieces meet as at the
-//! corner of two edges named together.
+//! corner of two edges named together. Where both of the edge's faces give way at one vertex
+//! to planes or cylinders tangent to them, as two walls do to the equal rounds of their far ends'
+//! edges, the chain runs on over the edge between those too, unless a fillet's ball is too large
+//! to roll down it.
 //!
 //! A blend's material is the region between the edge and the blend face: a prism along a straight
 //! edge, or a ring (whole or a sector) about a circular one, of the cross-section that the two
@@ -1148,7 +1151,7 @@ fn blend_with(
     if !(size.is_finite() && size > tol::LINEAR) {
         return invalid("a blend's size must be positive");
     }
-    let picked = pick(body, pairs, skip, true)?;
+    let picked = pick_for(body, pairs, skip, true, kind)?;
     if let Kind::Fillet { radius } = kind
         && pairs.2.other == RimOther::Extend
     {
@@ -1174,7 +1177,7 @@ fn blend_with(
             ..*skip
         };
         let round = |padded: &Brep| {
-            let edges = pick(padded, pairs, again, false)?;
+            let edges = pick_for(padded, pairs, again, false, kind)?;
             blend_selected(ctx, padded, pairs, again, edges, kind, feature, spines)
         };
         let made = if rims.is_empty() {
@@ -1620,7 +1623,7 @@ fn blend_selected(
     {
         let gone: Vec<FaceId> = earlier.iter().map(|r| r.face).collect();
         let bare = crate::edit::twins::delete_faces(ctx, body, &gone)?;
-        let again = pick(&bare, pairs, skip, false)?;
+        let again = pick_for(&bare, pairs, skip, false, kind)?;
         let out = redo(ctx, &make(&bare, again)?, body, &earlier)?;
         let out = none_left_sharp(body, &picked, out)?;
         return none_past_a_rim(body, &picked, (kind, feature), out);
@@ -1633,15 +1636,11 @@ fn blend_selected(
             .map(|(pk, _)| pk.clone())
             .collect();
         make(body, concave).and_then(|out| {
-            let again = pick(&out, pairs, skip, false)?;
+            let again = pick_for(&out, pairs, skip, false, kind)?;
             make(&out, again)
         })
     } else {
-        let mut chain = picked.clone();
-        if let Kind::Fillet { radius } = kind {
-            follow_creases(body, &mut chain, radius);
-        }
-        make(body, chain)
+        make(body, picked.clone())
     };
     let out = made.or_else(|e| {
         if matches!(e, Error::Unsupported(_))
@@ -1654,7 +1653,7 @@ fn blend_selected(
             let rebuild = || -> Result<Brep> {
                 let bare = crate::edit::twins::delete_faces(ctx, body, &[round.face])?;
                 let edge = round.edge(&bare)?;
-                let mut again = pick(&bare, pairs, skip, false)?;
+                let mut again = pick_for(&bare, pairs, skip, false, kind)?;
                 let ends = picked_at_vertices(&bare, &again);
                 if ![bare.edge(edge).start, bare.edge(edge).end]
                     .iter()
@@ -2018,7 +2017,7 @@ fn uprights_first(
         .iter()
         .try_fold(body.clone(), |out, &i| {
             let upright: Vec<Picked> = match carried(body, picked[i].edge, &out) {
-                Some(edge) => pick(&out, pairs, skip, false)?
+                Some(edge) => pick_for(&out, pairs, skip, false, kind)?
                     .into_iter()
                     .filter(|pk| pk.edge == edge)
                     .collect(),
@@ -2032,7 +2031,7 @@ fn uprights_first(
             blend_picked(ctx, &out, pairs, skip, upright, kind, feature, &[])
         })
         .and_then(|out| {
-            let rest = pick(&out, pairs, skip, false)?;
+            let rest = pick_for(&out, pairs, skip, false, kind)?;
             if rest.is_empty() {
                 Ok(out)
             } else {
@@ -2252,7 +2251,7 @@ fn blend_settled(
             {
                 let corners: Vec<Picked> = first.iter().map(|&i| picked[i].clone()).collect();
                 let out = blend_picked(ctx, body, pairs, skip, corners, kind, feature, spines)?;
-                let rest = pick(&out, pairs, skip, false)?;
+                let rest = pick_for(&out, pairs, skip, false, kind)?;
                 let out = if rest.is_empty() {
                     out
                 } else {
@@ -2399,7 +2398,7 @@ fn blend_settled(
                         let parts =
                             blend_picked(ctx, body, pairs, skip, first, kind, feature, spines)
                                 .and_then(|part| {
-                                    let rest = pick(&part, pairs, skip, false)?;
+                                    let rest = pick_for(&part, pairs, skip, false, kind)?;
                                     if rest.is_empty() {
                                         Ok(part)
                                     } else {
@@ -2448,7 +2447,7 @@ fn blend_settled(
                 return Ok(out);
             }
             // The rest picked again under their own indices, which name their faces.
-            let rest = pick(&out, pairs, skip, false)?;
+            let rest = pick_for(&out, pairs, skip, false, kind)?;
             return if rest.is_empty() {
                 Ok(out)
             } else {
@@ -3291,7 +3290,7 @@ fn blend_settled(
         {
             let first = group.iter().map(|&i| asked[i].clone()).collect();
             let out = blend_picked(ctx, body, pairs, skip, first, kind, feature, spines)?;
-            let rest = pick(&out, pairs, skip, false)?;
+            let rest = pick_for(&out, pairs, skip, false, kind)?;
             return if rest.is_empty() {
                 Ok(out)
             } else {
@@ -4469,6 +4468,19 @@ fn pick(
     Ok(run_on(body, out, chain_angle))
 }
 
+/// [`pick`], and what the chains of a blend of `kind` run on into past the creases its size
+/// allows ([`follow_creases`]).
+fn pick_for(
+    body: &Brep,
+    pairs: Pairs,
+    skip: &Skip,
+    strict: bool,
+    kind: Kind,
+) -> Result<Vec<Picked>> {
+    let picked = pick(body, pairs, skip, strict)?;
+    Ok(follow_creases(body, picked, kind, pairs.1))
+}
+
 fn follow(
     body: &Brep,
     picked: Vec<Picked>,
@@ -4768,30 +4780,14 @@ fn edge_too_tight(body: &Brep, edge: EdgeId, radius: f64, include_equal: bool) -
     let convex = run::convex(body, c)?;
     let e = body.edge(edge);
     let p = e.curve.as_ref()?.eval(0.5 * (e.range.0 + e.range.1));
-    // How tightly face `f` curves toward the ball, where it does so everywhere round a line or a
-    // point more tightly than the ball.
-    let tight = |f: FaceId| -> Option<f64> {
-        let (centre, bend) = match &body.face(f).surface {
-            Surface::Cylinder(c) => {
-                let z = c.frame.z;
-                (c.frame.origin + z * (p - c.frame.origin).dot(z), c.radius)
+    let tight = |f: FaceId| {
+        curves_toward(body, f, p, convex).filter(|&bend| {
+            if include_equal {
+                radius >= bend
+            } else {
+                radius > bend + tol::LINEAR
             }
-            Surface::Sphere(s) => (s.frame.origin, s.radius),
-            Surface::Torus(t) => {
-                let (o, z) = (t.frame.origin, t.frame.z);
-                let flat = (p - o) - z * (p - o).dot(z);
-                (o + flat.unit()? * t.major, t.minor.abs())
-            }
-            _ => return None,
-        };
-        let n = outward(body, f, p);
-        let ball = if convex { -n } else { n };
-        let tight = if include_equal {
-            radius >= bend
-        } else {
-            radius > bend + tol::LINEAR
-        };
-        (tight && (centre - p).dot(ball) > 0.0).then_some(bend)
+        })
     };
     let (fa, fb) = (body.coedge_face(c), body.coedge_face(o));
     let (ba, bb) = (tight(fa)?, tight(fb)?);
@@ -4803,53 +4799,96 @@ fn edge_too_tight(body: &Brep, edge: EdgeId, radius: f64, include_equal: bool) -
     ))
 }
 
-/// At the crease of two earlier rounds neither face continues by name, but both
-/// continue tangentially. Keep the coedge on each side going the same way.
-fn follow_creases(body: &Brep, chain: &mut Vec<Picked>, radius: f64) {
-    for (v, at) in picked_at_vertices(body, chain) {
-        let [i] = at[..] else { continue };
-        let pk = &chain[i];
-        let Some(on) = leaving(body, pk.edge, v).map(|d| -d) else {
-            continue;
-        };
-        let p = body.vertex(v).point;
-        let mut next = body.edge_ids().filter_map(|edge| {
-            let x = body.edge(edge);
-            if (x.start != v && x.end != v)
-                || !leaving(body, edge, v).is_some_and(|d| tangent(on, d))
-            {
-                return None;
-            }
-            let &[c, d] = body.edge_uses(edge) else {
-                return None;
+/// How tightly face `f` curves toward a ball at `p` on an edge of it, inside the solid where the
+/// edge is `convex` and outside it where not: the radius it does so at, where that is one round a
+/// line or a point.
+fn curves_toward(body: &Brep, f: FaceId, p: Point3, convex: bool) -> Option<f64> {
+    let (centre, bend) = match &body.face(f).surface {
+        Surface::Cylinder(c) => {
+            let z = c.frame.z;
+            (c.frame.origin + z * (p - c.frame.origin).dot(z), c.radius)
+        }
+        Surface::Sphere(s) => (s.frame.origin, s.radius),
+        Surface::Torus(t) => {
+            let (o, z) = (t.frame.origin, t.frame.z);
+            let flat = (p - o) - z * (p - o).dot(z);
+            (o + flat.unit()? * t.major, t.minor.abs())
+        }
+        _ => return None,
+    };
+    let n = outward(body, f, p);
+    let ball = if convex { -n } else { n };
+    ((centre - p).dot(ball) > 0.0).then_some(bend)
+}
+
+/// `chain` run on where both of its faces give way at one vertex to planes or cylinders tangent to
+/// them, as two walls do to the two equal rounds of their far ends' edges. The crease those meet in
+/// runs straight on from the edge before it but shares no face with it, for [`run_from`] to follow
+/// it by. Past the crease the chain runs on as from any other edge. A crease beside a face that
+/// curves toward a fillet's ball no less tightly than the ball does is left: the ball does not
+/// roll down it ([`to_redo`]). So is one beside any other surface, such as the torus that rounds a
+/// domed end's edge.
+fn follow_creases(body: &Brep, chain: Vec<Picked>, kind: Kind, chain_angle: f64) -> Vec<Picked> {
+    let radius = match kind {
+        Kind::Fillet { radius } => radius,
+        Kind::Chamfer { .. } => 0.0,
+    };
+    let mut chain = chain;
+    loop {
+        let mut links: Vec<Picked> = Vec::new();
+        for (v, at) in picked_at_vertices(body, &chain) {
+            let [i] = at[..] else { continue };
+            let pk = &chain[i];
+            let Some(on) = leaving(body, pk.edge, v).map(|d| -d) else {
+                continue;
             };
-            let coedges = if (body.coedge_start(c) == v) == (body.coedge_end(pk.coedges[0]) == v) {
-                [c, d]
-            } else {
-                [d, c]
-            };
-            let faces = coedges.map(|c| body.coedge_face(c));
-            for (before, after) in pk.faces.into_iter().zip(faces) {
-                if !matches!(&body.face(after).surface, Surface::Cylinder(c) if c.radius > radius)
-                    || round_of(body, after).is_none()
-                    || !tangent(outward(body, before, p), outward(body, after, p))
+            let p = body.vertex(v).point;
+            let mut next = body.edge_ids().filter_map(|edge| {
+                let x = body.edge(edge);
+                if (x.start != v && x.end != v)
+                    || !leaving(body, edge, v).is_some_and(|d| tangent(on, d))
                 {
                     return None;
                 }
+                let &[c, d] = body.edge_uses(edge) else {
+                    return None;
+                };
+                // The coedge on each side goes the same way.
+                let ends = body.coedge_end(pk.coedges[0]) == v;
+                let coedges = if (body.coedge_start(c) == v) == ends {
+                    [c, d]
+                } else {
+                    [d, c]
+                };
+                let faces = coedges.map(|c| body.coedge_face(c));
+                let convex = run::convex(body, c)?;
+                let runs_on = (0..2).all(|k| {
+                    let (before, after) = (pk.faces[k], faces[k]);
+                    matches!(
+                        body.face(after).surface,
+                        Surface::Plane(_) | Surface::Cylinder(_)
+                    ) && tangent(outward(body, before, p), outward(body, after, p))
+                        && curves_toward(body, after, p, convex).is_none_or(|bend| bend > radius)
+                });
+                runs_on.then(|| Picked {
+                    edge,
+                    coedges,
+                    faces,
+                    pairs: pk.pairs.clone(),
+                })
+            });
+            if let Some(link) = next.next()
+                && next.next().is_none()
+                && !chain.iter().chain(&links).any(|pk| pk.edge == link.edge)
+            {
+                links.push(link);
             }
-            Some(Picked {
-                edge,
-                coedges,
-                faces,
-                pairs: pk.pairs.clone(),
-            })
-        });
-        if let Some(link) = next.next()
-            && next.next().is_none()
-            && !chain.iter().any(|pk| pk.edge == link.edge)
-        {
-            chain.push(link);
         }
+        if links.is_empty() {
+            return chain;
+        }
+        chain.extend(links);
+        chain = run_on(body, chain, chain_angle);
     }
 }
 

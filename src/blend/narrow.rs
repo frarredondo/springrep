@@ -54,13 +54,20 @@ impl Narrow<'_> {
         }
     }
 
+    fn kind(&self) -> Kind {
+        Kind::Fillet {
+            radius: self.radius,
+        }
+    }
+
+    fn pick(&self, body: &Brep) -> Result<Vec<Picked>> {
+        pick_for(body, self.pairs, self.skip, false, self.kind())
+    }
+
     fn make(&self, body: &Brep, picked: Vec<Picked>) -> Result<Brep> {
         if picked.is_empty() {
             return Ok(body.clone());
         }
-        let kind = Kind::Fillet {
-            radius: self.radius,
-        };
         let (ctx, pairs, skip) = (self.ctx, self.pairs, self.skip);
         blend_picked(
             ctx,
@@ -68,7 +75,7 @@ impl Narrow<'_> {
             pairs,
             skip,
             picked,
-            kind,
+            self.kind(),
             self.feature,
             self.spines,
         )
@@ -116,7 +123,7 @@ impl Narrow<'_> {
         if let Some((pk, _)) = covered {
             return Err(self.unbuilt(pk, " that a concave round made with it covers or shortens"));
         }
-        let rest = pick(&out, self.pairs, self.skip, false)?;
+        let rest = self.pick(&out)?;
         let n = usize::from(!self.sections[self.o.edges[0]].convex);
         let over = &self.picked[self.o.edges[n]];
         let others: Vec<Picked> = (rest.iter())
@@ -230,10 +237,10 @@ impl Narrow<'_> {
             self.check_wall(&w, n, crowded)?;
         }
         let crowded = crowded.contains(&true);
-        let asked = pick(self.body, self.pairs, self.skip, false)?;
+        let asked = self.pick(self.body)?;
         self.check_ends(&w, &asked)?;
         let finish = |out: Brep| {
-            let rest = pick(&out, self.pairs, self.skip, false)?;
+            let rest = self.pick(&out)?;
             self.make(&out, rest)
         };
         // A concave edge the ball does not reach can be rounded after, its own ball against this

@@ -174,6 +174,49 @@ fn a_smaller_ball_runs_between_both_rounds_until_they_meet_flush() {
 }
 
 #[test]
+fn a_smaller_ball_runs_down_the_crease_of_rounds_that_close_with_a_ball_elsewhere() {
+    // The round along the top's edge y = 0 closes at its far end with the ball it shares with two
+    // more rounds of that corner, x = 20, and so touches a third face without a crease there. The
+    // near corner is as it was, and its upright's round takes what it took.
+    let b = block(&Frame::WORLD, Vec3::new(20., 20., 10.), "box").unwrap();
+    let near = rounded(&b, &[[8., 0., 10.], [0., 8., 10.]]);
+    let far = [[8., 0., 10.], [0., 8., 10.], [20., 8., 10.], [20., 0., 4.]];
+    let b = rounded(&b, &far);
+    let edge = edge_at(&b, Vec3::new(0., 0., 4.)).unwrap().0;
+    for r in [0.3, 1., 1.9] {
+        let (v, a) = down_crease(r);
+        let out = fillet_edges(&b, &[edge], r, "second").unwrap();
+        assert!(check(&out).is_empty());
+        assert!((volume(&b) - volume(&out) - (volume(&near) - v)).abs() < 1e-6);
+        assert!((area(&b) - area(&out) - (area(&near) - a)).abs() < 1e-6);
+    }
+}
+
+#[test]
+fn smaller_balls_run_down_every_crease_round_a_rounded_top_at_once() {
+    // Four chains, each blended in turn on what the last one left. An upright's round takes the
+    // same at each corner. With the box's foot rounded too, each chain runs down a crease at both
+    // of its ends, and takes twice what it does at one less the upright's round on a sharp foot.
+    let b = block(&Frame::WORLD, Vec3::new(20., 20., 10.), "box").unwrap();
+    let near = rounded(&b, &[[8., 0., 10.], [0., 8., 10.]]);
+    let rim = |z: f64| [[8., 0., z], [8., 20., z], [0., 8., z], [20., 8., z]];
+    let top = rounded(&b, &rim(10.));
+    let both = rounded(&top, &rim(0.));
+    let uprights = [[0., 0.], [20., 0.], [0., 20.], [20., 20.]];
+    for (b, creases) in [(&top, 1.), (&both, 2.)] {
+        let edges = uprights.map(|[x, y]| edge_at(b, Vec3::new(x, y, 5.)).unwrap().0);
+        for r in [0.3, 1., 1.9] {
+            let one = volume(&near) - down_crease(r).0;
+            let sharp = 10. * r * r * (1. - std::f64::consts::FRAC_PI_4);
+            let taken = 4. * (creases * one - (creases - 1.) * sharp);
+            let out = fillet_edges(b, &edges, r, "second").unwrap();
+            assert!(check(&out).is_empty());
+            assert!((volume(b) - volume(&out) - taken).abs() < 1e-6);
+        }
+    }
+}
+
+#[test]
 fn a_round_up_a_box_s_upright_larger_than_the_two_rounds_whose_crease_it_runs_on_runs_them_on_round_it()
  {
     // A box's two top edges at a corner rounded R meet in a crease, and the crease leaves the top
