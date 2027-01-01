@@ -1609,15 +1609,12 @@ fn meridian_newton(
             frame.dir_to_local(d2),
         );
         let rho = l.x.hypot(l.y);
-        (rho, l, l1, l2)
+        let gap2 = (rho - target.x).powi(2) + (l.z - target.y).powi(2);
+        (rho, l, l1, l2, gap2)
     };
-    let gap2 = |v: f64| {
-        let (rho, l, ..) = state(v);
-        (rho - target.x).powi(2) + (l.z - target.y).powi(2)
-    };
-    let mut g = gap2(v);
+    let mut current = state(v);
     for _ in 0..30 {
-        let (rho, l, l1, l2) = state(v);
+        let (rho, l, l1, l2, g) = current;
         if rho <= 1e-12 {
             break;
         }
@@ -1633,13 +1630,19 @@ fn meridian_newton(
         let mut taken = false;
         for _ in 0..52 {
             let next = (v + step).clamp(range.0, range.1);
-            let gn = gap2(next);
+            // Once addition rounds back to v or the step points out
+            // of the range at its end, every shorter step does too.
+            if next == v {
+                break;
+            }
+            let trial = state(next);
             // On the axis the distance from it turns back through zero, and a step clamped onto
             // a pole there would hold: the halving goes on until it stops short of it.
-            if gn < g && state(next).0 > 1e-12 {
+            if trial.4 < g && trial.0 > 1e-12 {
                 taken = true;
                 let done = (next - v).abs() <= 1e-15 * (1.0 + v.abs());
-                (v, g) = (next, gn);
+                v = next;
+                current = trial;
                 if done {
                     return v;
                 }
