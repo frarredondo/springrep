@@ -221,13 +221,16 @@ pub(crate) fn boolean_known(ctx: &Ctx, a: &Brep, b: &Brep, op: Op, known: &Known
 
 /// [`boolean_with`] before redundant vertices are dissolved.
 fn combined(ctx: &Ctx, a: &Brep, b: &Brep, op: Op, facts: &Known) -> Result<Brep> {
+    let attempt = |a: &Brep, b: &Brep, apart: bool| {
+        combined_as(ctx, a, b, op, facts, apart).and_then(|out| not_lost(a, b, op, out))
+    };
     // Facts name `b`'s own faces and edges, which a snapped copy would renumber.
     if !facts.facts.on_face.is_empty() || !facts.cuts.is_empty() {
-        return combined_as(ctx, a, b, op, facts).and_then(|out| not_lost(a, b, op, out));
+        return attempt(a, b, false);
     }
     let snapped = snap::snapped(a, b, snap::Reach::Exact);
     let used = snapped.as_ref().unwrap_or(b);
-    let first = combined_as(ctx, a, used, op, facts).and_then(|out| not_lost(a, used, op, out));
+    let first = attempt(a, used, false);
     // A boolean that was canceled is not retried.
     let Err(err) = first else {
         return first;
@@ -239,7 +242,7 @@ fn combined(ctx: &Ctx, a: &Brep, b: &Brep, op: Op, facts: &Known) -> Result<Brep
         let (left, right) = (reseamed(a, b), reseamed(b, a));
         if left.is_some() || right.is_some() {
             let (a, b) = (left.as_ref().unwrap_or(a), right.as_ref().unwrap_or(b));
-            match combined_as(ctx, a, b, op, facts).and_then(|out| not_lost(a, b, op, out)) {
+            match attempt(a, b, false) {
                 Err(Error::Canceled) => return Err(Error::Canceled),
                 Ok(out) => return Ok(out),
                 Err(_) => {}
@@ -248,12 +251,17 @@ fn combined(ctx: &Ctx, a: &Brep, b: &Brep, op: Op, facts: &Known) -> Result<Brep
     }
     // Shapes a hair off each other that the boolean could not place, retried with them on one
     // surface: the answer then differs from the exact one by at most the gap times their area.
-    match snap::snapped(a, b, snap::Reach::Grazing) {
-        Some(wide) => combined_as(ctx, a, &wide, op, facts)
-            .and_then(|out| not_lost(a, &wide, op, out))
-            .map_err(crate::error::unless_canceled(err)),
-        None => Err(err),
+    if let Some(wide) = snap::snapped(a, b, snap::Reach::Grazing) {
+        match attempt(a, &wide, false) {
+            Err(Error::Canceled) => return Err(Error::Canceled),
+            Ok(out) => return Ok(out),
+            Err(_) => {}
+        }
     }
+    // Two branches of an intersection that cross to within the tolerance, taken to cross, miss a
+    // vertex on one of them where they pass each other: retried with them where they are. That
+    // leaves edges far closer to each other than the tolerance, so it comes last.
+    attempt(a, used, true).map_err(crate::error::unless_canceled(err))
 }
 
 /// Near the two branch points of crossing cylinders a seam can
@@ -362,7 +370,8 @@ fn not_lost(a: &Brep, b: &Brep, op: Op, out: Brep) -> Result<Brep> {
     ))
 }
 
-fn combined_as(ctx: &Ctx, a: &Brep, b: &Brep, op: Op, facts: &Known) -> Result<Brep> {
+/// One attempt at the boolean; `apart` as [`Work::apart`].
+fn combined_as(ctx: &Ctx, a: &Brep, b: &Brep, op: Op, facts: &Known, apart: bool) -> Result<Brep> {
     ctx.poll()?;
     let (ba, bb) = (SolidBoxes::new(a), SolidBoxes::new(b));
     if let Some(out) = without_coincident(ctx, a, &ba, b, &bb, op, facts)? {
@@ -375,7 +384,7 @@ fn combined_as(ctx: &Ctx, a: &Brep, b: &Brep, op: Op, facts: &Known) -> Result<B
     };
     let (na, nb) = (near(&ba, &bb), near(&bb, &ba));
     if na.iter().chain(&nb).all(|&n| n) {
-        return combine(ctx, a, b, op, facts);
+        return combine(ctx, a, b, op, facts, apart);
     }
     let pick = |boxes: &SolidBoxes, n: &[bool], want: bool| -> Vec<SolidId> {
         boxes
@@ -392,7 +401,8 @@ fn combined_as(ctx: &Ctx, a: &Brep, b: &Brep, op: Op, facts: &Known) -> Result<B
         Brep::new()
     } else {
         let (sa, sb) = (copy_solids(a, &near_a), copy_solids(b, &near_b));
-        combine(ctx, &sa.0, &sb.0, op, &follow(facts, Some(&sa), Some(&sb)))?
+        let facts = follow(facts, Some(&sa), Some(&sb));
+        combine(ctx, &sa.0, &sb.0, op, &facts, apart)?
     };
     match op {
         Op::Union => {
@@ -721,10 +731,13 @@ fn copy_shells<'a>(x: &Brep, groups: impl IntoIterator<Item = (&'a [ShellId], us
     (out, edges, face_ids, verts)
 }
 
-fn combine(ctx: &Ctx, a: &Brep, b: &Brep, op: Op, facts: &Known) -> Result<Brep> {
+/// The boolean of `a` and `b`, solids that all come near one of the other's; `apart` as
+/// [`Work::apart`].
+fn combine(ctx: &Ctx, a: &Brep, b: &Brep, op: Op, facts: &Known, apart: bool) -> Result<Brep> {
     ctx.poll()?;
     let mut w = Work::new([a, b]);
     w.ctx = ctx;
+    w.apart = apart;
     if w.many_pairs() {
         w.find_near();
     }
@@ -851,6 +864,12 @@ struct Work<'a> {
     meetings: HashMap<usize, Vec<(usize, usize, f64)>>,
     /// Which faces and edges of the two inputs come near each other; every pair where unknown.
     near: Option<near::Near>,
+    /// Whether two branches of a face pair's intersection that cross to within the tolerance are
+    /// taken where they are, passing each other ([`ssi::passing`]).
+    apart: bool,
+    /// Whether `apart` changes anything: there are such branches, or an edge that crosses a curve
+    /// at the ends of a dip.
+    parted: bool,
 }
 
 /// How many face pairs, or edge pairs, with overlapping boxes make [`near::Near`] worth building.
@@ -1253,6 +1272,8 @@ impl<'a> Work<'a> {
             unplaced: HashMap::default(),
             meetings: HashMap::default(),
             near: None,
+            apart: false,
+            parted: false,
         };
         for &side in sides {
             let (vs, es) = breps[side].tolerant();
@@ -1677,6 +1698,11 @@ impl<'a> Work<'a> {
     fn finish(mut self, op: Op, facts: &Known) -> Result<Brep> {
         self.take_facts(facts)?;
         self.meet()?;
+        if self.apart && !self.parted {
+            return Err(Error::Numerical(
+                "no two branches pass each other, and no edge dips".into(),
+            ));
+        }
         self.ctx.poll()?;
         self.split_curves();
         self.imprint_on_faces();
@@ -2223,6 +2249,9 @@ impl<'a> Work<'a> {
             }
         }
         let mut placed = Vec::with_capacity(hits.len());
+        // The crossings of a hit's edge with a curve that the hit's vertex does not cut there, and
+        // the sine at which they cross.
+        let mut crossed: Vec<(Point3, f64, usize, Hit)> = Vec::new();
         for h in hits {
             let (mut p, mut t, mut on) = (h.p, h.t, None);
             // The steepest crossing, then one on an exact curve, then the nearest. Crossings as
@@ -2231,10 +2260,12 @@ impl<'a> Work<'a> {
             // exact curve of the edge's other face places it exactly.
             let mut best: Option<(f64, bool, f64)> = None;
             let own = edge_faces.get(&h.base).map_or(&[][..], Vec::as_slice);
+            let mut met = Vec::new();
             for &f in own {
                 let key = (f.min(h.face), f.max(h.face));
                 for &ci in cuts.get(&key).map_or(&[][..], Vec::as_slice) {
                     if let Some((q, tq, sine)) = self.crossing(ci, h, own) {
+                        met.push((q, tq, sine, ci));
                         let d = q.dist(h.p);
                         let exact = !matches!(
                             self.bases[ci].curve.as_deref(),
@@ -2256,19 +2287,53 @@ impl<'a> Work<'a> {
                 }
             }
             let v = self.touch_vertex(p, t, h.base, h.face, on);
-            // Two surfaces each known to the tolerance fix where they cross to the tolerance over
-            // the sine between them: a grazing meeting lies that far along the graze.
-            let reach = (tol::LINEAR / h.sine.max(1e-12)).min(GRAZE_REACH);
-            if reach > tol::LINEAR {
-                let pairs = own.iter().map(|&f| (f.min(h.face), f.max(h.face), reach));
-                self.meetings.entry(v).or_default().extend(pairs);
-            }
+            self.known_along(v, h.sine, h.face, own);
             if h.sine <= tol::TANGENT {
                 self.met.push((v, h.base, h.face));
             } else if [self.bases[h.base].v0, self.bases[h.base].v1].contains(&Some(v)) {
                 self.corners.push((v, h.face));
             }
+            // An edge that dips through a face by no more than the tolerance meets it once, in the
+            // middle of the dip, though it crosses it at both ends. Where two branches of the
+            // face's curve pass each other there, each crosses the edge at one end: a crossing
+            // away from the hit has another to its other side, on a curve of its own or farther
+            // along the same one. With none there the edge only runs along the curve, as past a
+            // touching point, and the hit is the meeting. A crossing known no closer than its
+            // distance from the hit is no end of a dip: a curve that runs along the edge there
+            // crosses it anywhere. Branches taken to cross meet the edge at the hit alone.
+            if self.apart {
+                let ends_dip = |x: Point3, sine: f64| x.dist(h.p) * sine > tol::LINEAR;
+                let mut ends = Vec::new();
+                for (q, tq, sine, ci) in met {
+                    if !ends_dip(q, sine) {
+                        continue;
+                    }
+                    let across = self.bases[h.base].curve.as_ref().and_then(|curve| {
+                        let (lo, hi) = self.bases[h.base].range;
+                        let t = (2.0 * h.t - tq).clamp(lo, hi);
+                        let p = curve.eval(t);
+                        self.crossing(ci, Hit { p, t, ..h }, own)
+                    });
+                    let both = std::iter::once((q, tq, sine)).chain(across);
+                    ends.extend(both.map(|(x, t, sine)| (x, t, sine, ci)));
+                }
+                if ends.iter().any(|x| x.1 < h.t) && ends.iter().any(|x| x.1 > h.t) {
+                    let ends = ends
+                        .into_iter()
+                        .filter(|&(x, _, sine, ci)| ends_dip(x, sine) && !self.cut_at(ci, v, x));
+                    crossed.extend(ends.map(|(x, _, sine, ci)| (x, sine, ci, h)));
+                }
+            }
             placed.push((h, v));
+        }
+        crossed.sort_by(|a, b| b.1.total_cmp(&a.1));
+        for (p, sine, ci, h) in crossed {
+            if (0..self.pool.len()).all(|u| !self.cut_at(ci, u, p)) {
+                let v = self.vertex(p);
+                let own = edge_faces.get(&h.base).map_or(&[][..], Vec::as_slice);
+                self.known_along(v, sine, h.face, own);
+                self.parted = true;
+            }
         }
         for (h, v) in placed {
             let own = edge_faces.get(&h.base).map_or(&[][..], Vec::as_slice);
@@ -2283,6 +2348,29 @@ impl<'a> Work<'a> {
         }
     }
 
+    /// Records how far along the curves of `face` with the faces `own` of an edge the vertex `v`
+    /// can lie from where the edge meets them at `sine`. Two surfaces each known to the tolerance
+    /// fix where they cross to the tolerance over the sine between them: a grazing meeting lies
+    /// that far along the graze.
+    fn known_along(&mut self, v: usize, sine: f64, face: usize, own: &[usize]) {
+        let reach = (tol::LINEAR / sine.max(1e-12)).min(GRAZE_REACH);
+        if reach > tol::LINEAR {
+            let pairs = own.iter().map(|&f| (f.min(face), f.max(face), reach));
+            self.meetings.entry(v).or_default().extend(pairs);
+        }
+    }
+
+    /// Whether intersection curve `ci`, which passes `p`, is cut there at vertex `u`.
+    fn cut_at(&self, ci: usize, u: usize, p: Point3) -> bool {
+        let BaseKind::Cut { fa, fb, .. } = self.bases[ci].kind else {
+            return false;
+        };
+        let pair = (fa.min(fb), fa.max(fb));
+        let met = self.meetings.get(&u).into_iter().flatten();
+        let reach = met.filter(|m| (m.0, m.1) == pair).map(|m| m.2);
+        self.pool[u].dist(p) <= reach.fold(self.vtol[u], f64::max)
+    }
+
     /// Where intersection curve `ci` crosses the edge of hit `h` at no vertex, either side of where
     /// it passes the hit's vertex `v` too far off to be cut there. An edge that dips through a face
     /// by no more than the tolerance meets it once, though it crosses it on both sides of the dip.
@@ -2295,17 +2383,11 @@ impl<'a> Work<'a> {
         else {
             return Vec::new();
         };
-        let pair = (fa.min(fb), fa.max(fb));
-        let cut_at = |u: usize, p: Point3| {
-            let met = self.meetings.get(&u).into_iter().flatten();
-            let reach = met.filter(|m| (m.0, m.1) == pair).map(|m| m.2);
-            self.pool[u].dist(p) <= reach.fold(self.vtol[u], f64::max)
-        };
         let (_, s) = csi::curve_distance(c, cut.range, self.pool[v]);
         let q = c.eval(s);
         let on_edge = |p: Point3| csi::curve_distance(e, edge.range, p).1;
         let dips = csi::signed_distance(&self.faces[h.face].dom.surface, e.eval(on_edge(q)));
-        if cut_at(v, q) || dips.abs() > tol::LINEAR || self.cut_inside_both(ci, q) {
+        if self.cut_at(ci, v, q) || dips.abs() > tol::LINEAR || self.cut_inside_both(ci, q) {
             return Vec::new();
         }
         let across = &self.faces[if *f == fa || *f == fb { *g } else { *f }]
@@ -2325,7 +2407,9 @@ impl<'a> Work<'a> {
                 let p = c.eval(x);
                 let t = on_edge(p);
                 let (p, ..) = self.crossing(ci, Hit { p, t, ..h }, own)?;
-                (0..self.pool.len()).all(|u| !cut_at(u, p)).then_some(p)
+                (0..self.pool.len())
+                    .all(|u| !self.cut_at(ci, u, p))
+                    .then_some(p)
             })
             .collect()
     }
@@ -2846,7 +2930,15 @@ impl<'a> Work<'a> {
                     Some((curves, points)) => Ok(Ssi::Curves { curves, points }),
                     None => match ssi::outer_meridian(da, db) {
                         Some(contact) => Ok(contact),
-                        None => ssi::intersect_in(ctx, Some(faces), sa, sb, &region, &mut seeds),
+                        None => ssi::intersect_in(ctx, Some(faces), sa, sb, &region, &mut seeds)
+                            .map(|found| {
+                                let parted = self
+                                    .apart
+                                    .then(|| ssi::passing(&found, sa, sb, &region))
+                                    .flatten();
+                                self.parted |= parted.is_some();
+                                parted.unwrap_or(found)
+                            }),
                     },
                 };
                 match found {
@@ -3244,8 +3336,10 @@ impl<'a> Work<'a> {
                 .splits(bi, &points, indexed)
                 .into_iter()
                 .map(|(t, v, d)| {
-                    // The piece ends where the curve passes the vertex, which must hold it.
+                    // The piece ends where the curve passes the vertex, which must hold it, also
+                    // once the piece is cut from the curve and its end rounds again.
                     if d > self.vtol[v] {
+                        let d = d + tol::rounding(self.pool[v]);
                         // A grazing meeting is known only to its reach, and a branch point only
                         // to the trace's: the vertex says so.
                         let met = self.meetings.get(&v).into_iter().flatten();

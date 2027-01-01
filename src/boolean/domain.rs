@@ -90,6 +90,11 @@ pub(crate) struct Trim {
     pub v1: usize,
 }
 
+/// Whether an image followed to `uv` has come to `end`, but for rounding: a miss is a whole period.
+fn arrives(uv: Vec2, end: Vec2) -> bool {
+    (uv - end).norm() <= 1e-6 * (1.0 + end.norm())
+}
+
 impl Trim {
     pub(crate) fn point(&self, t: f64) -> Point3 {
         match &self.curve {
@@ -170,12 +175,25 @@ impl Trim {
         if !periodic || !matches!(self.map, UvMap::Projected) {
             return Some(self.uv(s, t, self.uv0));
         }
-        if let Some(uv) = self.lifted_image(s, (self.t0, self.uv0), t) {
+        let (start, last) = self.own_ends(s);
+        if let Some(uv) = self.lifted_image(s, (self.t0, start), t) {
             return Some(uv);
         }
-        let at = self.march(s, (self.t0, self.uv0), t, true);
+        let at = self.march(s, (self.t0, start), t, true);
         let end = self.march(s, (t, at), self.t1, true);
-        ((end - self.uv1).norm() <= 1e-6 * (1.0 + self.uv1.norm())).then_some(at)
+        arrives(end, last).then_some(at)
+    }
+
+    /// The images of the curve's own ends. The trim's are its vertices', and a vertex holds a curve
+    /// that passes within its reach: on a thin cylinder that is an angle far wider than the rounding
+    /// an arrival at an end is told by.
+    fn own_ends(&self, s: &Surface) -> (Vec2, Vec2) {
+        let own = |t: f64, uv: Vec2| {
+            let at = self.uv(s, t, uv);
+            // Farther off is not the vertex's reach but another image, as at a pole.
+            if (at - uv).norm() <= 1e-3 { at } else { uv }
+        };
+        (own(self.t0, self.uv0), own(self.t1, self.uv1))
     }
 
     /// `n + 1` parameter-plane points from start to end, each continued from the last.
@@ -212,8 +230,8 @@ impl Trim {
                     out.push(uv);
                 }
             }
-            let arrived = (hint - self.uv1).norm() <= 1e-6 * (1.0 + self.uv1.norm());
-            if arrived || !periodic || !matches!(self.map, UvMap::Projected) || sub >= 256 {
+            let done = !periodic || !matches!(self.map, UvMap::Projected) || sub >= 256;
+            if done || arrives(hint, self.uv1) || arrives(hint, self.own_ends(s).1) {
                 out.push(self.uv1);
                 return out;
             }

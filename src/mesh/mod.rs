@@ -591,6 +591,9 @@ fn sample_edges(
     });
     let mut params = params;
     ctx.poll()?;
+    for (&e, ts) in edges.iter().zip(&mut params) {
+        drop_held_by_ends(b, e, ts);
+    }
     // Two edges between one pair of vertices, each drawn as one chord, would draw one segment
     // that all four of their faces use.
     let mut by_ends: HashMap<(usize, usize), Vec<usize>> = HashMap::default();
@@ -692,6 +695,34 @@ fn sample_edges(
     drop_unresolved(b, edges, &mut samples);
     ctx.poll()?;
     Ok((samples, halved))
+}
+
+/// Drops from `ts`, the parameters edge `e` is sampled at, those between its ends whose points a
+/// vertex at one of them holds with a tolerance wider than the linear one. The edge is known no
+/// closer than that there: two edges that leave the vertex less than a nanometre apart, as at the waist
+/// where two branches of an intersection pass each other, change sides within it by the wobble of
+/// their fits, and chords between samples there would cross. An edge back to its own vertex that
+/// lies within it whole keeps its samples.
+fn drop_held_by_ends(b: &Brep, e: EdgeId, ts: &mut Vec<f64>) {
+    let edge = b.edge(e);
+    let Some(curve) = &edge.curve else { return };
+    let wide = [edge.start, edge.end]
+        .map(|v| (b.vertex(v).point, b.vertex_tolerance(v)))
+        .into_iter()
+        .filter(|x| x.1 > crate::tol::LINEAR);
+    let wide: Vec<(Point3, f64)> = wide.collect();
+    if wide.is_empty() || ts.len() < 3 {
+        return;
+    }
+    let last = ts.len() - 1;
+    let free = |t: f64| wide.iter().all(|&(p, tol)| curve.eval(t).dist(p) > tol);
+    let kept: Vec<f64> = (0..=last)
+        .filter(|&k| k == 0 || k == last || free(ts[k]))
+        .map(|k| ts[k])
+        .collect();
+    if kept.len() > 2 || edge.start != edge.end {
+        *ts = kept;
+    }
 }
 
 // An edge range can extend a little past either clamped end. Only

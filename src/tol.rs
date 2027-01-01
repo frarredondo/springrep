@@ -36,5 +36,10 @@ pub fn between(a: f64, b: f64) -> f64 {
 /// exactly a tolerance counts as within it however its coordinates round: a copy moved by exactly
 /// [`LINEAR`] lies 1e-7 mm plus a few ulps away.
 pub fn within(d: f64, t: f64, at: crate::math::Point3) -> bool {
-    d <= t + 16.0 * f64::EPSILON * (1.0 + at.x.abs().max(at.y.abs()).max(at.z.abs()))
+    d <= t + rounding(at)
+}
+
+/// How far a point at `at` can move as its coordinates round, in mm: a few ulps of their size.
+pub(crate) fn rounding(at: crate::math::Point3) -> f64 {
+    16.0 * f64::EPSILON * (1.0 + at.x.abs().max(at.y.abs()).max(at.z.abs()))
 }

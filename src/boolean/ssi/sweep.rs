@@ -264,8 +264,16 @@ impl Out {
     }
 }
 
-/// The intersection of `a` and `b` where `f` sweeps one of them and `other` is the other.
-fn solve(f: &dyn Family, other: &Surface, a: &Surface, b: &Surface, region: &Aabb) -> Result<Ssi> {
+/// The intersection of `a` and `b` where `f` sweeps one of them and `other` is the other; `apart`
+/// as [`intersect`] takes it.
+fn solve(
+    f: &dyn Family,
+    other: &Surface,
+    a: &Surface,
+    b: &Surface,
+    region: &Aabb,
+    apart: bool,
+) -> Result<Ssi> {
     let c_peak = peak(f);
     let m_peak = margin(f, c_peak);
     let mut out = Out {
@@ -307,17 +315,38 @@ fn solve(f: &dyn Family, other: &Surface, a: &Surface, b: &Surface, region: &Aab
             }
         }
         _ => {
+            let theta = |e: f64| if e > 0.0 { 0.0 } else { PI };
+            let turn =
+                |e: f64| numeric::bisect(&mut |c| margin(f, c), e.min(c_peak), e.max(c_peak));
+            // [`node_snap`] at the end `e`, but for branches kept apart a node only where the
+            // nearest points of the two lie on it: the ends of the member's chord there where the
+            // members cross, and where they miss, the point where the first to meet turns tangent.
+            let node = |e: f64| -> i8 {
+                let m = margin(f, e);
+                let snapped = node_snap(m);
+                // At a margin of nothing they touch, and no member turns tangent beside the end.
+                if snapped != 0 || !apart || m == 0.0 {
+                    return snapped;
+                }
+                let tip = if m > 0.0 {
+                    at(f, theta(e), 1.0, 0.0)
+                } else {
+                    at(f, turn(e).acos(), 0.0, 0.0)
+                };
+                if tip.dist(at(f, theta(e), 0.0, 0.0)) <= 0.5 * tol::LINEAR {
+                    0
+                } else if m > 0.0 {
+                    1
+                } else {
+                    -1
+                }
+            };
             // Each end of the arc in `c`: past ±1 the arcs either side of θ = 0 (or π) are one.
             let end = |e: f64| -> Option<(f64, End)> {
-                let m = margin(f, e);
-                match node_snap(m) {
+                match node(e) {
                     1 => None,
-                    0 => Some((e, End::Node(f.chord(if e > 0.0 { 0.0 } else { PI }).2))),
-                    _ => {
-                        let root =
-                            numeric::bisect(&mut |c| margin(f, c), e.min(c_peak), e.max(c_peak));
-                        Some((root, End::Turn))
-                    }
+                    0 => Some((e, End::Node(f.chord(theta(e)).2))),
+                    _ => Some((turn(e), End::Turn)),
                 }
             };
             match (end(-1.0), end(1.0)) {
@@ -341,9 +370,9 @@ fn solve(f: &dyn Family, other: &Surface, a: &Surface, b: &Surface, region: &Aab
                     out.arc(f, (-tl, -th), (kl, kh), (a, b))?;
                 }
             }
-            for (c, t) in [(-1.0, PI), (1.0, 0.0)] {
-                if node_snap(margin(f, c)) == 0 {
-                    out.points.push(at(f, t, 0.0, 0.0));
+            for e in [-1.0, 1.0] {
+                if node(e) == 0 {
+                    out.points.push(at(f, theta(e), 0.0, 0.0));
                 }
             }
         }
@@ -623,9 +652,10 @@ fn generators_cylinder(b: &Cylinder, other: &Cylinder) -> Option<GeneratorsCylin
 /// cylinders whose axes are not parallel, a cylinder and a sphere off its axis, and a torus against
 /// a plane or a sphere off its axis. `None` for any other pair, or one these do not decide.
 /// The intersection of `a` and `b`, of whose branches only the stretches through `region` are
-/// fitted.
-pub(super) fn intersect(a: &Surface, b: &Surface, region: &Aabb) -> Option<Ssi> {
-    let run = |f: &dyn Family, other: &Surface| solve(f, other, a, b, region).ok();
+/// fitted. Two branches that cross to within the tolerance end on the point where they do, or
+/// with `apart` pass each other where they are.
+pub(super) fn intersect(a: &Surface, b: &Surface, region: &Aabb, apart: bool) -> Option<Ssi> {
+    let run = |f: &dyn Family, other: &Surface| solve(f, other, a, b, region, apart).ok();
     match (a, b) {
         (Surface::Cylinder(x), Surface::Cylinder(y)) => {
             // The smaller one sweeps: its generators cross the other's axis at the steeper angle.
@@ -841,13 +871,13 @@ mod tests {
             min: Vec3::new(-1e3, -1e3, -1e3),
             max: Vec3::new(1e3, 1e3, 1e3),
         };
-        let Some(Ssi::Curves { curves, points }) = intersect(a, b, &all) else {
+        let Some(Ssi::Curves { curves, points }) = intersect(a, b, &all, false) else {
             panic!("no closed form");
         };
         let Some(Ssi::Curves {
             curves: c2,
             points: p2,
-        }) = intersect(b, a, &all)
+        }) = intersect(b, a, &all, false)
         else {
             panic!("no closed form");
         };
@@ -916,7 +946,7 @@ mod tests {
             min: Vec3::new(-2.0, -2.0, -1.0),
             max: Vec3::new(2.0, 2.0, 1.0),
         };
-        let Some(Ssi::Curves { curves, .. }) = intersect(&a, &b, &region) else {
+        let Some(Ssi::Curves { curves, .. }) = intersect(&a, &b, &region, false) else {
             panic!("no closed form");
         };
         assert!(!curves.is_empty());

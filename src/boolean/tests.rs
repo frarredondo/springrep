@@ -1937,7 +1937,7 @@ fn a_hair_moved_copy_whose_meeting_passes_a_hair_from_its_poles_combines_with_it
 }
 
 fn combined_unsnapped(a: &Brep, b: &Brep, op: Op) -> Result<Brep> {
-    combine(&crate::ctx::Ctx::NONE, a, b, op, &Known::default())
+    combine(&crate::ctx::Ctx::NONE, a, b, op, &Known::default(), false)
 }
 
 #[test]

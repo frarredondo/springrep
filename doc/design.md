@@ -973,6 +973,19 @@ the union of two half turns, gave 1e-7 to 4e-6 mm). Left as two pieces between o
 they bound a region no wider than that, whose sides the face split orders by rounding, so the result
 depended on the platform's floating point.
 
+Such a dip can also have a branch of the curve at each of its ends, or one closed branch at both. An
+upright round leaves its wall at a kink of −1e-5 rad and so first bulges past the plane of the wall
+by 5e-11 mm, crossing it where the round starts and again 2e-5 mm on for a radius of 1 mm. A
+cylinder tangent to the wall meets the round in two branches, one through each of those points, and
+the line it touches the wall along, an edge of its solid, meets the round once, between the two. The
+hit is placed on the nearer branch, or on either. So where the branches are taken to pass each other
+(`Work::apart`) and a curve crosses the edge farther from the hit than `LINEAR` over the sine between
+them, within which it is not known where it does, `place_hits` looks for a crossing as far to the
+hit's other side too, and each at which its curve is not split at a vertex already becomes one.
+Nearer, as where a blend's round leaves its wall at an edge and its curves run off along it, the
+crossing says nothing of a dip. Branches taken to cross meet the edge at the hit alone: with vertices
+at the ends of the dip as well, the faces round a corner of a steep rod's cut did not pair off.
+
 So the order differs from Jackson's in four places: edge–face meetings are found before edge–edge
 ones but placed after face–face (a grazing meeting is placed where the face pair's curve crosses the
 edge, which is better conditioned); vertex–edge incidence is read by distance when curves are split,
@@ -1241,6 +1254,22 @@ The pieces are cut where one would bend through more than a quarter turn or run 
 asymptote, and each is given the parameter in which it starts and ends at unit speed, so the
 parameter is close to arc length and the first derivative is continuous across the double knots.
 The fitted curve remains only where a middle weight would not be positive.
+
+A margin far within half `LINEAR` still parts the branches by far more than itself, as the gap
+between the surfaces grows as the square of the distance: two cylinders of radius r and R that touch
+but for a margin `m` have branches that pass `√(2rm)` or `√(2Rm)` to either side of the point between
+them. A round of 1 mm that leaves its wall at a kink of 1e-5 rad runs 5e-11 mm past a cylinder
+tangent to the wall, and their branches pass 2e-5 mm apart. Bent onto a node between them they are
+within the tolerance of both surfaces all the same, and most often that is the better answer, as no
+two edges then run closer together than the tolerance. But the edge where the wall and the round
+meet crosses one of the branches there, at a vertex the bent one can miss, and a curve not split at
+the vertex leaves the wall's new edge used by one face. No distance tells the two apart beforehand:
+cylinders that do touch, turned and moved off the origin, have margins as large by rounding. So the
+boolean takes the branches to cross, and where that is refused however else it is tried again (seams
+turned, grazing shapes snapped onto one surface) makes one more attempt with `Work::apart`: there a
+node stays only where the branches' nearest points are within half `LINEAR` of it (`ssi::passing`),
+two cylinders of one radius being then as any other two, not two ellipses. An attempt that parts no
+branches, and in which no edge dips between two, ends once the faces are intersected.
 
 A spline surface swept by a steady motion keeps, in a private field, the curve it was swept from
 and the motion ([`geom/steady.rs`](../src/geom/steady.rs)): a line and how fast a point turns about
@@ -3440,6 +3469,10 @@ everywhere, but its triangles must follow the turn, and the normal can turn away
 two ends that face the same way). A chord no longer than the linear deflection is never split for
 its turn alone, so a hair-wide circle keeps its samples well apart. A knot within 1e-9 of the edge's
 parameter range of either end is not a sample point, so rounding cannot crowd samples onto a vertex.
+Nor is a point within reach of a vertex at the edge's end that holds more than `LINEAR`: the edge is
+known no closer than that there, and two that leave the vertex less than a nanometre apart, as at
+the waist where two branches of an intersection pass each other, change sides within it by the
+wobble of their fits.
 Edges that join one pair of vertices with one chord each get a sample at their middle: four faces
 would otherwise use that one segment (two short arcs where two holes' circles cross on a face).
 Chords of one face that cross in its parameter plane, as two edges leaving a point at a hair's angle

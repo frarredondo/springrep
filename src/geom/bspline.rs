@@ -1194,6 +1194,11 @@ pub(super) fn extremes_on_piece(
             }
         }
     }
+    // A slope that changes sign has a root here. One at an end can round past it, and the piece
+    // beyond, whose slope keeps its sign, has none to give.
+    if g0.signum() != g2.signum() && !ss.iter().any(|s| (0.0..=1.0).contains(s)) {
+        ss.push(if g0.abs() < g2.abs() { 0.0 } else { 1.0 });
+    }
     for s in ss {
         let t = lo + s * (hi - lo);
         if (0.0..=1.0).contains(&s) && t > t0 && t < t1 && !out.contains(&t) {
@@ -1205,6 +1210,23 @@ pub(super) fn extremes_on_piece(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_box_of_a_spline_takes_in_an_extreme_at_one_of_its_knots() {
+        // Symmetric about x = 0 with a point, and so a knot, at the crown, where the slope passes
+        // through nothing but for rounding.
+        for i in 0..400 {
+            let (w, h) = (0.3 + 0.017 * i as f64, 1.0 + 0.0031 * i as f64);
+            let half = [(w, 0.0), (0.7 * w, 0.4 * h), (0.31 * w, 0.83 * h)];
+            let left = half.iter().map(|&(x, y)| Vec3::new(-x, y, 0.0));
+            let right = half.iter().rev().map(|&(x, y)| Vec3::new(x, y, 0.0));
+            let points: Vec<Vec3> = left.chain([Vec3::Y * h]).chain(right).collect();
+            let c = BSpline::interpolate(&points).unwrap();
+            let (t0, t1) = c.domain();
+            let top = c.bbox(t0, t1).max.y;
+            assert!((top - h).abs() < 1e-12, "{i}: {top} for {h}");
+        }
+    }
 
     #[test]
     fn a_box_includes_a_corner_and_the_extreme_before_it() {

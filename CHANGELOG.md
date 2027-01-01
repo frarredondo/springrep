@@ -61,6 +61,20 @@ take 0.4. `check` searched each arc's round against every other's, and fitted th
 curves their whole tori meet in, where the rounds themselves lie far apart. Checking
 such a solid by itself is faster likewise.
 
+A cut along a flat wall that touches it, as a quarter round along the wall's
+edge does, is made where the wall runs into a round at a slight kink, as a line
+and an arc do whose ends were rounded to a few decimals. At kinks of about 1e-7
+to 1e-3 rad it was often refused, as were a union and an intersection, with an
+edge that "would be used by 1 faces". The cut's round and the wall's touch there
+but for a small fraction of the tolerance, and their intersection was taken to
+cross itself at that point, where its two branches pass each other up to a few
+tenths of a micron apart. A boolean refused with them crossing is now tried again
+with them passing each other.
+
+A spline's bounding box now takes in an extreme that falls on one of its knots,
+as the crown of a symmetric spline through a point there does: rounding could
+leave the whole bulge out, and a boolean then found nothing that met it.
+
 Copies of a spline surface or of a rational spline curve share its control points, weights
 and knots. Each curve where a boolean crosses two faces holds both their surfaces, and each
 piece of an edge its whole curve, so cutting a wall of many turns took memory as the square

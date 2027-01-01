@@ -9,7 +9,9 @@ use springrep::{
     geom::BSpline,
     loft::{Section, loft},
     math::{Frame, Point3, Transform, Vec2, Vec3},
-    measure, primitive,
+    measure,
+    mesh::{self, MeshOptions},
+    primitive,
     profile::{NamedSegment, Profile, Segment},
     step,
     sweep::extrude,
@@ -485,6 +487,290 @@ fn a_pin_whose_top_just_passes_a_lofts_run_on_still_cuts_its_side() {
     let want = PI * 10.0 / 3.0 * (100.0 + 80.0 + 64.0) - taken;
     let got = measure::volume(&cut);
     assert!((got - want).abs() < 1e-9 * want, "{got} vs {want}");
+}
+
+/// A block `high` high whose wall along y = 0 runs from x = −3.6 to 0 and leaves there into an
+/// upright quarter round of `r`, `k` rad off tangent to it: outward, about a point inside the block,
+/// or `inward`, about one before the wall, down to a foot 3 wide.
+fn round_beside_a_wall(inward: bool, r: f64, k: f64, high: f64) -> Brep {
+    let at = Vec2::new;
+    let (sin, cos) = k.sin_cos();
+    let (centre, side) = (-r * sin, r - r * sin);
+    let line = NamedSegment::line;
+    let quarter = PI / 2.0 - k;
+    let outline = if inward {
+        vec![
+            line(at(-3.6, 0.0), at(0.0, 0.0), "wall"),
+            NamedSegment::arc(at(centre, -r * cos), r, quarter, -quarter, "round"),
+            line(at(side, -r * cos), at(side, -9.0), "side"),
+            line(at(side, -9.0), at(side + 3.0, -9.0), "foot"),
+            line(at(side + 3.0, -9.0), at(side + 3.0, 9.0), "right"),
+            line(at(side + 3.0, 9.0), at(-3.6, 9.0), "back"),
+            line(at(-3.6, 9.0), at(-3.6, 0.0), "left"),
+        ]
+    } else {
+        vec![
+            line(at(-3.6, 0.0), at(0.0, 0.0), "wall"),
+            NamedSegment::arc(at(centre, r * cos), r, -quarter, quarter, "round"),
+            line(at(side, r * cos), at(side, 9.0), "right"),
+            line(at(side, 9.0), at(-3.6, 9.0), "back"),
+            line(at(-3.6, 9.0), at(-3.6, 0.0), "left"),
+        ]
+    };
+    extrude(&Profile::outline(outline), &Frame::WORLD, high, "block").unwrap()
+}
+
+/// Checks the union, difference and intersection of `block` and `tool`, whichever is first, as they
+/// are and also turned where `turns` holds it, against the volume `shared` that they have in common;
+/// and meshes what they give.
+fn assert_share(block: &Brep, tool: &Brep, shared: f64, turns: &[bool], what: &str) {
+    let (b, t) = (measure::volume(block), measure::volume(tool));
+    let axis = Vec3::new(0.3, -0.5, 0.81).unit().unwrap();
+    for &turned in turns {
+        let [mut x, mut y] = [block.clone(), tool.clone()];
+        if turned {
+            let turn = Transform::rotation(Vec3::new(1.0, -2.0, 0.7), axis, 0.97);
+            x.transform(&turn);
+            y.transform(&turn);
+        }
+        for (got, want, op) in [
+            (difference(&x, &y), b - shared, "block less tool"),
+            (difference(&y, &x), t - shared, "tool less block"),
+            (intersection(&x, &y), shared, "shared"),
+            (intersection(&y, &x), shared, "shared, tool first"),
+            (union(&x, &y), b + t - shared, "joined"),
+            (union(&y, &x), b + t - shared, "joined, tool first"),
+        ] {
+            let got = got.unwrap_or_else(|e| panic!("{what}, turned {turned}, {op}: {e}"));
+            let issues = check::check(&got);
+            assert!(
+                issues.is_empty(),
+                "{what}, turned {turned}, {op}: {issues:?}"
+            );
+            let volume = measure::volume(&got);
+            assert!(
+                (volume - want).abs() < 1e-9 * (b + t),
+                "{what}, turned {turned}, {op}: {volume} against {want}"
+            );
+            let meshed = mesh::tessellate(&got, &MeshOptions::new(0.02, 0.2))
+                .unwrap_or_else(|e| panic!("{what}, turned {turned}, {op}, meshed: {e}"));
+            for s in got.solid_ids() {
+                let report = mesh::report(&got, &meshed, s);
+                assert!(report.watertight(), "{what}, turned {turned}, {op}");
+            }
+        }
+    }
+}
+
+/// Kinks at which a round of about 1 mm that leaves a wall runs from 5e-15 to 5e-9 mm past or short
+/// of the plane of the wall: far within the tolerance, though the round crosses that plane again up
+/// to 2e-4 mm from where it leaves it. And a round tangent to the wall.
+const KINKS: [f64; 9] = [0.0, 1e-7, 1e-6, 1e-5, 1e-4, -1e-7, -1e-6, -1e-5, -1e-4];
+
+/// The radii of the upright round and of the cylinder tangent to its wall: either the larger, of
+/// one radius, and a rod so thin that it passes whole through the round.
+const RADII: [(f64, f64); 5] = [
+    (1.0, 3.0),
+    (3.0, 1.0),
+    (1.0, 1.0),
+    (0.2, 2.5),
+    (0.24, 0.075),
+];
+
+#[test]
+fn a_groove_tangent_to_a_wall_runs_on_round_the_corner_past_a_slight_kink() {
+    // The tool's quarter round of `big` about the line y = big, z = 4 touches the wall along z = 4
+    // and takes all of the block below it. Where that line meets the upright edge between the wall
+    // and its round, the two cylinders touch to within k²·r/2, and cross in two branches that pass
+    // k·r to either side of where they are nearest: the edge crosses one of the branches, not the
+    // point between the two.
+    let at = Vec2::new;
+    let along = Frame::new(Vec3::new(-20.0, 0.0, 0.0), Vec3::X, Vec3::Y).unwrap();
+    for (r, big) in RADII {
+        let outline = Profile::outline(vec![
+            NamedSegment::arc(at(big, 4.0), big, PI, PI / 2.0, "round"),
+            NamedSegment::line(at(big, 4.0 - big), at(big, -1.0), "in"),
+            NamedSegment::line(at(big, -1.0), at(-6.0, -1.0), "below"),
+            NamedSegment::line(at(-6.0, -1.0), at(-6.0, 4.0), "out"),
+            NamedSegment::line(at(-6.0, 4.0), at(0.0, 4.0), "above"),
+        ]);
+        let tool = extrude(&outline, &along, 40.0, "tool").unwrap();
+        for k in KINKS {
+            // At y in from the wall the tool is 4 − √(big² − (big − y)²) high and the block runs
+            // from x = −3.6 to the round, and past the round to its side. Over y = t² the roots at
+            // y = 0 are smooth.
+            let (sin, cos) = k.sin_cos();
+            let slice = |t: f64| {
+                let y = t * t;
+                let high = 4.0 - (big * big - (big - y).powi(2)).max(0.0).sqrt();
+                let round = (r * r - (r * cos - y).max(0.0).powi(2)).max(0.0).sqrt();
+                (3.6 - r * sin + round) * high * 2.0 * t
+            };
+            let bend = (r * cos).min(big).sqrt();
+            let shared = simpson(slice, 0.0, bend) + simpson(slice, bend, big.sqrt());
+            let block = round_beside_a_wall(false, r, k, 8.0);
+            assert_share(
+                &block,
+                &tool,
+                shared,
+                &[false, true],
+                &format!("round {r}, tool {big}, kink {k}"),
+            );
+        }
+    }
+}
+
+/// [`rod_through_a_wall`] with the block so high that the rod leaves it through its sides alone.
+fn rod_along_a_wall(inward: bool, r: f64, big: f64, k: f64, angle: f64) -> (Brep, Brep, f64) {
+    let (rise, run) = angle.sin_cos();
+    let reach = (r + 3.0).max(3.6);
+    let half = (reach * rise.abs() + big) / run + 1.0;
+    rod_through_a_wall(inward, r, big, k, angle, half)
+}
+
+/// The block of [`round_beside_a_wall`], twice `half` high, and a rod of radius `big` that touches
+/// its wall halfway up where the round leaves it, from the round's side, its axis parallel to the
+/// wall and `angle` off square to the round's; and the volume the two share.
+fn rod_through_a_wall(
+    inward: bool,
+    r: f64,
+    big: f64,
+    k: f64,
+    angle: f64,
+    half: f64,
+) -> (Brep, Brep, f64) {
+    let (rise, run) = angle.sin_cos();
+    let block = round_beside_a_wall(inward, r, k, 2.0 * half);
+    let axis = Vec3::new(run, 0.0, rise);
+    let middle = Vec3::new(0.0, if inward { -big } else { big }, half);
+    let from = Frame::new(middle - axis * 40.0, axis, Vec3::Y).unwrap();
+    let rod = extrude(&Profile::circle(Vec2::ZERO, 2.0 * big), &from, 80.0, "rod").unwrap();
+    // At y in from the wall, or out, the rod is 2·√(big² − (big − y)²) across, over the cosine of
+    // its angle upright, and the block runs from x = −3.6 to the round or from the round to 3 past
+    // the side. Over y = t² and y = 2·big − t² the roots at the rod's two ends are smooth.
+    let (sin, cos) = k.sin_cos();
+    let slice = |t: f64, y: f64| {
+        let up = (big * big - (big - y).powi(2)).max(0.0).sqrt() / run;
+        let round = (r * r - (r * cos - y).max(0.0).powi(2)).max(0.0).sqrt() - r * sin;
+        let (x0, x1) = if inward {
+            (round, r - r * sin + 3.0)
+        } else {
+            (-3.6, round)
+        };
+        // Where the rod's upper and lower sides pass the block's top or bottom, they stop there:
+        // the integral along x of a side's height between the two is that of a parabola.
+        let slope = rise / run;
+        let side = |x: f64, up: f64| {
+            let z = half + x * slope + up;
+            let top = z.clamp(0.0, 2.0 * half);
+            top * (z - 0.5 * top) / slope
+        };
+        let area = if slope == 0.0 {
+            2.0 * up.min(half) * (x1 - x0)
+        } else {
+            side(x1, up) - side(x0, up) - side(x1, -up) + side(x0, -up)
+        };
+        area * 2.0 * t
+    };
+    let near = |t: f64| slice(t, t * t);
+    let far = |t: f64| slice(t, 2.0 * big - t * t);
+    let bend = r * cos;
+    let (b0, b1) = (
+        bend.min(big).sqrt(),
+        (2.0 * big - bend).clamp(0.0, big).sqrt(),
+    );
+    let end = big.sqrt();
+    let shared = simpson(near, 0.0, b0)
+        + simpson(near, b0, end)
+        + simpson(far, 0.0, b1)
+        + simpson(far, b1, end);
+    (block, rod, shared)
+}
+
+#[test]
+fn a_rod_tangent_to_a_wall_runs_into_the_inward_round_past_a_slight_kink() {
+    for (r, big) in RADII {
+        for k in KINKS {
+            let (block, rod, shared) = rod_along_a_wall(true, r, big, k, 0.0);
+            let what = format!("round {r}, rod {big}, kink {k}");
+            assert_share(&block, &rod, shared, &[false, true], &what);
+        }
+    }
+}
+
+#[test]
+fn a_rod_at_an_angle_to_the_round_cuts_it_past_a_slight_kink() {
+    // Outward from kinks of −1e-7 and −1e-6, and beside a round twice the rod's radius, the branches
+    // where they cross to within the tolerance are held by the vertex on the edge between the wall
+    // and its round, and where they pass each other they are not.
+    for (r, big) in [(2.0, 1.0), (3.0, 3.0), (1.0, 3.0)] {
+        for angle in [5.0, 20.0, -30.0] {
+            for k in [-1e-7, -1e-6, -1e-5, 1e-6, 1e-5, 1e-3] {
+                for (inward, turns) in [(false, &[false][..]), (true, &[false, true])] {
+                    let (block, rod, shared) =
+                        rod_along_a_wall(inward, r, big, k, f64::to_radians(angle));
+                    let what = format!(
+                        "inward {inward}, round {r}, rod {big}, kink {k}, at {angle} degrees"
+                    );
+                    assert_share(&block, &rod, shared, turns, &what);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_steep_rod_shares_its_part_of_a_block_past_a_slight_kink() {
+    // The rod leaves the block, 8 high, through its top and bottom. Its line dips through the round,
+    // and the branches are taken to cross within the dip: with vertices at the dip's two ends as
+    // well, the faces round the block's corner above did not pair off.
+    for (r, big) in [(3.0, 1.5), (3.0, 3.0)] {
+        for angle in [45.0, 55.0, 60.0, 65.0, 70.0, -60.0] {
+            for k in [1e-6, 1.5e-6, 2e-6, 3e-6] {
+                let (block, rod, shared) =
+                    rod_through_a_wall(false, r, big, k, f64::to_radians(angle), 4.0);
+                let all = measure::volume(&block) + measure::volume(&rod);
+                for got in [intersection(&block, &rod), intersection(&rod, &block)] {
+                    let what = format!("round {r}, rod {big}, kink {k}, at {angle} degrees");
+                    let got = got.unwrap_or_else(|e| panic!("{what}: {e}"));
+                    assert!(check::check(&got).is_empty(), "{what}");
+                    let volume = measure::volume(&got);
+                    assert!(
+                        (volume - shared).abs() < 1e-9 * all,
+                        "{what}: {volume} against {shared}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_waist_no_wider_than_the_vertex_at_it_meshes() {
+    // The branches either side of the round's edge pass each other 2·k·r = 2.4e-7 mm apart, within
+    // reach of the one vertex there, where their fits wobble across each other.
+    let along = Frame::new(Vec3::new(-20.0, 0.0, 0.0), Vec3::X, Vec3::Y).unwrap();
+    let block = round_beside_a_wall(true, 1.5, 8e-8, 8.0);
+    let circle = Profile::circle(Vec2::new(-4.8, 4.0), 9.6);
+    let rod = extrude(&circle, &along, 40.0, "rod").unwrap();
+    for got in [difference(&block, &rod), union(&block, &rod)] {
+        let got = got.unwrap();
+        for linear in [0.02, 0.004] {
+            let meshed = mesh::tessellate(&got, &MeshOptions::within(linear)).unwrap();
+            // The rod is higher than the block, and parts two of its corners from the rest.
+            let mut volume = 0.0;
+            for s in got.solid_ids() {
+                let report = mesh::report(&got, &meshed, s);
+                assert!(report.watertight(), "{linear}");
+                volume += report.volume;
+            }
+            let want = measure::volume(&got);
+            assert!(
+                (volume / want - 1.0).abs() < 0.01,
+                "{linear}: {volume} for {want}"
+            );
+        }
+    }
 }
 
 /// Composite Simpson's rule over `[a, b]`.
