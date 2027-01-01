@@ -39,6 +39,11 @@ take 0.4. `check` searched each arc's round against every other's, and fitted th
 curves their whole tori meet in, where the rounds themselves lie far apart. Checking
 such a solid by itself is faster likewise.
 
+An empty intersection or difference with many spline faces is faster, for example of
+a spring that is clear of its sleeve. The boolean examines each vertex of an empty
+result, and it projected each vertex onto each spline face. With this change, it does
+this only for a vertex that is in the box of the face or in the solid.
+
 A fillet or chamfer runs on where both of its edge's faces give way at one vertex
 to planes or cylinders tangent to them, as along the top of a block whose end has
 its edges rounded, down the crease between two of the rounds. A smaller fillet

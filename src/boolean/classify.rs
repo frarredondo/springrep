@@ -8,10 +8,12 @@ use super::{
     csi::{foot, ray_surface, signed_distance},
     domain::{Domain, OnBoundary, Where},
     face_bbox, face_domain,
+    ssi::analytic,
 };
 use crate::{
     geom::Surface,
     math::{Aabb, Point3, Vec3},
+    mesh::bvh::point_gap,
     tol,
     topo::{Brep, FaceId},
 };
@@ -356,9 +358,14 @@ pub(crate) fn material_lost(a: &Brep, b: &Brep, op: Op) -> bool {
         let doms: Vec<Domain> = of.face_ids().map(|f| face_domain(of, f)).collect();
         let faces: Vec<(&Domain, Aabb)> = doms.iter().map(|d| (d, face_bbox(d))).collect();
         points(from).into_iter().any(|p| {
-            doms.iter()
-                .all(|d| signed_distance(&d.surface, p).abs() > tol::LINEAR)
+            let clear = |d: &Domain| signed_distance(&d.surface, p).abs() > tol::LINEAR;
+            // Most points are not in the solid, and a projection onto a spline is slow. Thus a
+            // projection comes before the ray only if the point is in the box of the face.
+            let late =
+                |(d, bb): &(&Domain, Aabb)| !analytic(&d.surface) && point_gap(bb, p) > tol::LINEAR;
+            faces.iter().all(|f| late(f) || clear(f.0))
                 && contains(&faces, p) == Some(inside)
+                && faces.iter().all(|f| !late(f) || clear(f.0))
         })
     };
     match op {

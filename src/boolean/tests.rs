@@ -2697,6 +2697,31 @@ fn an_empty_result_is_refused_only_where_the_solids_share_material() {
     assert!(!material_lost(&a, &crossing, Op::Union));
 }
 
+#[test]
+fn a_point_apart_from_a_solid_is_not_projected_onto_its_splines() {
+    let screw = crate::sweep::Helix {
+        origin: Point3::ZERO,
+        axis: Vec3::Z,
+        rise: 2.0 / TAU,
+        sign: 1.0,
+    };
+    let frame = Frame::new(Point3::ZERO, -Vec3::Y, Vec3::X).unwrap();
+    let wire = Profile::circle(Vec2::new(5.0, 0.0), 1.0);
+    let coil = crate::sweep::helix(&wire, &frame, &screw, TAU, "coil").unwrap();
+    let above = block([0.0, 0.0, 9.0], [1.0, 1.0, 10.0]);
+    // The debug text of a spline surface contains its caches, and a projection fills them.
+    let kept = || -> Vec<String> {
+        let faces = coil.face_ids().map(|f| coil.face(f));
+        faces.map(|f| format!("{:?}", f.surface)).collect()
+    };
+    for f in coil.face_ids() {
+        face_domain(&coil, f);
+    }
+    let before = kept();
+    assert!(!classify::material_lost(&above, &coil, Op::Intersection));
+    assert!(kept() == before);
+}
+
 // A graze places several meetings along a tube's seam, then gives them
 // its reach. Dropping the pieces between them must not shorten the seam.
 #[test]
