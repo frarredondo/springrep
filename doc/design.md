@@ -462,6 +462,11 @@ used to pass: a 90° revolve cut by its copy moved 1e-3 or 1e-5 mm along `x` lea
 edge 5e-8 (5e-12) mm from the original's inner wall, a face it shares no edge with, so the result
 touches itself there.
 
+The box of a face on a sphere or a torus holds the whole surface at first, which costs nothing to
+find, and only where that meets another face's are the two faces' own worked out. The rounds of a
+rim of 48 arcs lie on tori that all cross, though each round comes near none but those beside it,
+and the curves two tori meet in, fitted all the way round, took a second for each such rim.
+
 The checker settles the sign of a solid's volume without the integral where a ray does, and
 reports what the integral alone would. For a solid of one shell whose faces are all joined through
 partner coedges, no edge used by more than two, a ray leaves the middle of an edge along the sum of

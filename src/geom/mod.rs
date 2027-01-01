@@ -15,6 +15,8 @@ mod surface;
 
 pub use bspline::BSpline;
 pub use curve::{Circle, Curve, Ellipse, Line};
+#[cfg(test)]
+pub(crate) use intersection::sampled;
 pub use intersection::{IntersectionCurve, UvPair};
 pub(crate) use intersection::{QUARTERS, SHORT_BRANCH};
 pub(crate) use intersection::{

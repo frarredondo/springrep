@@ -730,6 +730,18 @@ fn onto_side(uv: &mut Vec2, from: Vec2, lines: &[Vec<(f64, bool)>; 2]) {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many points this thread's sampled fits have asked for.
+    static SAMPLED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// How many points this thread's sampled fits have asked for.
+#[cfg(test)]
+pub(crate) fn sampled() -> usize {
+    SAMPLED.get()
+}
+
 /// Fitting is internal: a failure in it is numerical, not the caller's input.
 fn numerical(e: Error) -> Error {
     match e {
@@ -1551,7 +1563,11 @@ impl IntersectionCurve {
         let gap = |p: Point3| distance_to(&a, p).max(distance_to(&b, p));
         let mut known: HashMap<u64, Point3> = HashMap::default();
         let mut exact = |s: f64, near: Option<Point3>| {
-            *known.entry(s.to_bits()).or_insert_with(|| sample(s, near))
+            *known.entry(s.to_bits()).or_insert_with(|| {
+                #[cfg(test)]
+                SAMPLED.with(|n| n.set(n.get() + 1));
+                sample(s, near)
+            })
         };
         for _ in 0..24 {
             let mut pts: Vec<Point3> = Vec::with_capacity(ss.len());

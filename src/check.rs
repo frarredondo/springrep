@@ -2935,6 +2935,14 @@ fn crossings_filtered(
             }
         }
     };
+    // The box found so far of a face on a sphere or a torus holds the whole surface, of which a
+    // round's face along a few degrees of an arc fills little: the rounds of a rim of many arcs
+    // would each be searched against every other, and the curves two tori meet in, fitted all the
+    // way round them, cost thousands of times what the faces' own boxes do.
+    let own_box = |i: usize| match b.face(faces[i]).surface {
+        Surface::Sphere(_) | Surface::Torus(_) => padded_box(measure::face_box(b, faces[i])),
+        _ => boxes[i],
+    };
     let pair_state = |i: usize, j: usize| -> PairState {
         let (fa, fb) = (faces[i], faces[j]);
         if only_involving.is_some_and(|mf| !mf.contains(&fa) && !mf.contains(&fb))
@@ -2949,6 +2957,9 @@ fn crossings_filtered(
             return PairState::Skip;
         }
         let (sa, sb) = (&b.face(fa).surface, &b.face(fb).surface);
+        if !boxes_meet(&own_box(i), &own_box(j)) {
+            return PairState::Skip;
+        }
         // Found apart by an earlier check's edges, though not clear: searched again where the
         // curves the surfaces meet in may be known, and otherwise left open.
         let taken = ma.apart.lock().is_ok_and(|s| s.contains(&mb.id));
@@ -6166,6 +6177,38 @@ mod tests {
         assert!(ts[0] > 0.005 && ts[0] < 0.035 && ts[1] > 0.035 && ts[1] < 0.06);
         for t in ts {
             assert!((c.eval(t).z - z).abs() < 1e-12);
+        }
+    }
+
+    #[test]
+    fn the_rounds_of_a_rim_of_many_arcs_are_each_searched_against_those_beside_it() {
+        use crate::profile::{NamedSegment, Profile};
+        // A disc 3 thick whose rim is `n` equal arcs of radius 10, each about a point 2 from the
+        // middle on the other side of it, so they meet at slight corners, its top rounded 0.25.
+        // The rounds are tori whose centers' circles, of radius 9.75 about points at most 4 apart,
+        // all cross, though each round touches none but those beside it.
+        let mut each = None;
+        for n in [36, 72] {
+            let (radius, off, half) = (10.0, 2.0, PI / n as f64);
+            let corner = (radius * radius - (off * half.sin()).powi(2)).sqrt() - off * half.cos();
+            let angle = 2.0 * (corner * half.sin() / radius).asin();
+            let arcs = (0..n).map(|i| {
+                let towards = 2.0 * half * i as f64;
+                let about = Vec2::new(towards.cos(), towards.sin()) * -off;
+                NamedSegment::arc(about, radius, towards - 0.5 * angle, angle, "arc")
+            });
+            let outline = Profile::outline(arcs.collect());
+            let disc = crate::sweep::extrude(&outline, &at(0.0, 0.0, 0.0), 3.0, "d").unwrap();
+            let before = crate::geom::sampled();
+            let mut b = crate::blend::fillet(&disc, &[("d.end", "d.arc")], 0.25, "r").unwrap();
+            // Turned, its faces keep nothing of the check the fillet made.
+            b.transform(&crate::math::Transform::rotation(Vec3::ZERO, Vec3::X, 0.3));
+            assert_eq!(check(&b), []);
+            // Both fit the curves of each two rounds beside each other: as many as the arcs, not
+            // as their pairs.
+            let points = crate::geom::sampled() - before;
+            let most = 5 * n * *each.get_or_insert(points / n) / 4;
+            assert!(points <= most, "{n} arcs: {points} points against {most}");
         }
     }
 

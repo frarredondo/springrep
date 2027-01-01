@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+Filleting a rim of many arcs that meet at slight corners, as round the grip of a
+knob, is 3 to 35 times faster from 16 arcs up: 72 arcs took about seven seconds and
+take 0.4. `check` searched each arc's round against every other's, and fitted the
+curves their whole tori meet in, where the rounds themselves lie far apart. Checking
+such a solid by itself is faster likewise.
+
 ## 2.7.0
 
 STEP export now rotates non-slit `EDGE_LOOP`s that omit degenerate pole edges to
