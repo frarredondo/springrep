@@ -237,11 +237,15 @@ impl Out {
             self.arc(f, (t0, m), (k0, End::Split(h0)), (a, b))?;
             return self.arc(f, (m, t1), (End::Split(h0), k1), (a, b));
         }
-        let corr = |k: End| match k {
+        // A turn's angle is a root found to rounding, so the member there may still have a squared
+        // half chord of a few units in the last place of the radii's squares, positive or negative:
+        // half a chord of 1e-7 mm or more, which would part the two branches at their common end.
+        // It is taken out as a node's is, and both branches end on the turn's point.
+        let corr = |k: End, t: f64| match k {
             End::Node(h2) | End::Split(h2) => h2,
-            End::Turn => 0.0,
+            End::Turn => f.chord(t).2,
         };
-        let (c0, c1) = (corr(k0), corr(k1));
+        let (c0, c1) = (corr(k0, t0), corr(k1, t1));
         let theta = |s: f64| match (k0, k1) {
             (End::Turn, _) => t0 + (t1 - t0) * (1.0 - (0.5 * PI * s).cos()),
             (_, End::Turn) => t0 + (t1 - t0) * (0.5 * PI * s).sin(),
@@ -1002,6 +1006,26 @@ mod tests {
                 pts.iter().any(|p| p.dist(Vec3::new(4.0, y, 0.0)) < 1e-9),
                 "{pts:?}"
             );
+        }
+        // Each lobe's two branches end on one point there, for any ratio of the radii: the meridian
+        // found tangent is so only to rounding, and its chord there can be over the tolerance long.
+        for (major, minor) in [(4.0, 2.0), (3.0, 2.0), (8.0, 2.0), (5.0, 3.0), (6.0, 1.0)] {
+            let t = Surface::Torus(Torus {
+                frame: Frame::WORLD,
+                major,
+                minor,
+            });
+            let node = Vec3::new(major - minor, 0.0, 0.0);
+            for other in [
+                plane(node.to_array(), [1.0, 0.0, 0.0]),
+                sphere([major + 0.25 * minor, 0.0, 0.0], 1.25 * minor),
+            ] {
+                let (cs, pts) = meet(&t, &other);
+                assert_eq!((cs.len(), pts.len()), (4, 3));
+                for e in cs.iter().flat_map(ends) {
+                    assert!(pts.iter().any(|p| p.dist(e) <= 1e-12), "{e:?} {pts:?}");
+                }
+            }
         }
         // A plane tilted 0.1 across the top of the tube cuts a loop off each side of it.
         let (cs, _) = meet(&t, &plane([0.0, 0.0, 1.0], [-0.1, 0.0, 1.0]));

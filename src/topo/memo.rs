@@ -353,6 +353,9 @@ mod tests {
             ("add_loop", |b| {
                 let _ = b.add_loop(FaceId::at(0), Vec::new());
             }),
+            ("add_vertex_loop", |b| {
+                let _ = b.add_vertex_loop(FaceId::at(0), VertexId::at(0), crate::math::Vec2::ZERO);
+            }),
             ("add_shell", |b| {
                 let _ = b.add_shell(Vec::new());
             }),

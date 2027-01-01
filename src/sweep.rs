@@ -1113,6 +1113,15 @@ pub(crate) fn sheets(b: &Brep, faces: &[FaceId]) -> Vec<Vec<FaceId>> {
     out
 }
 
+/// `sheets`, each closed, as those that bound the solid from outside and those that bound a void,
+/// each in its order: a void's faces look into it, and enclose a negative volume.
+fn by_sense(b: &Brep, sheets: Vec<Vec<FaceId>>) -> (Vec<Vec<FaceId>>, Vec<Vec<FaceId>>) {
+    let alone = sheets.len() == 1;
+    sheets
+        .into_iter()
+        .partition(|sheet| alone || crate::measure::enclosed_volume_sign(b, sheet) > 0.0)
+}
+
 /// A segment's turned face, if it sweeps one, and its coedges on the rings at its start and end.
 type TurnedFace = Option<(FaceId, Option<CoedgeId>, Option<CoedgeId>)>;
 
@@ -1592,8 +1601,19 @@ fn revolve_prepared(
         // The caps join every face into one shell; a whole turn makes a shell of each loop, the
         // outline's bounding the solid and each hole's a void.
         let mut shells: Vec<Vec<FaceId>> = Vec::new();
+        let mut outer = 1;
         if full {
-            shells.extend(loops_faces);
+            // An outline that leaves the axis more than once comes apart into sheets that share
+            // the points there at most: the solid's skin, and a cavity on the axis.
+            let every: Vec<FaceId> = loops_faces.iter().flatten().copied().collect();
+            let apart = sheets(&b, &every);
+            if apart.len() == loops_faces.len() {
+                shells.extend(loops_faces);
+            } else {
+                let (skins, voids) = by_sense(&b, apart);
+                outer = skins.len();
+                shells.extend(skins.into_iter().chain(voids));
+            }
         } else {
             shells.push(
                 faces
@@ -1603,20 +1623,17 @@ fn revolve_prepared(
             );
         }
         let shell_ids: Vec<_> = shells.into_iter().map(|f| b.add_shell(f)).collect();
-        b.add_solid(shell_ids);
+        b.add_solid_of(shell_ids, outer);
         return Ok(b);
     }
     faces.extend(loops_faces.into_iter().flatten());
-    // A sheet bounds the solid from outside where it has a face of a chain round the outside of
-    // the region, and a void otherwise: only a whole turn leaves a void.
-    let outside: Vec<FaceId> = caps
-        .iter()
-        .flat_map(|cap| cap[0].iter())
-        .filter_map(|&(l, i)| side[l][i].map(|(f, _, _)| f))
-        .collect();
-    let (outer, voids): (Vec<Vec<FaceId>>, Vec<Vec<FaceId>>) = sheets(&b, &faces)
-        .into_iter()
-        .partition(|sheet| !full || sheet.iter().any(|f| outside.contains(f)));
+    // Only a whole turn leaves a void.
+    let sheets = sheets(&b, &faces);
+    let (outer, voids) = if full {
+        by_sense(&b, sheets)
+    } else {
+        (sheets, Vec::new())
+    };
     let count = outer.len();
     let shell_ids: Vec<_> = outer
         .into_iter()
@@ -1862,6 +1879,15 @@ impl RevolutionBuilder {
                         loops.sort_by(|x, y| y.0.total_cmp(&x.0));
                         for (_, c) in loops {
                             b.add_loop(face, vec![c]);
+                        }
+                        // A disk closed over the axis has the point there inside it. Where the
+                        // profile runs on from that point off the axis, as at the tip of a cavity
+                        // that reaches this face, the next face touches the disk there.
+                        for (idx, next) in [(j, j), (i, (i + k - 1) % k)] {
+                            let closed = corners == k || (idx != 0 && idx != k);
+                            if closed && rings[idx].is_none() && !on_axis_seg[next] {
+                                b.add_vertex_loop(face, v0[idx], plane_uv(pf, pts[idx]));
+                            }
                         }
                     } else {
                         let c1 = s.curve.transformed(&turn);

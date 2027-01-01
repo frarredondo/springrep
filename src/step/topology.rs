@@ -21,7 +21,7 @@ use crate::{
     math::{Frame, Point3, Transform, Vec2, Vec3},
     sew::face::{self, Side, gap_is_pole, pole_free},
     tol,
-    topo::{Brep, CoedgeSpec, EdgeId, FaceId, PCurve, ShellId, SolidId, VertexId, project_on},
+    topo::{Brep, EdgeId, FaceId, PCurve, ShellId, SolidId, VertexId, project_on},
 };
 
 fn bad<T>(id: u64, what: &str) -> Result<T> {
@@ -1742,16 +1742,7 @@ impl Builder {
                 pcurve: None,
             }];
             shift_into(surface, &mut at, lo, hi);
-            let edge = self.b.add_degenerate_edge(v, (0.0, 1.0));
-            let spec = CoedgeSpec {
-                edge,
-                reversed: false,
-                pcurve: PCurve::Affine {
-                    origin: at[0].uvs[0],
-                    dir: Vec2::ZERO,
-                },
-            };
-            self.b.add_loop(face, vec![spec]);
+            self.b.add_vertex_loop(face, v, at[0].uvs[0]);
         }
         Ok(())
     }

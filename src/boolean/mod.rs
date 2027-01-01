@@ -839,6 +839,9 @@ struct Work<'a> {
     met: Vec<(usize, usize, usize)>,
     /// The vertices where two faces' surfaces meet at an isolated point, as two balls touch.
     touch_points: Vec<usize>,
+    /// Each input vertex an edge of one solid ends at on a face of the other, with that face: as
+    /// a box's corner or a cone's apex rests on a wall.
+    corners: Vec<(usize, usize)>,
     /// Vertices a hit made where it was found, on no intersection curve: anywhere in the band
     /// where its edge grazes the face, as far from where they stand as the meeting fixes them.
     unplaced: HashMap<usize, f64>,
@@ -1245,6 +1248,7 @@ impl<'a> Work<'a> {
             inputs: 0,
             met: Vec::new(),
             touch_points: Vec::new(),
+            corners: Vec::new(),
             unplaced: HashMap::default(),
             meetings: HashMap::default(),
             near: None,
@@ -2260,6 +2264,8 @@ impl<'a> Work<'a> {
             }
             if h.sine <= tol::TANGENT {
                 self.met.push((v, h.base, h.face));
+            } else if [self.bases[h.base].v0, self.bases[h.base].v1].contains(&Some(v)) {
+                self.corners.push((v, h.face));
             }
             placed.push((h, v));
         }
@@ -4364,16 +4370,39 @@ impl<'a> Work<'a> {
         Ok(kept)
     }
 
+    /// The vertices of [`Work::corners`] at which no curve runs on through the face there, neither
+    /// a cut nor an edge lying on it: the points where a corner alone meets a face.
+    fn resting_corners(&self) -> Vec<usize> {
+        if self.corners.is_empty() {
+            return Vec::new();
+        }
+        let mut met: HashSet<(usize, usize)> = HashSet::default();
+        let mut ends = |pi: usize, f: usize| {
+            let piece = &self.pieces[pi];
+            met.extend([(piece.v0, f), (piece.v1, f)]);
+        };
+        for (pi, fs) in self.cut_faces.iter().enumerate() {
+            fs.iter().for_each(|&f| ends(pi, f));
+        }
+        for &(bi, f) in &self.on_face {
+            self.base_pieces[bi].iter().for_each(|&pi| ends(pi, f));
+        }
+        let resting = self.corners.iter().filter(|c| !met.contains(c));
+        resting.map(|c| c.0).collect()
+    }
+
     /// Gives each kept face a vertex loop where the result touches it at a point inside it: where
-    /// another kept face meets it at an isolated point, as two balls touch, or an edge of the
-    /// result runs tangent to it, as a rim touching a plane does. The point is then a vertex both
-    /// sides share, which joins them into one solid. The loops' pieces are added to `geoms`.
+    /// another kept face meets it at an isolated point, as two balls touch, an edge of the result
+    /// runs tangent to it, as a rim touching a plane does, or a corner of the result rests on it.
+    /// The point is then a vertex both sides share, which joins them into one solid. The loops'
+    /// pieces are added to `geoms`.
     fn touch_loops(&self, kept: &mut [OutFace], geoms: &mut Vec<PieceGeom>) {
         let touch: BTreeSet<usize> = self
             .touch_points
             .iter()
             .copied()
             .chain(self.met.iter().map(|m| m.0))
+            .chain(self.resting_corners())
             .collect();
         for v in touch {
             let p = self.pool[v];

@@ -440,8 +440,8 @@ mod tests {
     // leaning in by random angles, most far enough to close their tops: wherever the draft is built
     // outright, it has the volume its sections give, and it is the solid the general way follows
     // the faces to, where that gets there. The general way may leave an edge split in two along
-    // one line, and fails now and then where the faces' meetings change in an order it cannot
-    // follow; the solid built outright is the one the module proves.
+    // one line, and now and then cuts the draft out, or fails, where the faces' meetings change in
+    // an order it cannot follow; the solid built outright is the one the module proves.
     #[test]
     fn drafts_built_outright_match_their_sections_and_the_followed_ones() {
         let mut state = 0x5eed_d4af_u64;
@@ -502,10 +502,21 @@ mod tests {
             let Ok(slow) = general(|| draft(&b, &faces, &frame, angle)) else {
                 continue;
             };
-            followed += 1;
             let names =
                 |s: &Brep| -> Vec<_> { s.face_ids().map(|f| s.face(f).names.clone()).collect() };
-            assert_eq!(names(&fast), names(&slow));
+            let close = |a: f64, b: f64| (a - b).abs() <= 1e-9 * b;
+            let (mut ours, mut theirs) = (names(&fast), names(&slow));
+            if ours != theirs {
+                // Where the faces cannot be followed the draft is cut out, its faces in the order
+                // the cut makes them.
+                ours.sort();
+                theirs.sort();
+                assert_eq!(ours, theirs);
+                assert!(close(measure::volume(&slow), got));
+                assert!(close(measure::area(&slow), measure::area(&fast)));
+                continue;
+            }
+            followed += 1;
             let count = |s: &Brep| (s.edge_ids().count(), s.vertex_ids().count());
             let ((fe, fv), (se, sv)) = (count(&fast), count(&slow));
             if (fe, fv) == (se, sv) {
@@ -516,7 +527,6 @@ mod tests {
                     se > fe && se - fe == sv - fv,
                     "{trial}: {fe}, {fv} against {se}, {sv}"
                 );
-                let close = |a: f64, b: f64| (a - b).abs() <= 1e-9 * b;
                 assert!(close(measure::volume(&slow), got));
                 assert!(close(measure::area(&slow), measure::area(&fast)));
             }

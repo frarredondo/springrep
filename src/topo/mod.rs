@@ -328,6 +328,21 @@ impl Brep {
         lp
     }
 
+    /// Gives `face` a vertex loop ([`Brep::is_vertex_loop`]) at vertex `v`, a point inside it at
+    /// the parameters `uv`.
+    pub(crate) fn add_vertex_loop(&mut self, face: FaceId, v: VertexId, uv: Vec2) -> LoopId {
+        let edge = self.add_degenerate_edge(v, (0.0, 1.0));
+        let spec = CoedgeSpec {
+            edge,
+            reversed: false,
+            pcurve: PCurve::Affine {
+                origin: uv,
+                dir: Vec2::ZERO,
+            },
+        };
+        self.add_loop(face, vec![spec])
+    }
+
     pub(crate) fn add_shell(&mut self, faces: Vec<FaceId>) -> ShellId {
         self.changed();
         let id = ShellId::at(self.shells.len());

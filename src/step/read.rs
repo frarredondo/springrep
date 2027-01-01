@@ -66,7 +66,8 @@ pub struct Import {
     /// One entry per placed solid kept as the file has it, with local tolerances, in placement
     /// order.
     pub tolerant: Vec<Tolerant>,
-    /// Every place a placed solid passes through or touches itself, in placement order. Such a
+    /// Every place a placed solid passes through or touches itself, in placement order, but for a
+    /// contact the solid holds: along an edge, at a vertex, or where a vertex rests on a face. Such a
     /// solid is kept as the file has it: an imported mesh stitched with folds microns deep is still
     /// the part, and other systems keep it too.
     pub crossed: Vec<Crossed>,
@@ -1057,7 +1058,7 @@ pub(super) fn read_in(
     keys.sort_unstable();
     keys.dedup();
     ctx.poll()?;
-    let built = build_all(ctx, &file, &keys, options.strict)?;
+    let mut built = build_all(ctx, &file, &keys, options.strict)?;
     let mut out = Brep::new();
     let mut healed = Vec::new();
     let mut tolerant = Vec::new();
@@ -1075,13 +1076,23 @@ pub(super) fn read_in(
     let mut vertex_sources = Vec::new();
     for pl in ctx.counting(Stage::Checking, placements.into_iter()) {
         ctx.poll()?;
+        let found = match built.get_mut(&pl.key()) {
+            Some(Ok(solid)) => crossings
+                .entry(pl.key())
+                .or_insert_with(|| {
+                    let found = check::self_crossings(&solid.0);
+                    if hold_resting(&mut solid.0, &found) {
+                        check::self_crossings(&solid.0)
+                    } else {
+                        found
+                    }
+                })
+                .clone(),
+            _ => Vec::new(),
+        };
         match &built[&pl.key()] {
             Err(e) => rejected.push(format!("#{}: {e}", pl.solid)),
             Ok((b, names, (edges, vertices), heal, stated, turned)) => {
-                let found = crossings
-                    .entry(pl.key())
-                    .or_insert_with(|| check::self_crossings(b))
-                    .clone();
                 if options.strict {
                     if let Some(own) = found.iter().find(|x| x.a == x.b) {
                         rejected.push(format!(
@@ -1537,6 +1548,25 @@ fn build_all(ctx: &Ctx, file: &File, keys: &[Key], strict: bool) -> Result<HashM
     // stays canceled, so this poll returns the cancel rather than a read missing that solid.
     ctx.poll()?;
     Ok(built)
+}
+
+/// Gives each face of `b` a vertex loop at each vertex of the solid that only rests on it, of the
+/// places `found` where its faces meet. A file writes a solid that touches itself as the manifold
+/// boundary of its interior, where nothing says that a corner of one part of it lies on a face of
+/// another; the kernel holds such a contact as a point of the face ([`Brep::is_vertex_loop`]), as
+/// it joins the vertices and edges a file writes apart. Whether there were any.
+fn hold_resting(b: &mut Brep, found: &[check::SelfCrossing]) -> bool {
+    let mut resting: Vec<_> = found
+        .iter()
+        .filter(|x| x.a != x.b)
+        .flat_map(|x| check::resting_vertices(b, x.a, x.b))
+        .collect();
+    resting.sort_by_key(|r| (r.1, r.0));
+    resting.dedup_by_key(|r| (r.1, r.0));
+    for &(v, f, uv) in &resting {
+        b.add_vertex_loop(f, v, uv);
+    }
+    !resting.is_empty()
 }
 
 /// The names a face this kernel wrote carries: `feature.face` entries joined by `;`.

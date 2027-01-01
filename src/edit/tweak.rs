@@ -98,6 +98,8 @@ fn clear_of_contacts<'a>(b: &Brep, faces: impl IntoIterator<Item = &'a FaceId>) 
 /// outward normal turned towards the plane's normal: positive angles narrow the part along it.
 /// A complete elliptic extrusion with square ends can be drafted along its axis. Its wall
 /// becomes two ruled spline faces carrying the wall's names, split at the major axis.
+/// A planar face tilted into a hole it did not meet trims the hole, which notches it: the result
+/// is the part cut by the tilted plane.
 pub fn draft(b: &Brep, faces: &[FaceId], neutral: &Frame, angle: f64) -> Result<Brep> {
     let hinged = faces.iter().map(|&f| (f, neutral));
     drafted(b, hinged, neutral.z, angle, Some(neutral))
@@ -227,8 +229,19 @@ fn drafted<'a>(
         {
             return Ok(out);
         }
-        through::through(&Ctx::NONE, b, &paths)
-            .map(|(out, _)| out)
+        let followed = through::through(&Ctx::NONE, b, &paths).map(|(out, _)| out);
+        // A plane tilted into a hole it did not meet is notched there, which no move followed from
+        // face to face makes: what lies past it is cut off instead.
+        followed
+            .or_else(|r| {
+                if !cones.is_empty() || !angle.is_finite() || angle.abs() >= FRAC_PI_2 {
+                    return Err(r);
+                }
+                match common {
+                    Some(neutral) => sliced::drafted(b, &moved, neutral, angle),
+                    None => sliced::sliced(b, &moved),
+                }
+            })
             .map_err(|_| e)
     })
 }
@@ -283,7 +296,8 @@ fn planes_or_faces_in(ctx: &Ctx, b: &Brep, moved: &HashMap<FaceId, Frame>) -> Re
 
 /// `b` with each face of `by` moved that far along its outward normal, onto its offset surface;
 /// empty where every face closes on the way. A planar end moving inward
-/// between perpendicular walls can split as it crosses a hole.
+/// between perpendicular walls can split as it crosses a hole. A hole widened between
+/// supporting planes can break out through a side or into another hole.
 #[allow(clippy::disallowed_types)]
 pub fn offset_faces(b: &Brep, by: &std::collections::HashMap<FaceId, f64>) -> Result<Brep> {
     super::twins::offset_faces(&Ctx::NONE, b, by)
@@ -405,6 +419,7 @@ fn slabbed(ctx: &Ctx, b: &Brep, by: &HashMap<FaceId, f64>) -> Result<Brep> {
         let n = s.normal(uv.x, uv.y);
         if b.face(f).reversed { -n } else { n }
     };
+    let mut broken = false;
     let mut classified: Option<(HashSet<EdgeId>, HashSet<EdgeId>)> = None;
     for e in b.edge_ids() {
         if !active_mask[e.index()] {
@@ -512,6 +527,13 @@ fn slabbed(ctx: &Ctx, b: &Brep, by: &HashMap<FaceId, f64>) -> Result<Brep> {
                 outside(p + n * d)
                     && (!whole || (1..8).any(|j| !outside(p + n * (d * j as f64 / 8.0))))
             });
+            // A hole widened out past the outline of the plane it opens in, or into another hole
+            // there, breaks out. Where all of the solid lies on one side of that plane, nothing
+            // the hole reaches runs on past the slab's side, so the slab takes what the hole does.
+            if past && whole && d < 0.0 && opens_in_support(b, stays, e) {
+                broken = true;
+                continue;
+            }
             if past && !shoulder.is_some_and(|edges| edges.contains(&e)) {
                 return Err(Error::InvalidInput(
                     "a face moved past the face it meets".into(),
@@ -541,7 +563,43 @@ fn slabbed(ctx: &Ctx, b: &Brep, by: &HashMap<FaceId, f64>) -> Result<Brep> {
         return Ok(grown);
     }
     let cut = crate::boolean::twins::union_all_in(ctx, &cut.iter().collect::<Vec<_>>())?;
-    crate::boolean::twins::difference_in(ctx, &grown, &cut)
+    let out = crate::boolean::twins::difference_in(ctx, &grown, &cut)?;
+    if broken && !by.iter().any(|(&f, &d)| reaches(b, f, d, &out)) {
+        return invalid("a hole widened past the whole of the solid");
+    }
+    Ok(out)
+}
+
+/// Whether edge `e` of the planar face `f` is on the rim of a hole in it, and all of the solid
+/// lies on the inner side of `f`'s plane.
+fn opens_in_support(b: &Brep, f: FaceId, e: EdgeId) -> bool {
+    let face = b.face(f);
+    let Some(fr) = plane_of(&face.surface) else {
+        return false;
+    };
+    let n = if face.reversed { -fr.z } else { fr.z };
+    face.loops[1..].iter().any(|&lp| {
+        let coedges = &b.lp(lp).coedges;
+        coedges.iter().any(|&c| b.coedge(c).edge == e)
+    }) && crate::measure::extent(b, n).1 <= n.dot(fr.origin) + tol::LINEAR
+}
+
+/// Whether some face of `out` lies where face `f` of `b` does once moved `d`.
+fn reaches(b: &Brep, f: FaceId, d: f64, out: &Brep) -> bool {
+    let face = b.face(f);
+    let natural = if face.reversed { -d } else { d };
+    out.face_ids().any(|g| {
+        let h = out.face(g);
+        if !h.names.is_superset(&face.names) {
+            return false;
+        }
+        let Some(uv) = crate::boolean::face_domain(out, g).interior_point() else {
+            return false;
+        };
+        let p = h.surface.eval(uv.x, uv.y);
+        let off = crate::boolean::csi::signed_distance(&face.surface, p);
+        (off - natural).abs() <= 2.0 * tol::LINEAR
+    })
 }
 
 /// A full annular shoulder moving into a coaxial round groove. The
@@ -2891,6 +2949,7 @@ fn keep_memos() -> bool {
 
 mod elliptic;
 mod meeting;
+mod sliced;
 #[cfg(test)]
 mod tests;
 mod through;

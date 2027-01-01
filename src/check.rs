@@ -502,6 +502,67 @@ fn depth(b: &Brep, fa: FaceId, fb: FaceId) -> f64 {
     above.min(below)
 }
 
+/// The vertices of either of two faces that lie inside the other, each with the face it lies in
+/// and its place there in the face's parameters, where the two meet at those points alone and
+/// touch there, as a cone's tip rests on a wall; empty where they meet anywhere else. The faces
+/// are searched as two that share the vertices
+/// are: then no edge of either may meet the other, nor a curve of their surfaces' intersection
+/// run inside both. The faces round such a vertex are a fan that leaves the other face to one side
+/// of it, all of it, as two that follow each other round it share an edge.
+pub(crate) fn resting_vertices(b: &Brep, fa: FaceId, fb: FaceId) -> Vec<(VertexId, FaceId, Vec2)> {
+    let vertices = |f: FaceId| {
+        let mut out: Vec<VertexId> = Vec::new();
+        for &lp in &b.face(f).loops {
+            for &c in &b.lp(lp).coedges {
+                out.extend([b.coedge_start(c), b.coedge_end(c)]);
+            }
+        }
+        out.sort();
+        out.dedup();
+        out
+    };
+    let (mut va, mut vb) = (vertices(fa), vertices(fb));
+    let domains = Domains::new(b);
+    let mut resting: Vec<(VertexId, FaceId, Vec2)> = Vec::new();
+    for (vs, f, own) in [(&va, fb, &vb), (&vb, fa, &va)] {
+        let s = &b.face(f).surface;
+        resting.extend(
+            vs.iter()
+                .filter(|v| !own.contains(v))
+                .map(|&v| (v, b.vertex(v).point))
+                .filter(|&(_, p)| gap(s, p) <= tol::LINEAR)
+                .filter_map(|(v, p)| match domains.of(f).locate(p) {
+                    Where::Inside(uv) => Some((v, f, uv)),
+                    _ => None,
+                }),
+        );
+    }
+    if resting.is_empty() {
+        return resting;
+    }
+    va.extend(resting.iter().map(|r| r.0));
+    vb.extend(resting.iter().map(|r| r.0));
+    let mut cache = PairCache::default();
+    for (x, y, own) in [(fa, fb, &vb), (fb, fa, &va)] {
+        let bound = cache.face_box(b, y);
+        for &lp in &b.face(x).loops {
+            for &c in &b.lp(lp).coedges {
+                let e = b.coedge(c).edge;
+                if edge_meets_face(b, e, y, &bound, own, &mut cache).is_some() {
+                    return Vec::new();
+                }
+            }
+        }
+    }
+    let vs = (va.as_slice(), vb.as_slice());
+    let crossed = match hidden_crossing(b, (fa, fb), vs, &[], &mut cache) {
+        Hidden::Clear => false,
+        Hidden::At(_) => true,
+        Hidden::Unknown => crossing_from_shared_vertex(b, (fa, fb), vs, &mut cache).is_some(),
+    };
+    if crossed { Vec::new() } else { resting }
+}
+
 /// Checks each solid of `b` on its own, as separate parts that may touch one another: a STEP
 /// assembly's placed solids, where a part seated on a board shares the board's corners within
 /// the tolerance. Within any one solid it finds everything [`check`] does.
@@ -3704,6 +3765,44 @@ mod tests {
     use crate::geom::{BSpline, IntersectionCurve, Plane};
     use crate::math::{Frame, Vec3};
     use std::f64::consts::{FRAC_PI_2, PI};
+
+    /// A box with a corner at (1, 2, 2) of the ball of radius 3 and no vertex shared there. Going
+    /// out of the ball, each of the corner's three faces only rests on it. Going down z instead,
+    /// the face x = 1 meets the ball along an arc of y² + z² = 8, and the face y = 2 along one of
+    /// x² + z² = 5, that leave the corner inside the face: there the two cross, and nothing is said
+    /// to rest.
+    #[test]
+    fn a_corner_rests_on_a_ball_only_where_its_faces_stay_out_of_it() {
+        let faces = |frame: &Frame| {
+            let mut b = crate::primitive::sphere(&Frame::WORLD, 3.0, "s").unwrap();
+            let c = crate::primitive::block(frame, Vec3::new(1.0, 1.0, 1.0), "b").unwrap();
+            b.append(&c);
+            b
+        };
+        let at = Point3::new(1.0, 2.0, 2.0);
+        let resting = |b: &Brep| -> Vec<(Vec3, usize)> {
+            let skin = b.face_ids().next().unwrap();
+            b.face_ids()
+                .filter(|&f| f != skin && distance_to(&b.face(f).surface, at) < 1e-12)
+                .map(|f| {
+                    let n = b.face(f).surface.normal(0.0, 0.0);
+                    let found = resting_vertices(b, f, skin);
+                    for &(v, g, uv) in &found {
+                        assert!(g == skin && b.vertex(v).point.dist(at) < 1e-12);
+                        assert!(b.face(g).surface.eval(uv.x, uv.y).dist(at) < 1e-12);
+                    }
+                    (n, found.len())
+                })
+                .collect()
+        };
+        let out = faces(&Frame::WORLD.translated(at));
+        assert_eq!(resting(&out).len(), 3);
+        assert!(resting(&out).iter().all(|r| r.1 == 1));
+        let through = faces(&Frame::WORLD.translated(at - Vec3::Z));
+        for (n, count) in resting(&through) {
+            assert_eq!(count, usize::from(n.z.abs() > 0.5), "{n:?}");
+        }
+    }
 
     #[test]
     fn an_ellipse_may_change_sides_only_at_the_extrusions_outline() {

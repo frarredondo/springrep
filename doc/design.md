@@ -170,8 +170,10 @@ one cap for each that runs counter-clockwise, with the clockwise chains inside i
 edge, used by four faces or more, pairs each side face with the one its chain runs on to. Faces
 joined through edges or paired coedges are one sheet, so two cubes sharing an edge are one solid of
 two sheets. A revolve (`sweep::revolve`) does the same with the rings the touching points turn
-into, and a whole turn's sheets with no face from a chain round the outside are voids; it refuses
-loops that touch on the axis. The other sweeps refuse a profile whose loops touch, as unsupported.
+into. A whole turn's sheets are the solid's skin, or voids where they enclose a negative volume: an
+outline that leaves the axis more than once is a sheet for each time, as round a cavity on the axis.
+It refuses loops that touch on the axis. The other sweeps refuse a profile whose loops touch, as
+unsupported.
 
 A periodic B-spline of any degree up to 3 is made from its knots and control points
 (`BSpline::periodic`, the first `p` points repeated after the rest and the knots a period apart at
@@ -637,8 +639,10 @@ contact:
   slit the face's loop runs along and back.
 - **At a point inside a face**, the contact is a _vertex loop_: a loop of one coedge on a degenerate
   edge at the point (`Brep::is_vertex_loop`). The boolean makes one where two faces' surfaces meet
-  at an isolated point, or where an edge of the result runs tangent to a face, and the point is a
-  vertex both sides share.
+  at an isolated point, where an edge of the result runs tangent to a face, or where a corner of one
+  solid rests on a face of the other (a box's corner on a ball, a cone's apex on a wall) and no
+  curve runs on through the face from there, and the point is a vertex both sides share. A revolve
+  makes one in a disk closed over the axis where the profile runs on from that point off the axis.
 - **Sheets and solids.** Faces joined through partners are a sheet; sheets joined through shared
   edges or vertices are one solid, whose first `Solid::outer` shells are outer sheets and the rest
   voids.
@@ -1199,7 +1203,11 @@ itself lies on the other surface, a circle of contact: a ball rolling in a tube)
 half `LINEAR` of zero at θ = 0 or π with the members crossing either side is a node where two
 branches cross, which both end on; anywhere else the arcs of `θ` where members cross end where a
 member turns tangent, found by bisecting the margin. Each arc's two meetings are then one closed
-loop, or two branches between nodes. Where a node's margin is not exactly zero, the squared half
+loop, or two branches between nodes, or between a node and a turn. A turn is found to rounding, and
+its square root is some 1e-7 mm: over the tolerance, so branches ending on a turn have the squared
+half chord left there taken out, as a node's is, and end on the member's middle. Left in, neither
+branch reached the turn's vertex, both were dropped as loose ends, and a sphere across a torus's
+tube tangent to it came back whole. Where a node's margin is not exactly zero, the squared half
 chord there is taken out where the chord is as short, and in proportion to the node's over the
 chord's where it is longer, so both branches end on the node; that moves no point off the other
 surface by more than the node's margin, and points away from the node by far less. A node's margin
@@ -2216,6 +2224,17 @@ pair of opposite faces, the edge laid either way), up to four corners at once, f
 and the first that moves on from a little past the event is kept. An event that needs more ends
 the move with the error it gave.
 
+A side drafted into a hole beside it is one that needs more: the plane trims the hole's wall, and
+the hole notches the side. Such a draft of planes is cut out instead
+([`sliced.rs`](../src/edit/tweak/sliced.rs)). For each face that turns inward about its hinge, the
+solid's pieces past the new plane that the face is on are taken away. That is the moved solid where
+the faces round it only shrink to meet it. One that would have to grow, as a floor at the foot of a
+wall drawn back, has material beyond the face's old plane beside the edge they share, so a piece
+that reaches past that plane, or holds another face in it, is refused. The pieces are taken from the
+solid as given, so the order of the faces does not matter. A face that runs across the neutral plane
+turns inward on one side only: the solid is split at that plane, each side drafted, and the two
+joined at the section both keep.
+
 ### Growing a solid
 
 `edit::offset` grows a solid by a distance `d`: every point within `d` of it. It first moves every
@@ -2401,6 +2420,13 @@ For a single planar end moving inward, a hole in a perpendicular plane does not 
 move either. The reach check leaves out inner loops whose edges are all convex, keeping the
 outer boundary and the feet of bosses. The slab cuts the actual solid, so the bore trims the
 moved end and can split it in two.
+
+A hole widened until it breaks out through a side, or into another hole, carries its rim off the
+face it opens in or over that face's other loops. Where all of the solid lies on the inner side of
+that face's plane, no material there runs on past the slab's side, so the slab takes just what the
+widened hole does and the reach check leaves such a rim out. Elsewhere (a hole widened under a boss
+on the face) the slab would leave a cave, and the move is refused. So is one that leaves none of the
+widened wall, the solid all within the hole.
 
 ### Faces taken out
 
@@ -3111,8 +3137,10 @@ solid never pinches.
   ends are then one vertex, on a curve that does not close, and no longer than `LINEAR` between them
   is no edge, and each loop goes on without it; one that is all of a loop is kept. A bound that runs
   along an edge and back is a slit and is kept, as a point bound is: each marks where something
-  touched the face. A loop tries a seam's second use a period away before taking it as running back
-  over the first. A face closed round one parameter whose two rims each go once round it, the ways
+  touched the face. A vertex of the solid that lies inside one of its faces, and only touches it
+  there (`check::resting_vertices`), is given to that face as a vertex loop, which a file does not
+  write. A loop tries a seam's second use a period away before taking it as running back over the
+  first. A face closed round one parameter whose two rims each go once round it, the ways
   opposite, and which has no seam gets one, so that its loop winds round the period zero times and
   closes in the parameter plane: on a cylinder, cone, sphere or torus a line through a vertex of
   each rim; on any other surface closed in one parameter, a spline, a revolution or an extrusion of

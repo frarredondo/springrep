@@ -21,6 +21,7 @@ use springrep::{
     mesh::{self, MeshOptions},
     primitive::cylinder,
     profile::{NamedSegment, Profile, ProfileLoop, Segment},
+    step,
     sweep::{extrude, revolve},
     topo::{Brep, EdgeId},
 };
@@ -128,6 +129,29 @@ fn assert_touching(b: &Brep, volume: f64, area: f64, betti: [u64; 3]) {
 }
 
 const COARSE: MeshOptions = MeshOptions::new(0.2, 0.5);
+
+/// [`assert_touching`] of `b`, and of what its STEP file reads back as: the file holds the parts
+/// that touch apart, and the read gives back the point where they do.
+fn assert_touching_through_step(b: &Brep, volume: f64, area: f64, betti: [u64; 3]) {
+    assert_touching(b, volume, area, betti);
+    let text = step::write(b, "part").unwrap();
+    let back = step::read_part(text.as_bytes(), "part").unwrap();
+    assert_touching(&back, volume, area, betti);
+    assert!(back.loop_ids().any(|lp| back.is_vertex_loop(lp)));
+}
+
+/// The polygons `loops`, of radii and heights, turned round the z axis.
+fn turned(loops: &[&[[f64; 2]]]) -> Result<Brep, Error> {
+    let polygon = |pts: &&[[f64; 2]]| {
+        let pts: Vec<Vec2> = pts.iter().map(|p| Vec2::new(p[0], p[1])).collect();
+        Profile::polygon(&pts, &["side"]).loops.remove(0)
+    };
+    let p = Profile {
+        loops: loops.iter().map(polygon).collect(),
+    };
+    let frame = Frame::new(Vec3::ZERO, -Vec3::Y, Vec3::X).unwrap();
+    revolve(&p, &frame, Vec3::ZERO, Vec3::Z, TAU, "turned")
+}
 
 /// The edges four faces use: where pieces meet along a curve.
 fn four_face_edges(b: &Brep) -> Vec<EdgeId> {
@@ -553,4 +577,143 @@ fn a_face_a_rod_touches_through_a_hole_splits_round_the_hole() {
     let want = 12_000.0 - 80.0 * PI + 135.0 * PI;
     let got = measure::volume(&kept);
     assert!((got - want).abs() < 1e-6 * want, "{got}");
+}
+
+#[test]
+fn a_box_inside_a_ball_with_a_corner_on_it_leaves_a_void_touching_the_skin() {
+    // 1² + 2² + 2² = 3²: the corner is on the ball, off its seam and its poles.
+    let s = ball("s", [0.0; 3], 3.0);
+    let b = block("b", [0.0; 3], [1.0, 2.0, 2.0]);
+    let (v, area) = (36.0 * PI, 36.0 * PI);
+    let d = difference(&s, &b).unwrap();
+    assert_touching_through_step(&d, v - 4.0, area + 16.0, [1, 0, 1]);
+    // Its void filled again, it is the ball.
+    let filled = union(&d, &b).unwrap();
+    assert_touching(&filled, v, area, [1, 0, 0]);
+    // One with all eight corners on the ball: 2² + 2² + 1² = 3². What is left outside the box is
+    // one piece, as its faces' edges stay inside the ball.
+    let b = block("b", [-2.0, -2.0, -1.0], [2.0, 2.0, 1.0]);
+    let d = difference(&s, &b).unwrap();
+    assert_touching_through_step(&d, v - 32.0, area + 64.0, [1, 0, 1]);
+    assert_eq!(d.loop_ids().filter(|&lp| d.is_vertex_loop(lp)).count(), 8);
+}
+
+#[test]
+fn a_box_outside_a_ball_with_a_corner_on_it_unites_with_it_there() {
+    let s = ball("s", [0.0; 3], 3.0);
+    let b = block("b", [1.0, 2.0, 2.0], [2.0, 4.0, 5.0]);
+    let u = union(&s, &b).unwrap();
+    assert_touching_through_step(&u, 36.0 * PI + 6.0, 36.0 * PI + 22.0, [1, 0, 0]);
+    let x = intersection(&s, &b).unwrap();
+    assert_eq!(x.solid_ids().count(), 0);
+}
+
+#[test]
+fn a_box_with_a_corner_on_a_ball_that_it_reaches_into_cuts_it() {
+    // The corner (1, 2, 2) is on the ball, and the box runs into it from there: no contact, so
+    // the ball's face is cut and holds no point.
+    let s = ball("s", [0.0; 3], 3.0);
+    let b = block("b", [1.0, 2.0, 1.0], [2.0, 3.0, 2.0]);
+    let (d, x) = (difference(&s, &b).unwrap(), intersection(&s, &b).unwrap());
+    for r in [&d, &x] {
+        assert!(check::check(r).is_empty());
+        assert!(!r.loop_ids().any(|lp| r.is_vertex_loop(lp)));
+    }
+    let (vd, vx) = (measure::volume(&d), measure::volume(&x));
+    assert!(vx > 0.0 && (vd + vx - 36.0 * PI).abs() < 1e-9 * vd);
+}
+
+#[test]
+fn a_cone_inside_a_cylinder_with_its_apex_on_the_wall_leaves_a_void_touching_it() {
+    // Square to the cylinder's axis, the apex at the wall's lowest line.
+    let c = rod("c", [-5.0, 0.0, 0.0], [1.0, 0.0, 0.0], 5.0, 10.0);
+    let k = cone("k", [0.0, 0.0, -5.0], 1.0, 1.0, 5.0);
+    let (v, s) = cone_measures(1.0, 5.0);
+    let d = difference(&c, &k).unwrap();
+    assert_touching_through_step(&d, 250.0 * PI - v, 150.0 * PI + s, [1, 0, 1]);
+}
+
+#[test]
+fn a_profile_turned_round_a_cavity_whose_tip_is_on_an_end_face_touches_it_there() {
+    let (r, h, q) = (6.0, 8.0, 3.0);
+    let (v, s) = cone_measures(q, h);
+    // A conical hole open at the foot, its tip on the top: the solid is a ring round it, whose
+    // contact closes the ring's hole without shutting a void.
+    let up = turned(&[&[[q, 0.0], [r, 0.0], [r, h], [0.0, h]]]).unwrap();
+    let wall = TAU * r * h + TAU * r * r;
+    assert_touching_through_step(&up, PI * r * r * h - v, wall + s - TAU * q * q, [1, 0, 0]);
+    // Two cones base to base, a tip on each end: a void, which no edge joins to the skin.
+    let double = turned(&[&[[0.0, 0.0], [r, 0.0], [r, h], [0.0, h], [q, 0.5 * h]]]).unwrap();
+    let side = TAU * q * (q * q + 0.25 * h * h).sqrt();
+    assert_touching_through_step(&double, PI * r * r * h - v, wall + side, [1, 0, 1]);
+    assert_eq!(double.shell_ids().count(), 2);
+    // A ball that touches both ends.
+    let seg = |segment: Segment| NamedSegment::new(segment, "side");
+    let line = |a: [f64; 2], b: [f64; 2]| {
+        seg(Segment::Line {
+            a: Vec2::new(a[0], a[1]),
+            b: Vec2::new(b[0], b[1]),
+        })
+    };
+    let round = Profile {
+        loops: vec![ProfileLoop {
+            segments: vec![
+                line([0.0, 0.0], [r, 0.0]),
+                line([r, 0.0], [r, h]),
+                line([r, h], [0.0, h]),
+                seg(Segment::Arc {
+                    center: Vec2::new(0.0, 0.5 * h),
+                    radius: 0.5 * h,
+                    start: PI / 2.0,
+                    sweep: -PI,
+                }),
+            ],
+        }],
+    };
+    let frame = Frame::new(Vec3::ZERO, -Vec3::Y, Vec3::X).unwrap();
+    let b = revolve(&round, &frame, Vec3::ZERO, Vec3::Z, TAU, "round").unwrap();
+    let (v, s) = (PI * h * h * h / 6.0, PI * h * h);
+    assert_touching(&b, PI * r * r * h - v, wall + s, [1, 0, 1]);
+    // Turned part way, the tips are corners of the end faces' sectors, and nothing is held.
+    let p = Profile::polygon(
+        &[[0.0, 0.0], [r, 0.0], [r, h], [0.0, h], [q, 0.5 * h]].map(|[x, y]| Vec2::new(x, y)),
+        &["side"],
+    );
+    let part = revolve(&p, &frame, Vec3::ZERO, Vec3::Z, PI, "part").unwrap();
+    assert!(check::check(&part).is_empty());
+    let want = 0.5 * (PI * r * r * h - PI * q * q * h / 3.0);
+    assert!((measure::volume(&part) - want).abs() < 1e-9 * want);
+}
+
+#[test]
+fn a_turned_cavity_apart_from_the_ends_and_one_that_touches_beside_a_ring_are_voids() {
+    let (r, h, q) = (6.0, 8.0, 2.0);
+    let skin = (PI * r * r * h, TAU * r * h + TAU * r * r);
+    // The cavity's tips on the axis 1 short of the ends: the profile runs along the axis to them.
+    let (v, _) = cone_measures(q, 3.0);
+    let cavity = [[0.0, h - 1.0], [q, 0.5 * h], [0.0, 1.0]];
+    let ends = [[0.0, 0.0], [r, 0.0], [r, h], [0.0, h]];
+    let side = TAU * q * (q * q + 9.0_f64).sqrt();
+    let apart = turned(&[&[&ends[..], &cavity[..]].concat()]).unwrap();
+    assert_touching(&apart, skin.0 - 2.0 * v, skin.1 + side, [1, 0, 1]);
+    assert_eq!(apart.shell_ids().count(), 2);
+    // Tips on both ends, and beside it a ring of square section turned a quarter, a corner on the
+    // outer wall all round: a second void, touching the wall along that circle.
+    let (v, _) = cone_measures(q, 0.5 * h);
+    let side = TAU * q * (q * q + 0.25 * h * h).sqrt();
+    let outline = [&ends[..], &[[q, 0.5 * h]]].concat();
+    let ring = [[4.0, 4.0], [5.0, 5.0], [6.0, 4.0], [5.0, 3.0]];
+    let both = turned(&[&outline, &ring]).unwrap();
+    // By Pappus, a section of area 2 and perimeter 4√2 with its middle 5 from the axis.
+    let (rv, rs) = (TAU * 5.0 * 2.0, TAU * 5.0 * 4.0 * 2.0_f64.sqrt());
+    assert!(check::check(&both).is_empty());
+    let (vol, area) = (measure::volume(&both), measure::area(&both));
+    let want = (skin.0 - 2.0 * v - rv, skin.1 + side + rs);
+    assert!((vol - want.0).abs() < 1e-9 * want.0, "{vol} vs {}", want.0);
+    assert!(
+        (area - want.1).abs() < 1e-9 * want.1,
+        "{area} vs {}",
+        want.1
+    );
+    assert_eq!(measure::betti(&both)[2], 2);
 }
