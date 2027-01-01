@@ -1324,12 +1324,14 @@ pub(crate) fn bezier_runs(
     Some((runs, inserted))
 }
 
-/// A rational (or, without weights, polynomial) B-spline curve.
+/// A rational (or, without weights, polynomial) B-spline curve. Copies share the knots, the
+/// control points and the weights, as a surface's do: an edge cut into pieces holds its whole curve
+/// in every piece.
 #[derive(Clone, Debug, PartialEq)]
 pub struct NurbsCurve {
-    basis: Basis,
-    ctrl: Vec<Point3>,
-    weights: Option<Vec<f64>>,
+    basis: Arc<Basis>,
+    ctrl: Arc<[Point3]>,
+    weights: Option<Arc<[f64]>>,
     period: Option<f64>,
     stationary: StationaryCache,
     spans: CurveSpanCache,
@@ -1388,13 +1390,13 @@ impl NurbsCurve {
         ctrl: Vec<Point3>,
         weights: Option<Vec<f64>>,
     ) -> Result<NurbsCurve> {
-        let basis = Basis::new(degree, knots, ctrl.len())?;
+        let basis = Arc::new(Basis::new(degree, knots, ctrl.len())?);
         check_weights(&weights, ctrl.len())?;
         let weights = weights.filter(|w| w.iter().any(|&x| x != w[0]));
         let mut c = NurbsCurve {
             basis,
-            ctrl,
-            weights,
+            ctrl: ctrl.into(),
+            weights: weights.map(Arc::from),
             period: None,
             stationary: StationaryCache::default(),
             spans: CurveSpanCache::default(),
@@ -1414,12 +1416,12 @@ impl NurbsCurve {
         weights: Option<Vec<f64>>,
         period: Option<f64>,
     ) -> Result<NurbsCurve> {
-        let basis = Basis::new(degree, knots, ctrl.len())?;
+        let basis = Arc::new(Basis::new(degree, knots, ctrl.len())?);
         check_weights(&weights, ctrl.len())?;
         Ok(NurbsCurve {
             basis,
-            ctrl,
-            weights,
+            ctrl: ctrl.into(),
+            weights: weights.map(Arc::from),
             period,
             stationary: StationaryCache::default(),
             spans: CurveSpanCache::default(),
@@ -1921,14 +1923,16 @@ impl IsoLine<'_> {
 
 /// A rational (or polynomial) B-spline surface. Control points are stored row by row: index
 /// `i·nv + j` is the `i`-th along `u` and the `j`-th along `v`.
+///
+/// Copies share the knots, the control points and the weights. A curve where two surfaces cross
+/// holds a copy of both, and a plane along the axis of a wall of many turns crosses it in two curves
+/// a turn: with a net of its own in each, they would take memory as the square of the turns.
 #[derive(Clone, Debug)]
 pub struct NurbsSurface {
-    bu: Basis,
-    bv: Basis,
-    // A trimmed face and its intersection curves can all carry
-    // copies of the same surface. They share the immutable net.
-    ctrl: Arc<Vec<Point3>>,
-    weights: Option<Vec<f64>>,
+    bu: Arc<Basis>,
+    bv: Arc<Basis>,
+    ctrl: Arc<[Point3]>,
+    weights: Option<Arc<[f64]>>,
     u_period: Option<f64>,
     v_period: Option<f64>,
     /// The curve and steady motion that swept the surface, where it was made so and not changed.
@@ -2084,15 +2088,15 @@ impl NurbsSurface {
         if ctrl.len() != counts.0 * counts.1 {
             return invalid("B-spline surface control net has the wrong size");
         }
-        let bu = Basis::new(degrees.0, knots.0, counts.0)?;
-        let bv = Basis::new(degrees.1, knots.1, counts.1)?;
+        let bu = Arc::new(Basis::new(degrees.0, knots.0, counts.0)?);
+        let bv = Arc::new(Basis::new(degrees.1, knots.1, counts.1)?);
         check_weights(&weights, ctrl.len())?;
         let weights = weights.filter(|w| w.iter().any(|&x| x != w[0]));
         let mut s = NurbsSurface {
             bu,
             bv,
-            ctrl: Arc::new(ctrl),
-            weights,
+            ctrl: ctrl.into(),
+            weights: weights.map(Arc::from),
             u_period: None,
             v_period: None,
             swept: None,
@@ -2127,10 +2131,10 @@ impl NurbsSurface {
         }
         check_weights(&weights, ctrl.len())?;
         Ok(NurbsSurface {
-            bu: Basis::new(degrees.0, knots.0, counts.0)?,
-            bv: Basis::new(degrees.1, knots.1, counts.1)?,
-            ctrl: Arc::new(ctrl),
-            weights,
+            bu: Arc::new(Basis::new(degrees.0, knots.0, counts.0)?),
+            bv: Arc::new(Basis::new(degrees.1, knots.1, counts.1)?),
+            ctrl: ctrl.into(),
+            weights: weights.map(Arc::from),
             u_period: periods.0,
             v_period: periods.1,
             swept: None,
@@ -2747,7 +2751,7 @@ impl NurbsSurface {
             (self.bu.knots.clone(), self.bv.knots.clone()),
             (self.bu.n, self.bv.n),
             ctrl,
-            self.weights.clone(),
+            self.weights().map(<[f64]>::to_vec),
         )
     }
 
@@ -2813,7 +2817,7 @@ impl NurbsSurface {
         NurbsSurface {
             bu: self.bu.clone(),
             bv: self.bv.clone(),
-            ctrl: Arc::new(self.ctrl.iter().map(|&p| t.point(p)).collect()),
+            ctrl: self.ctrl.iter().map(|&p| t.point(p)).collect(),
             weights: self.weights.clone(),
             u_period: self.u_period,
             v_period: self.v_period,
@@ -2847,7 +2851,7 @@ impl NurbsSurface {
     /// The box of the control points, which holds the surface (its weights are positive).
     pub fn hull_box(&self) -> crate::math::Aabb {
         let mut bb = crate::math::Aabb::EMPTY;
-        for &p in self.ctrl.iter() {
+        for &p in &*self.ctrl {
             bb.add(p);
         }
         bb
@@ -3128,7 +3132,7 @@ impl NurbsSurface {
                     }
                 }
             }
-            (ku, kv) = (fit.bu.knots, fit.bv.knots);
+            (ku, kv) = (fit.bu.knots.clone(), fit.bv.knots.clone());
             for (knots, spans, finer) in [(&mut ku, u, finer_u), (&mut kv, v, finer_v)] {
                 for (s, split) in spans.windows(2).zip(finer) {
                     if split {
@@ -5927,15 +5931,40 @@ pub(crate) mod tests {
         let s = warped();
         assert!(s.same_bits(&s.clone()));
         let mut moved = s.clone();
-        assert!(std::sync::Arc::ptr_eq(&s.ctrl, &moved.ctrl));
-        std::sync::Arc::make_mut(&mut moved.ctrl)[7].x = moved.ctrl[7].x.next_up();
+        assert!(Arc::ptr_eq(&s.ctrl, &moved.ctrl));
+        let p = &mut Arc::make_mut(&mut moved.ctrl)[7];
+        p.x = p.x.next_up();
         assert!(!s.same_bits(&moved) && s == s.clone());
         let mut flat = s.clone();
-        std::sync::Arc::make_mut(&mut flat.ctrl)[0] = Vec3::new(0.0, 0.0, 0.0);
+        Arc::make_mut(&mut flat.ctrl)[0] = Vec3::new(0.0, 0.0, 0.0);
         let mut signed = flat.clone();
-        std::sync::Arc::make_mut(&mut signed.ctrl)[0] = Vec3::new(-0.0, 0.0, 0.0);
+        Arc::make_mut(&mut signed.ctrl)[0] = Vec3::new(-0.0, 0.0, 0.0);
         assert!(flat == signed && !flat.same_bits(&signed));
         assert!(!s.same_bits(&tube()) && !tube().same_bits(&s));
+    }
+
+    /// A copy of a surface or a curve holds no control points, weights or knots of its own, and
+    /// neither does one moved rigidly where they stay the same.
+    #[test]
+    fn copies_share_what_they_are_made_of() {
+        let s = tube();
+        let weights = |s: &NurbsSurface| s.weights().unwrap().as_ptr();
+        let knots = |s: &NurbsSurface| (s.knots().0.as_ptr(), s.knots().1.as_ptr());
+        let copy = s.clone();
+        assert_eq!(s.control_points().as_ptr(), copy.control_points().as_ptr());
+        let moved = s.transformed(&Transform::translation(Vec3::X));
+        for other in [&copy, &moved] {
+            assert_eq!(weights(&s), weights(other));
+            assert_eq!(knots(&s), knots(other));
+        }
+        let c = circle();
+        let copy = c.clone();
+        assert_eq!(c.control_points().as_ptr(), copy.control_points().as_ptr());
+        assert_eq!(c.knots().as_ptr(), copy.knots().as_ptr());
+        assert_eq!(
+            c.weights().unwrap().as_ptr(),
+            copy.weights().unwrap().as_ptr()
+        );
     }
 
     #[test]
