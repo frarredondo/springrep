@@ -13,7 +13,7 @@ use crate::{
     error::{Error, Result},
     geom::Surface,
     math::Point3,
-    pick::{concave_edges, concave_edges_in, convex_edges, convex_edges_in},
+    pick::{concave_edges, concave_edges_in, convex_edges, convex_edges_in, cusps_in},
     tol,
     topo::{Brep, EdgeId, FaceId, FaceName},
 };
@@ -228,6 +228,13 @@ fn near_parts(ctx: &Ctx, s: &Brep, open: &[FaceId], t: f64, feature: &str) -> Re
     for &e in &concave {
         ctx.poll()?;
         parts.push(near::tube(s, e, t, feature)?);
+    }
+    // At a cusp the slabs of its two faces end on one plane, back to back, and a tube joins them,
+    // as at a gap's end where the solid grows.
+    for e in cusps_in(ctx, s, true)? {
+        if edge_faces(s, e).is_some_and(|(f, g)| kept(f) && kept(g)) {
+            parts.push(near::tube(s, e, t / 2.0, feature)?);
+        }
     }
     for v in near::corners(s, &concave, |f| kept(f) && concave_apex(s, f)) {
         ctx.poll()?;

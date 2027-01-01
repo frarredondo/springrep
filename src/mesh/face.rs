@@ -483,15 +483,23 @@ impl FaceMesh {
     }
 
     /// Marks the triangles inside the face: those on the left of each boundary segment and every
-    /// triangle reached from them without crossing a segment.
+    /// triangle reached from them without crossing a segment. A segment the boundary runs both ways
+    /// does not say: along a contact the face goes on at either side, and where it narrows to a tip
+    /// thinner than the tolerance, at neither.
     fn classify(&mut self, segs: &[(u32, u32)]) -> Result<()> {
         let n = self.cdt.tri.len();
         self.inside = vec![false; n];
+        let directed: HashSet<(u32, u32)> = segs.iter().copied().collect();
+        let twice = |&(a, c): &(u32, u32)| directed.contains(&(c, a));
+        let only_twice = segs.iter().all(twice);
         let mut stack = Vec::new();
-        for &(a, c) in segs {
-            let Some((t, _)) = self.cdt.find_edge(a, c) else {
+        for seg in segs {
+            let Some((t, _)) = self.cdt.find_edge(seg.0, seg.1) else {
                 return Err(Error::Numerical("face boundary segment is missing".into()));
             };
+            if twice(seg) && !only_twice {
+                continue;
+            }
             if !self.inside[t as usize] {
                 self.inside[t as usize] = true;
                 stack.push(t);
@@ -506,14 +514,13 @@ impl FaceMesh {
                 }
             }
         }
-        let directed: HashSet<(u32, u32)> = segs.iter().copied().collect();
         for t in 0..n {
             if self.inside[t] && self.cdt.tri[t].iter().any(|&v| v < BOX) {
                 return Err(Error::Numerical("face boundary does not close".into()));
             }
         }
         for &(a, c) in segs {
-            if directed.contains(&(c, a)) {
+            if twice(&(a, c)) {
                 continue;
             }
             if let Some((t, _)) = self.cdt.find_edge(c, a)

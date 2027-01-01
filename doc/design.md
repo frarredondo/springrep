@@ -158,7 +158,10 @@ that touches the outline, holes that touch each other, an outline that passes th
 twice. At each point where two segments meet off a vertex they share, the arms of every loop
 through it, each segment leaving the point or arriving at it, are taken counter-clockwise round
 it by the direction they leave in, and tangent arms by their curvature as they leave, the one
-turning further right first. The loops only touch there when arms that leave and arms that arrive
+turning further right first; so too arms a hair apart that their curvatures bring back over each
+other within the tolerance, and from there on farther apart than they overlapped
+(`tol::bend_decides`), as rounded coordinates leave the two at a cusp.
+The loops only touch there when arms that leave and arms that arrive
 come by turns; two of one kind side by side are a crossing, and two tangent arms of one curvature
 run along each other, and both are refused. Where a line touches a curve, the point found within
 the tolerance is first moved, by Newton's method, to where the curve runs exactly along the line,
@@ -348,9 +351,10 @@ Tangency is one decision too: two surfaces (or a ray and a surface) are tangent 
 the angle between them is at most `tol::TANGENT` = `LINEAR / RESOLVED`, the angle at which they stay
 within `LINEAR` of each other for `RESOLVED` (0.1 mm) along their meeting. In closed form a plane
 and a cylinder (or two circles) touch when they overlap by at most `LINEAR`; past that they cross,
-however thin the sliver between the crossings. A sliver thinner than twice `LINEAR` is cut along
-both its edges, so where a test at one of its points falls within `LINEAR` of an edge, the exact
-side of that edge (the winding number, or the sign of a ray's hit) decides it.
+however thin the sliver between the crossings. Two segments of a profile that share a corner and
+overlap by no more than that beside it meet at the corner alone. A sliver thinner than twice
+`LINEAR` is cut along both its edges, so where a test at one of its points falls within `LINEAR` of
+an edge, the exact side of that edge (the winding number, or the sign of a ray's hit) decides it.
 
 Two kinds of constant remain that are not tolerances: parameter-plane gaps between images of one
 vertex (`arrange.rs`, `sew.rs`), which only need to be far smaller than a period (or twice a
@@ -2311,7 +2315,9 @@ nearest point, inside a face, on an edge or at a vertex; so the grown solid is t
 solid, each face's slab (the points the face sweeps moving out along its normal), a tube about each
 convex edge and a ball about each corner (Rossignac and Requicha 1986). A concave edge's foot never
 lies off its faces, so it needs no tube; a vertex where the convex edges only run on into each other
-tangentially needs no ball. Each piece is exact:
+tangentially needs no ball. Only at the end of a gap that closes to a cusp do the slabs of the two
+walls end on one plane, back to back, and there a tube half as wide joins them, as one does at a
+cusp of a solid that shrinks. Each piece is exact:
 
 - a plane face's slab is the face extruded along its normal;
 - a cylinder's, cone's, sphere's or torus's face, bounded by parallels about its axis and by

@@ -213,7 +213,8 @@ pub(super) fn across(body: &Brep, c: CoedgeId) -> Option<FaceId> {
     partner(body, c).map(|o| body.coedge_face(o))
 }
 
-/// Whether the edge of coedge `c` is convex: its faces' material meets at less than a half turn.
+/// Whether the edge of coedge `c` is convex: its faces' material meets at less than a half turn, as
+/// at a cusp, and at a gap that ends in one at more ([`crate::pick::cusp`]).
 pub(super) fn convex(body: &Brep, c: CoedgeId) -> Option<bool> {
     bend(body, c, None)
 }
@@ -230,8 +231,12 @@ pub(super) fn bend(body: &Brep, c: CoedgeId, size: Option<f64>) -> Option<bool> 
     let (p, d) = curve.d1(t);
     let along = if body.coedge(c).reversed { -d } else { d };
     let (fa, fb) = (body.coedge_face(c), body.coedge_face(o));
-    let m = outward(body, fa, p).cross(along);
-    let bend = m.dot(outward(body, fb, p));
+    let (na, nb) = (outward(body, fa, p), outward(body, fb, p));
+    if let Some(convex) = crate::pick::cusp(body, [(fa, na), (fb, nb)], p, along) {
+        return Some(convex);
+    }
+    let m = na.cross(along);
+    let bend = m.dot(nb);
     let turned = bend.abs() > tol::TANGENT * m.norm()
         || size.is_some_and(|r| bend.abs() * r > tol::LINEAR * m.norm());
     turned.then_some(bend < 0.0)

@@ -2,6 +2,28 @@
 
 ## Unreleased
 
+A profile can have a cusp, a corner where an arc and a line, an ellipse and a line or two arcs are
+tangent and run back along each other, when its coordinates are rounded to a few decimals. Rounding
+turns the two by a hair, so that they can cross once more beside the corner. The profile was then
+refused as crossing itself, or cut there, which gave solids that did not mesh. Two that cross by no
+more than the tolerance now meet at the corner alone, and two holes whose cusps touch are joined the
+right way round. `Region::offset` and `Region::fillet` take such a corner the right way round too.
+
+`offset` grows a solid with the round about its edge at a cusp, and shrinks one with the round at the
+end of a gap that closes to a cusp, as `shell` does. Both were left out without a word. A solid also
+grows over such a gap, which was mostly refused. `convex_edges` gives the edge at a cusp, and no
+longer at times the one at the end of a gap.
+
+The edge at a cusp or at the end of a gap is filleted and chamfered, and so are the two rims that
+meet at a cusp, which were refused. The two that meet at the end of a gap are refused, also where
+rounding turns them so that each ended square at the corner.
+
+A fillet at the end of a gap whose ball is wider than the gap's mouth is refused where the ball does
+not come to rest on the mouth's rims. Between walls at a small angle it stood out of the mouth, past
+where the walls end, and `check` passed it.
+
+A face that narrows to a tip thinner than the tolerance is meshed. It was refused as a boundary that
+does not close.
 Chamfers on all three edges of a corner beside a cylinder are closed flat where one's
 bevel, run on past the corner, would take the whole of another's edge, as on a disc less
 a thin slice, or run past its end, as where a wall leaves an arc at a slight kink, or

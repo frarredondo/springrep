@@ -217,22 +217,30 @@ fn meeting_points(
 /// Where an ellipse or a spline comes within the tolerance of the line from `a` to `b`: where it
 /// meets the plane through the line square to the sketch, or the planes square to the line at its
 /// ends, which a stretch running along the line onto it crosses, and its own ends; of those `keep`
-/// takes, each moved to where the curve touches the line, if it does there.
+/// takes, each moved to where the curve touches the line, if it does there. An ellipse tangent to
+/// the line where one of its ends lies touches it there, though a hair of rounding moves the point
+/// where the two run alike off the end, as [`meetings`] has it for an arc; [`plane_meets`] sees to
+/// a spline's.
 fn line_meetings(a: Vec2, b: Vec2, curve: &Segment, keep: &dyn Fn(&Vec2) -> bool) -> Vec<Vec2> {
     let line = Geom::Line { a, b };
     let along = (b - a) / a.dist(b);
     let placed = curve.place(&Frame::WORLD);
     let plane = |o: Vec2, n: Vec2| (Point3::new(o.x, o.y, 0.0), Vec3::new(n.x, n.y, 0.0));
     let (t0, t1) = placed.range;
+    let at = |t: f64| {
+        let p = placed.curve.eval(t);
+        Vec2::new(p.x, p.y)
+    };
+    let on = |t: f64| line.closest(at(t)).0 <= tol::LINEAR;
+    let conic = matches!(placed.curve, Curve::Ellipse(_));
+    // Between two such points an ellipse lies farthest from the line about its middle.
+    let at_end = |t: f64| conic && [t0, t1].iter().any(|&e| on(e) && on((t + e) / 2.0));
     [plane(a, along.perp()), plane(a, along), plane(b, along)]
         .into_iter()
         .flat_map(|pl| plane_meets(&placed.curve, placed.range, pl, tol::LINEAR))
+        .filter(|&t| !at_end(t))
         .chain([t0, t1])
-        .filter(|&t| {
-            let p = placed.curve.eval(t);
-            let p = Vec2::new(p.x, p.y);
-            line.closest(p).0 <= tol::LINEAR && keep(&p)
-        })
+        .filter(|&t| on(t) && keep(&at(t)))
         .map(|t| {
             let p = placed
                 .curve

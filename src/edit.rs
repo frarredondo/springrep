@@ -14,7 +14,7 @@ use crate::{
     geom::{Curve, Surface},
     math::{Aabb, Frame, Point3, Vec2, Vec3},
     measure,
-    pick::{concave_edges_in, convex_edges, convex_edges_in},
+    pick::{concave_edges_in, convex_edges, convex_edges_in, cusps_in},
     profile::{NamedSegment, Profile, ProfileLoop, Segment},
     sheet,
     sweep::revolve,
@@ -656,6 +656,12 @@ fn grown(ctx: &Ctx, s: &Brep, distance: f64, feature: &str) -> Result<Brep> {
     parts.extend(near::slabs(ctx, s, s.face_ids(), distance, feature)?);
     for &e in &edges {
         parts.push(round_tube(s, &edges, e, distance, feature)?);
+    }
+    // At the end of a gap that closes to a cusp the slabs of its two walls end on one plane, back
+    // to back. A tube about the edge joins them, half as wide as they are thick, so that it lies
+    // within them and the solid but for that plane.
+    for e in cusps_in(ctx, s, false)? {
+        parts.push(near::tube(s, e, distance / 2.0, feature)?);
     }
     for v in near::corners(s, &edges, |f| convex_apex(s, f)) {
         parts.push(corner_ball(s.vertex(v).point, distance, feature)?);

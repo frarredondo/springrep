@@ -261,19 +261,38 @@ fn carrier_crossings(g: &Geom, h: &Geom) -> Vec<Vec2> {
     }
 }
 
-/// Parameters on `g` and on `h` where the two segments meet, ends included.
+/// Whether `g` from `s[0]` to `s[1]` and `h` from `t[0]` to `t[1]`, within the tolerance of one
+/// another at both ends, stay so in between: lines and arcs lie farthest apart at their middles.
+fn together(g: &Geom, s: [f64; 2], h: &Geom, t: [f64; 2]) -> bool {
+    let middle = |g: &Geom, [a, b]: [f64; 2]| {
+        // Across a whole circle's seam, the shorter way round.
+        let over = if g.is_full() && (a - b).abs() > 0.5 {
+            0.5
+        } else {
+            0.0
+        };
+        g.at((a + b) / 2.0 + over)
+    };
+    middle(g, s).dist(middle(h, t)) <= tol::LINEAR
+}
+
+/// Parameters on `g` and on `h` where the two segments meet, ends included. Two that are tangent
+/// where one of them ends run together well beyond the tolerance from there, and a hair of
+/// rounding makes them cross again on the way: that is the one meeting, at the end.
 pub(super) fn meetings(g: &Geom, h: &Geom) -> Vec<(f64, f64)> {
-    let mut pts = carrier_crossings(g, h);
-    pts.extend([g.start(), g.end(), h.start(), h.end()]);
-    let mut out = Vec::new();
-    for p in pts {
+    let meet = |p: Vec2| {
         let (dg, tg) = g.closest(p);
         let (dh, th) = h.closest(p);
-        if dg <= tol::LINEAR && dh <= tol::LINEAR {
-            out.push((tg, th));
-        }
-    }
-    out
+        (dg <= tol::LINEAR && dh <= tol::LINEAR).then_some((tg, th))
+    };
+    let ends = [g.start(), g.end(), h.start(), h.end()];
+    let ends: Vec<(f64, f64)> = ends.into_iter().filter_map(meet).collect();
+    carrier_crossings(g, h)
+        .into_iter()
+        .filter_map(meet)
+        .filter(|&(s, t)| !ends.iter().any(|&(u, v)| together(g, [s, u], h, [t, v])))
+        .chain(ends.iter().copied())
+        .collect()
 }
 
 /// The segment cut at the parameters `ts`; a whole circle is cut into arcs between them.
@@ -985,6 +1004,24 @@ fn trim_to(g: &Geom, p: Vec2, at_end: bool) -> Geom {
     }
 }
 
+/// Which way a loop turns where `g` ends and `h` starts, positive to the left, and whether it
+/// turns back there. At a cusp it turns half round, and only rounding makes the angle between the
+/// two what it is: the side that `g` bends to from `h` tells the way.
+fn turn_at(g: &Geom, h: &Geom) -> (f64, bool) {
+    let bend = |g: &Geom| match *g {
+        Geom::Line { .. } => 0.0,
+        Geom::Arc { r, sweep, .. } => sweep.signum() / r,
+    };
+    let (u, v) = (g.tangent(1.0), h.tangent(0.0));
+    let (turn, bend) = (u.cross(v), -bend(g) - bend(h));
+    let back = u.dot(v) < 0.0;
+    if back && tol::bend_decides(turn, bend, g.len().min(h.len())) {
+        (bend, back)
+    } else {
+        (turn, back)
+    }
+}
+
 fn offset_loop(lp: &Loop, d: f64) -> Result<Loop> {
     let n = lp.segs.len();
     if n == 1 {
@@ -1008,13 +1045,13 @@ fn offset_loop(lp: &Loop, d: f64) -> Result<Loop> {
         if e.dist(s) <= tol::LINEAR {
             continue;
         }
-        let turn = lp.segs[i]
-            .geom
-            .tangent(1.0)
-            .cross(lp.segs[j].geom.tangent(0.0));
+        let (turn, back) = turn_at(&lp.segs[i].geom, &lp.segs[j].geom);
         if turn * d > 0.0 {
             let a0 = (e.y - v.y).atan2(e.x - v.x);
-            let sweep = wrap((s.y - v.y).atan2(s.x - v.x) - a0);
+            let mut sweep = wrap((s.y - v.y).atan2(s.x - v.x) - a0);
+            if back && sweep * d < 0.0 {
+                sweep += TAU * d.signum();
+            }
             joins[i] = Some(Geom::Arc {
                 c: v,
                 r: d.abs(),
@@ -1022,9 +1059,12 @@ fn offset_loop(lp: &Loop, d: f64) -> Result<Loop> {
                 sweep,
             });
         } else {
+            // Where the two run back along each other at `v`, their carriers cross as near to it
+            // on the side where neither lies.
+            let off = |p: Vec2| segs[i].closest(p).0.max(segs[j].closest(p).0) > tol::LINEAR;
             let Some(p) = carrier_crossings(&segs[i], &segs[j])
                 .into_iter()
-                .min_by(|x, y| x.dist(v).total_cmp(&y.dist(v)))
+                .min_by(|&x, &y| (off(x).cmp(&off(y))).then(x.dist(v).total_cmp(&y.dist(v))))
             else {
                 return unsupported("an offset corner whose edges never meet");
             };
@@ -1287,5 +1327,166 @@ mod tests {
             half.fillet_at(top, 3.0),
             Err(Error::InvalidInput(_))
         ));
+    }
+
+    /// Between the line x = -2 and the circle of radius 5 about (3, 4), from y = 0 up to their
+    /// cusp at (-2, 4), the circle turned about the cusp by `a`: over the line for a positive one,
+    /// so that they cross again `10 sin a` below it, at most `5 (1 - cos a)` deep in between.
+    fn cusped(a: f64) -> Region {
+        let cusp = Vec2::new(-2.0, 4.0);
+        let round = Geom::Arc {
+            c: cusp + Vec2::new(a.cos(), -a.sin()) * 5.0,
+            r: 5.0,
+            a0: PI - a,
+            sweep: 0.8f64.asin(),
+        };
+        let (near, foot) = (round.end(), Vec2::new(-2.0, 0.0));
+        let line = |a, b| Geom::Line { a, b };
+        let geoms = [
+            ("wall", line(cusp, foot)),
+            ("foot", line(foot, near)),
+            ("round", round.reversed()),
+        ];
+        let segs = geoms.map(|(name, geom)| Seg {
+            geom,
+            names: names(name),
+        });
+        Region {
+            loops: vec![Loop {
+                segs: segs.to_vec(),
+            }],
+        }
+    }
+
+    /// `r` with every loop run the other way.
+    fn backward(r: &Region) -> Region {
+        let mut r = r.clone();
+        for l in &mut r.loops {
+            l.segs.reverse();
+            for s in &mut l.segs {
+                s.geom = s.geom.reversed();
+            }
+        }
+        r
+    }
+
+    /// Turns of [`cusped`]'s circle that rounding might leave.
+    const HAIRS: [f64; 7] = [0.0, 1e-9, -1e-9, 1e-7, -1e-7, 1e-6, -1e-6];
+
+    #[test]
+    fn a_cusp_whose_edges_cross_within_the_tolerance_is_a_corner() {
+        // 5 (1 - cos a) is the tolerance at a = 2e-4.
+        for a in HAIRS.into_iter().chain([1.98e-4, -1.98e-4, -1e-2]) {
+            assert!(cusped(a).check_simple().is_ok(), "{a}");
+            assert!(backward(&cusped(a)).check_simple().is_ok(), "{a}");
+        }
+        for a in [2.02e-4, 1e-3, 1e-2] {
+            assert!(cusped(a).check_simple().is_err(), "{a}");
+            assert!(backward(&cusped(a)).check_simple().is_err(), "{a}");
+        }
+    }
+
+    #[test]
+    fn edges_that_run_along_each_other_from_their_corner_to_an_end_are_no_cusp() {
+        let p = Vec2::new;
+        // A triangle less than the tolerance high: each side runs along another.
+        let flat = Region::polygon(&[p(0.0, 0.0), p(10.0, 0.0), p(5.0, 5e-8)]);
+        assert!(flat.check_simple().is_err());
+        // A spike as thin on a square.
+        let spike = Region::polygon(&[
+            p(0.0, 0.0),
+            p(4.0, 0.0),
+            p(4.0, 4.0),
+            p(9.0, 4.0),
+            p(4.0, 4.0 + 5e-8),
+            p(0.0, 4.0),
+        ]);
+        assert!(spike.check_simple().is_err());
+    }
+
+    #[test]
+    fn a_meeting_beside_the_end_of_a_tangent_edge_is_the_one_there() {
+        for a in HAIRS {
+            let r = cusped(a);
+            let (wall, round) = (&r.loops[0].segs[0].geom, &r.loops[0].segs[2].geom);
+            let cusp = Vec2::new(-2.0, 4.0);
+            // The cusp's edges, and the arc's end on the inside of a line that runs on past it.
+            let long = Geom::Line {
+                a: Vec2::new(-2.0, 9.0),
+                b: Vec2::new(-2.0, 0.0),
+            };
+            // The circle's start, half a turn from where its angle starts.
+            let Geom::Arc { c, r, .. } = *round else {
+                unreachable!()
+            };
+            let circle = Geom::Arc {
+                c,
+                r,
+                a0: PI - a,
+                sweep: TAU,
+            };
+            for (g, h) in [(wall, round), (&long, round), (wall, &circle)] {
+                for (s, t) in meetings(g, h) {
+                    assert!(g.at(s).dist(cusp) <= tol::LINEAR, "{a}: {s}");
+                    assert!(h.at(t).dist(cusp) <= tol::LINEAR, "{a}: {t}");
+                }
+                assert!(!meetings(g, h).is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn a_cusp_is_offset_to_either_side() {
+        let turn = 0.8f64.asin();
+        let whole = 14.0 - 12.5 * turn;
+        // Moved out by d all round, the boundary turning once: the strip along it and a disc.
+        let grown = |d: f64| whole + (6.0 + 5.0 * turn) * d + PI * d * d;
+        // Moved in, between x = d - 2 and the circle of radius 5 + d, from y = d up to where the
+        // two meet, √(20 d) below the cusp's level.
+        let shrunk = |d: f64| {
+            let r = 5.0 + d;
+            let strip = |u: f64| 0.5 * (u * (r * r - u * u).sqrt() + r * r * (u / r).asin());
+            let (from, to) = ((20.0 * d).sqrt(), 4.0 - d);
+            (5.0 - d) * (to - from) - (strip(to) - strip(from))
+        };
+        let near = |r: &Region, want: f64| assert!((area(r) - want).abs() < 2e-5, "{want}");
+        for a in HAIRS {
+            let r = cusped(a);
+            for d in [0.01, 0.1, 0.3] {
+                near(&r.offset(d).unwrap(), grown(d));
+                near(&r.offset(-d).unwrap(), shrunk(d));
+                // The same as a hole in a plate, which grows into it.
+                let mut plate = rect(-8.0, -6.0, 8.0, 10.0, "p");
+                plate.loops.extend(backward(&r).loops);
+                let side = 16.0f64;
+                let out = side * side + 4.0 * side * d + PI * d * d;
+                near(&plate.offset(d).unwrap(), out - shrunk(d));
+                let within = side - 2.0 * d;
+                near(&plate.offset(-d).unwrap(), within * within - grown(d));
+            }
+        }
+    }
+
+    #[test]
+    fn a_cusp_is_rounded() {
+        // The circle of radius q that touches the line and the big one from outside has its center
+        // √(20 q) below the cusp's level. It takes off what the two centers, the cusp and the point
+        // it touches the line at hold between them, less both circles' sectors there.
+        for a in HAIRS {
+            for q in [0.001, 0.01, 0.1, 0.3] {
+                for backwards in [false, true] {
+                    let r = cusped(a);
+                    let mut r = if backwards { backward(&r) } else { r };
+                    let before = area(&r).abs();
+                    assert_eq!(r.fillet("wall", "round", q).unwrap(), 1);
+                    let down = (20.0 * q).sqrt();
+                    let turn = down.atan2(5.0 - q);
+                    let taken = (5.0 + q) / 2.0 * down - (25.0 * turn + q * q * (PI - turn)) / 2.0;
+                    let got = before - area(&r).abs();
+                    assert!((got - taken).abs() < 1e-5, "{a} {q}: {got} vs {taken}");
+                    assert!(r.check_simple().is_ok(), "{a} {q}");
+                }
+            }
+        }
     }
 }
