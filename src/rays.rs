@@ -1,13 +1,13 @@
 //! Where a ray crosses a solid's faces, from the exact geometry.
 //!
-//! [`Rays`] meshes the arena once. A ray's candidate faces are those with a mesh triangle within
-//! twice the mesh deflection of it: a face's exact surface lies within the deflection of its mesh,
-//! so no crossing is missed. On each, over the stretches of the ray that pass those triangles, the
-//! line is intersected with the face's surface exactly, in closed form on a plane, cylinder, cone,
-//! sphere and torus. An arena whose faces all lie on those five is not meshed: a face's box stands
-//! for its triangles, and the face is searched over the whole stretch of the ray through it. A
-//! crossing counts where it lies inside the face and its `t` in the ray's range. One crossing on an
-//! edge between two faces counts once, as does a ray that touches a surface without crossing it.
+//! [`Rays`] prepares the arena once. A face on a plane, cylinder, cone, sphere or torus is a ray's
+//! candidate where the ray passes its box, and is searched over that whole stretch, in closed form.
+//! A face on a spline surface is searched over the stretches that pass the boxes of its surface's
+//! Bézier patches, which hold the surface. Any other face is meshed, and is a candidate where it
+//! has a mesh triangle within twice the mesh deflection of the ray: its exact surface lies within
+//! the deflection of its mesh, so no crossing is missed. A crossing counts where it lies inside the
+//! face and its `t` in the ray's range. One crossing on an edge between two faces counts once, as
+//! does a ray that touches a surface without crossing it.
 //!
 //! Whether a solid holds a point is the parity of a ray's crossings, except where the point lies
 //! on a face within the tolerance, which is on the boundary, and in a solid proved convex (see
@@ -27,7 +27,7 @@ use crate::{
         face_domain,
     },
     error::{Error, Result},
-    geom::{Curve, Surface},
+    geom::{Curve, Steady, Surface},
     math::{Aabb, Point3, Vec3},
     mesh::{
         self,
@@ -144,9 +144,10 @@ impl Convex {
 }
 
 /// Where a ray's search starts: for each face, the cells it lies in or near, which a box tree
-/// holds. A cell is a triangle of the arena's seed mesh, which the face lies within the mesh's
-/// deflection of; or, where every face's surface meets a line in closed form, so that a face is
-/// searched along the whole stretch of a ray through its box at no more cost, the face's box.
+/// holds. A cell is the face's box, where its surface meets a line in closed form, so that the face
+/// is searched along the whole stretch of a ray through it at no more cost; the box of a Bézier
+/// patch of a spline face's surface; or, for any other face, a triangle of the arena's seed mesh,
+/// which the face lies within the mesh's deflection of.
 /// Boxes also stand in for the mesh of an image that put off its seeds and then cannot be meshed
 /// (see [`Rays::puts_off_seeds`]).
 #[derive(Debug)]
@@ -165,14 +166,37 @@ pub(crate) struct Seeds {
     reach: Aabb,
     /// The regions of a convex solid's faces, proved once for the arena.
     convex: OnceLock<Option<Arc<Convex>>>,
+    /// The screw of the arena's wall of the most turns, where it has one (see [`screw_wall`]).
+    screw: Option<Steady>,
 }
+
+/// The screw that swept the wall of `b` of the most turns, among the walls of several whole turns
+/// ([`crate::geom::NurbsSurface::repeats`]).
+fn screw_wall(b: &Brep) -> Option<Steady> {
+    b.face_ids()
+        .filter_map(|f| {
+            let Surface::Nurbs(n) = &b.face(f).surface else {
+                return None;
+            };
+            let wall = n.repeats()?;
+            Some((
+                wall.step * wall.pieces as f64 * wall.motion.turn.abs(),
+                wall.motion,
+            ))
+        })
+        .max_by(|a, b| a.0.total_cmp(&b.0))
+        .map(|(_, motion)| motion)
+}
+
+/// How far along the axis [`Rays::sideways`] leans a ray, as a share of its run away from it.
+const LEAN: f64 = 0.01;
 
 /// A place a face lies in or near.
 #[derive(Clone, Copy, Debug)]
 enum Cell {
     /// A triangle of the face's mesh.
     Tri([Point3; 3]),
-    /// The face's box.
+    /// The face's box, or that of a patch of its spline surface.
     Box(Aabb),
 }
 
@@ -201,22 +225,31 @@ impl Seeds {
         let mut box_faces = Vec::new();
         let mut mesh_faces = Vec::new();
         for f in b.face_ids() {
-            if face_is_boxable(b, f, false) {
-                box_faces.push(f);
-            } else {
-                mesh_faces.push(f);
+            match &b.face(f).surface {
+                // Its patches' boxes hold the whole surface (see `add_patch_boxes`): a mesh of it
+                // would only name again stretches of a ray that they name.
+                Surface::Nurbs(_) => {}
+                _ if face_is_boxable(b, f) => box_faces.push(f),
+                _ => mesh_faces.push(f),
             }
         }
         if mesh_faces.is_empty() {
-            return Ok(Seeds::boxed(
-                box_faces
-                    .into_iter()
-                    .map(|f| (f, face_box_exact(b, f)))
-                    .collect(),
-                widest,
-            ));
+            let mut cells = Vec::with_capacity(box_faces.len());
+            let mut boxes = Vec::with_capacity(box_faces.len());
+            let mut reach = Aabb::EMPTY;
+            for f in box_faces {
+                let bb = face_box_exact(b, f);
+                reach.union(&bb);
+                cells.push((f, Cell::Box(bb)));
+                boxes.push(bb);
+            }
+            Self::add_patch_boxes(b, &mut cells, &mut boxes, &mut reach);
+            return Ok(Arc::new(Seeds {
+                screw: screw_wall(b),
+                ..Seeds::of_boxes(cells, boxes, reach, widest)
+            }));
         }
-        if box_faces.is_empty() {
+        if mesh_faces.len() == b.face_count() {
             return Seeds::meshed(b, widest);
         }
         Seeds::hybrid(b, &box_faces, &mesh_faces, widest)
@@ -226,22 +259,27 @@ impl Seeds {
     fn boxed(boxes: Vec<(FaceId, Aabb)>, widest: f64) -> Arc<Seeds> {
         let mut reach = Aabb::EMPTY;
         boxes.iter().for_each(|(_, bb)| reach.union(bb));
-        Arc::new(Seeds {
-            tree: Bvh::of_boxes(boxes.iter().map(|(_, bb)| *bb).collect()),
-            cells: boxes
-                .into_iter()
-                .map(|(f, bb)| (f, Cell::Box(bb)))
-                .collect(),
+        let cells = boxes.iter().map(|&(f, bb)| (f, Cell::Box(bb))).collect();
+        let boxes = boxes.into_iter().map(|(_, bb)| bb).collect();
+        Arc::new(Seeds::of_boxes(cells, boxes, reach, widest))
+    }
+
+    /// The seeds of `cells` that are all boxes, `boxes` in their order, `reach` round them.
+    fn of_boxes(cells: Vec<(FaceId, Cell)>, boxes: Vec<Aabb>, reach: Aabb, widest: f64) -> Seeds {
+        Seeds {
+            tree: Bvh::of_boxes(boxes),
+            cells,
             deflection: 0.0,
             pad: 2.0 * widest,
             widest,
             reach,
             convex: OnceLock::new(),
-        })
+            screw: None,
+        }
     }
 
-    /// Hybrid seeds: exact boxes for analytic faces and seed-mesh triangles only for curved/spline
-    /// faces whose line intersection benefits from tight spatial subdivision.
+    /// Hybrid seeds: exact boxes for analytic faces, patch boxes for spline faces, and seed-mesh
+    /// triangles for the rest.
     fn hybrid(
         b: &Brep,
         box_faces: &[FaceId],
@@ -285,6 +323,7 @@ impl Seeds {
             widest,
             reach,
             convex: OnceLock::new(),
+            screw: screw_wall(b),
         }))
     }
 
@@ -328,6 +367,7 @@ impl Seeds {
             widest,
             reach,
             convex: OnceLock::new(),
+            screw: screw_wall(b),
         }))
     }
 
@@ -353,26 +393,19 @@ impl Seeds {
     }
 }
 
-/// Whether [`face_box_exact`] bounds face `f` cleanly without needing per-triangle seeding: where
-/// `f` lies on a plane, cylinder, cone, sphere or torus, whose meeting with a line has a closed
-/// form, and no edge is a rational spline; or, with `splines`, also where `f` lies on a spline
-/// surface or has rational spline edges, which lie in the hulls of their control points as well.
-fn face_is_boxable(b: &Brep, f: FaceId, splines: bool) -> bool {
-    let face = b.face(f);
-    let surface = match &face.surface {
-        Surface::Plane(_) | Surface::Cylinder(_) | Surface::Sphere(_) | Surface::Torus(_) => true,
+/// Whether [`face_box_exact`] bounds face `f`: where `f` lies on a plane, cylinder, cone or
+/// sphere, a torus or a spline surface. A line meets all but the last in closed form, so a box
+/// seeds a ray's search of them as well as a mesh would.
+fn face_is_boxable(b: &Brep, f: FaceId) -> bool {
+    match &b.face(f).surface {
+        Surface::Plane(_)
+        | Surface::Cylinder(_)
+        | Surface::Sphere(_)
+        | Surface::Torus(_)
+        | Surface::Nurbs(_) => true,
         Surface::Cone(c) => c.half_angle.cos().abs() > 1e-9,
-        Surface::Nurbs(_) => splines,
         _ => false,
-    };
-    surface
-        && (splines
-            || face.loops.iter().all(|&lp| {
-                b.lp(lp).coedges.iter().all(|&co| {
-                    let edge = b.edge(b.coedge(co).edge);
-                    !matches!(edge.curve, Some(Curve::Nurbs(_)))
-                })
-            }))
+    }
 }
 
 /// One face's exact bounding box, for a face [`face_is_boxable`] bounds. The box holds the face's
@@ -443,10 +476,11 @@ impl<'a> Rays<'a> {
     /// triangles of its seed mesh, built once for the arena and shared by all its rays.
     ///
     /// Fails where the arena's seed mesh, which seeds rays unless every face lies on a plane,
-    /// cylinder, cone, sphere or torus, cannot be built. An affine image that keeps the solid it
-    /// was mapped from, where that solid's own rays can be prepared, does not build its seeds
-    /// here: they are built when a point the source does not settle, or a ray, first needs them,
-    /// and where the image's mesh then cannot be built its faces' boxes stand in for it. So
+    /// cylinder, cone, sphere, torus or spline surface, cannot be built. An affine image that
+    /// keeps the solid it was mapped from, where that solid's own rays can be prepared, does not
+    /// build its seeds here: they are built when a point the source does not settle, or a ray,
+    /// first needs them, and where the image's mesh then cannot be built its faces' boxes stand in
+    /// for it. So
     /// `new` does not fail for such an image for want of a mesh, and no method fails later for
     /// it either.
     pub fn new(b: &'a Brep) -> Result<Rays<'a>> {
@@ -489,7 +523,7 @@ impl<'a> Rays<'a> {
     /// then needs no mesh of the image, and every other answer is the one the seeds give as if
     /// built at once: they are the same seeds, the arena's, built by the same call.
     fn puts_off_seeds(&self) -> bool {
-        self.mapped.is_some() && self.b.face_ids().all(|f| face_is_boxable(self.b, f, true))
+        self.mapped.is_some() && self.b.face_ids().all(|f| face_is_boxable(self.b, f))
     }
 
     /// The arena's seeds, built now if put off: those every ray of the arena shares, or, where an
@@ -664,11 +698,31 @@ impl<'a> Rays<'a> {
             }
             ask_faces = false;
         }
+        let range = (0.0, far);
+        if let Some(d) = self.sideways(p) {
+            let near = self.cells_along(p, d, range);
+            if ask_faces {
+                if self.on_a_face(p, &near) {
+                    return None;
+                }
+                ask_faces = false;
+            }
+            // Leaning so little, the ray meets a face square to the axis far along itself however
+            // near the face is, so it decides only where every crossing is clear of `p` measured
+            // across the face crossed, as well as along the ray.
+            let hits = self.crossings_among(p, d, range, &near);
+            let clear = |h: &Hit| {
+                let across = h.normal.dot(d).abs();
+                !h.on_edge && across >= 0.1 * LEAN && h.t * across > 10.0 * tol::LINEAR
+            };
+            if hits.iter().all(clear) {
+                return Some(hits.len() % 2 == 1);
+            }
+        }
         for d in &DIRECTIONS {
             let Some(d) = Vec3::from_array(*d).unit() else {
                 continue;
             };
-            let range = (0.0, far);
             let near = self.cells_along(p, d, range);
             if ask_faces {
                 if self.on_a_face(p, &near) {
@@ -684,6 +738,23 @@ impl<'a> Rays<'a> {
             }
         }
         None
+    }
+
+    /// Where the arena has a wall a screw swept for several turns, the direction from `p` straight
+    /// away from the screw's axis, leaning a little along it. It leaves the wall within a few
+    /// turns, where a ray of a fixed direction crosses every turn it passes, twice each. The lean
+    /// keeps it off the planes square to the axis, where such a sweep's ends lie.
+    fn sideways(&self, p: Point3) -> Option<Vec3> {
+        let m = self.seeds().screw.as_ref()?;
+        let q = p - m.origin;
+        let out = q - m.axis * q.dot(m.axis);
+        // On the axis what is left of `q` is rounding, in any direction.
+        let out = if out.norm() > tol::LINEAR {
+            out.unit()?
+        } else {
+            m.axis.any_perpendicular()
+        };
+        (out + m.axis * LEAN).unit()
     }
 
     /// Where `p` lies against the arena's solids. A point no ray decides is one every ray leaves
@@ -2031,7 +2102,25 @@ mod tests {
             "e",
         )
         .unwrap();
-        let mixed = boolean::union(&block, &ellipsoid).unwrap();
+        // An elliptic boss on the block, whose side is the one face that is meshed.
+        let boss = Profile {
+            loops: vec![ProfileLoop {
+                segments: vec![NamedSegment::new(
+                    Segment::Ellipse {
+                        center: Vec2::new(2.5, 4.0),
+                        rotation: 0.0,
+                        major: 1.5,
+                        minor: 1.0,
+                        start: 0.0,
+                        sweep: std::f64::consts::TAU,
+                    },
+                    "side",
+                )],
+            }],
+        };
+        let at = Frame::WORLD.translated(Vec3::new(0.0, 0.0, 5.0));
+        let boss = extrude(&boss, &at, 3.0, "o").unwrap();
+        let mixed = boolean::union(&boolean::union(&block, &boss).unwrap(), &ellipsoid).unwrap();
         let mut hybrid = Rays::new(&mixed).unwrap();
         hybrid.convex = OnceCell::from(None);
 
@@ -2056,7 +2145,7 @@ mod tests {
         assert!((cap_hits[0].t - (8.0 - half_z)).abs() <= tol::LINEAR);
         assert!((cap_hits[1].t - (8.0 + half_z)).abs() <= tol::LINEAR);
 
-        // Hybrid seeds box analytic faces instead of meshing the entire solid.
+        // Hybrid seeds box analytic faces and the patches of spline faces, and mesh only the rest.
         let hybrid_cells = &hybrid.seeds().cells;
         let has_box = hybrid_cells.iter().any(|(_, c)| matches!(c, Cell::Box(_)));
         let has_tri = hybrid_cells.iter().any(|(_, c)| matches!(c, Cell::Tri(_)));
@@ -2068,6 +2157,11 @@ mod tests {
                     .filter(|(id, c)| *id == f && matches!(c, Cell::Box(_)));
                 assert_eq!(boxes.count(), s.beziers().len());
             }
+            let meshed = hybrid_cells
+                .iter()
+                .any(|(id, c)| *id == f && matches!(c, Cell::Tri(_)));
+            let extruded = matches!(mixed.face(f).surface, Surface::Extrusion(_));
+            assert_eq!(meshed, extruded, "{:?}", mixed.face(f).surface);
         }
         assert!(
             hybrid_cells.len() < meshed.seeds().cells.len(),
@@ -2203,5 +2297,80 @@ mod tests {
             let uv = uv.expect("extrusion crossing gives uv");
             assert!(s.eval(uv.x, uv.y).dist(o + d * *t) <= tol::LINEAR);
         }
+    }
+
+    /// A disc of radius `r`, `off` from the axis, swept `len` up it while it turns `turns` times.
+    fn twisted(turns: f64, (off, r, len): (f64, f64, f64), at: &Frame) -> Brep {
+        use crate::geom::BSpline;
+        let ctrl = (0..4)
+            .map(|k| at.to_world(Vec3::Z * (len * k as f64 / 3.0)))
+            .collect();
+        let knots = vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
+        let path = Curve::BSpline(BSpline::new(3, knots, ctrl).unwrap());
+        let disc = Profile::circle(Vec2::new(off, 0.0), 2.0 * r);
+        let twist = std::f64::consts::TAU * turns;
+        crate::sweep::along_curve(&disc, at, &path, (0.0, 1.0), twist, "t").unwrap()
+    }
+
+    /// A point at height `z` of a disc swept up an axis while it turns is inside where `0 < z < ℓ`
+    /// and it lies within the disc as turned by then, of centre `off·(cos ωz, sin ωz)`: the disc
+    /// stays square to the axis. A point is asked about only where it is clear of the boundary.
+    /// The ray that decides leaves the wall within a turn, so it crosses it the same few times
+    /// whatever the turns, and the points near the ends and on the axis are decided as well.
+    #[test]
+    fn points_about_a_wall_of_many_turns_are_placed_by_a_ray_out_of_it() {
+        let size @ (off, r, len) = (1.5, 0.5, 10.0);
+        let tilted = Frame::new(
+            Vec3::new(1.0, -2.0, 0.5),
+            Vec3::new(0.3, -0.5, 0.8),
+            Vec3::new(0.9, 0.5, -0.1),
+        )
+        .unwrap();
+        for turns in [16.0, -48.0] {
+            let b = twisted(turns, size, &tilted);
+            let rays = Rays::new(&b).unwrap();
+            let omega = std::f64::consts::TAU * turns / len;
+            let (mut inside, mut asked) = (0, 0);
+            let mut place = |q: Vec3| {
+                let (s, c) = (omega * q.z).sin_cos();
+                let out = Vec2::new(q.x, q.y).dist(Vec2::new(c, s) * off) - r;
+                // The wall's nearest point is at least this far: it climbs 1/ω·(off + r) at most
+                // for each unit round the axis.
+                let steep = 1.0 / (omega * (off + r)).abs();
+                let clear = (out.abs() * steep / (1.0 + steep))
+                    .min(q.z.abs())
+                    .min((q.z - len).abs());
+                if clear < 1e-5 {
+                    return;
+                }
+                let want = out < 0.0 && q.z > 0.0 && q.z < len;
+                let p = tilted.to_world(q);
+                assert_eq!(rays.holds(p), Some(want), "{turns} turns, {q:?}");
+                let d = rays.sideways(p).expect("a wall of many turns");
+                assert!(rays.crossings(p, d, (0.0, 100.0)).len() <= 6);
+                inside += usize::from(want);
+                asked += 1;
+            };
+            for k in 0..2000 {
+                let h = |base: f64| (k as f64 * base).fract();
+                let z = match k % 8 {
+                    0 => [1e-4, -1e-4, len - 1e-4, len + 1e-4][k / 8 % 4],
+                    _ => len * (1.1 * h(0.618_033_988_75) - 0.05),
+                };
+                let (rho, a) = (
+                    if k % 8 == 1 {
+                        0.0
+                    } else {
+                        2.2 * h(0.414_213_562_37)
+                    },
+                    std::f64::consts::TAU * h(0.732_050_807_57),
+                );
+                place(Vec3::new(rho * a.cos(), rho * a.sin(), z));
+            }
+            assert!(inside > 50 && asked > 1500, "{inside} of {asked}");
+        }
+        // A wall of a few turns is left to the fixed directions.
+        let few = twisted(1.0, size, &tilted);
+        assert!(Rays::new(&few).unwrap().sideways(Vec3::ZERO).is_none());
     }
 }

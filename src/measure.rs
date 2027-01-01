@@ -10,6 +10,7 @@
 //! until the area settles. The boundary integral is adaptive.
 
 mod period_domain;
+mod repeated;
 mod sample;
 mod section;
 mod slice;
@@ -788,6 +789,9 @@ fn face_moments_anew(
     let rel = EXACT.max(noise_floor(c, scale));
     let s2 = scale * scale;
     let tol = [s3, s4, s4, s4, s5, s5, s5, s5, s5, s5, s2].map(|x| rel * x);
+    if let Some(m) = repeated::moments(b, f, c, scale, rel, (inner_v, lo)) {
+        return m;
+    }
     let tail = tail_weights(24);
     let settle = |outer: f64| Settle {
         area: AREA,

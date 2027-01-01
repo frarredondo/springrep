@@ -10,7 +10,7 @@ use std::{
     },
 };
 
-use super::steady::Swept;
+use super::steady::{Steady, Swept};
 use crate::{
     Result,
     ctx::Ctx,
@@ -21,6 +21,10 @@ use crate::{
     numeric::{self, solve2},
     tol,
 };
+
+mod repeats;
+
+pub(crate) use repeats::Repeats;
 
 pub(crate) const MAX_DEGREE: usize = 15;
 /// How near the surface, as a share of the seed spacing, a local projection is taken as nearest.
@@ -1970,6 +1974,8 @@ struct Kept {
     weighted: OnceLock<Box<[[f64; 4]]>>,
     /// [`NurbsSurface::kinks`] along u and along v.
     kinks: OnceLock<[Vec<f64>; 2]>,
+    /// [`NurbsSurface::repeats`].
+    repeats: OnceLock<Option<Box<Repeats>>>,
 }
 
 type CellPoly = OnceLock<Box<[[f64; 4]]>>;
@@ -2736,6 +2742,15 @@ impl NurbsSurface {
     /// a copy and a rigid move, which moves them with it, and not once its shape may have changed.
     pub(crate) fn swept(&self) -> Option<&Swept> {
         self.swept.as_deref()
+    }
+
+    /// How the surface repeats along its `u`, where it is a wall a screw swept for several turns.
+    pub(crate) fn repeats(&self) -> Option<&Repeats> {
+        self.swept.as_ref()?;
+        self.kept
+            .repeats
+            .get_or_init(|| Repeats::of(self).map(Box::new))
+            .as_deref()
     }
 
     /// The surface, known to be `generator` at its `v` carried through its `u` of `motion`.
@@ -4228,8 +4243,14 @@ impl NurbsSurface {
     }
 
     /// The nearest point to `p` that searches from the seeds nearest it find, as its distance and
-    /// parameters.
+    /// parameters. On a wall that repeats turn after turn they are the seeds of the turn beside
+    /// `p` ([`Repeats::turn_of`]).
     fn seeded(&self, p: Point3) -> (f64, Vec2) {
+        if let Some(wall) = self.repeats() {
+            let (turn, q, by) = wall.turn_of(p);
+            let (d, uv) = turn.seeded(q);
+            return (d, wall.raised(uv, by));
+        }
         // The four nearest seeds at distinct points, nearest first: a pole's row of seeds is one
         // point, and four of them would be one search.
         let near = self.nearest_seeds(p);
@@ -4292,8 +4313,22 @@ impl NurbsSurface {
     }
 
     /// [`NurbsSurface::bounded`], or where `within` is given the search for a point within that
-    /// distance, which reaches no farther and stops at the first.
+    /// distance, which reaches no farther and stops at the first. On a wall that repeats turn
+    /// after turn it searches the turn beside `p`, which holds the nearest point
+    /// ([`Repeats::turn_of`]).
     fn bounded_to(&self, p: Point3, mut best: (f64, Vec2), within: Option<f64>) -> (f64, Vec2) {
+        if let Some(wall) = self.repeats() {
+            let (turn, q, by) = wall.turn_of(p);
+            // `best` may lie on another turn: no parameters stand for it there, and the search
+            // gives them back where it finds no point nearer.
+            let other = Vec2::new(f64::NAN, f64::NAN);
+            let (d, uv) = turn.bounded_to(q, (best.0, other), within);
+            return if uv.x.is_nan() {
+                (d, best.1)
+            } else {
+                (d, wall.raised(uv, by))
+            };
+        }
         // Rounding in the squared distance's Bernstein forms grows with the coordinates.
         let margin = tol::LINEAR.max(1e-12 * (p.norm() + best.0));
         if let Some(r) = within {

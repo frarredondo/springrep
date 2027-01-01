@@ -126,6 +126,18 @@ about a sixteenth of the surface's longer side, whose control points after knot 
 rays and curves are sampled against the surface only where they pass through a patch's box, and a
 face's box only searches the patches that poke out of it.
 
+A wall a screw swept for many turns is one short piece repeated, each the first carried along the
+screw ([`geom/nurbs/repeats.rs`](../src/geom/nurbs/repeats.rs)). Where the surface still holds the
+record of its sweep (`swept`, below), its knots part it evenly, and the control points of every
+piece are the first piece's as moved, to within `SCREW_FIT`, a global projection searches one turn
+of it. A point of the wall carried a whole turn along its helix keeps its distance from the axis and
+its angle about it, so its distance from the point projected changes only along the axis: where it
+stands there more than half a turn's rise off, the point a turn nearer is nearer. So the nearest
+point's `u` lies within half a turn of where the wall passes the point's height, or within a turn of
+an end of the wall. The point is carried back by whole pieces to the first turn, the seeds and the
+bounded search run on that turn, a surface of its own kept with the wall, and the foot found is
+carried forward. The search is the one any surface gets, and its cost does not grow with the turns.
+
 Sweeps choose the analytic surface whenever one exists: an extruded line is a plane and an extruded
 circle a cylinder; a revolved line is a cylinder, plane or cone, and a revolved circle a sphere
 (centre on the axis) or torus. An arc whose circle's centre lies across the axis from it turns
@@ -1109,13 +1121,12 @@ change to a face and `transform` drop memos; `append` and `clone` share them. Si
 of a closed shell sum to zero, the volume sign is the sum of the memoed shares moved to one centre.
 
 An arena also keeps what queries derive from the whole of it: the mesh that seeds
-[`distance`](../src/distance.rs), the cells where [`rays`](../src/rays.rs) start their search
-under a box tree (that mesh's triangles, or each face's box where every face meets a line in
-closed form) with the regions of a solid proved convex, and the mesh pieces and box tree of every
-solid and of every face. A `clone` shares them. Any
-method that adds an entity, or changes one's geometry, tolerance or place in the topology, drops
-them (`transform` and `transform_similar` among them), so nothing kept outlives the geometry it was
-made from.
+[`distance`](../src/distance.rs), the cells where [`rays`](../src/rays.rs) start their search under
+a box tree (a face's box, its patches' boxes or that mesh's triangles) with the regions of a solid
+proved convex, and the mesh pieces and box tree of every solid and of every face. A `clone` shares
+them. Any method that adds an entity, or changes one's geometry, tolerance or place in the topology,
+drops them (`transform` and `transform_similar` among them), so nothing kept outlives the geometry
+it was made from.
 
 [`unify`](../src/boolean/unify.rs) runs step 4's merge and sewing on any valid solid, so faces no
 boolean made (an imported file's coplanar triangles) merge as a boolean's do. A solid with nothing
@@ -3348,21 +3359,25 @@ parameter domain becomes a boundary integral by Green's theorem; the inner integ
 parameter in which the integrand is a low-order polynomial or trigonometric polynomial (so a fixed
 Gauss rule is exact to rounding; on a B-spline surface the held parameter's basis is summed into one
 iso-line per boundary point), and the boundary integral is adaptive. Along a plane and round the
-axis of a cylinder, cone, sphere or torus the inner integral is taken in closed form: each of
-the four is a circle turned about its axis, so the point and `su × sv` are trigonometric
-polynomials of degree one in the angle. Its tolerance halves with each
-halving of a piece, so where the two rules differ by noise in the integrand rather than by their
-error (the inner rule's own error, near 1e-8 of `|su × sv|` on a fitted sheet, jumps each time the
-boundary point crosses a knot), they miss it by about as many times at every depth; once a halving
-no longer cuts the miss to three quarters of the last and the miss is within a millionth of the
-integrand's size, the halves are taken (the round-off test of Piessens et al. 1983), where halving
-to the depth limit took minutes. Volume is `⅓∮ (p − c)·n dA`
-over the faces. Area and volume agree with closed forms to about 1e-15 relative on analytic solids.
-The same integral carries the first and second moments, `¼∬ xᵢ(x·n)` and `⅕∬ xᵢxⱼ(x·n) dA`, for the
-centre and the inertia tensor about it, each settled to a tolerance in the size of the loose box
-round the geometry, since a moment that symmetry makes zero has no size of its own to settle to. The
-bounding box is tight: edge extremes in closed form or by root finding, plus interior stationary
-points of surfaces whose critical sets need not meet a boundary.
+axis of a cylinder, cone, sphere or torus the inner integral is taken in closed form: each of the
+four is a circle turned about its axis, so the point and `su × sv` are trigonometric polynomials of
+degree one in the angle. Its tolerance halves with each halving of a piece, so where the two rules
+differ by noise in the integrand rather than by their error (the inner rule's own error, near 1e-8
+of `|su × sv|` on a fitted sheet, jumps each time the boundary point crosses a knot), they miss it
+by about as many times at every depth; once a halving no longer cuts the miss to three quarters of
+the last and the miss is within a millionth of the integrand's size, the halves are taken (the
+round-off test of Piessens et al. 1983), where halving to the depth limit took minutes. Volume is
+`⅓∮ (p − c)·n dA` over the faces. Area and volume agree with closed forms to about 1e-15 relative on
+analytic solids. The same integral carries the first and second moments, `¼∬ xᵢ(x·n)` and `⅕∬
+xᵢxⱼ(x·n) dA`, for the centre and the inertia tensor about it, each settled to a tolerance in the
+size of the loose box round the geometry, since a moment that symmetry makes zero has no size of its
+own to settle to. A face that is the whole of a wall that repeats (`repeats.rs`, above) is
+integrated over its first piece alone ([`measure/repeated.rs`](../src/measure/repeated.rs)): with
+`y` the point from the piece's own centre, the integrals of `n`, `y ⊗ n`, `y ⊗ y ⊗ n` and the same
+of `y·n` give the volume and moments of the piece carried to any place, by turning and shifting
+tensors, and the pieces are summed. The bounding box is tight: edge extremes in closed form or by
+root finding, plus interior stationary points of surfaces whose critical sets need not meet a
+boundary.
 
 A plane section (`measure::section`) is the cap the boolean of the solid and a half space leaves,
 so it needs a solid and costs a boolean. A slice (`measure::slice`, `measure::slices` for parallel
@@ -3427,13 +3442,13 @@ meshes two solids only to see whether they share material: where a closed form, 
 boxes, put them more than the tolerance apart, they share none, and it goes straight to the distance
 the meshed path would measure.
 
-[`rays`](../src/rays.rs) meshes an arena once, at the same scale, and casts rays at it. The mesh
-says where to look and no more: a ray's candidate faces are those with a mesh triangle within twice
-the deflection of it, so no crossing is missed, and each is searched over the stretches of the ray
-that pass its triangles. An arena whose faces all lie on planes, cylinders, cones, spheres and tori,
-with no rational edge, is not meshed: each face's box stands for its triangles, and the face is
-searched over the whole stretch of the ray through the box, which the closed forms below solve
-exactly at no more cost. The box holds the face's edges, at their ends and coordinate extremes or,
+[`rays`](../src/rays.rs) prepares an arena once, and casts rays at it. What it prepares says where to
+look and no more. A face on a plane, cylinder, cone, sphere or torus is searched over the whole
+stretch of the ray through its box, which the closed forms below solve exactly at no more cost than
+a shorter one. A face on a spline surface is searched over the stretches through the boxes of its
+surface's Bézier patches, which hold all of it, folds and all. Any other face is meshed, at the same
+scale, and searched where the ray passes within twice the deflection of a triangle of its mesh, so
+no crossing is missed. A face's box holds the face's edges, at their ends and coordinate extremes or,
 for a spline, its control points, and a sphere's or torus's whole extent: a plane face lies in the
 convex hull of its edges, and a cylinder or cone face is ruled by lines along which each coordinate
 peaks at the face's boundary. Each face's exact domain is worked out when a ray or a point first
@@ -3468,6 +3483,12 @@ the face. Only a face with a cell (a triangle, or its box) within the deflection
 of the point can hold it, and the first ray's own search, along the segment from the point, already
 finds every such cell. A ray that passes through an edge, grazes a face or starts on one does not
 say, and the next of a fixed set of directions is tried; a point no ray decides is on the boundary.
+Where the arena has a wall a screw swept for many turns, the first ray tried leaves straight away
+from the screw's axis, leaning a hundredth along it. A ray of a fixed direction crosses every turn it
+passes, twice each, and where the turns are thin each pair of crossings has a middle that only a
+projection tells from a touch; this one leaves the wall within a few turns. It leans so that it does
+not run in the sweep's flat ends, and decides only where each crossing is well clear of the point
+measured across the face as well as along the ray.
 There is one such query: the booleans' own classifier (`boolean::classify`) follows the same rules
 on the same intersection, without the mesh, for the few points a boolean asks about.
 `distance::Nearest` asks the arena's rays by parity alone, which is that classifier's answer

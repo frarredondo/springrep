@@ -157,6 +157,16 @@ as the other traced again, without an error: along the axis of a disc twisted 12
 path 10 mm long, `section_area` gave half the area and `split` two unequal halves. Booleans of
 other surfaces that meet in closed loops so near each other lost them likewise.
 
+Measuring a closely twisted sweep, or asking which points it holds, no longer slows with its
+turns. For a disc twisted 128 times about a path 10 mm long, the first volume took 6 s and placing
+4096 points 32 s, 13 s and 1 GB of it on a mesh; they now take 0.03 s and 0.6 s. The side is one
+short piece repeated along a screw, so its volume, area and moments come from that piece, a point
+is projected onto the turn beside it, and a point is placed by a ray that leaves the side at once
+and does not cross every turn.
+
+Rays on a solid with faces on spline surfaces are ready sooner: those faces are searched by the
+boxes of their patches, and no longer meshed as well.
+
 ## 2.7.0
 
 STEP export now rotates non-slit `EDGE_LOOP`s that omit degenerate pole edges to
