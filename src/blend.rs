@@ -532,6 +532,7 @@ fn angled(
         setback: [distance, others[g]],
         measure: Measure::Straight,
     };
+    let mut flats = Vec::new();
     if others.len() > 1 {
         // Cut alone, a bevel stops at the next one's wall unless their corner is convex.
         let mut concave = sections.iter().any(|s| !s.convex);
@@ -554,6 +555,27 @@ fn angled(
             .map(|(s, &g)| outline(s, kind(g)))
             .collect::<Result<Vec<_>>>()?;
         check_apart(body, &picked, &sections, &outlines)?;
+        // Cut alone, the bevels of a corner that groups share run on to a point: they must be ones
+        // that can, and the plane of their contact lines is cut last.
+        if pairs.3 == Corner::Flat {
+            let mut shared: Vec<_> = picked_at_vertices(body, &picked).into_iter().collect();
+            shared.retain(|(_, at)| at.len() > 2 && at.iter().any(|&i| group[i] != group[at[0]]));
+            shared.sort_unstable_by_key(|&(v, _)| v);
+            for (v, at) in shared {
+                for point in [true, false] {
+                    let flat =
+                        flat_corner::find(body, &picked, &sections, &outlines, &at, v, point)?;
+                    flats.extend(flat);
+                }
+            }
+            if flats.iter().any(|flat| flat.past_end) {
+                return Err(Error::Unsupported(
+                    "chamfers of unequal reaches closed flat at a corner where one runs past the \
+                     end of another's edge"
+                        .into(),
+                ));
+            }
+        }
     }
     // A cut can take another group's edge whole. Cut each group on the original
     // body, then keep what every cut leaves. This would lose a concave bevel's fill.
@@ -568,7 +590,7 @@ fn angled(
         });
     }
     match out {
-        Some(out) if out.solid_ids().next().is_some() => Ok(out),
+        Some(out) if out.solid_ids().next().is_some() => flat_corner::finish(out, &flats, feature),
         _ => invalid("the chamfers take the whole solid"),
     }
 }
@@ -1110,6 +1132,14 @@ enum End {
     Short(f64),
     /// Runs past the vertex and is trimmed by a surface through it.
     Trim(Clip),
+    /// Stops on a plane by a corner closed flat ([`flat_corner`]), which every corner of the section
+    /// meets between `run` past the vertex and `back` short of it, measured along the edge.
+    Corner {
+        origin: Point3,
+        keep: Vec3,
+        run: f64,
+        back: f64,
+    },
     /// Run a straight piece through the end wall and cut it on the wall's spline.
     Spline { face: FaceId, sign: f64, run: f64 },
 }
@@ -3113,6 +3143,10 @@ fn blend_settled(
                         flat_corner::find(body, &picked, &sections, &outlines, at, v, point)?;
                     for (k, &i) in at.iter().enumerate() {
                         let end = end_index(body, picked[i].edge, v);
+                        if let Some(&stop) = flat.as_ref().and_then(|flat| flat.stops.get(k)) {
+                            ends[i][end] = stop;
+                            continue;
+                        }
                         let miters = flat.as_ref().map_or(&[][..], |flat| &flat.miters[k]);
                         ends[i][end] = match corner_trims(
                             body,
@@ -8308,6 +8342,7 @@ fn end_reach(s: &Section, o: &Outline, end: End, k: usize) -> Result<(Point3, f6
     let (ext, back) = match end {
         End::Exact => (0.0, 0.0),
         End::Short(d) => (-d, 0.0),
+        End::Corner { run, back, .. } => (run, back),
         End::Spline { run, .. } => (run, run),
         End::Trim(clip) => {
             match surface_run(s, o, &clip, k).or_else(|| ring_stop(s, o, &clip, k)) {
@@ -9383,7 +9418,7 @@ fn spine(s: &Section, ends: [End; 2], radius: f64) -> Option<[Point3; 2]> {
         match end {
             End::Exact => {}
             End::Short(d) => z[k] += if k == 0 { d } else { -d },
-            End::Trim(_) | End::Spline { .. } => return None,
+            End::Trim(_) | End::Corner { .. } | End::Spline { .. } => return None,
         }
     }
     Some(z.map(|z| frame.to_world(Vec3::new(c.x, c.y, z))))
@@ -9574,6 +9609,8 @@ fn piece(s: &Section, o: &Outline, ends: [End; 2], runs: [f64; 2], feature: &str
                 for k in 0..2 {
                     if runs[k] > 0.0 {
                         turn[k] = runs[k] / s.p.x;
+                    } else if let End::Corner { run, .. } = ends[k] {
+                        turn[k] = run / s.p.x;
                     }
                 }
                 let wide = span + turn[0] + turn[1] >= TAU - 1e-3;
@@ -9633,6 +9670,28 @@ fn piece(s: &Section, o: &Outline, ends: [End; 2], runs: [f64; 2], feature: &str
         }
     };
     for k in 0..2 {
+        if let End::Corner {
+            origin,
+            keep,
+            run,
+            back,
+        } = ends[k]
+        {
+            tool = match s.path {
+                Path::Prism { .. } => {
+                    let reach = 1.25 * (run.max(back) + o.radius);
+                    let clip = Clip::Plane { origin, keep };
+                    clipped(&tool, &clip, ats[k], reach, feature)?
+                }
+                Path::Ring {
+                    circle, t0, span, ..
+                } => {
+                    let (ring, plane) = ((&circle, t0, span), (origin, keep));
+                    let end = ring_end((s, o), ring, k, plane, [run, back], feature)?;
+                    boolean::difference(&tool, &end)?
+                }
+            };
+        }
         if let End::Trim(clip) = ends[k] {
             if let (Path::Ring { circle, .. }, Clip::Plane { origin, keep }) = (s.path, clip)
                 && keep.dot(circle.z).abs() <= tol::ANGULAR
@@ -9706,6 +9765,46 @@ fn piece(s: &Section, o: &Outline, ends: [End; 2], runs: [f64; 2], feature: &str
         }
     }
     Ok(tool)
+}
+
+/// What a plane at `origin` that keeps the side `keep` takes from end `k` of a ring's piece, which
+/// its section's corners meet it between `run` past the vertex and `back` short of it: cut by
+/// itself, as the plane may cross the ring again further round.
+fn ring_end(
+    (s, o): (&Section, &Outline),
+    (circle, t0, span): (&Frame, f64, f64),
+    k: usize,
+    (origin, keep): (Point3, Vec3),
+    [run, back]: [f64; 2],
+    feature: &str,
+) -> Result<Brep> {
+    let mut lo = Vec2::new(f64::INFINITY, f64::INFINITY);
+    let mut hi = -lo;
+    for q in cap_points(o) {
+        lo = Vec2::new(lo.x.min(q.x), lo.y.min(q.y));
+        hi = Vec2::new(hi.x.max(q.x), hi.y.max(q.y));
+    }
+    let pad = 0.25 * o.radius;
+    lo = Vec2::new((lo.x - pad).max(0.5 * lo.x), lo.y - pad);
+    hi = hi + Vec2::new(pad, pad);
+    let section = Profile::rect((lo + hi) * 0.5, hi.x - lo.x, hi.y - lo.y);
+    let [past, short] = [run, back].map(|x| (x + pad) / s.p.x);
+    let from = if k == 1 { t0 + span - short } else { t0 - past };
+    let frame = ring_frame(circle, from);
+    let ring = sweep::revolve(
+        &section,
+        &frame,
+        circle.origin,
+        circle.z,
+        past + short,
+        feature,
+    )?;
+    let taken = Clip::Plane {
+        origin,
+        keep: -keep,
+    };
+    let reach = 2.5 * (run.max(back) + o.radius);
+    clipped(&ring, &taken, s.path.place(s.p, k == 1), reach, feature)
 }
 
 /// The circle of a ring that ends at `end` on a plane parallel to its axis, with the plane's

@@ -232,7 +232,7 @@ setting! {
         /// Accept either a point or a flat.
         #[default]
         Either,
-        /// Run the bevel planes on to the point where they meet.
+        /// Run the bevels on to the point where they meet.
         Point,
         /// Cut three bevels by the plane through the three crossings of their contact lines.
         Flat,

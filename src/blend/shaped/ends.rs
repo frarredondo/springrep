@@ -17,9 +17,9 @@ use crate::{
 /// the run ends at, the one it reaches backward from the edge's start first: none for a whole
 /// ring.
 #[derive(Clone, Debug)]
-pub(super) struct Run {
-    pub(super) edges: Vec<EdgeId>,
-    pub(super) stops: Vec<VertexId>,
+pub(in crate::blend) struct Run {
+    pub(in crate::blend) edges: Vec<EdgeId>,
+    pub(in crate::blend) stops: Vec<VertexId>,
 }
 
 /// The faces of the edges at `v`.
@@ -67,7 +67,7 @@ fn one_curve(a: &Curve, b: &Curve) -> bool {
 
 /// The run of edges through `e` between `faces`: on across each vertex where no other face meets
 /// them and one edge between the same faces goes on along the same line or circle.
-pub(super) fn run_of(s: &Brep, e: EdgeId, faces: [FaceId; 2]) -> Run {
+pub(in crate::blend) fn run_of(s: &Brep, e: EdgeId, faces: [FaceId; 2]) -> Run {
     let mut pair = faces.to_vec();
     pair.sort();
     let mut edges = vec![e];

@@ -4,14 +4,21 @@
 //! The chamfers miter as they do one after another ([`super::corner_trims`]). The plane takes off what
 //! lies past it, or at a concave corner fills what lies short of it. The plane may run past the end
 //! of an edge, so long as each point lies on its own face: the corner's face goes no further than
-//! they do.
+//! they do. Beside other round walls, or where a bevel run on past the corner there runs past the
+//! end of another's edge or takes the point where the other two's contacts cross, the corner is
+//! closed by what the bevels leave ([`beside_round`]).
+
+mod beside_round;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
     f64::consts::TAU,
 };
 
-use super::{Clip, Outline, Path, Picked, Section, end_index, faces_at, leaving, outward, run};
+use super::{
+    Clip, End, Outline, Path, Picked, SIDE_MARK, Section, end_index, faces_at, leaving, outward,
+    run,
+};
 use crate::{
     Error, Result,
     boolean::{self, domain::Where},
@@ -33,20 +40,33 @@ pub(super) struct Flat {
     height: f64,
     finish: Finish,
     /// Whether the plane runs past the end of an edge.
-    past_end: bool,
+    pub(super) past_end: bool,
     /// The straight bevels' planes and, on a rim, the corner plane. The normal points into
     /// the part of the tool to keep.
     bounds: Vec<(Point3, Vec3)>,
     /// The planes each bevel stops at beside those whose edges end before it runs out: through the
     /// corner and the line where the two cross, past which the other takes all that it would.
     pub(super) miters: Vec<Vec<Clip>>,
+    /// Where each bevel stops, at a corner [`beside_round`]; none where they miter.
+    pub(super) stops: Vec<End>,
 }
 
 #[derive(Debug)]
 enum Finish {
     Cut,
-    Rim { circle: Frame, section: Vec<Vec2> },
-    Fill { corner: Point3, walls: Vec<Vec3> },
+    Rim {
+        circle: Frame,
+        section: Vec<Vec2>,
+    },
+    Fill {
+        corner: Point3,
+        walls: Vec<Vec3>,
+    },
+    /// Of what the bevels leave past the plane, the piece with these crossings for corners.
+    Left {
+        convex: bool,
+        crossings: Vec<Point3>,
+    },
 }
 
 /// The flat corner at `v`, where the picked edges `at` meet. Every edge there must be picked and
@@ -75,9 +95,6 @@ pub(super) fn find(
         && faces.len() == 3
         && at.len() == 3
         && at.iter().all(|&i| sections[i].convex);
-    if !curved.is_empty() && !round {
-        return unsupported("a corner of faces other than planes");
-    }
     let mut edges_at = BTreeSet::new();
     let (mut convex, mut concave) = (false, false);
     for c in body.coedge_ids().filter(|&c| body.coedge_start(c) == v) {
@@ -97,6 +114,11 @@ pub(super) fn find(
     let picked_at: BTreeSet<_> = at.iter().map(|&i| picked[i].edge).collect();
     if picked_at != edges_at {
         return unsupported("a corner with an edge that is not chamfered");
+    }
+    if !curved.is_empty()
+        && !(round && beside_round::run_on(body, picked, sections, outlines, at, v, point)?)
+    {
+        return beside_round::find(body, picked, sections, outlines, at, v, point);
     }
     if point {
         return Ok(None);
@@ -179,14 +201,14 @@ pub(super) fn find(
         return unsupported("a corner the plane of its contact points does not stand clear of");
     }
     let past_the_end = || unsupported("a corner whose plane runs past the end of one of its edges");
-    if round {
-        for (&f, &p) in &crossings {
-            if at.iter().any(|&i| {
-                !picked[i].faces.contains(&f) && cuts_crossing(&sections[i], &outlines[i], p)
-            }) {
-                return unsupported("a corner where one bevel takes the other two's crossing");
-            }
-        }
+    // Run on past the corner, the rim's cone can come round to a crossing it stands clear of at
+    // the corner. Stopped short of the corner, it leaves that crossing.
+    let taken = |(f, &p): (&FaceId, &Point3)| {
+        at.iter()
+            .any(|&i| !picked[i].faces.contains(f) && cuts_crossing(&sections[i], &outlines[i], p))
+    };
+    if round && crossings.iter().any(taken) {
+        return beside_round::find(body, picked, sections, outlines, at, v, point);
     }
     let mut finish = if concave {
         Finish::Fill {
@@ -277,6 +299,7 @@ pub(super) fn find(
         past_end,
         bounds,
         miters,
+        stops: Vec::new(),
     }))
 }
 
@@ -359,14 +382,19 @@ pub(super) fn finish(out: Brep, flats: &[Flat], feature: &str) -> Result<Brep> {
             };
             let names = if on_plane {
                 BTreeSet::from([FaceName::new(feature, "corner")])
+            } else if let Finish::Left { .. } = flat.finish {
+                BTreeSet::from([FaceName::new(SIDE_MARK, "corner")])
             } else {
                 BTreeSet::new()
             };
             tool.set_face_names(f, names);
         }
-        out = match flat.finish {
+        out = match &flat.finish {
             Finish::Cut | Finish::Rim { .. } => boolean::difference(&out, &tool)?,
             Finish::Fill { .. } => boolean::union(&out, &tool)?,
+            Finish::Left { convex, crossings } => {
+                beside_round::finish(&out, &tool, *convex, crossings)?
+            }
         };
     }
     Ok(out)

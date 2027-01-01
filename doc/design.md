@@ -1716,6 +1716,19 @@ its own edge does not meet, is refused: the face's boundary would cross itself.
   face goes no further than they do. The tool is then only what the bevels leave past the plane,
   and a bevel that would run past the end of another one's edge stops at the plane through the
   corner and the line where the two cross.
+  Beside a cylinder the corner is defined the same, with a cone for a rim's bevel and a circle for
+  its contact line, the crossings those nearest the corner. At a convex corner of one outer cylinder
+  and two planes the tool is the rim's own solid, cut by the bevels and the plane. Other corners of
+  three edges ([`blend/flat_corner/beside_round.rs`](../src/blend/flat_corner/beside_round.rs)),
+  beside a hole's wall or between two round ones, or concave, and those where a bevel would take the
+  whole of another's edge or run past its end, as where a rim leaves a wall at a slight kink, or
+  take the crossing of the other two's contact lines, need no bevel past the plane: each stops short
+  of the vertex, on a plane along the line between the two crossings its face ends at. What the
+  corner's plane takes is then read off the body: of what the bevels leave of a box on the plane's
+  far side, the solid with the three crossings for corners. At a concave corner it is the same solid
+  of what they leave open, and is added. To a point the bevels run on until they meet, and one that
+  would run past the end of another's edge is refused, but for a convex corner of one outer cylinder
+  and two planes where every edge at that end is convex, so that nothing lies past it.
 
 - **Over a smaller round** ([`blend/corner.rs`](../src/blend/corner.rs)). A fillet larger than a
   round it runs over, bent the same way (a plate's rim over its rounded corner, a pocket's floor

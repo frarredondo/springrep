@@ -1279,7 +1279,7 @@ fn miter_corner(
 /// crossing of the rims there as the ball's radius grows from nothing. Solved outright, as two
 /// contacts that all but touch over a stretch cannot be told apart by their distance there.
 /// None where the circles are not in one plane, are concentric or do not cross.
-fn circles_crossing(
+pub(super) fn circles_crossing(
     a: &crate::geom::Circle,
     b: &crate::geom::Circle,
     side: Point3,

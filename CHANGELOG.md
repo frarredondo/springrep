@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+Chamfers on all three edges of a corner beside a cylinder are closed flat where one's
+bevel, run on past the corner, would take the whole of another's edge, as on a disc less
+a thin slice, or run past its end, as where a wall leaves an arc at a slight kink, or
+take the point where the other two's contacts cross, as unequal setbacks can where a
+wall leaves an arc at a wide angle. They were refused. No bevel is needed past the flat,
+so each stops short of the corner. Corners beside a hole's wall or between two round walls
+close too, flat and to a point, and so do concave ones. `Corner::Point` refuses where a
+bevel would run past the end of an edge into material that goes on there, as at a boss
+lower than its chamfers, which lost a piece of the plate it stands on.
+
+`Corner::Flat` closes a corner whose chamfers are set back by a distance and an angle
+where the angle reaches unequally far across them, as where the walls do not stand
+square. Such a corner was built to a point without a word, and is refused where no flat
+closes it.
+
 A fillet or chamfer along a straight edge that ends on a cone is built wherever
 the cone's apex lies. It was refused as ending near the apex, however far off
 that was, where the cone narrows ahead of the edge, as along the uprights of a
