@@ -1598,8 +1598,10 @@ its own edge does not meet, is refused: the face's boundary would cross itself.
   their own edges' ends, as at a slighter kink toward their material.
 - **On another face.** A piece whose edge runs into exactly one other face ends square on it when
   that face is a plane square to the edge; otherwise it runs past and is trimmed by that face's
-  plane, cylinder or cone, keeping the side its edge lies on. An inside round can taper out between
-  two cylinders if exactly one is tangent to a support. That cylinder trims the round.
+  plane, cylinder or cone, keeping the side its edge lies on. A cone trims it as far as its apex:
+  every point past that is outside the cone, whose other nappe is no part of the face's surface.
+  An inside round can taper out between two cylinders if exactly one is tangent to a support. That
+  cylinder trims the round.
   A straight convex piece whose edge
   runs into a corner of several other planes, every edge there convex (an octahedron's apex, or a
   corner earlier chamfers have cut), runs past it and is trimmed by each of those planes: the body

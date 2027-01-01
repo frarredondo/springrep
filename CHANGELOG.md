@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+A fillet or chamfer along a straight edge that ends on a cone is built wherever
+the cone's apex lies. It was refused as ending near the apex, however far off
+that was, where the cone narrows ahead of the edge, as along the uprights of a
+slot through a disc whose rim is chamfered, and at a shallow cone inside or out.
+
 Measured volume and area can change for solids with torus faces. When an
 edge lies slightly off a ring torus, measurement now accounts for the gap
 as it projects the edge onto the face. This addresses part of #1093.
