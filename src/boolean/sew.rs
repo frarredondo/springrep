@@ -231,7 +231,7 @@ fn the_two_fans_at_the_base_of_a_tip_pair_the_cap_with_each_wall() {
     let tool = extrude(&block, &Frame::WORLD.translated(-Vec3::Z), 1., "b").unwrap();
     let mut w = Work::new([&body, &tool]);
     w.meet().unwrap();
-    w.split_curves();
+    w.split_curves().unwrap();
     w.dedup();
     let (frags, _, intact) = w.split_faces().unwrap();
     let faces = w.select(frags, &intact, Op::Difference).unwrap();

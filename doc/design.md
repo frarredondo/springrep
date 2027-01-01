@@ -336,9 +336,9 @@ are two exceptions. Geometry imported from another system that meets only to tha
 and cannot be healed to `LINEAR` (below, under STEP) may carry local tolerances on its edges and
 vertices (`Brep::edge_tolerance`, `Brep::vertex_tolerance`), as in tolerant modelling (Jackson
 1995). A vertex a boolean places where two solids graze carries the uncertainty of the graze
-(below, under booleans). And a face an imprint within a contact tolerance lays on its mate's
-surface keeps its edges where they are, each carrying its distance from that surface (below, under
-imprinting). A vertex's sphere holds the tube of every edge ending at it, a tolerance is
+(below, under booleans), and one an intersection curve stopped a rounding short of, that gap. And a
+face an imprint within a contact tolerance lays on its mate's surface keeps its edges where they
+are, each carrying its distance from that surface (below, under imprinting). A vertex's sphere holds the tube of every edge ending at it, a tolerance is
 the gap measured and never more than a quarter of an edge it holds, two entities coincide within the
 sum of their tolerances less the one `LINEAR` two exact entities share (`tol::between`), and
 geometry stays exact. Numerical routines (Newton steps, quadrature convergence) have their own
@@ -592,6 +592,16 @@ four steps, each in its own module:
    it; pieces outside either face are dropped, and pieces that run along each other become one edge,
    an input edge in preference to an intersection curve. So the two faces of every result edge use
    the same edge by construction, as sweeps do.
+   An intersection curve ends only on a face's boundary or on another such curve. Where the stretch
+   past its last vertex lies inside both faces, the end missed its vertex: it is joined to the one
+   vertex, or the one other loose end of the pair, within what rounding can part them by, which
+   takes the gap as its tolerance (`Work::join_loose_ends`). That reach is `√(16ε)` of the faces'
+   size, since the half chord between two branches is the square root of a difference of squares, and
+   at most 1e-5 mm. Where nothing is in reach, or two things are, the boolean is refused. The
+   stretch's middle is what is tested, as a piece's is. It is no miss where the faces only touch
+   there, or pass through each other by no more than the tolerance, since a trace along a contact
+   may end anywhere; nor where an edge or a kept cut runs along it within the band where the faces
+   place their meeting.
 3. **Face pieces.** Each face is cut by the intersection pieces inside it and by the boundary of any
    face of the other solid that lies on its surface ([`arrange.rs`](../src/boolean/arrange.rs)). The
    cuts and the boundary form a planar graph in the parameter plane; its regions, traced with the

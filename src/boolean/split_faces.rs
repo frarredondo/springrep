@@ -118,7 +118,7 @@ fn divided(ctx: &Ctx, s: &Brep, faces: &[FaceId], tool: &Brep) -> Result<Option<
     w.keep_apart(faces);
     w.meet()?;
     ctx.poll()?;
-    w.split_curves();
+    w.split_curves()?;
     w.imprint_on_faces();
     w.dedup();
     w.divide(faces)

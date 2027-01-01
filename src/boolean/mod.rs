@@ -198,6 +198,9 @@ pub(crate) enum Touched {
     At(Point3),
 }
 
+/// A base, the parameters it is split at in order, and the vertex at each.
+type Plan = (usize, Vec<f64>, Vec<usize>);
+
 /// A curve over a range, along which a face pair touches.
 type Along = (Rc<Curve>, (f64, f64));
 
@@ -1638,6 +1641,14 @@ impl<'a> Work<'a> {
     /// `e`, saying which faces it arose on: one boolean of many solids otherwise fails without a
     /// trace of where.
     fn at_faces(&self, e: Error, faces: &[usize]) -> Error {
+        match e {
+            Error::Numerical(m) => Error::Numerical(format!("{m}, on the {}", self.named(faces))),
+            other => other,
+        }
+    }
+
+    /// `faces`, each by its surface, its solid and where it lies.
+    fn named(&self, faces: &[usize]) -> String {
         let named: Vec<String> = faces
             .iter()
             .map(|&f| {
@@ -1660,11 +1671,7 @@ impl<'a> Work<'a> {
                 )
             })
             .collect();
-        let at = named.join(" and ");
-        match e {
-            Error::Numerical(m) => Error::Numerical(format!("{m}, on the {at}")),
-            other => other,
-        }
+        named.join(" and ")
     }
 
     fn other(&self, side: usize) -> &[usize] {
@@ -1704,7 +1711,7 @@ impl<'a> Work<'a> {
             ));
         }
         self.ctx.poll()?;
-        self.split_curves();
+        self.split_curves()?;
         self.imprint_on_faces();
         self.dedup();
         let result = match self.assemble_pieces(op) {
@@ -3325,10 +3332,11 @@ impl<'a> Work<'a> {
     }
 
     /// Step 2a: every base split at its vertices into pieces; intersection pieces outside either
-    /// face are dropped.
-    fn split_curves(&mut self) {
+    /// face are dropped. One that ends inside both faces at no vertex is joined to the vertex it
+    /// stops short of, or is an error ([`Work::join_loose_ends`]).
+    fn split_curves(&mut self) -> Result<()> {
         self.base_pieces = vec![Vec::new(); self.bases.len()];
-        let mut plans: Vec<(usize, Vec<f64>, Vec<usize>)> = Vec::new();
+        let mut plans: Vec<Plan> = Vec::new();
         let indexed = self.pool.len();
         let points = Bvh::of_boxes(self.pool.iter().map(|&p| Aabb { min: p, max: p }).collect());
         for bi in 0..self.bases.len() {
@@ -3407,6 +3415,7 @@ impl<'a> Work<'a> {
             }
             plans.push((bi, ts, vs));
         }
+        self.join_loose_ends(&mut plans)?;
         // Vertices that split one curve less than the tolerance apart along it are one place on
         // it: faces lying within the tolerance of each other can put two corners there whose
         // points are just over it apart, and the piece between them would have no direction. Two
@@ -3584,6 +3593,199 @@ impl<'a> Work<'a> {
                 self.add_piece(bi, (ts[k], ts[k + 1]), vs[k], vs[k + 1]);
             }
         }
+        Ok(())
+    }
+
+    /// A curve where two surfaces cross ends only on the boundary of a face or on another such
+    /// curve, so where the stretch of a cut past its last vertex lies inside both its faces, the cut
+    /// has missed a vertex there. Where the miss is rounding's, the cut ends on that vertex, whose
+    /// tolerance grows to hold its end ([`Work::missed_vertex`]); any other is an error, since the
+    /// faces would be left uncut there and the result a wrong solid. It is an invalid result, as what
+    /// an uncut face leads to is where the pieces do not close, so it is retried as that is.
+    fn join_loose_ends(&mut self, plans: &mut [Plan]) -> Result<()> {
+        for i in 0..plans.len() {
+            let base = &self.bases[plans[i].0];
+            let BaseKind::Cut { fa, fb, .. } = base.kind else {
+                continue;
+            };
+            if base.closed || (base.v0.is_some() && base.v1.is_some()) {
+                continue;
+            }
+            let (t0, t1) = base.range;
+            for last in [false, true] {
+                let (_, ts, vs) = &plans[i];
+                let (stretch, next) = if last {
+                    ((ts.last().map_or(t0, |&t| t), t1), vs.last())
+                } else {
+                    ((t0, ts.first().map_or(t1, |&t| t)), vs.first())
+                };
+                if !self.left_out(plans, i, stretch, next.copied()) {
+                    continue;
+                }
+                let end = if last { t1 } else { t0 };
+                let Some((v, d)) = self.missed_vertex(plans[i].0, end) else {
+                    let c = self.bases[plans[i].0].curve.as_ref();
+                    let p = c
+                        .expect("cut has a curve")
+                        .eval(0.5 * (stretch.0 + stretch.1));
+                    return Err(Error::InvalidResult(vec![format!(
+                        "a curve where two faces cross is inside both at ({:.6}, {:.6}, {:.6}) but \
+                         ends on no edge and no other such curve: {}",
+                        p.x,
+                        p.y,
+                        p.z,
+                        self.named(&[fa, fb])
+                    )]));
+                };
+                if d > self.vtol[v] {
+                    self.vtol[v] = d;
+                    self.widest = self.widest.max(d);
+                    if d > tol::LINEAR && !self.tolerant.contains(&v) {
+                        self.tolerant.push(v);
+                    }
+                }
+                let (_, ts, vs) = &mut plans[i];
+                let at = if last { ts.len() } else { 0 };
+                ts.insert(at, end);
+                vs.insert(at, v);
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether the stretch of plan `i`'s cut between an end of it and `next`, the vertex it passes
+    /// nearest that end (the whole cut where it passes none), is a cut of both its faces that no
+    /// piece would stand for. The stretch passes no vertex, so it crosses no boundary, and its
+    /// middle tells for all of it, as a closed cut's does.
+    fn left_out(
+        &self,
+        plans: &[Plan],
+        i: usize,
+        (lo, hi): (f64, f64),
+        next: Option<usize>,
+    ) -> bool {
+        let bi = plans[i].0;
+        let base = &self.bases[bi];
+        let (Some(c), BaseKind::Cut { fa, fb, .. }) = (&base.curve, base.kind) else {
+            return false;
+        };
+        if hi <= lo {
+            return false;
+        }
+        let at = |f: f64| c.eval(lo + (hi - lo) * f);
+        let within =
+            |p: Point3, reach: f64| [0.0, 0.5, 1.0].iter().all(|&f| at(f).dist(p) <= reach);
+        // No longer than the tolerance, or the end of a curve that runs on past its vertex by no more
+        // than it could have stopped short of it.
+        if within(at(0.5), 0.5 * tol::LINEAR)
+            || next.is_some_and(|v| within(self.pool[v], self.end_reach(fa, fb)))
+        {
+            return false;
+        }
+        let inside = |f: usize| matches!(self.faces[f].dom.locate(at(0.5)), Where::Inside(_));
+        if !inside(fa) || !inside(fb) {
+            return false;
+        }
+        // Where the faces only touch there, or pass through each other by no more than the tolerance,
+        // leaving the stretch out moves no face by more than that: a trace along a contact is noise,
+        // and may end anywhere.
+        let (sa, sb) = (&self.faces[fa].dom.surface, &self.faces[fb].dom.surface);
+        let (q, dir) = c.d1(0.5 * (lo + hi));
+        if contact::band(sa, sb, q, dir) > 0.0
+            || contact::dip(sa, sb, q, dir).is_some_and(|d| d <= tol::LINEAR)
+        {
+            return false;
+        }
+        // An edge, or a stretch of another cut that is kept, running along it within the band where
+        // the two faces place their meeting is that meeting.
+        !(self.bases.iter().enumerate()).any(|(bj, o)| {
+            let Some(oc) = o.curve.as_ref().filter(|_| bj != bi) else {
+                return false;
+            };
+            [0.45, 0.5, 0.55].iter().all(|&f| {
+                let (p, dir) = c.d1(lo + (hi - lo) * f);
+                let spread = self.crossing_spread(bi, p, dir, o.tol).max(o.tol);
+                if !(0..3).all(|k| p[k] >= o.bbox.min[k] - spread && p[k] <= o.bbox.max[k] + spread)
+                {
+                    return false;
+                }
+                let (d, t) = csi::curve_distance(oc, o.range, p);
+                let kept = || match plans.binary_search_by_key(&bj, |x| x.0) {
+                    Ok(j) => {
+                        let ts = &plans[j].1;
+                        ts.first()
+                            .zip(ts.last())
+                            .is_some_and(|(a, b)| o.closed || (*a <= t && t <= *b))
+                    }
+                    Err(_) => false,
+                };
+                d <= spread && kept()
+            })
+        })
+    }
+
+    /// How far from its vertex rounding alone can end a cut of faces `fa` and `fb`. Where a cut
+    /// turns back, the half chord `h` between its two sides falls to zero, and it comes from its
+    /// square, a difference of squares of lengths up to the faces' size `L`: an error of a few units
+    /// in the last place of `L²` leaves `h` up to `√(16ε)·L`, some 6e-8 of `L`, and the ends of the
+    /// two sides that far off the point where they turn. Never past [`GRAZE_REACH`], nor under the
+    /// tolerance.
+    fn end_reach(&self, fa: usize, fb: usize) -> f64 {
+        let size = [fa, fb]
+            .iter()
+            .flat_map(|&f| [self.faces[f].bbox.min, self.faces[f].bbox.max])
+            .flat_map(|p| [p.x.abs(), p.y.abs(), p.z.abs()])
+            .fold(0.0, f64::max);
+        ((16.0 * f64::EPSILON).sqrt() * size).clamp(tol::LINEAR, GRAZE_REACH)
+    }
+
+    /// The vertex that cut `bi` stops short of at its end `t`, and how far short: the only one
+    /// within [`Work::end_reach`] of the end, or where there is none, a new one halfway to the only
+    /// other loose end of a cut of the same two faces there, as where a cut's two sides turn back at
+    /// a point nothing else found. `None` where two are in reach, which leaves it open which the cut
+    /// ends on, or where the way there leaves either face or its surface.
+    fn missed_vertex(&mut self, bi: usize, t: f64) -> Option<(usize, f64)> {
+        let BaseKind::Cut { fa, fb, .. } = self.bases[bi].kind else {
+            return None;
+        };
+        let pair = (fa.min(fb), fa.max(fb));
+        let reach = self.end_reach(fa, fb);
+        let q = self.bases[bi].curve.as_ref()?.eval(t);
+        let joins = |p: Point3| {
+            [0.0, 0.5, 1.0].iter().all(|&f| {
+                let m = q + (p - q) * f;
+                [fa, fb]
+                    .iter()
+                    .all(|&f| self.faces[f].dom.locate(m) != Where::Outside)
+            })
+        };
+        let near: Vec<usize> = (0..self.pool.len())
+            .filter(|&v| self.pool[v].dist(q) <= reach)
+            .collect();
+        match near[..] {
+            [v] => return joins(self.pool[v]).then(|| (v, self.pool[v].dist(q))),
+            [] => {}
+            _ => return None,
+        }
+        let mut ends = Vec::new();
+        for (bj, o) in self.bases.iter().enumerate() {
+            let BaseKind::Cut { fa, fb, .. } = o.kind else {
+                continue;
+            };
+            if (fa.min(fb), fa.max(fb)) != pair || o.closed {
+                continue;
+            }
+            let Some(c) = &o.curve else { continue };
+            for s in [o.range.0, o.range.1] {
+                let p = c.eval(s);
+                if (bj, s) != (bi, t) && p.dist(q) <= reach {
+                    ends.push(p);
+                }
+            }
+        }
+        let [p] = ends[..] else { return None };
+        let d = 0.5 * p.dist(q);
+        joins(p).then(|| (self.push_vertex(q.lerp(p, 0.5), d.max(tol::LINEAR)), d))
     }
 
     fn cut_inside_both(&self, bi: usize, p: Point3) -> bool {

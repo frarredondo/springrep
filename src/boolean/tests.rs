@@ -400,7 +400,7 @@ fn a_return_prefers_the_edge_with_two_surviving_images() {
     }
     let mut w = Work::new([&a, &b]);
     w.meet().unwrap();
-    w.split_curves();
+    w.split_curves().unwrap();
     w.dedup();
     let (frags, _, intact) = w.split_faces().unwrap();
     let mut kept = w.select(frags, &intact, Op::Union).unwrap();
@@ -673,7 +673,7 @@ fn rod(base: [f64; 3], axis: [f64; 3], r: f64, len: f64) -> Brep {
 fn staged<'a>(a: &'a Brep, b: &'a Brep) -> (Work<'a>, Vec<Vec<Vec<Vec<Trim>>>>) {
     let mut w = Work::new([a, b]);
     w.meet().unwrap();
-    w.split_curves();
+    w.split_curves().unwrap();
     w.dedup();
     let (frags, _, _) = w.split_faces().unwrap();
     (w, frags)
@@ -856,7 +856,7 @@ fn a_cut_through_a_pole_splits_the_pole() {
     let half = block([0.0, -9.0, -9.0], [9.0, 9.0, 9.0]);
     let mut w = Work::new([&ball, &half]);
     w.meet().unwrap();
-    w.split_curves();
+    w.split_curves().unwrap();
     w.dedup();
     let (frags, poles, _) = w.split_faces().unwrap();
     // The plane x = 0 meets the sphere in a meridian circle through both poles, which arrives at
@@ -1084,7 +1084,7 @@ fn a_face_whose_edge_is_kept_over_another_range_keeps_no_memo() {
     let hole = rod([5.0, 5.0, 4.0], [0.0, 0.0, 1.0], 1.0, 10.0);
     let mut w = Work::new([&a, &hole]);
     w.meet().unwrap();
-    w.split_curves();
+    w.split_curves().unwrap();
     w.dedup();
     let floor = face_named(&w, 0, "start");
     assert!(w.split_faces().unwrap().2[floor]);
@@ -2764,7 +2764,7 @@ fn grazing_splits_cover_the_whole_tube_seam() {
     for v in meetings {
         w.vtol[v] = GRAZE_REACH;
     }
-    w.split_curves();
+    w.split_curves().unwrap();
     let pieces = &w.base_pieces[bi];
     assert_eq!(pieces.len(), 2);
     let (a, b) = (w.pieces[pieces[0]].range, w.pieces[pieces[1]].range);
@@ -2827,7 +2827,7 @@ fn a_cut_beside_an_edge_where_its_faces_cross_at_a_small_angle_is_that_edge() {
         },
         tol: tol::LINEAR,
     });
-    w.split_curves();
+    w.split_curves().unwrap();
     w.dedup();
     let joins = |pi: usize| {
         let p = &w.pieces[pi];
@@ -4476,6 +4476,85 @@ fn boolean_keeps_distinct_tolerant_edges_of_same_shell_separate_and_merges_exact
     assert_eq!(bridged.solid_ids().count(), 1);
     // Two 5x5x5 cubes (250) + bridge (12) minus two 1x1x3 overlaps (6) = 256.
     assert!((measure::volume(&bridged) - 256.0).abs() <= 1e-6);
+}
+
+/// A ball of radius 3 about the origin and a block whose top, at z = 1, cuts it in a circle of
+/// radius √8, with that circle given to the boolean as its two halves, each `short` mm short at
+/// both ends: of the vertex where the ball's seam meets the top, and of each other opposite it.
+fn ball_on_a_cut_circle_short_by(short: f64) -> (Brep, Brep, Known) {
+    let ball = crate::primitive::sphere(&Frame::WORLD, 3.0, "ball").unwrap();
+    let slab = block([-4.0, -4.0, -10.0], [16.0, 16.0, 1.0]);
+    let radius = 8.0_f64.sqrt();
+    let rim = Curve::Circle(crate::geom::Circle {
+        frame: Frame::WORLD.translated(Vec3::Z),
+        radius,
+    });
+    let gap = short / radius;
+    let cut = FaceCut {
+        faces: [
+            ball.face_ids().next().unwrap(),
+            slab.face_ids()
+                .find(|&f| slab.face(f).names.iter().any(|n| n.face == "end"))
+                .unwrap(),
+        ],
+        curves: vec![(rim.clone(), (gap, PI - gap)), (rim, (PI + gap, TAU - gap))],
+        points: vec![],
+    };
+    let known = Known {
+        cuts: vec![cut],
+        ..Default::default()
+    };
+    (ball, slab, known)
+}
+
+#[test]
+fn a_cut_that_stops_a_rounding_short_of_its_vertex_ends_on_it() {
+    // The cap of the ball above the top is 2 high.
+    let cap = PI * 4.0 * (3.0 * 3.0 - 2.0) / 3.0;
+    let (all, box_) = (4.0 / 3.0 * PI * 27.0, 20.0 * 20.0 * 11.0);
+    // On the vertex, within the tolerance of it, and just over.
+    for short in [0.0, 0.5e-7, 1.4e-7, 2.5e-7] {
+        let (ball, slab, known) = ball_on_a_cut_circle_short_by(short);
+        for (op, want) in [
+            (Op::Intersection, all - cap),
+            (Op::Union, box_ + cap),
+            (Op::Difference, cap),
+        ] {
+            let out = boolean_known(&Ctx::NONE, &ball, &slab, op, &known)
+                .unwrap_or_else(|e| panic!("{short} {op:?}: {e}"));
+            assert_eq!(crate::check::check(&out), [], "{short} {op:?}");
+            let got = measure::volume(&out);
+            assert!((got - want).abs() <= 1e-5, "{short} {op:?}: {got} {want}");
+        }
+    }
+}
+
+#[test]
+fn a_cut_that_ends_inside_both_faces_at_no_vertex_is_refused() {
+    // Further short than rounding takes an end. Left out without a word, such a cut gave the whole
+    // ball as what it shares with the block.
+    for short in [2e-5, 1e-3, 0.5] {
+        let (ball, slab, known) = ball_on_a_cut_circle_short_by(short);
+        for op in [Op::Intersection, Op::Union, Op::Difference] {
+            let Err(Error::InvalidResult(why)) =
+                boolean_known(&Ctx::NONE, &ball, &slab, op, &known)
+            else {
+                panic!("{short} {op:?}");
+            };
+            assert!(why[0].contains("ends on no edge"), "{why:?}");
+        }
+    }
+    // With a second vertex as near, which of the two the cut ends on is a guess.
+    let (ball, slab, known) = ball_on_a_cut_circle_short_by(2e-7);
+    for beside in [false, true] {
+        let mut w = Work::new([&ball, &slab]);
+        w.take_facts(&known).unwrap();
+        w.meet().unwrap();
+        if beside {
+            w.push_vertex(Vec3::new(8.0_f64.sqrt(), -1.5e-7, 1.0), tol::LINEAR);
+        }
+        assert_eq!(w.split_curves().is_err(), beside);
+    }
 }
 
 #[test]

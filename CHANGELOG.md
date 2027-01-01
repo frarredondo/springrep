@@ -30,6 +30,12 @@ over the tolerance apart where the lobe turns back, and the cut was dropped: the
 intersection came back as the whole sphere and the union as the whole torus, without an
 error, or the boolean was refused.
 
+Booleans no longer drop a curve where two faces cross because it ends at no vertex, which could
+give a wrong solid without an error. Where rounding alone parted the end from its vertex, or
+from the end of the next such curve, the two are joined there, and the vertex takes the gap, at
+most 1e-5 mm, as its tolerance. Where the curve ends inside both faces with nothing that near, or
+with two vertices that near, the boolean is refused.
+
 `offset_faces` widens a hole until it breaks out through a side or into another hole,
 which leaves a notch or one opening. It was refused as a face moved past the face it
 meets. The hole may be blind, and may be anywhere in the part, but all of the part must

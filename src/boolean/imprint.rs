@@ -260,7 +260,7 @@ fn imprint_parts(
         }
         w.place_edge_crossings(found);
     }
-    w.split_curves();
+    w.split_curves()?;
     w.dedup();
     let rims = w.contact_rims(&pairs, glue, tolerant)?;
     if rims.is_empty() && closed.is_empty() {
@@ -1101,7 +1101,7 @@ mod tests {
             let found = w.edge_crossings(&w.face_bases(fa), &w.face_bases(fb));
             w.place_edge_crossings(found);
         }
-        w.split_curves();
+        w.split_curves().unwrap();
         w.dedup();
         (w, pairs)
     }
