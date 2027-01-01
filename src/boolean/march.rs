@@ -564,6 +564,32 @@ fn branch_match(
     })
 }
 
+/// [`on_branch`] for a walk along two sheets of the surface `s`: whether `p`, at `uv` on the two,
+/// lies within `within` of a chord of `br`, with parameters near the chord's on both sheets, in
+/// either order.
+fn on_sheets(s: &Surface, p: Point3, uv: UvPair, br: &Branch, within: f64, min_sep: f64) -> bool {
+    br.points.windows(2).enumerate().any(|(i, w)| {
+        let d = w[1] - w[0];
+        let l2 = d.norm2();
+        let t = if l2 > 0.0 {
+            ((p - w[0]).dot(d) / l2).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        if p.dist(w[0] + d * t) > within {
+            return false;
+        }
+        let (ua0, ub0) = br.uvs[i];
+        let (ua1, ub1) = br.uvs[i + 1];
+        let ua = ua0.lerp(ua1, t);
+        let ub = ub0.lerp(ub1, t);
+        let tol_a = 2.0 * uv_sep(s, ua0, ua1) + min_sep;
+        let tol_b = 2.0 * uv_sep(s, ub0, ub1) + min_sep;
+        (uv_sep(s, uv.0, ua) <= tol_a && uv_sep(s, uv.1, ub) <= tol_b)
+            || (uv_sep(s, uv.0, ub) <= tol_b && uv_sep(s, uv.1, ua) <= tol_a)
+    })
+}
+
 /// Whether the curve runs from `p` to `r` near their chord: a step whose ends are both on the
 /// curve, with matching tangents, can still have jumped to another stretch of it.
 fn joined(a: &Surface, b: &Surface, p: Point3, r: Point3, hints: Option<UvPair>) -> bool {
@@ -1369,26 +1395,7 @@ fn walk_branches(
         }
         let seen = branches.iter().any(|br| {
             if same_surface {
-                br.points.windows(2).enumerate().any(|(i, w)| {
-                    let d = w[1] - w[0];
-                    let l2 = d.norm2();
-                    let t = if l2 > 0.0 {
-                        ((p - w[0]).dot(d) / l2).clamp(0.0, 1.0)
-                    } else {
-                        0.0
-                    };
-                    if p.dist(w[0] + d * t) > 0.25 * h_max {
-                        return false;
-                    }
-                    let (ua0, ub0) = br.uvs[i];
-                    let (ua1, ub1) = br.uvs[i + 1];
-                    let ua = ua0.lerp(ua1, t);
-                    let ub = ub0.lerp(ub1, t);
-                    let tol_a = 2.0 * uv_sep(a, ua0, ua1) + min_sep;
-                    let tol_b = 2.0 * uv_sep(a, ub0, ub1) + min_sep;
-                    (uv_sep(a, uv.0, ua) <= tol_a && uv_sep(a, uv.1, ub) <= tol_b)
-                        || (uv_sep(a, uv.0, ub) <= tol_b && uv_sep(a, uv.1, ua) <= tol_a)
-                })
+                on_sheets(a, p, uv, br, 0.25 * h_max, min_sep)
             } else {
                 on_branch(a, b, p, uv, &br.points, 0.25 * h_max)
             }
@@ -1471,7 +1478,11 @@ fn walk_branches(
         }
     }
     // A loop closed across a sharp tip leaves its seeds there off its chords, and one of them
-    // traces the loop again: two closed branches each within reach of the other are one loop.
+    // traces the loop again: two closed branches each within reach of the other are one loop where
+    // the one's points lie on the other's curve. Reach alone does not tell, since the loops a
+    // plane cuts from the turns of a tube can run nearer each other than a step. Two loops share
+    // no stretch, so a quarter of the points is enough to ask for: one loop traced twice can miss
+    // itself by more than the tolerance at its tips, and where the surfaces are nearly tangent.
     let mut k = 0;
     while k < branches.len() {
         let twin = |o: &Branch, br: &Branch| {
@@ -1482,7 +1493,22 @@ fn walk_branches(
                     .iter()
                     .all(|&p| near_polyline(p, &ring, 0.25 * h_max))
             };
-            o.closed && along(br, o) && along(o, br)
+            let on = |&(&p, &uv): &(&Point3, &UvPair)| {
+                if same_surface {
+                    return on_sheets(a, p, uv, o, 0.25 * h_max, min_sep);
+                }
+                // The nearest chord of the loop, its closing one among them.
+                let n = o.points.len();
+                let chord = |i: usize| [o.points[i], o.points[(i + 1) % n]];
+                (0..n)
+                    .map(|i| (segment_distance(p, chord(i)[0], chord(i)[1]), i))
+                    .min_by(|x, y| x.0.total_cmp(&y.0))
+                    .is_some_and(|(_, i)| on_branch(a, b, p, uv, &chord(i), 0.25 * h_max))
+            };
+            o.closed
+                && along(br, o)
+                && along(o, br)
+                && 4 * br.points.iter().zip(&br.uvs).filter(on).count() > br.points.len()
         };
         if branches[k].closed && branches[..k].iter().any(|o| twin(o, &branches[k])) {
             branches.remove(k);
@@ -2233,6 +2259,71 @@ mod tests {
         }
         let ys: Vec<f64> = curves.iter().map(|c| c.curve.eval(c.range.0).y).collect();
         assert!(ys[0] * ys[1] < 0.0, "{ys:?}");
+    }
+
+    // A disc of radius 0.5, its centre 1.5 off z, is carried up z as it turns about it, and the
+    // plane x = 0 cuts its wall in two loops a turn, each within a quarter step of the next turns'.
+    // Each comes back once from a dozen seeds round it.
+    #[test]
+    fn loops_nearer_than_a_step_are_each_traced_once() {
+        let (turns, off, r) = (6, 1.5, 0.5);
+        let path = Curve::Line(crate::geom::Line {
+            origin: Vec3::ZERO,
+            dir: Vec3::Z,
+        });
+        for pitch in [0.02, 0.01] {
+            let height = turns as f64 * pitch;
+            let twist = std::f64::consts::TAU * turns as f64;
+            let disc = Profile::circle(Vec2::new(off, 0.0), 2.0 * r);
+            let range = (0.0, height);
+            let tube = crate::sweep::along_curve(&disc, &Frame::WORLD, &path, range, twist, "tube");
+            let tube = tube.unwrap();
+            let wall = tube
+                .face_ids()
+                .map(|f| &tube.face(f).surface)
+                .find(|s| matches!(s, Surface::Nurbs(_)))
+                .unwrap();
+            let plane = Surface::Plane(Plane {
+                frame: Frame::new(Vec3::ZERO, Vec3::X, Vec3::Y).unwrap(),
+            });
+            let region = Aabb {
+                min: Vec3::new(-2.0, -2.0, 0.0),
+                max: Vec3::new(2.0, 2.0, height),
+            };
+            // At the distance s from z the disc spans an angle of 2·acos((s² + off² − r²)/2·s·off).
+            let seeds: Vec<Point3> = (0..2 * turns)
+                .flat_map(|k| {
+                    (0..12).map(move |i| {
+                        let (sin, cos) = (std::f64::consts::TAU * f64::from(i) / 12.0).sin_cos();
+                        let s = off + r * cos;
+                        let c = (s * s + off * off - r * r) / (2.0 * s * off);
+                        let turn = c.min(1.0).acos().copysign(sin) / std::f64::consts::TAU;
+                        let y = if k % 2 == 0 { s } else { -s };
+                        Vec3::new(0.0, y, pitch * (0.25 + 0.5 * k as f64 + turn))
+                    })
+                })
+                .collect();
+            for (a, b) in [(wall, &plane), (&plane, wall)] {
+                let curves = trace(&Ctx::NONE, a, b, &region, &seeds).unwrap().0;
+                let mut at: Vec<f64> = curves
+                    .iter()
+                    .map(|c| {
+                        assert!(c.closed);
+                        let (lo, hi) = c.range;
+                        let p = |i: usize| c.curve.eval(lo + (hi - lo) * i as f64 / 64.0);
+                        let (least, most) = (0..64)
+                            .map(p)
+                            .fold((height, 0.0_f64), |(l, m), p| (l.min(p.z), m.max(p.z)));
+                        0.5 * (least + most) / pitch
+                    })
+                    .collect();
+                at.sort_by(f64::total_cmp);
+                assert_eq!(at.len(), 2 * turns, "{at:?}");
+                for (k, z) in at.iter().enumerate() {
+                    assert!((z - (0.25 + 0.5 * k as f64)).abs() <= 0.01, "{at:?}");
+                }
+            }
+        }
     }
 
     #[test]

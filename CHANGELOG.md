@@ -101,6 +101,12 @@ one other face meets it. Where the crease in turn runs on into another edge, as
 where one wall levels out before the other, the fillet stopped there, leaving a
 wrong solid that `check` passes.
 
+A plane cuts every turn of a closely twisted sweep. Where two of the loops it cuts from a wall
+ran nearer each other than a 160th of the diagonal of the box searched for them, one was dropped
+as the other traced again, without an error: along the axis of a disc twisted 128 times about a
+path 10 mm long, `section_area` gave half the area and `split` two unequal halves. Booleans of
+other surfaces that meet in closed loops so near each other lost them likewise.
+
 ## 2.7.0
 
 STEP export now rotates non-slit `EDGE_LOOP`s that omit degenerate pole edges to

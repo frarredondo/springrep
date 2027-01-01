@@ -1171,10 +1171,13 @@ ends on the later of one is moved onto the first: a loft's side and its copy mov
 where they coincide for 2e-7 mm, and the cut down the side otherwise missed the vertex its top edge
 was cut at. A closed branch closes only across a gap no wider than its first step, so a curve that
 folds back within micrometres (a fillet's tube against a copy moved 1e-5 mm) is followed round the
-fold. The fit inserts each new point in the plane square to the curve and keeps it only where
-`n_a × n_b` runs the way its neighbours' do: where the surfaces are nearly tangent, the two branches
-bounding the thin lens between them run opposite ways, and a point off the curve by little is near
-both.
+fold. Where a loop closes across a sharp tip a seed there can trace it again. Two closed branches
+within a quarter of the longest step of each other are one loop only where over a quarter of the
+later's points lie on the earlier's curve: a plane along the axis of a tube of many turns cuts loops
+nearer each other than that, which share no point. The fit inserts each new point in the plane
+square to the curve and keeps it only where `n_a × n_b` runs the way its neighbours' do: where the
+surfaces are nearly tangent, the two branches bounding the thin lens between them run opposite ways,
+and a point off the curve by little is near both.
 
 ### Analytic contact
 
