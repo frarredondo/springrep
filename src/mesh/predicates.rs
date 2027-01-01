@@ -33,9 +33,23 @@ fn exact_orient(a: Vec2, b: Vec2, c: Vec2) -> f64 {
         (a.y, c.x),
         (c.y, b.x),
     ];
+    product_sum(&terms)
+}
+
+/// Certify exact cancellation, declining products whose low bits could
+/// underflow. Two double significands have at most 106 bits together.
+pub(crate) fn zero_products(terms: &[(f64, f64)]) -> bool {
+    terms.iter().all(|&(x, y)| {
+        let p = x * y;
+        p.is_finite() && (x == 0. || y == 0. || p.abs() >= 2. * f64::MIN_POSITIVE / f64::EPSILON)
+    }) && product_sum(terms) == 0.
+}
+
+fn product_sum(terms: &[(f64, f64)]) -> f64 {
+    assert!(terms.len() <= 6);
     let mut e = [0.0; 12];
     let mut len = 0;
-    for (p, q) in terms {
+    for &(p, q) in terms {
         let hi = p * q;
         let lo = p.mul_add(q, -hi);
         len = grow(&mut e, len, lo);

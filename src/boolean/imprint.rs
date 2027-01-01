@@ -11,6 +11,13 @@ mod seam;
 
 pub(super) use coincide::gap as spline_gap;
 
+/// Whether the whole trimmed piece lies on the other carrier, including
+/// where two rational arcs use different parameters over their overlap.
+pub(super) fn lies_on(ctx: &Ctx, piece: &Domain, other: &Surface) -> Result<bool> {
+    let face = coincide::Face::new(&piece.surface, piece.reversed, &piece.loops);
+    Ok(coincide::lies_on(ctx, &face, other)? == coincide::Verdict::On)
+}
+
 use super::{
     Face, Work, classify, csi,
     domain::{Cells, Domain, DomainOf, Frozen, Run, Where},

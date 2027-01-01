@@ -16,7 +16,9 @@ pub fn area(ctx: &Ctx, b: &Brep) -> Result<f64> {
     ctx.poll()?;
     let (c, scale) = moment_reference(b);
     let faces: Vec<FaceId> = b.face_ids().collect();
-    let per = each_face_in(ctx, b, &faces, |f| face_exact(b, f, c, scale).0);
+    let per = each_face_in(ctx, b, &faces, |f, hands| {
+        face_exact(b, f, c, scale, hands).0
+    });
     ctx.finish(per.map(|per| per.into_iter().sum()))
 }
 
@@ -25,7 +27,9 @@ pub fn volume(ctx: &Ctx, b: &Brep) -> Result<f64> {
     ctx.poll()?;
     let (c, scale) = moment_reference(b);
     let faces: Vec<FaceId> = b.solid_ids().flat_map(|s| b.solid_faces(s)).collect();
-    let per = each_face_in(ctx, b, &faces, |f| face_exact(b, f, c, scale).1);
+    let per = each_face_in(ctx, b, &faces, |f, hands| {
+        face_exact(b, f, c, scale, hands).1
+    });
     ctx.finish(per.map(|per| per.into_iter().sum()))
 }
 
@@ -34,7 +38,7 @@ pub fn area_and_volume(ctx: &Ctx, b: &Brep) -> Result<(f64, f64)> {
     ctx.poll()?;
     let (c, scale) = moment_reference(b);
     let faces: Vec<FaceId> = b.face_ids().collect();
-    let per = each_face_in(ctx, b, &faces, |f| face_exact(b, f, c, scale));
+    let per = each_face_in(ctx, b, &faces, |f, hands| face_exact(b, f, c, scale, hands));
     ctx.finish(per.map(|per| {
         let area = per.iter().map(|x| x.0).sum();
         let volume = b
@@ -55,7 +59,7 @@ pub fn mass_properties(ctx: &Ctx, b: &Brep) -> Result<MassProperties> {
     ctx.poll()?;
     let (c, scale) = moment_reference(b);
     let faces: Vec<FaceId> = b.solid_ids().flat_map(|s| b.solid_faces(s)).collect();
-    let per = each_face_in(ctx, b, &faces, |f| face_moments(b, f, c, scale));
+    let per = each_face_in(ctx, b, &faces, |f, _| face_moments(b, f, c, scale));
     ctx.finish(per.map(|per| {
         let mut m = [0.0; 10];
         for fm in per {

@@ -137,28 +137,27 @@ impl Net {
 
     /// The two halves, cut across u or across v at the middle (de Casteljau).
     pub(crate) fn halves(&self, across_u: bool) -> [Net; 2] {
-        let (lines, len) = if across_u {
-            (self.cols, self.rows)
-        } else {
-            (self.rows, self.cols)
-        };
-        let idx = |line: usize, k: usize| {
-            if across_u {
-                k * self.cols + line
-            } else {
-                line * self.cols + k
-            }
-        };
-        // The right half keeps the last entry of each level. The entries
-        // before it are exactly the workspace for the next level.
-        let (mut first, mut second) = (vec![0.; self.c.len()], self.c.clone());
-        for line in 0..lines {
-            for step in 0..len {
-                first[idx(line, step)] = second[idx(line, 0)];
-                for k in 0..len - 1 - step {
-                    let i = idx(line, k);
-                    second[i] = 0.5 * (second[i] + second[idx(line, k + 1)]);
+        let mut first = vec![0.; self.c.len()];
+        let mut second = self.c.clone();
+        // Each level retains its last row and copies its first. The
+        // previous level's entries are read before being overwritten.
+        fn split(a: &mut [f64], b: &mut [f64], stride: usize) {
+            for (k, row) in a.chunks_exact_mut(stride).enumerate() {
+                row.copy_from_slice(&b[..stride]);
+                let end = b.len() - (k + 1) * stride;
+                for i in 0..end {
+                    b[i] = 0.5 * (b[i] + b[i + stride]);
                 }
+            }
+        }
+        if across_u {
+            split(&mut first, &mut second, self.cols);
+        } else {
+            for (a, b) in first
+                .chunks_exact_mut(self.cols)
+                .zip(second.chunks_exact_mut(self.cols))
+            {
+                split(a, b, 1);
             }
         }
         let net = |c| Net {

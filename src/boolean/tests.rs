@@ -786,6 +786,29 @@ fn the_operations_keep_the_pieces_they_should() {
 }
 
 #[test]
+fn reflected_generators_need_a_varying_angular_shift() {
+    use crate::geom::{Circle, Revolution};
+    let revolved = |y| {
+        let frame = Frame::new(Vec3::new(5., y, 0.), Vec3::Y, Vec3::X).unwrap();
+        Surface::Revolution(Box::new(Revolution {
+            curve: crate::geom::Curve::Circle(Circle { frame, radius: 1. }),
+            axis: Vec3::Z,
+            origin: Vec3::ZERO,
+        }))
+    };
+    let (a, b) = (revolved(2.), revolved(-2.));
+    // At a fixed height the two points have the same radius. The
+    // longitude difference changes with the radial coordinate 5 + cos v.
+    for v in [0., PI / 2., PI] {
+        let shift = 2. * 2_f64.atan2(5. + v.cos());
+        assert!(a.eval(0., v).dist(b.eval(shift, v)) < 1e-12);
+    }
+    assert!(sew::compatible_generators(&a, &a));
+    assert!(!sew::compatible_generators(&a, &b));
+    assert!(!sew::compatible_generators(&b, &a));
+}
+
+#[test]
 fn coaxial_surfaces_in_opposite_frames_share_parameters_affinely() {
     let a = Surface::Cylinder(Cylinder {
         frame: Frame::WORLD,
@@ -4453,4 +4476,70 @@ fn boolean_keeps_distinct_tolerant_edges_of_same_shell_separate_and_merges_exact
     assert_eq!(bridged.solid_ids().count(), 1);
     // Two 5x5x5 cubes (250) + bridge (12) minus two 1x1x3 overlaps (6) = 256.
     assert!((measure::volume(&bridged) - 256.0).abs() <= 1e-6);
+}
+
+#[test]
+fn a_repeated_cut_must_agree_between_quarter_points() {
+    use crate::geom::{BSpline, IntersectionCurve};
+    let body = block([0.; 3], [1.; 3]);
+    for height in [0., tol::LINEAR / 2., 8. * tol::LINEAR] {
+        let mut w = Work::new([&body, &body]);
+        // Across, back, across. The last traversal bulges only in its
+        // first quarter: there its height is 3h·t·(1−t) in local t.
+        let mut knots = vec![0.; 4];
+        for t in [1., 2., 2.25] {
+            knots.extend([t; 3]);
+        }
+        knots.extend([3.; 4]);
+        let mut ctrl = vec![Vec3::ZERO];
+        for (a, b) in [(0., 1.), (1., 0.), (0., 0.25), (0.25, 1.)] {
+            for j in 1..=3 {
+                ctrl.push(Vec3::X * (a + (b - a) * j as f64 / 3.));
+            }
+        }
+        ctrl[7].y = height;
+        ctrl[8].y = height;
+        let approx = BSpline::new(3, knots, ctrl).unwrap();
+        for t in [0., 0.25, 0.5, 0.75, 1.] {
+            assert!(approx.eval(t).dist(approx.eval(t + 2.)) < tol::LINEAR);
+        }
+        let curve = Curve::Intersection(Box::new(IntersectionCurve {
+            approx,
+            surfaces: [
+                w.faces[0].dom.surface.clone(),
+                w.faces[1].dom.surface.clone(),
+            ],
+        }));
+        let base = w.bases.len();
+        w.bases.push(Base {
+            pole: Vec3::ZERO,
+            bbox: curve_bbox(&curve, (0., 3.)),
+            curve: Some(Rc::new(curve)),
+            range: (0., 3.),
+            v0: None,
+            v1: None,
+            closed: false,
+            kind: BaseKind::Cut {
+                fa: 0,
+                fb: 1,
+                tangent: false,
+            },
+            tol: tol::LINEAR,
+        });
+        w.pieces = [(0., 1.), (2., 3.)]
+            .map(|range| Piece {
+                base,
+                range,
+                v0: 0,
+                v1: 1,
+                rank: 1,
+            })
+            .to_vec();
+        w.dedup();
+        assert_eq!(
+            w.canon[0] == w.canon[1],
+            0.75 * height <= tol::LINEAR,
+            "height {height}"
+        );
+    }
 }

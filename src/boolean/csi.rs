@@ -1402,25 +1402,15 @@ fn line_spline(
     })
 }
 
-/// [`line_spline_uv`], falling back directly to [`numeric_hits`] without repeating the patch
-/// subdivision when the line runs on the surface or exceeds [`SPLINE_PATCHES`].
-pub(crate) fn line_nurbs_uv(
-    o: Point3,
-    d: Vec3,
-    s: &Surface,
-    ns: &NurbsSurface,
-    range: (f64, f64),
-) -> Vec<(f64, Option<Vec2>)> {
-    if let Some(hits) = line_spline_uv(o, d, s, ns, range) {
-        return hits;
-    }
+/// Numeric crossings when [`spline_parameters`] could not isolate the roots.
+pub(crate) fn numeric_line_hits(o: Point3, d: Vec3, s: &Surface, range: (f64, f64)) -> Vec<f64> {
     let line = Curve::Line(Line { origin: o, dir: d });
     let mut boxes = CurveBoxes::default();
     let found = numeric_hits(&line, range, s, &mut boxes);
     if found.on_surface {
         return Vec::new();
     }
-    found.ts.into_iter().map(|t| (t, None)).collect()
+    found.ts
 }
 
 /// Updates the 6-bit AABB clearance bitmask for one homogeneous control point `q` in ray coordinates.
@@ -1519,6 +1509,19 @@ pub(crate) fn line_spline_uv(
     ns: &NurbsSurface,
     range: (f64, f64),
 ) -> Option<Vec<(f64, Option<Vec2>)>> {
+    let mut hits = spline_parameters(o, d, s, ns, range)?;
+    hits.dedup_by(|a, b| (a.0 - b.0).abs() <= 1e-3 * tol::LINEAR);
+    Some(hits.into_iter().map(|(t, uv)| (t, Some(uv))).collect())
+}
+
+// Keep each patch's parameter until the caller has checked the finite face.
+pub(crate) fn spline_parameters(
+    o: Point3,
+    d: Vec3,
+    s: &Surface,
+    ns: &NurbsSurface,
+    range: (f64, f64),
+) -> Option<Vec<(f64, Vec2)>> {
     if range.0 > range.1 {
         return Some(Vec::new());
     }
@@ -1586,7 +1589,7 @@ pub(crate) fn line_spline_uv(
             pool.extend_from_slice(cur_buf);
         }
     }
-    let mut hits: Vec<(f64, Option<Vec2>)> = Vec::new();
+    let mut hits: Vec<(f64, Vec2)> = Vec::new();
     // Each patch of the tolerance's size the line passes: its stretch of the line, and where on
     // the surface it lies.
     let mut small: Vec<(f64, f64, Vec2)> = Vec::new();
@@ -1602,7 +1605,7 @@ pub(crate) fn line_spline_uv(
         }
         if let Some((t, uv)) = only_crossing_slice(rows, cols, cur_buf, lo, hi) {
             if t >= range.0 - tol::LINEAR && t <= range.1 + tol::LINEAR {
-                hits.push((t, Some(uv)));
+                hits.push((t, uv));
             }
             continue;
         }
@@ -1665,12 +1668,11 @@ pub(crate) fn line_spline_uv(
             sampled_roots(&mut height, &[a, b], steps)
                 .0
                 .into_iter()
-                .map(|t| (t, None)),
+                .map(|t| (t, ns.project_near(o + d * t, hint))),
         );
     }
     // A crossing on the side two patches share is found from both, a rounding apart.
     hits.sort_by(|a, b| a.0.total_cmp(&b.0));
-    hits.dedup_by(|a, b| (a.0 - b.0).abs() <= 1e-3 * tol::LINEAR);
     Some(hits)
 }
 
@@ -3009,6 +3011,58 @@ mod tests {
     }
 
     #[test]
+    fn the_patch_tree_keeps_the_same_line_candidates_as_a_scan() {
+        let sheet = rippled_sheet();
+        let boxes: Vec<_> = sheet.beziers().iter().map(Bezier::bbox).collect();
+        let mut found = Vec::new();
+        let mut partial = false;
+        for bb in boxes.iter().step_by(17) {
+            for origin in [bb.min, bb.max, bb.max + Vec3::Z * tol::LINEAR] {
+                for d in [
+                    Vec3::X,
+                    -Vec3::Y,
+                    Vec3::Z,
+                    Vec3::new(1e-301, 0.0, -1.0),
+                    Vec3::new(1.0, -0.125, 0.003).unit().unwrap(),
+                ] {
+                    for span in [(-1.0, 1.0), (0.0, 0.0), (-0.01, 0.0)] {
+                        let passes = |b: &Aabb| {
+                            let (mut lo, mut hi) = span;
+                            for k in 0..3 {
+                                let min = b.min[k] - tol::LINEAR;
+                                let max = b.max[k] + tol::LINEAR;
+                                if d[k] == 0. {
+                                    if origin[k] < min || origin[k] > max {
+                                        return false;
+                                    }
+                                } else {
+                                    let a = (min - origin[k]) / d[k];
+                                    let z = (max - origin[k]) / d[k];
+                                    lo = f64::max(lo, a.min(z));
+                                    hi = f64::min(hi, a.max(z));
+                                }
+                            }
+                            lo <= hi
+                        };
+                        sheet
+                            .bezier_tree()
+                            .along(origin, d, span, tol::LINEAR, &mut found);
+                        found.sort_unstable();
+                        let scan: Vec<_> = boxes
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(i, b)| passes(b).then_some(i))
+                            .collect();
+                        assert_eq!(found, scan);
+                        partial |= !found.is_empty() && found.len() < boxes.len();
+                    }
+                }
+            }
+        }
+        assert!(partial);
+    }
+
+    #[test]
     fn a_line_skimming_a_spline_sheets_ripples_meets_it_at_every_crossing() {
         let sheet = rippled_sheet();
         let surface = Surface::Nurbs(Box::new(sheet.clone()));
@@ -3477,6 +3531,31 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn nearby_roots_retain_their_own_trim_coordinates() {
+        // (u², v, h u) crosses the vertical line at u = ±1/2.
+        // Only the positive crossing survives a trim to u > 0.
+        let h = tol::LINEAR / 2.;
+        let ctrl = [(1., -h), (-1., 0.), (1., h)]
+            .into_iter()
+            .flat_map(|(x, z)| [0., 1.].map(|y| Vec3::new(x, y, z)))
+            .collect();
+        let knots = (vec![-1., -1., -1., 1., 1., 1.], vec![0., 0., 1., 1.]);
+        let s = Surface::Nurbs(Box::new(
+            NurbsSurface::new((2, 1), knots, (3, 2), ctrl, None).unwrap(),
+        ));
+        let Surface::Nurbs(n) = &s else {
+            unreachable!()
+        };
+        let p = Vec3::new(0.25, 0.5, -1.);
+        let hits = spline_parameters(p, Vec3::Z, &s, n, (0., 2.)).unwrap();
+        for u in [-0.5, 0.5] {
+            assert!(hits.iter().any(|&(t, uv)| (uv.x - u).abs() < tol::ANGULAR
+                && (uv.y - 0.5).abs() < tol::ANGULAR
+                && (t - (1. + u * h)).abs() < tol::ANGULAR));
+        }
+    }
+
     // The circle of radius 30 about the z axis passes through a trough 0.57 wide: the sheet
     // x = 29.9 + u², y = 1 + u, in through one wall and out through the other. The two crossings
     // lie within one part in 96 of the circle, 1.96 along it.

@@ -367,6 +367,11 @@ pub(crate) fn snapped(a: &Brep, b: &Brep, how: Reach) -> Option<Brep> {
                 continue;
             }
             if same_domain(sa, sb) {
+                // A coincident revolution need not move with its neighbours
+                // if that would replace its generator by a different chart.
+                if !super::sew::compatible_generators(sa, sb) {
+                    continue;
+                }
                 if sa != sb {
                     within.entry(fb).or_insert_with(|| facing(sa, sb));
                     // Half the tolerance off or more all over is where reading a distance with or

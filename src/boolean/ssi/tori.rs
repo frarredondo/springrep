@@ -14,15 +14,17 @@
 //! of `cos ψ`. Where it holds for every `ψ` the branch is two closed loops, one on each side of the
 //! line through the axes. Where it ends, the two sides meet on that line, the circles touching, and
 //! the branch is one loop over each interval of `ψ` it holds on: there the surfaces cross, their
-//! normals apart. The tori touch only where the two branches cross, at `ψ = ±π/2` on both tubes'
-//! tops and bottoms, both normals along the axes there, and those points come back as `points`.
+//! normals apart. At `ψ = ±π/2` the two branches meet with both normals along the axes;
+//! those points come back as `points`. If the centre circles are tangent, one branch
+//! is a whole meridian of contact.
 
 use std::f64::consts::TAU;
 
 use super::{Ssi, SsiCurve, parallel};
 use crate::{
     geom::{Curve, IntersectionCurve, Surface, Torus},
-    math::{Point3, Vec3},
+    math::{Frame, Point3, Vec3},
+    numeric::iv::Iv,
     tol,
 };
 
@@ -56,15 +58,35 @@ pub(super) fn intersect(a: &Surface, b: &Surface) -> Option<Ssi> {
     let e = across * (1.0 / d);
     let f = z.cross(e);
     let (a1, a2) = (p.major, q.major);
+    // External tangency keeps ρ₁ + ρ₂ constant, internal tangency
+    // keeps ρ₁ − ρ₂ constant. Only that branch becomes a circle.
+    let contact = common_meridian(a1, a2, d, r).filter(|&(_, _, gap)| {
+        gap + apart.dot(z).abs()
+            + (q.minor - r).abs()
+            + (a2 + r) * (z - q.frame.z).norm().min((z + q.frame.z).norm())
+            <= tol::LINEAR
+    });
     let mut curves = Vec::new();
     for sigma in [1.0, -1.0] {
+        if let Some((sense, x, _)) = contact
+            && sigma == sense
+        {
+            curves.push(super::circle_curve(
+                Frame::new(o1 + e * x, f, e).ok()?,
+                r,
+                true,
+            ));
+            continue;
+        }
         if !branch(p, q, sigma, (o1, e, f, z), d, (a1, a2, r), &mut curves)? {
             return None;
         }
     }
     // Where both branches cross, both tubes' tops or bottoms, if the centre circles meet.
     let mut points = Vec::new();
-    if let Some((x, h)) = meet(a1, a2, d) {
+    if let Some((_, x, _)) = contact {
+        points.extend([r, -r].map(|h| o1 + e * x + z * h));
+    } else if let Some((x, h)) = meet(a1, a2, d) {
         for zeta in [r, -r] {
             for side in [1.0, -1.0] {
                 points.push(o1 + e * x + f * (side * h) + z * zeta);
@@ -72,6 +94,31 @@ pub(super) fn intersect(a: &Surface, b: &Surface) -> Option<Ssi> {
         }
     }
     Some(Ssi::Curves { curves, points })
+}
+
+// Test for a triangle equality lost to rounding. Subtract the two
+// largest sides first so a small residual survives. At any height
+// the squared chord from a meeting point to the axial extremum is
+// 2ρ₁(ρ₁ ∓ x). By the factored formula in `touching` this is at
+// most ρ₁·gap·(2ρ₂ + gap)/d. Bound it over the entire tube, so a
+// small radial residual alone cannot erase a resolved crossing.
+fn common_meridian(a: f64, b: f64, d: f64, r: f64) -> Option<(f64, f64, f64)> {
+    let (long, mid, short, sense, x) = if d >= a.max(b) {
+        (d, a.max(b), a.min(b), -1., a)
+    } else if a >= b {
+        (a, d.max(b), d.min(b), 1., a)
+    } else {
+        (b, d.max(a), d.min(a), 1., -a)
+    };
+    if !Iv::point(long)
+        .sub(Iv::point(mid).add(Iv::point(short)))
+        .holds_zero()
+    {
+        return None;
+    }
+    let gap = ((long - mid) - short).abs();
+    let chord = ((a + r) * gap * (2. * (b + r) + gap) / d).sqrt();
+    Some((sense, x, gap + chord))
 }
 
 /// Where circles of radii `r1` and `r2` about centres `d` apart meet: the distance `x` along the
@@ -221,6 +268,39 @@ mod tests {
             Point3::new(v.x, v.y, 9.0),
             c2,
         )
+    }
+
+    #[test]
+    fn tangent_cores_keep_one_meridian_and_the_crossing_branch() {
+        let ring = |major, offset| {
+            Surface::Torus(Torus {
+                frame: Frame::WORLD.translated(Vec3::X * offset),
+                major,
+                minor: 0.5,
+            })
+        };
+        let tool = ring(2., 5.);
+        for radius in [3., 7.] {
+            let wall = ring(radius, 0.);
+            for (a, b) in [(&wall, &tool), (&tool, &wall)] {
+                let Some(Ssi::Curves { curves, points }) = intersect(a, b) else {
+                    panic!("missing contact at {radius}");
+                };
+                assert_eq!(curves.len(), 2);
+                assert_eq!(points.len(), 2);
+                let contact = curves.iter().find(|c| c.tangent).unwrap();
+                let Curve::Circle(c) = &contact.curve else {
+                    panic!()
+                };
+                assert_eq!(c.frame.origin, Vec3::X * radius);
+                assert_eq!(c.radius, 0.5);
+                assert!(curves.iter().any(|c| !c.tangent));
+                for point in points {
+                    assert_eq!(point.x, radius);
+                    assert_eq!(point.z.abs(), 0.5);
+                }
+            }
+        }
     }
 
     #[test]

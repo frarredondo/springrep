@@ -952,14 +952,21 @@ fn classify_stroke(
     let mut runs: Vec<(bool, f64, f64)> = Vec::new();
     for w in ts.windows(2) {
         ctx.poll()?;
-        let mid = s.curve.eval(0.5 * (w[0] + w[1]));
+        let t = 0.5 * (w[0] + w[1]);
+        let mid = s.curve.eval(t);
+        // A ray displaced along one normal can step clear of both
+        // folds hiding a shallow crease. Check its two sides first.
+        let inward = matches!((&s.curve, s.faces.as_slice()),
+            (StrokeCurve::SplineOutline(o), &[f]) if !on_sheet(proto_b, f)
+                && o.inward(t, proto_b.face(f).reversed));
         // A ray through an isolated projected touch does not hide the span around it.
-        let h = hidden_at(mid).unwrap_or_else(|| {
-            [0.25, 0.75].into_iter().all(|u| {
-                let p = s.curve.eval(w[0] + u * (w[1] - w[0]));
-                hidden_at(p).unwrap_or(true)
-            })
-        });
+        let h = inward
+            || hidden_at(mid).unwrap_or_else(|| {
+                [0.25, 0.75].into_iter().all(|u| {
+                    let p = s.curve.eval(w[0] + u * (w[1] - w[0]));
+                    hidden_at(p).unwrap_or(true)
+                })
+            });
         match runs.last_mut() {
             Some(last) if last.0 == h => last.2 = w[1],
             _ => runs.push((h, w[0], w[1])),

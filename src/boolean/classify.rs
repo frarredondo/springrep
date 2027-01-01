@@ -148,20 +148,35 @@ fn crossings(faces: &[(&Domain, Aabb)], p: Point3, d: Vec3) -> Option<usize> {
         let Some((lo, hi)) = ray_box(p, d, bb) else {
             continue;
         };
-        for t in ray_surface(&dom.surface, p, d, hi.max(0.0)) {
+        let mut previous: Option<f64> = None;
+        let mut hit = |t: f64, at: Option<crate::math::Vec2>| {
             if t < lo - tol::LINEAR || t > hi + tol::LINEAR {
-                continue;
+                return Some(());
             }
             let q = p + d * t;
             let near = t.abs() <= tol::LINEAR;
-            let uv = match dom.locate(q) {
-                Where::Outside => continue,
+            let place = if let Some(uv) = at {
+                // A height root at a singularity need not give a point on
+                // the patch. Such a ray cannot decide the parity.
+                if dom.surface.eval(uv.x, uv.y).dist(q) > tol::LINEAR {
+                    return None;
+                }
+                if dom.on_boundary(q) && !near {
+                    return None;
+                }
+                dom.inside_point(q, uv)
+                    .map_or(Where::Outside, Where::Inside)
+            } else {
+                dom.locate(q)
+            };
+            let uv = match place {
+                Where::Outside => return Some(()),
                 Where::Inside(uv) => uv,
                 // A piece within the tolerance of another solid's face is a sliver cut along that
                 // face's edges, so the exact side of the hit stands for the whole piece.
                 Where::Boundary if near => match dom.exact_side(q) {
                     Some(uv) => uv,
-                    None => continue,
+                    None => return Some(()),
                 },
                 Where::Boundary => return None,
             };
@@ -169,15 +184,101 @@ fn crossings(faces: &[(&Domain, Aabb)], p: Point3, d: Vec3) -> Option<usize> {
                 return None;
             }
             if t < 0.0 {
-                continue;
+                return Some(());
             }
             if dom.outward(uv).dot(d).abs() < tol::TANGENT {
                 return None;
             }
+            // Coalesce roots on a shared patch side as in csi::line_spline,
+            // but only after the face has accepted the crossing.
+            if at.is_some() {
+                if previous.is_some_and(|last| (last - t).abs() <= 1e-3 * tol::LINEAR) {
+                    return Some(());
+                }
+                previous = Some(t);
+            }
             count += 1;
+            Some(())
+        };
+        if let Surface::Nurbs(n) = &dom.surface {
+            // Projecting again can put two nearby crossings on the same
+            // sheet. A ray running along the surface has no reliable parity.
+            for (t, uv) in super::csi::spline_parameters(p, d, &dom.surface, n, (0., hi.max(0.)))? {
+                hit(t, Some(uv))?;
+            }
+        } else {
+            for t in ray_surface(&dom.surface, p, d, hi.max(0.0)) {
+                hit(t, None)?;
+            }
         }
     }
     Some(count)
+}
+
+#[test]
+fn a_ray_counts_only_the_sheet_inside_the_trim() {
+    use super::domain::{Trim, UvMap};
+    use crate::{geom::NurbsSurface, math::Vec2};
+    // (u², v, h u) has two roots on each vertical line through
+    // (x, 1/2), x > 0. The two halves each own exactly one.
+    let h = tol::LINEAR / 2.;
+    let points = [(1., -h), (-2., h / 2.), (4., 2. * h)]
+        .into_iter()
+        .flat_map(|(x, z)| [0., 1.].map(|y| Vec3::new(x, y, z)))
+        .collect();
+    let knots = (vec![-1., -1., -1., 2., 2., 2.], vec![0., 0., 1., 1.]);
+    let n = NurbsSurface::new((2, 1), knots, (3, 2), points, None).unwrap();
+    let bb = n.hull_box();
+    for (lo, hi) in [(-1., 0.), (0., 2.)] {
+        let corners = [
+            Vec2::new(lo, 0.),
+            Vec2::new(hi, 0.),
+            Vec2::new(hi, 1.),
+            Vec2::new(lo, 1.),
+        ];
+        let trims = (0..4)
+            .map(|i| {
+                let j = (i + 1) % 4;
+                let (a, b) = (corners[i], corners[j]);
+                Trim {
+                    piece: i,
+                    forward: true,
+                    curve: None,
+                    pole: Vec3::ZERO,
+                    t0: 0.,
+                    t1: 1.,
+                    map: UvMap::Affine {
+                        origin: a,
+                        dir: b - a,
+                    },
+                    uv0: a,
+                    uv1: b,
+                    v0: i,
+                    v1: j,
+                }
+            })
+            .collect();
+        let dom = Domain::new(Surface::Nurbs(Box::new(n.clone())), false, vec![trims]);
+        // A space point midway between the sheets lies within tolerance
+        // of both. Only one image is in the face, even when the initial
+        // projection chose the other one.
+        let outside = Vec2::new(if lo < 0. { 0.5 } else { -0.5 }, 0.5);
+        let p = Vec3::new(0.25, 0.5, 0.);
+        assert!(dom.inside_point(p, outside).is_none());
+        let inside = dom.inside_projection(p, outside).unwrap();
+        assert!(inside.x > lo && inside.x < hi);
+        assert!(n.eval(inside.x, inside.y).dist(p) <= tol::LINEAR);
+        for x in [0.125, 0.25, 0.5, 0.75] {
+            for d in [Vec3::Z, -Vec3::Z] {
+                let p = Vec3::new(x, 0.5, 0.) - d;
+                assert_eq!(
+                    crossings(&[(&dom, bb)], p, d),
+                    Some(1),
+                    "{lo}..{hi} {x} {d:?}"
+                );
+            }
+        }
+    }
 }
 
 /// Whether a piece of `surface` that touches the solid bounded by `faces` at `p`, without crossing

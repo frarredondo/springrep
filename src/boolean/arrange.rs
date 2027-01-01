@@ -73,9 +73,9 @@ impl Graph<'_> {
     /// rule is applied on halves of the range until halving no longer changes the sum: beside a
     /// pole the angle about it turns half round over a short stretch of the trim, which one rule
     /// over the whole trim does not resolve.
-    fn swept_area(&self, tr: &Trim) -> f64 {
+    fn swept_area(&self, tr: &Trim, origin: Vec2) -> f64 {
         let chord = |a: Vec2, b: Vec2| {
-            let (p, q) = (self.oriented(a), self.oriented(b));
+            let (p, q) = (self.oriented(a - origin), self.oriented(b - origin));
             0.5 * (p.x * q.y - p.y * q.x)
         };
         if matches!(tr.map, UvMap::Affine { .. }) || tr.curve.is_none() {
@@ -93,7 +93,7 @@ impl Graph<'_> {
                 let uv = tr.uv(self.surface, t, hint);
                 hint = uv;
                 let rate = tr.uv_rate_at(self.surface, t, uv);
-                let (p, d) = (self.oriented(uv), self.oriented(rate));
+                let (p, d) = (self.oriented(uv - origin), self.oriented(rate));
                 sum += w * (p.x * d.y - p.y * d.x);
             }
             (0.5 * sum * h, tr.uv(self.surface, b, hint))
@@ -559,6 +559,10 @@ pub(crate) fn split_sampled(
     // exact integral decides the sign instead. Chords follow a curve a hair from a pole, where a
     // fixed rule's points would not.
     let area = |cyc: &[usize]| -> f64 {
+        // Translating every trim by the same offset changes the integral by half its
+        // cross product with the total increment, zero for a closed loop. Subtract
+        // before scaling so the products are on the scale of the loop itself.
+        let origin = hs[cyc[0]].uv0;
         let (mut fine, mut coarse) = (Vec::new(), Vec::new());
         for &h in cyc {
             let n = match hs[h].map {
@@ -567,9 +571,9 @@ pub(crate) fn split_sampled(
             };
             let pl = hs[h].polyline(surface, n);
             for (k, &p) in pl[..pl.len() - 1].iter().enumerate() {
-                fine.push(g.oriented(p));
+                fine.push(g.oriented(p - origin));
                 if k % 2 == 0 {
-                    coarse.push(g.oriented(p));
+                    coarse.push(g.oriented(p - origin));
                 }
             }
         }
@@ -577,7 +581,7 @@ pub(crate) fn split_sampled(
         if a.abs() > 4.0 * (a - polygon_area(&coarse)).abs() / 3.0 {
             return a;
         }
-        cyc.iter().map(|&h| g.swept_area(&hs[h])).sum()
+        cyc.iter().map(|&h| g.swept_area(&hs[h], origin)).sum()
     };
     // A cycle running only along slits and back, each trim's twin in it too, encloses nothing: a
     // slit inside the face, a loop of its own.
@@ -835,6 +839,62 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_diagonal_splits_a_small_square_far_from_the_parameter_origin() {
+        use crate::geom::{Curve, Line, Plane};
+        use crate::math::Frame;
+        let plane = Surface::Plane(Plane {
+            frame: Frame::WORLD,
+        });
+        // The square's area, 2^-24, is less than one ulp of 2^16 squared.
+        let a = 65536.0;
+        let b = a + 1.0 / 4096.0;
+        let corners = [
+            Vec2::new(a, a),
+            Vec2::new(b, a),
+            Vec2::new(b, b),
+            Vec2::new(a, b),
+        ];
+        let edge = |piece, v0: usize, v1: usize| {
+            let (uv0, uv1) = (corners[v0], corners[v1]);
+            let origin = plane.eval(uv0.x, uv0.y);
+            let dir = plane.eval(uv1.x, uv1.y) - origin;
+            Trim {
+                piece,
+                v0,
+                v1,
+                uv0,
+                uv1,
+                forward: true,
+                pole: origin,
+                curve: Some(std::rc::Rc::new(Curve::Line(Line { origin, dir }))),
+                t0: 0.0,
+                t1: 1.0,
+                map: UvMap::Affine {
+                    origin: uv0,
+                    dir: uv1 - uv0,
+                },
+            }
+        };
+        let rim = (0..4).map(|i| edge(i, i, (i + 1) % 4)).collect();
+        let pieces = split(
+            &plane,
+            false,
+            vec![rim],
+            vec![edge(4, 0, 2)],
+            &|_| crate::tol::LINEAR,
+            &|_| false,
+            &|_| false,
+        )
+        .unwrap();
+        assert_eq!(pieces.len(), 2);
+        for piece in pieces {
+            assert_eq!(piece.len(), 1);
+            assert_eq!(piece[0].len(), 3);
+            assert_eq!(piece[0].iter().filter(|t| t.piece == 4).count(), 1);
+        }
+    }
+
     // A great circle of the unit sphere from (0, −1, 0) to (0, 1, 0) that passes 0.01 rad from the
     // south pole: its longitude turns half round within a few hundredths of its length there. What
     // it adds to a loop's area, ½∫(u dv − v du), is the sum of the chords of 2·10⁵ points read in
@@ -887,7 +947,7 @@ mod tests {
             sigma: 1.0,
             scale: Vec2::new(1.0, 1.0),
         };
-        let got = g.swept_area(&tr);
+        let got = g.swept_area(&tr, Vec2::ZERO);
         assert!((got - want).abs() < 1e-6, "{got} {want}");
     }
 

@@ -16,6 +16,7 @@
 
 pub(crate) mod arrange;
 pub(crate) mod classify;
+mod clearance;
 mod contact;
 pub(crate) mod csi;
 pub(crate) mod domain;
@@ -2843,7 +2844,10 @@ impl<'a> Work<'a> {
                 let given = self.cuts.get(&(fa, fb)).cloned();
                 let found = match given {
                     Some((curves, points)) => Ok(Ssi::Curves { curves, points }),
-                    None => ssi::intersect_in(ctx, Some(faces), sa, sb, &region, &mut seeds),
+                    None => match ssi::outer_meridian(da, db) {
+                        Some(contact) => Ok(contact),
+                        None => ssi::intersect_in(ctx, Some(faces), sa, sb, &region, &mut seeds),
+                    },
                 };
                 match found {
                     Ok(r) => r,
@@ -2855,6 +2859,16 @@ impl<'a> Work<'a> {
                         curves: Vec::new(),
                         points: Vec::new(),
                     },
+                    // The carriers can meet beyond the trims. Check the
+                    // entire face here, outside the surface trace cache.
+                    Err(Error::Numerical(_))
+                        if on_edges.is_empty()
+                            && given_touch.is_empty()
+                            && given_points.is_empty()
+                            && clearance::apart(ctx, da, db)? =>
+                    {
+                        continue;
+                    }
                     Err(e) => return Err(self.at_faces(e, &[fa, fb])),
                 }
             };
@@ -3672,6 +3686,64 @@ impl<'a> Work<'a> {
         changed
     }
 
+    // A trace can continue past its starting point onto another image
+    // of a folded sheet. Match the two traversals monotonically, cutting
+    // at every knot of either spline before comparing cubic controls.
+    fn repeated_cut(&self, a: usize, b: usize) -> bool {
+        let (a, b) = (&self.pieces[a], &self.pieces[b]);
+        let base = &self.bases[a.base];
+        let Some(Curve::Intersection(ic)) = base.curve.as_deref() else {
+            return false;
+        };
+        let c = &ic.approx;
+        if !matches!(base.kind, BaseKind::Cut { tangent: false, .. })
+            || c.degree() > 3
+            || base.closed
+            || a.v0 == a.v1
+            || a.v0 != b.v0
+            || a.range.1 >= b.range.0
+        {
+            return false;
+        }
+        let mut work = vec![(a.range, b.range)];
+        while let Some(((x, y), (u, v))) = work.pop() {
+            let (p, q) = (c.eval(x) - c.eval(u), c.eval(y) - c.eval(v));
+            if p.norm() > tol::LINEAR || q.norm() > tol::LINEAR {
+                return false;
+            }
+            let knots = c.breakpoints(x, y);
+            let other = c.breakpoints(u, v);
+            if knots.is_empty() && other.is_empty() {
+                // For the cubic difference on [0,1], its value and
+                // derivative at the middle determine the two remaining
+                // controls by the Bernstein basis at 1/2.
+                let [m, d, _] = c.eval_ders((x + y) * 0.5, 1);
+                let [n, e, _] = c.eval_ders((u + v) * 0.5, 1);
+                let sum = ((m - n) * 8. - p - q) / 3.;
+                let diff = (d * (y - x) - e * (v - u)) * (4. / 3.) + p - q;
+                if ((sum + diff) * 0.5).norm() <= tol::LINEAR
+                    && ((sum - diff) * 0.5).norm() <= tol::LINEAR
+                {
+                    continue;
+                }
+            }
+            let curve = base.curve.as_ref().unwrap();
+            let (t, s) = if other.len() > knots.len() {
+                let s = other[other.len() / 2];
+                (curve.project(c.eval(s), x, y), s)
+            } else {
+                let t = knots.get(knots.len() / 2).copied().unwrap_or((x + y) * 0.5);
+                (t, curve.project(c.eval(t), u, v))
+            };
+            if !(x < t && t < y && u < s && s < v) {
+                return false;
+            }
+            work.push(((x, t), (u, s)));
+            work.push(((t, y), (s, v)));
+        }
+        true
+    }
+
     /// Step 2b: pieces that run along each other become one, the lowest-ranked.
     fn dedup(&mut self) {
         self.canon = self.representatives(|a, b| a == b);
@@ -3719,7 +3791,7 @@ impl<'a> Work<'a> {
         let compatible = |a: usize, b: usize| -> bool {
             let (ba, bb) = (self.pieces[a].base, self.pieces[b].base);
             if ba == bb {
-                return false;
+                return self.repeated_cut(a.min(b), a.max(b));
             }
             match (self.bases[ba].kind, self.bases[bb].kind) {
                 (BaseKind::Edge(sa), BaseKind::Edge(sb)) if require_coincidence(sa, sb) => {
@@ -4020,7 +4092,7 @@ impl<'a> Work<'a> {
         let at = tr.point(tm);
         let near = s.project(at);
         let mid = dom
-            .inside_point(at, near)
+            .inside_projection(at, near)
             .unwrap_or_else(|| dom.shift_point_into(at, near));
         let end = |to: f64| tr.image_from(s, (tm, mid), to);
         // Each end at its vertex's place, where the face's boundary trims end too. Where the cut
@@ -4217,6 +4289,73 @@ impl<'a> Work<'a> {
         Ok((regions, made, intact))
     }
 
+    // Two bounded spline surfaces may share only part of each, so neither
+    // whole face lies on the other carrier. After splitting, look for the
+    // same rim on opposite sides. A ray from the shared patch cannot
+    // decide which side of it holds material.
+    fn shared_patches(
+        &self,
+        frags: &[Vec<Vec<Vec<Trim>>>],
+    ) -> Result<HashMap<(usize, usize), usize>> {
+        let mut rims = HashMap::default();
+        let mut partners = HashMap::default();
+        for (fi, pieces) in frags.iter().enumerate() {
+            let face = &self.faces[fi];
+            if pieces.len() < 2 || !matches!(face.dom.surface, Surface::Nurbs(_)) {
+                continue;
+            }
+            self.ctx.poll()?;
+            for (k, loops) in pieces.iter().enumerate() {
+                let [rim] = loops.as_slice() else { continue };
+                // Opposed faces run around their common patch in opposite
+                // directions. Compare the uses in the first body's sense.
+                let mut key: Vec<_> = rim
+                    .iter()
+                    .map(|tr| (tr.piece, tr.forward ^ (face.side != 0)))
+                    .collect();
+                key.sort_unstable();
+                if key.is_empty() || key.windows(2).any(|p| p[0].0 == p[1].0) {
+                    continue;
+                }
+                let Some((g, j)) = rims.insert(key, (fi, k)) else {
+                    continue;
+                };
+                let other = &self.faces[g];
+                if face.side == other.side || self.coincident.contains(&(g, fi)) {
+                    continue;
+                }
+                let piece = |i: usize, n: usize| {
+                    let d = &self.faces[i].dom;
+                    Domain::sampled(
+                        d.surface.clone(),
+                        d.reversed,
+                        frags[i][n].clone(),
+                        &self.sampler,
+                    )
+                };
+                let (a, b) = (piece(fi, k), piece(g, j));
+                let opposed = |a: &Domain, b: &Domain| {
+                    let Some(uv) = a.interior_point() else {
+                        return false;
+                    };
+                    let Where::Inside(q) = b.locate(a.surface.eval(uv.x, uv.y)) else {
+                        return false;
+                    };
+                    a.outward(uv).dot(b.outward(q)) < 0.
+                };
+                if opposed(&a, &b)
+                    && opposed(&b, &a)
+                    && imprint::lies_on(self.ctx, &a, &b.surface)?
+                    && imprint::lies_on(self.ctx, &b, &a.surface)?
+                {
+                    partners.insert((fi, k), g);
+                    partners.insert((g, j), fi);
+                }
+            }
+        }
+        Ok(partners)
+    }
+
     /// Step 4: each piece of face classified and kept or dropped.
     fn select(
         &self,
@@ -4238,6 +4377,7 @@ impl<'a> Work<'a> {
             bb
         });
         let mut kept: Vec<OutFace> = Vec::new();
+        let shared = self.shared_patches(&frags)?;
         let groups = self.clear_groups();
         let mut group_class: HashMap<usize, Class> = HashMap::default();
         for (fi, pieces) in self
@@ -4257,11 +4397,15 @@ impl<'a> Work<'a> {
             } else {
                 group.and_then(|g| group_class.get(&g).copied())
             };
-            for loops in pieces {
+            for (k, loops) in pieces.into_iter().enumerate() {
                 // A face apart from the other solid, or clear of it, is on one side of it whole,
                 // and no contact, slit or tangent meeting the checks below look for can involve
                 // it: kept or dropped without a domain.
-                if let Some(class) = known {
+                let contact = shared.get(&(fi, k)).map(|&partner| Class::On {
+                    same: false,
+                    partner,
+                });
+                if let Some(class) = contact.or(known) {
                     let Some((flip, _)) = choose(op, face.side, class) else {
                         continue;
                     };
@@ -4537,6 +4681,38 @@ impl<'a> Work<'a> {
             .or_else(|| classify::touching(&dom.surface, other, p))
             .or_else(|| classify::contains(other, p))
             .or_else(|| {
+                // The widest scan-line chord need not run near the
+                // tangent locus. A trim normal gives another interior
+                // point. Require both points in the same face interior
+                // and the second to admit a local contact decision.
+                if self.coincident.iter().any(|&(a, b)| a == fi || b == fi) {
+                    return None;
+                }
+                let unique = |x: Point3| {
+                    let mut partner = None;
+                    for (i, (face, _)) in other.iter().enumerate() {
+                        match face.locate(x) {
+                            Where::Outside => {}
+                            Where::Inside(_) if partner.is_none() => partner = Some(i),
+                            _ => return None,
+                        }
+                    }
+                    partner
+                };
+                let g = unique(p)?;
+                let q = dom.interior_point_from_boundary()?;
+                if q == uv || dom.winding(q) == 0 {
+                    return None;
+                }
+                let x = dom.surface.eval(q.x, q.y);
+                if unique(x)? != g {
+                    return None;
+                }
+                let side = classify::touching(&dom.surface, other, x)?;
+
+                Some(side)
+            })
+            .or_else(|| {
                 // A sliver beside a certified parallel may be entirely
                 // in the contact band. Read the bending at the contact
                 // itself, where the normals agree, and check that the
@@ -4568,7 +4744,31 @@ impl<'a> Work<'a> {
                     matches!(ring.locate(q), Where::Inside(_))
                         && classify::touching(&dom.surface, other, q) == Some(false)
                 });
-                (contact && !ring.reversed && classify::outside_tube(n, t)).then_some(false)
+                if contact && !ring.reversed && classify::outside_tube(n, t) {
+                    return Some(false);
+                }
+                // For a piece bounded entirely by crossings with a
+                // single ring, the usual interior sample can be closer
+                // than the generic rounding guard. Resolve that same
+                // sample directly only away from tangency and seams.
+                let crossing = |tr: &Trim| {
+                    self.pieces.get(tr.piece).is_some_and(|piece| {
+                        matches!(self.bases[piece.base].kind,
+                            BaseKind::Cut {fa, fb, tangent:false} if fa==fi || fb==fi)
+                    })
+                };
+                if ring.reversed || dom.loops.is_empty() || !dom.trims().all(crossing) {
+                    return None;
+                }
+                let Where::Inside(w) = ring.locate(p) else {
+                    return None;
+                };
+                let sine = dom.outward(uv).cross(ring.outward(w)).norm();
+                if sine > tol::TANGENT {
+                    clearance::tube_side(n, uv, t)
+                } else {
+                    None
+                }
             });
         match inside {
             Some(true) => Ok(Class::In),

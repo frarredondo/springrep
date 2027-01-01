@@ -735,6 +735,36 @@ fn meridians_plane(t: &Torus, p: &Plane) -> Option<MeridiansPlane> {
     })
 }
 
+/// At signed radius ρ and longitude θ measured from a sphere centre
+/// on the spine, subtracting the two squared tube distances gives
+/// 2 R ρ (1 − cos θ). At ρ = 0 the point is on that same meridian.
+/// The circle therefore includes the poles even on a spindle torus.
+pub(super) fn spine(t: &Torus, s: &crate::geom::Sphere) -> Option<Ssi> {
+    use crate::mesh::zero_products;
+    let p = s.frame.origin;
+    let o = t.frame.origin;
+    let d = p - o;
+    let k = t.frame.z;
+    if t.major <= 0.
+        || s.radius != t.minor
+        || !(0..3).all(|i| zero_products(&[(p[i], 1.), (-o[i], 1.), (-d[i], 1.)]))
+        || !zero_products(&[(d.x, k.x), (d.y, k.y), (d.z, k.z)])
+        || !zero_products(&[(d.x, d.x), (d.y, d.y), (d.z, d.z), (-t.major, t.major)])
+    {
+        return None;
+    }
+    let curve = Meridians::new(t, d).circle(0.);
+    Some(Ssi::Curves {
+        curves: vec![SsiCurve {
+            range: curve.domain(),
+            curve,
+            closed: true,
+            tangent: true,
+        }],
+        points: Vec::new(),
+    })
+}
+
 /// A plane holding a torus's axis cuts it in the two meridian circles in that plane. They lie on
 /// the torus and off the plane by its offset from the axis, so the plane holds the axis where
 /// that is within half the tolerance, leaving the other half to the points the circles are read
@@ -1053,6 +1083,50 @@ mod tests {
             );
             assert!(ci.frame.origin.dot(p.frame.z).abs() < 1e-12);
         }
+    }
+
+    #[test]
+    fn a_spine_sphere_touches_both_sheets_through_the_poles() {
+        let origin = Vec3::new(1., -2., 3.);
+        let t = Torus {
+            frame: Frame::WORLD.translated(origin),
+            major: 5.,
+            minor: 6.,
+        };
+        let centre = origin + Vec3::new(3., 4., 0.);
+        let ball = |p, radius| Sphere {
+            frame: Frame::WORLD.translated(p),
+            radius,
+        };
+        let s = ball(centre, t.minor);
+        let a = Surface::Sphere(s.clone());
+        let b = Surface::Torus(t.clone());
+        for (first, second) in [(&a, &b), (&b, &a)] {
+            let Some(Ssi::Curves { curves, points }) =
+                super::super::intersect_closed(first, second, &Aabb::EMPTY)
+            else {
+                panic!()
+            };
+            assert!(points.is_empty());
+            let [c] = curves.as_slice() else { panic!() };
+            assert!(c.closed && c.tangent);
+            let pole = (-t.major / t.minor).acos();
+            for angle in [0., pole, PI, TAU - pole] {
+                let p = c.curve.eval(angle);
+                let rho = t.major + t.minor * angle.cos();
+                let expected = origin
+                    + Vec3::new(3., 4., 0.) * (rho / t.major)
+                    + Vec3::Z * (t.minor * angle.sin());
+                assert!(p.dist(expected) <= tol::LINEAR);
+            }
+        }
+        for p in [
+            Vec3::new(centre.x.next_up(), centre.y, centre.z),
+            Vec3::new(centre.x, centre.y, centre.z.next_up()),
+        ] {
+            assert!(spine(&t, &ball(p, t.minor)).is_none());
+        }
+        assert!(spine(&t, &ball(centre, t.minor.next_up())).is_none());
     }
 
     #[test]

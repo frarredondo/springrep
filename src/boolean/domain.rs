@@ -945,6 +945,18 @@ fn trim_angle_clear<R: Run>(
     q: Vec2,
     clear: &mut f64,
 ) -> f64 {
+    chord_angles(s, tr, samples, mids, 0..mids.points.len(), q, clear)
+}
+
+fn chord_angles<R: Run>(
+    s: &Surface,
+    tr: &R,
+    samples: &[Vec2],
+    mids: &ChordMids,
+    range: std::ops::Range<usize>,
+    q: Vec2,
+    clear: &mut f64,
+) -> f64 {
     /// The chord from `a` to `b`, whose arc passes through `m` at its middle.
     #[allow(clippy::too_many_arguments)]
     fn rec<R: Run>(
@@ -976,7 +988,7 @@ fn trim_angle_clear<R: Run>(
     let n = pts.len() - 1;
     let mids = &mids.points;
     let mut sum = 0.0;
-    for i in 0..n {
+    for i in range {
         let ta = tr.param(i as f64 / n as f64);
         let tb = tr.param((i + 1) as f64 / n as f64);
         sum += rec(s, tr, q, (ta, pts[i]), (tb, pts[i + 1]), mids[i], 0, clear);
@@ -1010,7 +1022,7 @@ struct Chain {
 #[derive(Clone, Copy, Debug)]
 enum Below {
     /// Loop and place in it.
-    Trim(usize, usize),
+    Trim(usize, usize, Option<usize>),
     /// Two nodes.
     Two(usize, usize),
 }
@@ -1528,11 +1540,37 @@ impl<T: Run, C: Cells> DomainOf<T, C> {
             nodes.len() - 1
         }
         let mut leaves = Vec::new();
+        // On a trim winding around a periodic surface, many images of
+        // one query lie inside the box of the whole trim. Group its
+        // chords in the same tree: consecutive chords share an endpoint,
+        // so these new joins contribute nothing to the jump bound.
+        let winds = self
+            .surface
+            .u_period()
+            .is_some_and(|p| self.hi.x - self.lo.x > p)
+            || self
+                .surface
+                .v_period()
+                .is_some_and(|p| self.hi.y - self.lo.y > p);
         for (l, run) in self.loops.iter().enumerate() {
             for (k, tr) in run.iter().enumerate() {
                 let mut ends = [Vec2::ZERO; 2];
                 let pts = chords(tr, &self.samples[l][k], &mut ends);
-                let off = (pts.windows(2).zip(self.mids()[l][k].points.iter()))
+                if winds && pts.len() > 2 {
+                    for (i, (w, m)) in pts.windows(2).zip(&self.mids()[l][k].points).enumerate() {
+                        let off = 4. * m.dist((w[0] + w[1]) * 0.5);
+                        let grown = Vec2::new(off, off);
+                        leaves.push(Some(Chain {
+                            lo: w[0].min(w[1]) - grown,
+                            hi: w[0].max(w[1]) + grown,
+                            ends: [w[0], w[1]],
+                            jumps: 0.,
+                            part: Below::Trim(l, k, Some(i)),
+                        }));
+                    }
+                    continue;
+                }
+                let off = (pts.windows(2).zip(&self.mids()[l][k].points))
                     .map(|(w, m)| m.dist((w[0] + w[1]) * 0.5))
                     .fold(0.0, f64::max);
                 let (mut lo, mut hi) = (pts[0], pts[0]);
@@ -1543,7 +1581,7 @@ impl<T: Run, C: Cells> DomainOf<T, C> {
                     hi: hi + grown,
                     ends: [pts[0], pts[pts.len() - 1]],
                     jumps: 0.0,
-                    part: Below::Trim(l, k),
+                    part: Below::Trim(l, k, None),
                 }));
             }
         }
@@ -1577,10 +1615,11 @@ impl<T: Run, C: Cells> DomainOf<T, C> {
             }
             match chain.part {
                 Below::Two(a, b) => stack.extend([b, a]),
-                Below::Trim(l, k) => {
+                Below::Trim(l, k, chord) => {
                     let (tr, pl) = (&self.loops[l][k], &self.samples[l][k]);
                     let mids = &self.mids()[l][k];
-                    total += trim_angle_clear(&self.surface, tr, pl, mids, uv, &mut clear);
+                    let range = chord.map_or(0..mids.points.len(), |i| i..i + 1);
+                    total += chord_angles(&self.surface, tr, pl, mids, range, uv, &mut clear);
                 }
             }
         }
@@ -1629,7 +1668,7 @@ impl<T: Run, C: Cells> DomainOf<T, C> {
         if off > tol::LINEAR {
             return Where::Outside;
         }
-        self.inside_point(p, uv)
+        self.inside_projection(p, uv)
             .map_or(Where::Outside, Where::Inside)
     }
 
@@ -1682,6 +1721,36 @@ impl<T: Run, C: Cells> DomainOf<T, C> {
             return None;
         }
         self.inside_point(p, uv).map(|inside| (inside, false))
+    }
+
+    /// Find a foot inside the trims when only the space point is known.
+    /// A ray root already identifies its sheet and must keep that image.
+    pub(crate) fn inside_projection(&self, p: Point3, uv: Vec2) -> Option<Vec2> {
+        if let Some(inside) = self.inside_point(p, uv) {
+            return Some(inside);
+        }
+        // A fitted sheet can cover a point more than once without a
+        // parameter period. The first foot may lie outside the trims.
+        if let Surface::Nurbs(s) = &self.surface {
+            let mut near = Vec::new();
+            s.patch_tree()
+                .within(&Aabb { min: p, max: p }, tol::LINEAR, &mut near);
+            near.sort_unstable();
+            for k in near {
+                let patch = &s.patches()[k];
+                let q = s.project_near(p, (patch.lo + patch.hi) * 0.5);
+                if q.x >= patch.lo.x
+                    && q.x <= patch.hi.x
+                    && q.y >= patch.lo.y
+                    && q.y <= patch.hi.y
+                    && s.eval(q.x, q.y).dist(p) <= tol::LINEAR
+                    && let Some(inside) = self.inside_image(q)
+                {
+                    return Some(inside);
+                }
+            }
+        }
+        None
     }
 
     /// The image the loops enclose of `p`, a point of the surface that projects to `uv`: of `uv`
@@ -2814,6 +2883,70 @@ mod tests {
                     bits(&every_line(&segs, lo, hi)),
                     "case {case}, box {b}"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn a_winding_tree_follows_each_chord_of_a_long_curved_band() {
+        let surface = Surface::Cylinder(Cylinder {
+            frame: Frame::WORLD,
+            radius: 2.,
+        });
+        let end = 6. * TAU;
+        let corners = [
+            Vec2::ZERO,
+            Vec2::new(end, 6.),
+            Vec2::new(end, 6.5),
+            Vec2::new(0., 0.5),
+        ];
+        // In the unrolled plane the lower curve rises as 6t+t(1-t).
+        // Test both sides of each spline, including points close
+        // enough that a chord must be subdivided.
+        let trims = (0..4)
+            .map(|i| {
+                let (a, b) = (corners[i], corners[(i + 1) % 4]);
+                let mid = (a + b) * 0.5 + Vec2::new(0., if i % 2 == 0 { 0.5 } else { 0. });
+                let controls = [a, mid, b].map(|p| Vec3::new(p.x, p.y, 0.));
+                let spline =
+                    BSpline::new(2, vec![0., 0., 0., 1., 1., 1.], controls.to_vec()).unwrap();
+                Trim {
+                    piece: i,
+                    forward: true,
+                    curve: None,
+                    pole: Vec3::ZERO,
+                    t0: 0.,
+                    t1: 1.,
+                    map: UvMap::Spline(Rc::new(spline)),
+                    uv0: a,
+                    uv1: b,
+                    v0: i,
+                    v1: (i + 1) % 4,
+                }
+            })
+            .collect();
+        let dom = Domain::new(surface, false, vec![trims]);
+        let tree = dom.chains();
+        assert!(
+            tree.nodes
+                .iter()
+                .any(|c| matches!(c.part, Below::Trim(_, _, Some(_))))
+        );
+        for i in 0..65 {
+            let t = (i as f64 + 0.5) / 65.;
+            for d in [
+                -tol::LINEAR,
+                tol::LINEAR,
+                0.25,
+                0.5 - tol::LINEAR,
+                0.5 + tol::LINEAR,
+            ] {
+                let q = Vec2::new(end * t, 6. * t + t * (1. - t) + d);
+                let (all, clear) = dom.winding_clear(q);
+                let (turns, near) = dom.winding_by(&tree, q);
+                assert_eq!(all, i64::from((0.0..0.5).contains(&d)));
+                assert_eq!(turns, all);
+                assert!(near <= clear * (1. + 1e-12));
             }
         }
     }

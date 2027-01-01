@@ -305,6 +305,96 @@ fn circle_curve(frame: Frame, radius: f64, tangent: bool) -> SsiCurve {
     }
 }
 
+// A cylinder whose axis is tangent to the ring's core, with
+// the same tube radius. Write x along the cylinder, y radially
+// out from the ring axis. At a height with tube half-width h,
+// the outer half of the cylinder has y = R+h. The torus has
+// hypot(x,y) = R±h, hence x=0. The inner half can have other
+// branches: only use this on a finite face confined to the
+// outer half. Every ruling of a bounded face reaches a trim.
+pub(super) fn outer_meridian(a: &super::domain::Domain, b: &super::domain::Domain) -> Option<Ssi> {
+    let (c, t, face) = match (&a.surface, &b.surface) {
+        (Surface::Cylinder(c), Surface::Torus(t)) => (c, t, a),
+        (Surface::Torus(t), Surface::Cylinder(c)) => (c, t, b),
+        _ => return None,
+    };
+    let z = t.frame.z;
+    let x = c.frame.z;
+    let offset = c.frame.origin - t.frame.origin;
+    let dot_zero =
+        |a: Vec3, b: Vec3| crate::mesh::zero_products(&[(a.x, b.x), (a.y, b.y), (a.z, b.z)]);
+    if t.major <= t.minor || t.minor != c.radius || !dot_zero(x, z) || !dot_zero(offset, z) {
+        return None;
+    }
+    let unit =
+        |u: Vec3| crate::mesh::zero_products(&[(u.x, u.x), (u.y, u.y), (u.z, u.z), (-1., 1.)]);
+    let y = z.cross(x);
+    if !unit(z) || !unit(x) || !unit(y) || !dot_zero(x, y) || !dot_zero(z, y) {
+        return None;
+    }
+    if ![t.major, -t.major].into_iter().any(|r| {
+        crate::mesh::zero_products(&[(offset.x, y.x), (offset.y, y.y), (offset.z, y.z), (-r, 1.)])
+    }) {
+        return None;
+    }
+    let y = if offset.dot(y) > 0. { y } else { -y };
+    let center = t.frame.origin + y * t.major;
+    // The dot tests used the computed displacement. Prove that
+    // subtracting the origins and placing the circle were exact.
+    for i in 0..3 {
+        let o = t.frame.origin[i];
+        if !crate::mesh::zero_products(&[(c.frame.origin[i], 1.), (-o, 1.), (-offset[i], 1.)])
+            || !crate::mesh::zero_products(&[(o, 1.), (y[i], t.major), (-center[i], 1.)])
+        {
+            return None;
+        }
+    }
+    if c.frame.x != y
+        || face.loops.is_empty()
+        || face.lo.x > face.hi.x
+        || face.lo.x < -std::f64::consts::PI
+        || face.hi.x > std::f64::consts::PI
+    {
+        return None;
+    }
+    // On the inner half the additional branches satisfy
+    // x² = (R+h)² - (R-h)² = 4Rh. Bound their separation
+    // from the meridian even at a rounded semicircle endpoint.
+    // FRAC_PI_2 rounds down, and |sin δ| <= |δ|.
+    let within = |u: f64| {
+        use crate::numeric::iv::Iv;
+        Iv::point(u.abs())
+            .sub(Iv::point(std::f64::consts::FRAC_PI_2))
+            .scale(c.radius)
+            .scale(t.major)
+            .scale(4.)
+            .hi
+            < Iv::point(tol::LINEAR).sqr().lo
+    };
+    // A spline lies in its control hull only over its domain.
+    // The lift on a projected trim has no such bound.
+    for trim in face.loops.iter().flatten() {
+        use super::domain::UvMap;
+        match &trim.map {
+            UvMap::Spline(uv) => {
+                let (a, b) = uv.domain();
+                if ![trim.t0, trim.t1].iter().all(|t| (a..=b).contains(t))
+                    || !uv.control_points().iter().all(|p| within(p.x))
+                {
+                    return None;
+                }
+            }
+            UvMap::Affine { origin, dir } if dir.x == 0. && within(origin.x) => (),
+            _ => return None,
+        }
+    }
+    let frame = Frame::new(center, y.cross(z), y).ok()?;
+    Some(Ssi::Curves {
+        curves: vec![circle_curve(frame, t.minor, true)],
+        points: vec![],
+    })
+}
+
 fn frame_at(origin: Point3, z: Vec3, x_hint: Vec3) -> Frame {
     Frame::new(origin, z, x_hint)
         .or_else(|_| Frame::from_axis(origin, z))
@@ -1301,6 +1391,11 @@ fn closed_form(a: &Surface, b: &Surface, region: &Aabb, fitted: bool) -> Option<
         (Surface::Cylinder(x), Surface::Cylinder(y)) => {
             return cylinder_cylinder(x, y, region).or_else(|| sweep(a, b));
         }
+        (Surface::Torus(t), Surface::Sphere(s)) | (Surface::Sphere(s), Surface::Torus(t)) => {
+            if let Some(r) = sweep::spine(t, s) {
+                return Some(r);
+            }
+        }
         (Surface::Torus(_), Surface::Torus(_)) => {
             if let Some(r) = tori::intersect(a, b) {
                 return Some(r);
@@ -1566,6 +1661,24 @@ mod tests {
         let (cs, _) = curves(&p, &torus);
         assert_eq!(cs.len(), 2);
         on_both(&p, &torus, &cs);
+    }
+
+    #[test]
+    fn a_whole_tangent_cylinder_has_more_than_the_contact_meridian() {
+        use crate::primitive::{cylinder, torus};
+        let ring = torus(&Frame::WORLD, 4., 1., "ring").unwrap();
+        let frame = Frame::new(Vec3::new(-5., 4., 0.), Vec3::X, Vec3::Y).unwrap();
+        let tube = cylinder(&frame, 1., 10., "tube").unwrap();
+        let wall = tube
+            .face_ids()
+            .find(|&id| matches!(tube.face(id).surface, Surface::Cylinder(_)))
+            .unwrap();
+        let a = super::super::face_domain(&tube, wall);
+        let b = super::super::face_domain(&ring, ring.face_ids().next().unwrap());
+        // At z=0 the inward ruling has y=3, and meets the
+        // circle of radius 5 also at x=±4.
+        assert!(outer_meridian(&a, &b).is_none());
+        assert!(outer_meridian(&b, &a).is_none());
     }
 
     #[test]

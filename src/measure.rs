@@ -9,6 +9,7 @@
 //! surface, nor along the curve a surface is turned from, and there the rule's pieces are halved
 //! until the area settles. The boundary integral is adaptive.
 
+mod period_domain;
 mod sample;
 mod section;
 mod slice;
@@ -256,21 +257,29 @@ fn face_sum<const K: usize>(
     b: &Brep,
     f: FaceId,
     inner_v: bool,
-    inner: &dyn Fn(f64, f64) -> [f64; K],
+    inner: &(dyn Fn(f64, f64) -> [f64; K] + Sync),
     polar: Option<&Polar<'_, K>>,
     tol: [f64; K],
     rel: f64,
     halted: &dyn Fn() -> bool,
+    hands: Option<&threads::Budget>,
 ) -> [f64; K] {
+    if let Some(result) = period_domain::full_period(b, f, inner_v, inner, tol, rel, halted) {
+        return result;
+    }
     let mut total = [0.0; K];
     let (tables, holds) = (pcurve_tables(b, f), face_side_holds(b, f));
     for ((&lp, tables), holds) in b.face(f).loops.iter().zip(tables).zip(holds) {
-        for ((&co, table), held) in b.lp(lp).coedges.iter().zip(tables).zip(holds) {
+        for (index, ((&co, table), held)) in
+            b.lp(lp).coedges.iter().zip(tables).zip(holds).enumerate()
+        {
             if halted() {
                 return total;
             }
             let held = held.as_deref();
-            let v = coedge_integral(b, co, table, inner, inner_v, polar, tol, rel, held, halted);
+            let v = coedge_integral(
+                b, co, index, table, inner, inner_v, polar, tol, rel, held, halted, hands,
+            );
             for i in 0..K {
                 total[i] += v[i];
             }
@@ -312,6 +321,18 @@ fn face_integrals_anew(
     scale: f64,
     rel: f64,
 ) -> Result<(f64, f64)> {
+    face_rule(ctx, b, f, c, scale, rel, true)
+}
+
+fn face_rule(
+    ctx: &Ctx,
+    b: &Brep,
+    f: FaceId,
+    c: Point3,
+    scale: f64,
+    rel: f64,
+    area: bool,
+) -> Result<(f64, f64)> {
     // The rules along each coedge poll before each piece and each halving, a few dozen values
     // apart. Once the run is canceled no piece is integrated further, and the integral unwinds in
     // a moment, to be thrown away. Its parameter curves' tables are worked out before any value is
@@ -339,7 +360,7 @@ fn face_integrals_anew(
     } else {
         24
     };
-    let density = |p: Point3, n: Vec3| [n.norm(), (p - c).dot(n) / 3.0];
+    let density = |p: Point3, n: Vec3| [if area { n.norm() } else { 0. }, (p - c).dot(n) / 3.0];
     // A rough integral's area is not asked for, and its rule stays as it is.
     let area_tol = rel.max(noise_floor(c, scale)) * scale * scale;
     let tail = tail_weights(24);
@@ -397,7 +418,7 @@ fn face_integrals_anew(
             _ => {}
         }
         let line = match s {
-            Surface::Nurbs(n) => Some(n.iso(inner_v, at)),
+            Surface::Nurbs(n) => Some(n.rule_line(inner_v, at)),
             _ => None,
         };
         inner_rule(
@@ -432,7 +453,8 @@ fn face_integrals_anew(
     };
     let rel = rel.max(noise_floor(c, scale));
     let tol = [rel * scale * scale, rel * scale * scale * scale];
-    let [a, v] = face_sum(b, f, inner_v, &inner, Some(&polar), tol, rel, &halted);
+    let [a, v] = face_sum(b, f, inner_v, &inner, Some(&polar), tol, rel, &halted, None);
+
     if stopped.get() {
         return Err(Error::Canceled);
     }
@@ -664,20 +686,26 @@ fn turn_rule<const K: usize>(
 /// `⅓∬ x·n`, `¼∬ xᵢ (x·n)` and `⅕∬ xᵢxⱼ (x·n) dA` with `x = p − c`, by the divergence theorem,
 /// in the order 1, x, y, z, xx, yy, zz, xy, yz, zx.
 fn face_moments(b: &Brep, f: FaceId, c: Point3, scale: f64) -> [f64; 10] {
-    let m = face_moments_and_area(b, f, c, scale);
+    let m = face_moments_and_area(b, f, c, scale, None);
     std::array::from_fn(|i| m[i])
 }
 
 /// [`face_moments`] with the face's area after them. One pass gives both, so a solid measured for
 /// its volume and area and then its centre integrates each of these faces once.
-fn face_moments_and_area(b: &Brep, f: FaceId, c: Point3, scale: f64) -> [f64; 11] {
+fn face_moments_and_area(
+    b: &Brep,
+    f: FaceId,
+    c: Point3,
+    scale: f64,
+    hands: Option<&threads::Budget>,
+) -> [f64; 11] {
     let key = IntegralKey::new(c, scale, EXACT, b.face(f).reversed);
     if let Some((k, v)) = *b.memo(f).moments.lock().unwrap()
         && k == key
     {
         return v;
     }
-    let v = face_moments_anew(b, f, c, scale);
+    let v = face_moments_anew(b, f, c, scale, hands);
     *b.memo(f).moments.lock().unwrap() = Some((key, v));
     v
 }
@@ -685,7 +713,13 @@ fn face_moments_and_area(b: &Brep, f: FaceId, c: Point3, scale: f64) -> [f64; 11
 /// The face's area and volume share about `c` to the exact tolerance: by [`face_integrals`] where
 /// its inner integral has a closed form, which the moments have not, and with the moments
 /// otherwise, whose pass costs the same.
-fn face_exact(b: &Brep, f: FaceId, c: Point3, scale: f64) -> (f64, f64) {
+fn face_exact(
+    b: &Brep,
+    f: FaceId,
+    c: Point3,
+    scale: f64,
+    hands: Option<&threads::Budget>,
+) -> (f64, f64) {
     let face = b.face(f);
     if matches!(
         face.surface,
@@ -698,7 +732,7 @@ fn face_exact(b: &Brep, f: FaceId, c: Point3, scale: f64) -> (f64, f64) {
     ) {
         return face_integrals(b, f, c, scale, EXACT);
     }
-    let m = face_moments_and_area(b, f, c, scale);
+    let m = face_moments_and_area(b, f, c, scale, hands);
     (if face.reversed { -m[10] } else { m[10] }, m[0])
 }
 
@@ -732,7 +766,13 @@ fn unsettled_area(s: &Surface) -> bool {
     matches!(s, Surface::Nurbs(_) | Surface::Ruled(_))
 }
 
-fn face_moments_anew(b: &Brep, f: FaceId, c: Point3, scale: f64) -> [f64; 11] {
+fn face_moments_anew(
+    b: &Brep,
+    f: FaceId,
+    c: Point3,
+    scale: f64,
+    hands: Option<&threads::Budget>,
+) -> [f64; 11] {
     let s = &b.face(f).surface;
     let Some((inner_v, lo, v_span)) = inner_start(b, f) else {
         return [0.0; 11];
@@ -771,7 +811,7 @@ fn face_moments_anew(b: &Brep, f: FaceId, c: Point3, scale: f64) -> [f64; 11] {
             _ => {}
         }
         let line = match s {
-            Surface::Nurbs(n) => Some(n.iso(inner_v, at)),
+            Surface::Nurbs(n) => Some(n.rule_line(inner_v, at)),
             _ => None,
         };
         inner_rule(
@@ -780,7 +820,7 @@ fn face_moments_anew(b: &Brep, f: FaceId, c: Point3, scale: f64) -> [f64; 11] {
             inner_v,
             order,
             (lo, at, to),
-            &density,
+            &|p, n| density(p, n),
             along,
         )
     };
@@ -801,7 +841,17 @@ fn face_moments_anew(b: &Brep, f: FaceId, c: Point3, scale: f64) -> [f64; 11] {
         across: &across,
         corner: &corner,
     };
-    face_sum(b, f, inner_v, &inner, Some(&polar), tol, rel, &|| false)
+    face_sum(
+        b,
+        f,
+        inner_v,
+        &inner,
+        Some(&polar),
+        tol,
+        rel,
+        &|| false,
+        hands,
+    )
 }
 
 /// [`face_moments_anew`]'s inner integrals, `∫ F` from `lo` to `to` at `at`, along a straight
@@ -1129,6 +1179,27 @@ fn uv_rate(su: Vec3, sv: Vec3, dp: Vec3) -> Vec2 {
     .unwrap_or(Vec2::ZERO)
 }
 
+// The trim of a ring torus is projected by two polar angles. A
+// fitted edge can miss the tube by its fit error; using the tube
+// radius for the angular rate then accumulates an error proportional
+// to that miss divided by the minor radius. Differentiate each angle
+// at the space point itself, before projecting onto the tube.
+fn torus_rate(t: &crate::geom::Torus, p: Point3, dp: Vec3) -> Option<Vec2> {
+    let q = t.frame.to_local(p);
+    let (dx, dy, dz) = (dp.dot(t.frame.x), dp.dot(t.frame.y), dp.dot(t.frame.z));
+    let rho = q.x.hypot(q.y);
+    let r = rho - t.major;
+    let tube2 = r * r + q.z * q.z;
+    if rho == 0. || tube2 == 0. {
+        return None;
+    }
+    let dr = (q.x * dx + q.y * dy) / rho;
+    Some(Vec2::new(
+        (q.x * dy - q.y * dx) / (rho * rho),
+        (r * dz - q.z * dr) / tube2,
+    ))
+}
+
 /// How fast the foot `uv` on a spline of a point `p` of a curve moves as the point moves at `dp`:
 /// the derivative of the foot by the implicit function theorem on its condition `S_u·(S − p) =
 /// S_v·(S − p) = 0`, `H·(u′, v′) = (S_u·dp, S_v·dp)` with `H` the Hessian of half the squared
@@ -1357,14 +1428,16 @@ fn held_integral<const K: usize>(
 fn coedge_integral<const K: usize>(
     b: &Brep,
     co: CoedgeId,
+    index: usize,
     table: &[Vec2],
-    inner: &dyn Fn(f64, f64) -> [f64; K],
+    inner: &(dyn Fn(f64, f64) -> [f64; K] + Sync),
     inner_v: bool,
     polar: Option<&Polar<'_, K>>,
     tol: [f64; K],
     rel: f64,
     holds: Option<&[f64]>,
     halted: &dyn Fn() -> bool,
+    hands: Option<&threads::Budget>,
 ) -> [f64; K] {
     let coedge = b.coedge(co);
     let edge = b.edge(coedge.edge);
@@ -1381,6 +1454,12 @@ fn coedge_integral<const K: usize>(
             PCurve::Projected { .. } => {
                 let curve = edge.curve.as_ref().expect("projected pcurves have curves");
                 let (p, dp) = curve.d1(t);
+                if let Surface::Torus(ring) = surface
+                    && ring.major > ring.minor
+                    && let Some(rate) = torus_rate(ring, p, dp)
+                {
+                    return (surface.project_near(p, hint(t)), rate);
+                }
                 match surface {
                     Surface::Nurbs(n) if !to_pole => {
                         // The hint is the coedge's own image from its table, which the walk
@@ -1597,6 +1676,55 @@ fn coedge_integral<const K: usize>(
                     let rest = if holds.is_some_and(|h| !h.is_empty()) && (folded(lo) || folded(hi))
                     {
                         held_integral(&uv_and_rate, &g, inner_v, &pieces, tol, rel, halted)
+                    } else if matches!(surface, Surface::Nurbs(_))
+                        && matches!(
+                            coedge.pcurve,
+                            PCurve::Projected { .. } | PCurve::Spline { .. }
+                        )
+                    {
+                        let extra =
+                            knot_crossings(surface, table, (a, z), &|t| uv_and_rate(t).0, halted);
+
+                        // Divide each original piece's error allowance among its subpieces.
+                        let mut total = [0.0; K];
+                        let one = |w: &[f64], spans: &mut Vec<f64>, stop: &dyn Fn() -> bool| {
+                            let first = extra.partition_point(|&x| x <= w[0]);
+                            let end = extra.partition_point(|&x| x < w[1]);
+                            spans.clear();
+                            spans.push(w[0]);
+                            if first < end {
+                                spans.extend_from_slice(&extra[first..end]);
+                            }
+                            spans.push(w[1]);
+                            let share = tol.map(|t| t / (spans.len() - 1) as f64);
+                            integrate_pieces(&f, spans, share, rel, stop)
+                        };
+                        let mut add = |part: [f64; K]| {
+                            for i in 0..K {
+                                total[i] += part[i];
+                            }
+                        };
+                        // Only the uninterruptible moment pass lends workers.
+                        // Keep each piece's subdivisions and add in edge order.
+                        // Each outer piece calls the inner integral at
+                        // every point of the first exact Kronrod rule.
+                        let reads = (pieces.len() - 1).saturating_mul(2 * KRONROD_15.len() - 1);
+                        if let Some(budget) = hands.filter(|_| reads >= PIECES_PER_THREAD) {
+                            for part in threads::map_within(budget, pieces.len() - 1, |i| {
+                                one(&pieces[i..=i + 1], &mut Vec::new(), &|| false)
+                            }) {
+                                add(part);
+                            }
+                        } else {
+                            let mut spans = Vec::new();
+                            for w in pieces.windows(2) {
+                                if halted() {
+                                    break;
+                                }
+                                add(one(w, &mut spans, halted));
+                            }
+                        }
+                        total
                     } else {
                         integrate_pieces(&f, &pieces, tol, rel, halted)
                     };
@@ -1658,6 +1786,34 @@ fn coedge_integral<const K: usize>(
                     }
                 }
             };
+            // Splitting a spline at a fold can leave one space curve
+            // ending exactly on the new vertex and the other a rounding
+            // error away. If their parameter curves already meet, a
+            // projection on just one side would open the closed path.
+            if matches!(coedge.pcurve, PCurve::Spline { .. })
+                && matches!(surface, Surface::Nurbs(_))
+            {
+                let ring = &b.lp(coedge.lp).coedges;
+                let start = (t == t0) != coedge.reversed;
+                let adjacent = if start {
+                    index + ring.len() - 1
+                } else {
+                    index + 1
+                };
+                let other = b.coedge(ring[adjacent % ring.len()]);
+                let next = b.edge(other.edge);
+                let (end, vertex) = if start != other.reversed {
+                    (next.range.1, next.end)
+                } else {
+                    (next.range.0, next.start)
+                };
+                if vertex == v
+                    && let PCurve::Spline { uv } = &other.pcurve
+                    && spline_uv(uv, end) == at
+                {
+                    return None;
+                }
+            }
             let foot = surface.project_near(q, at);
             let near = 1e-6 * (1.0 + at.x.abs().max(at.y.abs()));
             let d = foot - at;
@@ -1684,6 +1840,85 @@ fn coedge_integral<const K: usize>(
     } else {
         sum
     }
+}
+
+/// Where a curved parameter curve crosses its surface's knot lines, `table` its [`pcurve_tables`]
+/// entry from the edge parameter `a` to `z` and `uv` its parameters at an edge parameter: each
+/// found between two entries that lie either side of a knot line, by bisection to the last bit on
+/// which side `uv` lies. Along each piece between them the inner integral is one polynomial piece
+/// of the surface's along the outer parameter, and the curve's foot a smooth function of its point.
+///
+/// One that crosses a line and back between two entries is not found: the rules settle its piece by
+/// halving, as they do every crossing without these. A periodic parameter that wraps between two
+/// entries, by more than half its period, is not looked at there.
+fn knot_crossings(
+    surface: &Surface,
+    table: &[Vec2],
+    (a, z): (f64, f64),
+    uv: &dyn Fn(f64) -> Vec2,
+    halted: &dyn Fn() -> bool,
+) -> Vec<f64> {
+    if table.len() != TABLE + 1 {
+        return Vec::new();
+    }
+    let at = |k: usize| {
+        if k == TABLE {
+            z
+        } else {
+            a + (z - a) * k as f64 / TABLE as f64
+        }
+    };
+    let mut out = Vec::new();
+    for k in 0..TABLE {
+        let (p, q) = (table[k], table[k + 1]);
+        for (along_u, x, y, period) in [
+            (true, p.x, q.x, surface.u_period()),
+            (false, p.y, q.y, surface.v_period()),
+        ] {
+            if period.is_some_and(|w| (y - x).abs() > 0.5 * w) {
+                continue;
+            }
+            let (lo, hi) = (x.min(y), x.max(y));
+            let knots = if along_u {
+                surface.u_breakpoints(lo, hi)
+            } else {
+                surface.v_breakpoints(lo, hi)
+            };
+            for knot in knots {
+                if halted() {
+                    return Vec::new();
+                }
+                let below = |t: f64| {
+                    let w = uv(t);
+                    (if along_u { w.x } else { w.y }) < knot
+                };
+                let (mut from, mut to) = (at(k), at(k + 1));
+                let first = below(from);
+                if below(to) == first {
+                    continue;
+                }
+                loop {
+                    let m = 0.5 * from + 0.5 * to;
+                    if !m.is_finite() {
+                        break;
+                    }
+                    if m == from || m == to {
+                        break;
+                    }
+                    if below(m) == first {
+                        from = m;
+                    } else {
+                        to = m;
+                    }
+                }
+                out.push(from);
+            }
+        }
+    }
+    out.retain(|&t| a.min(z) < t && t < a.max(z));
+    out.sort_by(f64::total_cmp);
+    out.dedup();
+    out
 }
 
 /// `∫ G dv` along a coedge from the first of `cuts` to the last, in its edge's direction, by
@@ -2002,7 +2237,8 @@ pub(crate) fn loop_area(b: &Brep, lp: LoopId) -> f64 {
     b.lp(lp)
         .coedges
         .iter()
-        .map(|&co| {
+        .enumerate()
+        .map(|(index, &co)| {
             let table = pcurve_table(b, co);
             let inner = |_, to| [to - corner.x];
             let held = side_holds(b, co, &table);
@@ -2010,6 +2246,7 @@ pub(crate) fn loop_area(b: &Brep, lp: LoopId) -> f64 {
             coedge_integral(
                 b,
                 co,
+                index,
                 &table,
                 &inner,
                 false,
@@ -2018,6 +2255,7 @@ pub(crate) fn loop_area(b: &Brep, lp: LoopId) -> f64 {
                 EXACT,
                 held,
                 &|| false,
+                None,
             )[0]
         })
         .sum()
@@ -2057,7 +2295,11 @@ pub fn area(b: &Brep) -> f64 {
 /// same to the last bit on any number of threads. A face's cost is about its boundary integral's
 /// smooth pieces, one per span of each edge's curve: an assembly's few fitted sheets can hold
 /// tens of thousands of them, and its hundreds of planes and cylinders a handful each.
-fn each_face<T: Send>(b: &Brep, faces: &[FaceId], work: impl Fn(FaceId) -> T + Sync) -> Vec<T> {
+fn each_face<T: Send>(
+    b: &Brep,
+    faces: &[FaceId],
+    work: impl Fn(FaceId, Option<&threads::Budget>) -> T + Sync,
+) -> Vec<T> {
     let order: Vec<(usize, usize)> = faces
         .iter()
         .enumerate()
@@ -2076,15 +2318,15 @@ fn each_face_in<T: Send>(
     ctx: &Ctx,
     b: &Brep,
     faces: &[FaceId],
-    work: impl Fn(FaceId) -> T + Sync,
+    work: impl Fn(FaceId, Option<&threads::Budget>) -> T + Sync,
 ) -> Result<Vec<T>> {
     if !ctx.is_watched() {
         return Ok(each_face(b, faces, work));
     }
     ctx.enter(Stage::Measuring, Some(faces.len()));
-    let out = each_face(b, faces, |f| {
+    let out = each_face(b, faces, |f, hands| {
         ctx.poll().ok()?;
-        let r = work(f);
+        let r = work(f, hands);
         ctx.advance();
         Some(r)
     });
@@ -2116,17 +2358,18 @@ fn each_face_on<T: Send>(
     most: usize,
     faces: &[FaceId],
     mut order: Vec<(usize, usize)>,
-    work: impl Fn(FaceId) -> T + Sync,
+    work: impl Fn(FaceId, Option<&threads::Budget>) -> T + Sync,
 ) -> Vec<T> {
     if most <= 1 {
-        return faces.iter().map(|&f| work(f)).collect();
+        return faces.iter().map(|&f| work(f, None)).collect();
     }
     order.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
     let next = AtomicUsize::new(0);
-    let runs = threads::spread(most, || {
+    let budget = threads::Budget::new();
+    let runs = threads::map_within(&budget, most, |_| {
         let mut mine = Vec::new();
         while let Some(&(_, k)) = order.get(next.fetch_add(1, Ordering::Relaxed)) {
-            mine.push((k, work(faces[k])));
+            mine.push((k, work(faces[k], Some(&budget))));
         }
         mine
     });
@@ -2210,7 +2453,7 @@ pub(crate) fn enclosed_volume_sign(b: &Brep, faces: &[FaceId]) -> f64 {
 pub(crate) fn enclosed_volume_sign_in(ctx: &Ctx, b: &Brep, faces: &[FaceId]) -> Result<f64> {
     let (c, scale) = reference(b);
     let mut rough = 0.0;
-    for fv in each_face(b, faces, |f| rough_volume_in(ctx, b, f)) {
+    for fv in each_face(b, faces, |f, _| rough_volume_in(ctx, b, f)) {
         let fv = fv?;
         rough += fv.volume + (fv.anchor - c).dot(fv.vector_area) / 3.0;
     }
@@ -2243,7 +2486,13 @@ fn rough_volume_in(ctx: &Ctx, b: &Brep, f: FaceId) -> Result<FaceVolume> {
     let (anchor, scale) = face_reference(b, f);
     let v = FaceVolume {
         anchor,
-        volume: face_integrals_in(ctx, b, f, anchor, scale, ROUGH)?.1,
+        // The sign needs only the flux. Keep this reading out of the
+        // combined area and volume memo.
+        volume: if matches!(b.face(f).surface, Surface::Nurbs(_)) {
+            face_rule(ctx, b, f, anchor, scale, ROUGH, false)?.1
+        } else {
+            face_integrals_in(ctx, b, f, anchor, scale, ROUGH)?.1
+        },
         vector_area: vector_area(b, f, anchor, scale),
     };
     Ok(*memo.get_or_init(|| v))
@@ -3747,7 +3996,17 @@ pub fn face_centroid(b: &Brep, f: FaceId) -> Point3 {
         across: &across,
         corner: &corner,
     };
-    let [area, x, y, z] = face_sum(b, f, inner_v, &inner, Some(&polar), tol, rel, &|| false);
+    let [area, x, y, z] = face_sum(
+        b,
+        f,
+        inner_v,
+        &inner,
+        Some(&polar),
+        tol,
+        rel,
+        &|| false,
+        None,
+    );
     if area == 0.0 {
         // A face of no area is its outline, any point of which serves.
         let first = b
@@ -3771,6 +4030,128 @@ mod tests {
         profile::{NamedSegment, Profile, ProfileLoop, Segment},
         sweep::extrude,
     };
+
+    #[test]
+    fn a_normal_offset_preserves_both_torus_angles() {
+        let ring = crate::geom::Torus {
+            frame: Frame::WORLD,
+            major: 2.,
+            minor: 0.125,
+        };
+        // At the outer equator, unit longitude and latitude rates
+        // have speeds R+r and r on a concentric tube of radius r.
+        let r = ring.minor + crate::tol::LINEAR;
+        let p = Vec3::X * (ring.major + r);
+        let dp = Vec3::Y * p.x + Vec3::Z * (p.x - ring.major);
+        assert_eq!(torus_rate(&ring, p, dp), Some(Vec2::new(1., 1.)));
+    }
+
+    // A flat spline whose parameters run unevenly along x and y, each by a cubic spline through
+    // the Greville abscissae of uneven knots warped by a cubic: its points are those of the plane,
+    // but its rates change their third derivatives at every knot. A circle on it crosses each knot
+    // line as often as it crosses the line of points that knot maps to, twice inside the circle's
+    // span of x or y, and each crossing is found where the foot is on the line. The disc's area
+    // is πr² and its flux from one below the plane πr²/3.
+    #[test]
+    fn a_projected_circle_on_a_spline_is_cut_where_it_crosses_the_knot_lines() {
+        use crate::geom::{Circle, NurbsSurface};
+        use crate::sew::{Piece, Span};
+        let knots = |inner: &[f64]| {
+            let mut k = vec![0.0; 4];
+            k.extend_from_slice(inner);
+            k.extend([1.0; 4]);
+            k
+        };
+        let (ku, kv) = (
+            knots(&[0.15, 0.3, 0.42, 0.6, 0.71, 0.88]),
+            knots(&[0.2, 0.33, 0.5, 0.64, 0.8]),
+        );
+        let greville = |k: &[f64]| -> Vec<f64> {
+            (0..k.len() - 4)
+                .map(|i| (k[i + 1] + k[i + 2] + k[i + 3]) / 3.0)
+                .collect()
+        };
+        let warp = |g: f64| 4.0 * g + 0.6 * g * g * g;
+        let (xs, ys) = (greville(&ku), greville(&kv));
+        let mut net = Vec::new();
+        for &x in &xs {
+            for &y in &ys {
+                net.push(Vec3::new(warp(x), warp(y), 0.0));
+            }
+        }
+        let shape = (xs.len(), ys.len());
+        let n = NurbsSurface::new((3, 3), (ku.clone(), kv.clone()), shape, net, None).unwrap();
+        let (cx, cy, r) = (2.31, 2.07, 1.53);
+        let circle = Curve::Circle(Circle {
+            frame: Frame::WORLD.translated(Vec3::new(cx, cy, 0.0)),
+            radius: r,
+        });
+        let piece = Piece::bounded(
+            Surface::Nurbs(Box::new(n.clone())),
+            vec![vec![Span::new(circle, 0.0, TAU)]],
+            "disc",
+        );
+        let name = crate::topo::FaceName::new("disc", "top");
+        let b = crate::sew::sheet_of(&Ctx::NONE, &piece, name).unwrap();
+        let f = b.face_ids().next().unwrap();
+        let surface = &b.face(f).surface;
+        // The knot lines' places in x and in y, and how many times the circle crosses them.
+        let lines = |k: &[f64], along_u: bool| -> Vec<f64> {
+            let inner = &k[4..k.len() - 4];
+            (inner.iter())
+                .map(|&t| {
+                    if along_u {
+                        n.eval(t, 0.5).x
+                    } else {
+                        n.eval(0.5, t).y
+                    }
+                })
+                .collect()
+        };
+        let (at_x, at_y) = (lines(&ku, true), lines(&kv, false));
+        let want = 2 * at_x.iter().filter(|&&x| (x - cx).abs() < r).count()
+            + 2 * at_y.iter().filter(|&&y| (y - cy).abs() < r).count();
+        assert!(want >= 12);
+        let mut found = 0;
+        let tables = pcurve_tables(&b, f);
+        for (&lp, tables) in b.face(f).loops.iter().zip(tables) {
+            for (&co, table) in b.lp(lp).coedges.iter().zip(tables) {
+                let (t0, t1) = b.edge(b.coedge(co).edge).range;
+                let ends = if b.coedge(co).reversed {
+                    (t1, t0)
+                } else {
+                    (t0, t1)
+                };
+                let uv = |t: f64| b.coedge_uvs(co, &[t])[0];
+                for t in knot_crossings(surface, table, ends, &uv, &|| false) {
+                    let q = uv(t);
+                    let on = |k: &[f64], x: f64| k.iter().any(|&k| (k - x).abs() <= 1e-12);
+                    assert!(
+                        on(&ku, q.x) || on(&kv, q.y),
+                        "{q:?} at {t} is on no knot line"
+                    );
+                    found += 1;
+                }
+            }
+        }
+        assert_eq!(found, want);
+        let disc = std::f64::consts::PI * r * r;
+        let c = Point3::new(cx, cy, -1.0);
+        let (area, flux) = face_integrals(&b, f, c, 4.0, EXACT);
+        let moments = face_moments_anew(&b, f, c, 4.0, None);
+        let measures = [
+            (area, disc),
+            (flux, disc / 3.0),
+            (moments[AREA], disc),
+            (moments[0], disc / 3.0),
+        ];
+        for (got, want) in measures {
+            assert!(
+                (got.abs() - want).abs() <= 1e-12 * want,
+                "{got} against {want}"
+            );
+        }
+    }
 
     #[test]
     fn a_short_edge_beside_a_squeezed_side_leaves_the_faces_loop_closed() {
@@ -4186,6 +4567,7 @@ mod tests {
             let [got] = coedge_integral(
                 &body,
                 co,
+                0,
                 &table,
                 &|_, _| [1.],
                 false,
@@ -4194,10 +4576,54 @@ mod tests {
                 EXACT,
                 None,
                 &|| false,
+                None,
             );
             let want = if reversed { a - b } else { b - a };
             assert!((got - want).abs() < 1e-10, "{got} vs {want}");
         }
+        // Now both trims meet at (a,0). Only the return curve
+        // reaches the space vertex exactly. The closed path has
+        // integral of dv zero even though that vertex projects away
+        // from the common trim endpoint.
+        // The restricted parabola's first control moves by b²−a²,
+        // bounding the displacement everywhere on the return curve.
+        let returning = BSpline::new(
+            2,
+            vec![0., 0., 0., 1., 1., 1.],
+            vec![
+                body.vertex(start).point,
+                Vec3::new((a + 1.) * 0.5, a, 0.),
+                body.vertex(end).point,
+            ],
+        )
+        .unwrap();
+        let back = body.add_edge(Curve::BSpline(returning), (0., 1.), start, end);
+        let trim = |edge, reversed, t| CoedgeSpec {
+            edge,
+            reversed,
+            pcurve: PCurve::Spline {
+                uv: BSpline::new(1, vec![t, t, 1., 1.], vec![Vec3::X * a, Vec3::X]).unwrap(),
+            },
+        };
+        let lp = body.add_loop(face, vec![trim(edge, false, a), trim(back, true, 0.)]);
+        let mut sum = 0.;
+        for (index, &co) in body.lp(lp).coedges.iter().enumerate() {
+            sum += coedge_integral(
+                &body,
+                co,
+                index,
+                &pcurve_table(&body, co),
+                &|_, _| [1.],
+                false,
+                None,
+                [1e-12],
+                EXACT,
+                None,
+                &|| false,
+                None,
+            )[0];
+        }
+        assert!(sum.abs() < 1e-10, "{sum}");
     }
 
     #[test]
@@ -4256,6 +4682,7 @@ mod tests {
             let got = coedge_integral(
                 &b,
                 co,
+                0,
                 &table,
                 &|_, u| [u],
                 false,
@@ -4264,6 +4691,7 @@ mod tests {
                 EXACT,
                 held.as_deref(),
                 &|| false,
+                None,
             );
             let want = 80.0 * (1.0 - d) + 0.5 * (1.0 - d * d);
             let signed = if reversed { -want } else { want };
@@ -4412,7 +4840,7 @@ mod tests {
     fn strip_areas(b: &Brep, f: FaceId) -> [f64; 2] {
         let c = Point3::new(0.0, 0.0, 0.5);
         let (area, _) = face_integrals(b, f, c, 2.0, EXACT);
-        [area, face_moments_anew(b, f, c, 2.0)[AREA]]
+        [area, face_moments_anew(b, f, c, 2.0, None)[AREA]]
     }
 
     #[test]
@@ -4497,6 +4925,50 @@ mod tests {
         arena
     }
 
+    #[test]
+    fn sharing_a_spline_boundary_preserves_each_moment_to_the_bit() {
+        use crate::geom::{BSpline, NurbsSurface};
+        use crate::sew::{Piece, Span};
+        // A regular polygon in a plane, with the whole perimeter
+        // projected as one spline onto a single bilinear patch.
+        let count = PIECES_PER_THREAD.div_ceil(2 * KRONROD_15.len() - 1) + 1;
+        let angle = TAU / count as f64;
+        let vertices: Vec<_> = (0..count)
+            .map(|i| {
+                let (s, c) = (angle * i as f64).sin_cos();
+                Vec3::new(c, s, 1.)
+            })
+            .collect();
+        let rim = BSpline::periodic_uniform(1, &vertices).unwrap();
+        let (a, b) = rim.domain();
+        let knots = vec![0., 0., 1., 1.];
+        let net = [-2., 2.]
+            .into_iter()
+            .flat_map(|x| [-2., 2.].map(|y| Vec3::new(x, y, 1.)))
+            .collect();
+        let plane = NurbsSurface::new((1, 1), (knots.clone(), knots), (2, 2), net, None).unwrap();
+        let piece = Piece::bounded(
+            Surface::Nurbs(Box::new(plane)),
+            vec![vec![Span::new(Curve::BSpline(rim), a, b)]],
+            "polygon",
+        );
+        let sheet = crate::sew::sheet_of(
+            &Ctx::NONE,
+            &piece,
+            crate::topo::FaceName::new("polygon", "top"),
+        )
+        .unwrap();
+        let f = sheet.face_ids().next().unwrap();
+        assert_eq!(pieces(&sheet, f), count);
+        let read = |hands| face_moments_anew(&sheet, f, Vec3::ZERO, 4., hands);
+        let one = read(None);
+        let many = read(Some(&threads::Budget::new()));
+        assert_eq!(one.map(f64::to_bits), many.map(f64::to_bits));
+        let area = count as f64 * angle.sin() / 2.;
+        assert!((one[AREA].abs() / area - 1.).abs() < 1e-12);
+        assert!((one[0].abs() / (area / 3.) - 1.).abs() < 1e-12);
+    }
+
     // Each face's integrals are its own and summed in the caller's order, so the faces measured
     // on many threads, heaviest first, give the same values to the bit as one after another. Two
     // arenas built alike keep the second from reading the first's memos.
@@ -4515,8 +4987,8 @@ mod tests {
         let total: usize = order.iter().map(|w| w.0).sum();
         assert!(total >= 2 * PIECES_PER_THREAD, "{total} pieces");
         let bits = |b: &Brep, most: usize| -> Vec<[u64; 2]> {
-            each_face_on(most, &faces, order.clone(), |f| {
-                let (a, v) = face_exact(b, f, c, scale);
+            each_face_on(most, &faces, order.clone(), |f, hands| {
+                let (a, v) = face_exact(b, f, c, scale, hands);
                 [a.to_bits(), v.to_bits()]
             })
         };

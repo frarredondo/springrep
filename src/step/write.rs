@@ -284,7 +284,7 @@ pub(super) fn turn_from(curve: &Curve, range: (f64, f64)) -> Option<Spline> {
 /// the edge's range does not. The stretch keeps the curve's own parameter, so pcurves are as they
 /// were; it is cut out by knot insertion, an end within rounding of a knot taken at the knot. An
 /// edge past where a closed spline's turn ends is cut from the turn from its start ([`turn_from`]).
-/// `None` for an edge on a line or a conic, and for one that spans its curve.
+/// `None` for an edge on a line or a conic, and for one that spans an already clamped curve.
 pub(super) fn edge_spline(curve: &Curve, range: (f64, f64)) -> Option<Spline> {
     let turned = turn_from(curve, range);
     let was_turned = turned.is_some();
@@ -315,13 +315,16 @@ pub(super) fn edge_spline(curve: &Curve, range: (f64, f64)) -> Option<Spline> {
     let slack = 1e-12 * (b - a).abs().max(1.0);
     let snap = |t: f64| {
         let t = t.clamp(a, b);
-        (whole.knots.iter().copied())
+        (whole.knots[p..=whole.ctrl.len()].iter().copied())
             .find(|k| (k - t).abs() <= slack)
             .unwrap_or(t)
     };
     let (t0, t1) = (snap(range.0), snap(range.1));
     let spans = t0 <= a && t1 >= b;
-    if spans || t0 >= t1 {
+    // Even a complete turn needs knot insertion when its end controls
+    // lie beyond the seam, as on a periodic intersection spline.
+    let clamped = whole.knots[0] == a && whole.knots.last() == Some(&b);
+    if (spans && clamped) || t0 >= t1 {
         return was_turned.then_some(whole);
     }
     let rational = whole.weights.is_some();
@@ -493,6 +496,87 @@ pub(super) fn course(b: &Brep, c: CoedgeId, c2: Option<&Curve2>) -> ([Vec2; 2], 
     ([ends[0], ends[1]], [lo, hi])
 }
 
+// A circle projected across its rulings has semiaxes R and
+// R |z·d|. If its radius of curvature at a tip is below the
+// linear tolerance, inverting a point there can switch branches.
+// Keep just the half containing the face, as an exact conic arc.
+// The dividing plane contains the major diameter and the rulings.
+// Its signed distance has no interior minimum on the wrong half
+// that cannot also be reached on a trim along the same ruling.
+fn bounded_circle(b: &Brep, f: FaceId, e: &crate::geom::Extrusion) -> Option<Spline> {
+    let Curve::Circle(c) = &e.curve else {
+        return None;
+    };
+    let d = e.dir.unit()?;
+    let z = c.frame.z;
+    let slope = z.dot(d).abs();
+    if slope <= tol::ANGULAR || c.radius * slope * slope >= tol::LINEAR {
+        return None;
+    }
+    let axis = z.cross(d).unit()?;
+    let normal = d.cross(axis).unit()?;
+    let mut lo = f64::INFINITY;
+    let mut hi = f64::NEG_INFINITY;
+    for &co in b.face(f).loops.iter().flat_map(|&lp| &b.lp(lp).coedges) {
+        let edge = b.edge(b.coedge(co).edge);
+        let curve = edge.curve.as_ref()?;
+        let mut include = |p: Point3| {
+            let h = (p - c.frame.origin).dot(normal);
+            lo = lo.min(h);
+            hi = hi.max(h);
+        };
+        // For a spline it is the curve written over the edge's
+        // own interval that must stay on this side. Its control
+        // polygon bounds every point of that stretch.
+        if let Some(piece) = edge_spline(curve, edge.range) {
+            if piece
+                .weights
+                .as_ref()
+                .is_some_and(|w| w.iter().any(|&x| x <= 0.))
+            {
+                return None;
+            }
+            piece.ctrl.into_iter().for_each(include);
+            continue;
+        }
+        match curve {
+            Curve::BSpline(s) => {
+                s.control_points().iter().copied().for_each(include);
+                continue;
+            }
+            Curve::Intersection(ic) => {
+                ic.approx.control_points().iter().copied().for_each(include);
+                continue;
+            }
+            Curve::Nurbs(_) => return None,
+            _ => {}
+        }
+        let (a, b) = edge.range;
+        for t in curve
+            .extremes(normal, a.min(b), a.max(b))
+            .into_iter()
+            .chain([a, b])
+        {
+            include(curve.eval(t));
+        }
+    }
+    let slack = tol::LINEAR * slope;
+    let side = if lo >= -slack && hi > slack {
+        1.
+    } else if hi <= slack && lo < -slack {
+        -1.
+    } else {
+        return None;
+    };
+    let x = if z.cross(axis).dot(normal) * side > 0. {
+        axis
+    } else {
+        -axis
+    };
+    let start = x.dot(c.frame.y).atan2(x.dot(c.frame.x));
+    Some(conic_spline(&e.curve, (start, start + PI)))
+}
+
 /// How face `f` is written; see [`FaceForm`]. A face is `kept` where a loop does not close within
 /// one turn, where the face spans more than one, and across the join of a NURBS surface whose rows
 /// meet at weights so far from one scale that its turn from there would move by more than a tenth
@@ -510,6 +594,16 @@ pub(super) fn face_form(b: &Brep, f: FaceId) -> FaceForm {
         kept: false,
         half: None,
     };
+    if let Surface::Extrusion(e) = s
+        && let Some(curve) = bounded_circle(b, f, e)
+    {
+        // Angle is not the rational arc's parameter.
+        for &co in face.loops.iter().flat_map(|&lp| &b.lp(lp).coedges) {
+            form.pcurves.insert(co, None);
+        }
+        form.surface = Some(Rebased::Extrusion { curve, dir: e.dir });
+        return form;
+    }
     if let Surface::Revolution(r) = s
         && let Some(half) = Half::of(b, f, r)
     {
@@ -955,7 +1049,8 @@ fn net_over_face(
 /// on an open NURBS surface and an end of the coedge lies on a fold of it, where the surface's two
 /// rates run together (their angle's squared sine under [`crate::measure::FOLD`]): from each such
 /// end, where the coedge's pcurve first crosses a knot line of the surface, one the end does not
-/// lie on. Nothing for any other coedge, or where the pcurve crosses no knot line. `form` is how
+/// lie on, and, if still folded there, the first regular knot of the edge beyond it.
+/// Nothing for any other coedge, or where the pcurve crosses no knot line. `form` is how
 /// the coedge's face is written.
 ///
 /// A reader may find an edge on a face by inverting its points onto the face's surface by Newton's
@@ -1036,7 +1131,68 @@ fn fold_cuts(b: &Brep, c: CoedgeId, form: &FaceForm) -> Vec<f64> {
             }
         }
         cuts.push(past);
+        // The first surface knot can be arbitrarily close to the
+        // fold. The next stretch then still starts with nearly
+        // parallel rates, and a small fitting error on the edge can
+        // move its inverse a long way along the surface. Separate
+        // that stretch at an existing edge knot off the fold.
+        if c2.track(&[past]).first().is_some_and(|&p| folded(p))
+            && let Some(curve) = &b.edge(b.coedge(c).edge).curve
+        {
+            let knots = match curve {
+                Curve::BSpline(s) => s.knots(),
+                Curve::Intersection(ic) => ic.approx.knots(),
+                Curve::Nurbs(n) => n.knots(),
+                _ => continue,
+            };
+            let regular = |t: f64| {
+                c2.track(&[t]).first().is_some_and(|&p| !folded(p))
+                    && curve.eval(t).dist(curve.eval(past)) > crate::tol::LINEAR
+                    && curve.eval(t).dist(curve.eval(to)) > crate::tol::LINEAR
+            };
+            let next = if from < to {
+                knots
+                    .iter()
+                    .copied()
+                    .find(|&t| t > past + margin && t < to - margin && regular(t))
+            } else {
+                knots
+                    .iter()
+                    .rev()
+                    .copied()
+                    .find(|&t| t < past - margin && t > to + margin && regular(t))
+            };
+            cuts.extend(next);
+        }
     }
+    cuts
+}
+
+// The two incident faces choose their fold cuts independently. A gap
+// in parameter need not separate the resulting vertices in space.
+// Keep the original edge intact across any such pair. Its vertices
+// can differ from the curve ends by the edge tolerance, so check both.
+fn spaced_cuts(
+    curve: &Curve,
+    (lo, hi): (f64, f64),
+    vertices: [Point3; 2],
+    mut cuts: Vec<f64>,
+) -> Vec<f64> {
+    cuts.sort_by(f64::total_cmp);
+    cuts.dedup_by(|x, y| (*x - *y).abs() <= 1e-9 * (hi - lo));
+    if cuts.is_empty() {
+        return cuts;
+    }
+    let mut points = Vec::from(vertices);
+    points.extend([curve.eval(lo), curve.eval(hi)]);
+    cuts.retain(|&at| {
+        let p = curve.eval(at);
+        if points.iter().any(|q| p.dist(*q) <= tol::LINEAR) {
+            return false;
+        }
+        points.push(p);
+        true
+    });
     cuts
 }
 
@@ -1598,10 +1754,6 @@ impl Writer {
         };
         let s = self.vertex(b, edge.start, at_start)?;
         let t = self.vertex(b, edge.end, at_end)?;
-        let c = match edge_spline(curve, edge.range) {
-            Some(own) => self.spline_curve(&own)?,
-            None => self.curve(curve)?,
-        };
         // The curve with its pcurve on each face that uses it, which other kernels integrate
         // and check along instead of projecting the curve themselves. A seam needs both, ordered
         // forward then reversed so consecutive segments along one seam agree on which side is first.
@@ -1620,29 +1772,34 @@ impl Writer {
                 pcurves.push(pc);
             }
         }
-        let geometry = match (pcurves.len(), seam) {
-            (0, _) | (1, true) => c,
-            (2, true) => self.add(format!("SEAM_CURVE('',#{c},{},.CURVE_3D.)", refs(&pcurves))),
-            _ => self.add(format!(
-                "SURFACE_CURVE('',#{c},{},.CURVE_3D.)",
-                refs(&pcurves)
-            )),
-        };
         let (t0, t1) = edge.range;
-        let mut cuts: Vec<f64> = (uses.iter())
+        let cuts = (uses.iter())
             .flat_map(|&c| fold_cuts(b, c, &self.form(b, b.coedge_face(c))))
             .collect();
-        cuts.sort_by(f64::total_cmp);
-        cuts.dedup_by(|x, y| (*x - *y).abs() <= 1e-9 * (t1 - t0));
-        let mut ends = vec![s];
-        for at in cuts {
+        let vertices = [edge.start, edge.end].map(|v| b.vertex(v).point);
+        let mut ends = vec![(s, t0)];
+        for at in spaced_cuts(curve, edge.range, vertices, cuts) {
             let p = self.point(curve.eval(at))?;
-            ends.push(self.add(format!("VERTEX_POINT('',#{p})")));
+            ends.push((self.add(format!("VERTEX_POINT('',#{p})")), at));
         }
-        ends.push(t);
+        ends.push((t, t1));
         let mut ids = Vec::with_capacity(ends.len() - 1);
         for w in ends.windows(2) {
-            let (s, t) = (w[0], w[1]);
+            let ((s, lo), (t, hi)) = (w[0], w[1]);
+            // A fold cut creates a new edge range. Clamp the spline to
+            // that range, keeping the original parameters for its pcurves.
+            let c = match edge_spline(curve, (lo, hi)) {
+                Some(own) => self.spline_curve(&own)?,
+                None => self.curve(curve)?,
+            };
+            let geometry = match (pcurves.len(), seam) {
+                (0, _) | (1, true) => c,
+                (2, true) => self.add(format!("SEAM_CURVE('',#{c},{},.CURVE_3D.)", refs(&pcurves))),
+                _ => self.add(format!(
+                    "SURFACE_CURVE('',#{c},{},.CURVE_3D.)",
+                    refs(&pcurves)
+                )),
+            };
             ids.push(self.add(format!("EDGE_CURVE('',#{s},#{t},#{geometry},.T.)")));
         }
         self.edges.insert((e, first), ids.clone());
@@ -2940,6 +3097,58 @@ pub(super) fn step_cone(c: &Cone) -> Result<(Cone, bool)> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn cuts_from_two_faces_must_leave_distinct_vertices() {
+        let curve = Curve::Line(crate::geom::Line {
+            origin: Vec3::ZERO,
+            dir: Vec3::X,
+        });
+        let d = tol::LINEAR / 2.;
+        let vertices = [curve.eval(d), curve.eval(1.)];
+        let cuts = vec![1. - d, 0.5 + d, 0.5, 2.5 * d, 0.75];
+        assert_eq!(spaced_cuts(&curve, (0., 1.), vertices, cuts), [0.5, 0.75]);
+    }
+
+    #[test]
+    fn a_knot_line_can_still_be_in_the_fold() {
+        // S(u,v) = (u + v, v², 0). The squared sine of the angle
+        // between its rates is 4v²/(1 + 4v²). The first knot after
+        // the fold is still in its band; the next is well clear.
+        let near = crate::measure::FOLD.sqrt() / 4.;
+        let knots = vec![0., 0., 0., near, 0.5, 1., 1., 1.];
+        let mut ctrl = Vec::new();
+        for u in [0., 1.] {
+            // The quadratic blossom at adjacent knots a,b.
+            for pair in knots[1..7].windows(2) {
+                let (a, b) = (pair[0], pair[1]);
+                ctrl.push(Vec3::new(u + (a + b) / 2., a * b, 0.));
+            }
+        }
+        let net = crate::geom::NurbsSurface::new(
+            (1, 2),
+            (vec![0., 0., 1., 1.], knots),
+            (2, 5),
+            ctrl,
+            None,
+        )
+        .unwrap();
+        let patch = crate::sew::Piece::whole(net, "patch").unwrap();
+        let b = crate::sheet::from_piece(&patch, "sheet").unwrap();
+        let f = b.face_ids().next().unwrap();
+        let form = face_form(&b, f);
+        let mut count = 0;
+        for &c in &b.lp(b.face(f).loops[0]).coedges {
+            let cuts = fold_cuts(&b, c, &form);
+            if !cuts.is_empty() {
+                assert_eq!(cuts.len(), 2);
+                assert!((cuts[0] - near).abs() <= tol::LINEAR);
+                assert_eq!(cuts[1], 0.5);
+                count += 1;
+            }
+        }
+        assert_eq!(count, 2);
+    }
+
     // A finer fit is sampled whole once a point is refused it, so no other is asked for.
     #[test]
     fn a_fit_refused_a_point_asks_for_no_more() {
@@ -3000,6 +3209,23 @@ mod tests {
         assert_eq!(reals([]), "()");
         assert_eq!(refs(&[1, 20]), "(#1,#20)");
         assert_eq!(ints(&[4.0, 1.0]), "(4,1)");
+    }
+
+    #[test]
+    fn a_whole_periodic_edge_is_clamped_at_its_seam() {
+        let ring = [Vec3::X, Vec3::Y, -Vec3::X, -Vec3::Y];
+        let curve = Curve::BSpline(BSpline::periodic_uniform(3, &ring).unwrap());
+        let (lo, hi) = curve.domain();
+        let own = edge_spline(&curve, (lo, hi)).unwrap();
+        let seam = curve.eval(lo);
+        assert!(own.ctrl[0].dist(seam) < crate::tol::LINEAR);
+        assert!(own.ctrl.last().unwrap().dist(seam) < crate::tol::LINEAR);
+        let back = BSpline::new(own.degree, own.knots, own.ctrl).unwrap();
+        assert_eq!(back.domain(), (lo, hi));
+        for i in 0..=16 {
+            let t = lo + (hi - lo) * i as f64 / 16.;
+            assert!(back.eval(t).dist(curve.eval(t)) < crate::tol::LINEAR);
+        }
     }
 
     #[test]

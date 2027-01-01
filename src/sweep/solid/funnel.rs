@@ -39,7 +39,7 @@
 //! `N' = W·X_u × X_v − W_u·X × X_v − W_v·X_u × X = W³·S_u × S_v`, whose control values bound them
 //! (R. T. Farouki and V. T. Rajan, "Algorithms for polynomials in Bernstein form", CAGD 5, 1988).
 
-pub(crate) mod iv;
+pub(crate) use crate::numeric::iv;
 #[cfg(test)]
 pub(in crate::sweep::solid) mod tests;
 

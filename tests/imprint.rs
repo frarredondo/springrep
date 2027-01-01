@@ -655,6 +655,12 @@ fn spline_quarter_turns_of_one_cylinder_from_other_angles_meet_where_they_overla
     // spline, another form of the same cylinder.
     let area = r * q * h;
     for (parts, counts) in [([&core, &shell], [6, 7]), ([&shell, &core], [7, 6])] {
+        // The contact has area but encloses no material. Cutting either
+        // part by the other keeps its volume and its entire boundary.
+        let cut = difference(parts[0], parts[1]).unwrap();
+        assert!(check::check(&cut).is_empty());
+        close(measure::volume(&cut), measure::volume(parts[0]));
+        close(measure::area(&cut), measure::area(parts[0]));
         for glue in [Glue::Off, Glue::Partial] {
             let out = imprint(&parts, glue).unwrap();
             for (k, b) in out.parts.iter().enumerate() {

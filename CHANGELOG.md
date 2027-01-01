@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+Measured volume and area can change for solids with torus faces. When an
+edge lies slightly off a ring torus, measurement now accounts for the gap
+as it projects the edge onto the face. This addresses part of #1093.
+
+Ray queries on solids with both analytic and spline faces now search the
+full spline patches. A ray could miss a fold beyond the triangles used to
+start the search.
+
+Spline bounds include corners at knots and both extrema of a cubic
+span. Boolean operations measure loop winding relative to a nearby
+point and keep distinct parameter charts on coincident surfaces of
+revolution when the angle between their generators varies.
+
+STEP export trims spline edges to their own ranges after splitting
+them at folds. A nearly edge-on circular extrusion can be written
+with the exact half circle its face occupies.
+
 Booleans of a torus and a sphere across its tube and tangent to it, so that the two cross
 in a figure of eight, no longer lose that cut. The two sides of each lobe could end just
 over the tolerance apart where the lobe turns back, and the cut was dropped: the

@@ -22,6 +22,7 @@ use std::sync::Arc;
 
 use cdt::BOX;
 use predicates::orient;
+pub(crate) use predicates::zero_products;
 
 use crate::{
     Error, Result,
@@ -628,11 +629,88 @@ fn sample_edges(
             .collect();
         samples[e.index()] = s;
     }
+    // A degree-fold knot can be an interior corner. Where two
+    // edges of the same faces share that control point, give the
+    // corner a single index in the mesh, just like a shared end.
+    let mut corners = Vec::new();
+    for &e in edges {
+        let edge = b.edge(e);
+        let Some(Curve::BSpline(c)) = &edge.curve else {
+            continue;
+        };
+        let [a, z] = b.edge_uses(e) else { continue };
+        let mut faces = [*a, *z];
+        faces.sort_by_key(|&u| b.coedge_face(u));
+        if b.coedge_face(faces[0]) == b.coedge_face(faces[1]) {
+            continue;
+        }
+        if c.degree() < 2 || c.is_periodic() {
+            continue;
+        }
+        for (t, p) in interior_corners(c, edge.range) {
+            if c.eval(t).dist(p) > crate::tol::LINEAR {
+                continue;
+            }
+            corners.push((e, t, p, faces));
+        }
+    }
+    for (i, &(e, t, p, uses)) in corners.iter().enumerate() {
+        for &(other, u, q, more) in &corners[..i] {
+            if p != q
+                || e == other
+                || uses.map(|c| b.coedge_face(c)) != more.map(|c| b.coedge_face(c))
+            {
+                continue;
+            }
+            if !uses.into_iter().zip(more).all(|(x, y)| {
+                let a = b.coedge_uvs(x, &[t])[0];
+                let z = b.coedge_uvs(y, &[u])[0];
+                let s = &b.face(b.coedge_face(x)).surface;
+                let (_, du, dv) = s.d1(a.x, a.y);
+                s.eval(a.x, a.y).dist(p) <= crate::tol::LINEAR
+                    && s.eval(z.x, z.y).dist(p) <= crate::tol::LINEAR
+                    && (a.x - z.x).abs() * du.norm() + (a.y - z.y).abs() * dv.norm()
+                        <= crate::tol::LINEAR
+            }) {
+                continue;
+            }
+            let gid = positions.len() as u32;
+            positions.push(p);
+            for (edge, at) in [(e, t), (other, u)] {
+                let row = &mut samples[edge.index()];
+                let k = row.partition_point(|&(s, _)| s < at);
+                if row[k].0 == at {
+                    row[k].1 = gid
+                } else {
+                    row.insert(k, (at, gid))
+                }
+            }
+        }
+    }
     held_points_on_edges(b, near, &mut samples);
     let halved = uncross(threads, b, near, &mut samples, positions);
     drop_unresolved(b, edges, &mut samples);
     ctx.poll()?;
     Ok((samples, halved))
+}
+
+// An edge range can extend a little past either clamped end. Only
+// knots strictly inside the spline domain can join two spans. A run
+// of degree d starting at knot i meets control point i - 1.
+fn interior_corners(
+    c: &crate::geom::BSpline,
+    range: (f64, f64),
+) -> impl Iterator<Item = (f64, Vec3)> + '_ {
+    let d = c.degree();
+    let (lo, hi) = c.domain();
+    c.knots()[d + 1..c.control_points().len()]
+        .windows(d)
+        .enumerate()
+        .filter_map(move |(j, ks)| {
+            let t = ks[0];
+            (lo < t && t < hi && range.0 < t && t < range.1 && ks[d - 1] == t)
+                .then(|| (t, c.control_points()[j + d]))
+        })
 }
 
 /// Makes each point a face holds (a vertex loop, where something touches the face) that lies on

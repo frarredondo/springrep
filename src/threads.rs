@@ -159,11 +159,177 @@ fn spread_try_chunks_on<S, T: Send, E: Send>(
     Ok(all)
 }
 
+/// The threads one operation may still spread its work over, beyond those its runs are on: made
+/// for the operation and dropped with it, and shared by work nested within it, so that a run that
+/// spreads work of its own takes only the threads that are free at that moment, and none that
+/// another run is on.
+///
+/// It starts with every thread the machine offers but the calling thread. A spawned run gives its
+/// thread back as soon as it has no more work, so that work still going, as one long item late in
+/// a spread, may take it. A spread's calling thread is its caller's, and is not lent while it
+/// waits for the others. So no more threads work at once than the budget started with, and the
+/// calling thread.
+pub(crate) struct Budget {
+    spare: AtomicUsize,
+}
+
+impl Budget {
+    /// Every thread the machine offers but the calling thread's.
+    pub(crate) fn new() -> Budget {
+        let offered = std::thread::available_parallelism().map_or(1, |n| n.get());
+        Budget::of(offered - 1)
+    }
+
+    fn of(spare: usize) -> Budget {
+        Budget {
+            spare: AtomicUsize::new(spare),
+        }
+    }
+
+    /// As many as `want` of the threads free now, taken.
+    fn take(&self, want: usize) -> usize {
+        let mut now = self.spare.load(Ordering::Acquire);
+        loop {
+            let k = now.min(want);
+            if k == 0 {
+                return 0;
+            }
+            let taken = (self.spare).compare_exchange_weak(
+                now,
+                now - k,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
+            match taken {
+                Ok(_) => return k,
+                Err(seen) => now = seen,
+            }
+        }
+    }
+
+    fn give(&self, n: usize) {
+        self.spare.fetch_add(n, Ordering::AcqRel);
+    }
+
+    #[cfg(test)]
+    fn spare(&self) -> usize {
+        self.spare.load(Ordering::Acquire)
+    }
+}
+
+/// Gives a thread back to a budget when let go, by a panic too.
+struct Back<'a>(&'a Budget);
+
+impl Drop for Back<'_> {
+    fn drop(&mut self) {
+        self.0.give(1);
+    }
+}
+
+/// `f(0..n)` in order, on the calling thread and on as many of `budget`'s threads as are free now
+/// and the items can use. Each result is `f` of its own item, so they are the same whichever
+/// threads took them, and how many.
+pub(crate) fn map_within<T: Send>(
+    budget: &Budget,
+    n: usize,
+    f: impl Fn(usize) -> T + Sync,
+) -> Vec<T> {
+    let next = AtomicUsize::new(0);
+    let run = || {
+        let mut mine = Vec::new();
+        loop {
+            let i = next.fetch_add(1, Ordering::Relaxed);
+            if i >= n {
+                break mine;
+            }
+            mine.push((i, f(i)));
+        }
+    };
+    let run = &run;
+    let lent = budget.take(n.saturating_sub(1));
+    if lent == 0 {
+        return (0..n).map(f).collect();
+    }
+    let mut parts = std::thread::scope(|scope| {
+        // Spawning stops at the first thread refused: the next would be refused too, and those
+        // not spawned go back.
+        let spawned: Vec<_> = (0..lent)
+            .map_while(|_| {
+                let work = move || {
+                    let _back = Back(budget);
+                    run()
+                };
+                std::thread::Builder::new().spawn_scoped(scope, work).ok()
+            })
+            .collect();
+        budget.give(lent - spawned.len());
+        let mut out = run();
+        for worker in spawned {
+            match worker.join() {
+                Ok(done) => out.extend(done),
+                Err(panic) => std::panic::resume_unwind(panic),
+            }
+        }
+        out
+    });
+    parts.sort_unstable_by_key(|p| p.0);
+    parts.into_iter().map(|p| p.1).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use super::{map, on};
+    use super::{Budget, map, map_within, on};
+
+    /// Work that keeps a thread busy for a while, its result `i` itself.
+    fn busy(i: usize) -> usize {
+        let mut x = i as u64 | 1;
+        for _ in 0..20_000 {
+            x = std::hint::black_box(x.wrapping_mul(6364136223846793005).wrapping_add(1));
+        }
+        std::hint::black_box(x);
+        i
+    }
+
+    // Spreads nested within spreads give the results in order, and no more threads work at once
+    // than the budget started with and the calling thread. Every thread is back once they are done.
+    #[test]
+    fn nested_spreads_within_one_budget_keep_order_and_the_threads_it_holds() {
+        for spare in [0usize, 1, 3, 7] {
+            let budget = Budget::of(spare);
+            let (now, most) = (AtomicUsize::new(0), AtomicUsize::new(0));
+            let got = map_within(&budget, 6, |i| {
+                map_within(&budget, 40, |j| {
+                    let k = now.fetch_add(1, Ordering::SeqCst) + 1;
+                    most.fetch_max(k, Ordering::SeqCst);
+                    let v = busy(100 * i + j);
+                    now.fetch_sub(1, Ordering::SeqCst);
+                    v
+                })
+            });
+            let row = |i: usize| (0..40).map(|j| 100 * i + j).collect();
+            let want: Vec<Vec<usize>> = (0..6).map(row).collect();
+            assert_eq!(got, want, "with {spare} spare");
+            let most = most.load(Ordering::SeqCst);
+            assert!(most <= spare + 1, "{most} at once with {spare} spare");
+            assert_eq!(budget.spare(), spare);
+        }
+    }
+
+    // One long item late in a spread: once the other runs are done their spawned threads go back,
+    // and the long item's own spread takes them.
+    #[test]
+    fn finished_workers_release_their_slots_for_later_rounds() {
+        let budget = Budget::of(3);
+        assert_eq!(budget.take(3), 3);
+        let active = super::Back(&budget);
+        drop([super::Back(&budget), super::Back(&budget)]);
+        assert_eq!(budget.take(3), 2);
+        budget.give(2);
+        drop(active);
+        assert_eq!(budget.spare(), 3);
+    }
 
     /// The squares of `0..n` in order, each run of the work taking the next number until none is
     /// left, as the kernel's workers take their items; and how many runs there were.

@@ -49,6 +49,37 @@ pub(super) struct SplineOutline {
 }
 
 impl SplineOutline {
+    /// The two sides of an outline crease face opposite ways along
+    /// the sightline. At a reentrant crease each side extends into
+    /// the outward half-space of the other, hiding the crease itself.
+    pub(super) fn inward(&self, t: f64, reversed: bool) -> bool {
+        if !self.crease {
+            return false;
+        }
+        let q = self.uv(t);
+        let along_v = self.path[0].x == self.path[1].x;
+        let (a, b) = if along_v {
+            (
+                Vec2::new(q.x.next_down(), q.y),
+                Vec2::new(q.x.next_up(), q.y),
+            )
+        } else {
+            (
+                Vec2::new(q.x, q.y.next_down()),
+                Vec2::new(q.x, q.y.next_up()),
+            )
+        };
+        let side = |uv: Vec2| {
+            let (_, u, v) = self.surface.d1(uv.x, uv.y);
+            let n = u.cross(v).unit_or_zero();
+            (if reversed { -n } else { n }, if along_v { u } else { v })
+        };
+        let ((left, before), (right, after)) = (side(a), side(b));
+        left.dot(self.view) * right.dot(self.view) < 0.
+            && left.dot(after) > 0.
+            && right.dot(before) < 0.
+    }
+
     pub(super) fn eval(&self, t: f64) -> Point3 {
         let mut hint = None;
         self.at_with_d1_cached(t, &mut hint).2

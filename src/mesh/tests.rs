@@ -11,6 +11,25 @@ use crate::{
     topo::{Brep, FaceId},
 };
 
+#[test]
+fn a_trim_past_the_clamped_ends_keeps_only_the_interior_corner() {
+    let corner = Vec3::X + Vec3::Y;
+    let c = crate::geom::BSpline::new(
+        2,
+        vec![0., 0., 0., 1., 1., 2., 2., 2.],
+        vec![Vec3::ZERO, Vec3::X, corner, Vec3::Y, Vec3::Z],
+    )
+    .unwrap();
+    let range = (0_f64.next_down(), 2_f64.next_up());
+    assert_eq!(
+        super::interior_corners(&c, range).collect::<Vec<_>>(),
+        [(1., corner)]
+    );
+    for trim in [(range.0, 1.), (1., range.1)] {
+        assert!(super::interior_corners(&c, trim).next().is_none());
+    }
+}
+
 /// The largest distance from a triangle's centroid or edge middles to its face's surface.
 fn deviation(b: &Brep, m: &Mesh) -> f64 {
     let mut worst: f64 = 0.0;

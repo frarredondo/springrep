@@ -235,9 +235,15 @@ impl Bvh {
             return best;
         }
         let gap = |n: usize| (point_gap(&self.nodes[n].0, p), n);
-        let mut stack = Vec::with_capacity(usize::BITS as usize);
-        stack.push(gap(0));
-        while let Some((g, n)) = stack.pop() {
+        // Each median split leaves one sibling pending. After usize::BITS - 2
+        // splits even the larger half holds at most four boxes and is a leaf,
+        // so the current node fits alongside all its pending siblings.
+        let mut stack = [(0., 0usize); usize::BITS as usize];
+        stack[0] = gap(0);
+        let mut top = 1;
+        while top != 0 {
+            top -= 1;
+            let (g, n) = stack[top];
             if g > best {
                 continue;
             }
@@ -245,8 +251,9 @@ impl Bvh {
                 Node::Inner(l, r) => {
                     let (l, r) = (gap(l), gap(r));
                     let (near, far) = if l.0 <= r.0 { (l, r) } else { (r, l) };
-                    stack.push(far);
-                    stack.push(near);
+                    stack[top] = far;
+                    stack[top + 1] = near;
+                    top += 2;
                 }
                 Node::Leaf(lo, hi) => {
                     for &i in &self.order[lo..hi] {
@@ -792,6 +799,29 @@ mod tests {
                 assert_eq!(got.order, want.order, "{count} boxes on {cells} cells");
                 assert_eq!(got.nodes, want.nodes, "{count} boxes on {cells} cells");
             }
+        }
+    }
+
+    #[test]
+    fn tied_boxes_are_all_visited_in_search_order() {
+        let mut b = Aabb::EMPTY;
+        b.add(Vec3::ZERO);
+        // Equal centres keep index order at every median split. The nearest
+        // search takes the left child first, the range search the right.
+        for n in [4, 5, 4097] {
+            let tree = Bvh::of_boxes(vec![b; n]);
+            let mut seen = Vec::new();
+            tree.nearest_to(Vec3::ZERO, 0., |i| {
+                seen.push(i);
+                0.
+            });
+            assert!(seen.iter().copied().eq(0..n));
+            tree.within(&b, 0., &mut seen);
+            let expected = tree.nodes.iter().rev().flat_map(|(_, node)| match *node {
+                Node::Leaf(lo, hi) => lo..hi,
+                Node::Inner(..) => 0..0,
+            });
+            assert!(seen.into_iter().eq(expected));
         }
     }
 

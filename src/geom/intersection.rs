@@ -405,6 +405,131 @@ struct Node {
     uv: UvPair,
 }
 
+// The parameter midpoint follows the shorter arc without a period shift.
+fn short_chord(s: &Surface, delta: Vec2) -> bool {
+    let short = |d: f64, period: Option<f64>| period.is_none_or(|p| d.abs() < 0.5 * p);
+    short(delta.x, s.u_period()) && short(delta.y, s.v_period())
+}
+
+// Near a fold, projecting the spatial midpoint from either end can
+// reach the other side of the patch. Start on the patch between the
+// two known parameter pairs and take a section normal to the chord.
+// Require the result to stay between the neighbours in both charts.
+fn patch_midpoint(a: &Surface, b: &Surface, left: &Node, right: &Node) -> Option<Node> {
+    let (patch, other, first) = match (a, b) {
+        (Surface::Nurbs(_), Surface::Nurbs(_)) => return None,
+        (Surface::Nurbs(_), _) => (a, b, true),
+        (_, Surface::Nurbs(_)) => (b, a, false),
+        _ => return None,
+    };
+    if patch.u_period().is_some() || patch.v_period().is_some() {
+        return None;
+    }
+    let order = |(u, v): UvPair| if first { (u, v) } else { (v, u) };
+    let (u0, v0) = order(left.uv);
+    let (u1, v1) = order(right.uv);
+    if !short_chord(other, v1 - v0) {
+        return None;
+    }
+    if let Surface::Torus(t) = other
+        && t.major > t.minor
+    {
+        // A shallow cut can give two circles many tolerances apart
+        // even though the gap between them stays inside the fit band.
+        // Their directed tangents oppose one another. Check the ends
+        // before refining: at a stationary midpoint the cross product
+        // itself can vanish, losing that distinction.
+        let heading = |x: Vec2, v: Vec2| patch.normal(x.x, x.y).cross(other.normal(v.x, v.y));
+        let (l, r) = (heading(u0, v0), heading(u1, v1));
+        if l.norm() > tol::ANGULAR && r.norm() > tol::ANGULAR && l.dot(r) < 0. {
+            return None;
+        }
+    }
+    let u = u0.lerp(u1, 0.5);
+    let seed = patch.eval(u.x, u.y);
+    let hint = order((u, other.project_near(seed, v0)));
+    let chord = right.p - left.p;
+    let mid = left.p.lerp(right.p, 0.5);
+    let dir = chord.unit()?;
+    let within = |q: Vec2, x: Vec2, y: Vec2| {
+        (x.x.min(y.x)..=x.x.max(y.x)).contains(&q.x) && (x.y.min(y.y)..=x.y.max(y.y)).contains(&q.y)
+    };
+    [seed, mid]
+        .into_iter()
+        .filter_map(|p| refine_to(a, b, p, Some(hint), Some(dir), false))
+        .find_map(|(p, uv)| {
+            (p.dist(mid) < 0.1 * chord.norm()
+                && within(uv.0, left.uv.0, right.uv.0)
+                && within(uv.1, left.uv.1, right.uv.1))
+            .then_some(Node { p, uv })
+        })
+        .or_else(|| {
+            let Surface::Torus(t) = other else {
+                return None;
+            };
+            if t.major <= t.minor {
+                return None;
+            }
+            // Along a tangent contact the signed gap may have a minimum
+            // without changing sign. Its derivative along a patch line
+            // is that line's tangent dotted with the torus normal.
+            let tangent = |x: Vec2, v: Vec2| {
+                patch.normal(x.x, x.y).cross(other.normal(v.x, v.y)).norm() <= tol::TANGENT
+                    && patch.eval(x.x, x.y).dist(other.eval(v.x, v.y)) <= 0.5 * tol::LINEAR
+            };
+            if !tangent(u0, v0) || !tangent(u1, v1) {
+                return None;
+            }
+            [true, false]
+                .into_iter()
+                .filter_map(|along_u| {
+                    let at = |f: f64| {
+                        let w = u0.lerp(u1, f);
+                        let x = if along_u {
+                            Vec2::new(w.x, u.y)
+                        } else {
+                            Vec2::new(u.x, w.y)
+                        };
+                        let (p, du, dv) = patch.d1(x.x, x.y);
+                        let v = other.project_near(p, v0);
+                        let slope = other.normal(v.x, v.y).dot(if along_u { du } else { dv });
+                        (slope, x, p, v)
+                    };
+                    let (mut lo, mut hi) = (0., 1.);
+                    let sign = at(lo).0.is_sign_positive();
+                    if at(hi).0.is_sign_positive() == sign {
+                        return None;
+                    }
+                    for _ in 0..f64::MANTISSA_DIGITS {
+                        let f = (lo + hi) * 0.5;
+                        if at(f).0.is_sign_positive() == sign {
+                            lo = f
+                        } else {
+                            hi = f
+                        }
+                    }
+                    let (_, x, p, foot) = at((lo + hi) * 0.5);
+                    // On a parallel or meridian the rectangle can have
+                    // zero width. Evaluate the fixed angle itself: a
+                    // fresh projection can round to either side of it.
+                    let v = Vec2::new(
+                        if v0.x == v1.x { v0.x } else { foot.x },
+                        if v0.y == v1.y { v0.y } else { foot.y },
+                    );
+                    (p.dist(mid) < 0.1 * chord.norm()
+                        && within(x, u0, u1)
+                        && within(v, v0, v1)
+                        && tangent(x, foot)
+                        && tangent(x, v))
+                    .then_some(Node {
+                        p,
+                        uv: order((x, v)),
+                    })
+                })
+                .min_by(|x, y| x.p.dist(mid).total_cmp(&y.p.dist(mid)))
+        })
+}
+
 /// Near a tangency, distance to either sheet can be much smaller than
 /// distance to the intersection. Work in coordinates about the shallower
 /// end: subtracting the squared radius from a squared length in world
@@ -856,8 +981,20 @@ impl IntersectionCurve {
         // the trace is held by the boundary or by the walk. Moving the
         // fit toward the intersection of the extended tangent planes
         // can pull it off the patch or across the contact band.
-        let splines = if let (Surface::Nurbs(x), Surface::Nurbs(y)) = (&a, &b) {
-            let at_side = |s: &super::NurbsSurface, uv: Vec2, p: Point3| {
+        // Near the crown of a ring a cut can be close to both
+        // surfaces yet many tolerances from either intersection.
+        let check_across = match (&a, &b) {
+            (Surface::Nurbs(_), Surface::Nurbs(_)) => true,
+            (Surface::Nurbs(_), Surface::Torus(t)) | (Surface::Torus(t), Surface::Nurbs(_)) => {
+                t.major > t.minor
+            }
+            _ => false,
+        };
+        let splines = check_across && {
+            let at_side = |surface: &Surface, uv: Vec2, p: Point3| {
+                let Surface::Nurbs(s) = surface else {
+                    return false;
+                };
                 let ((u0, u1), (v0, v1)) = s.domain();
                 (s.u_period().is_none()
                     && [u0, u1]
@@ -885,11 +1022,9 @@ impl IntersectionCurve {
                 }
                 let p = points[i];
                 let end = !closed && (i == 0 || i + 1 == points.len());
-                (end && (at_side(x, u, p) || at_side(y, v, p)))
+                (end && (at_side(&a, u, p) || at_side(&b, v, p)))
                     || p.dist(*start.get_or_insert(p)).powi(2) >= tol::LINEAR * tol::RESOLVED
             })
-        } else {
-            false
         };
         let across = |n: &Node| {
             let foot = |s: &Surface, w: Vec2| (s.eval(w.x, w.y), s.normal(w.x, w.y));
@@ -1036,7 +1171,41 @@ impl IntersectionCurve {
             }
             nodes = out;
         }
-        for _ in 0..16 {
+        // A shallow ring section can need local splits all the
+        // way down to the spacing at which distinct merges nodes.
+        // A correction can move into the next span, so measure
+        // the run by the whole polyline. Holding the tangents
+        // can disturb a span that needed no earlier splits.
+        // Count its bisections from that change of interpolant.
+        // Bound the total nodes processed by the geometric sum
+        // for the original rounds with every span split.
+        const ROUNDS: usize = 16;
+        let ring = splines && (matches!(a, Surface::Torus(_)) || matches!(b, Surface::Torus(_)));
+        let rounds = if ring {
+            let length = nodes
+                .iter()
+                .zip(nodes.iter().cycle().skip(1))
+                .take(nodes.len().saturating_sub(usize::from(!closed)))
+                .map(|(a, b)| a.p.dist(b.p))
+                .sum::<f64>();
+            let depth = (length / tol::LINEAR)
+                .log2()
+                .ceil()
+                .min(f64::MANTISSA_DIGITS as f64);
+            if !closed && joins.is_empty() {
+                ROUNDS + 1 + depth as usize
+            } else {
+                ROUNDS.max(1 + depth as usize)
+            }
+        } else {
+            ROUNDS
+        };
+        let mut budget = nodes.len().saturating_mul((1 << ROUNDS) - 1);
+        for round in 0..rounds {
+            if nodes.len() > budget {
+                break;
+            }
+            budget -= nodes.len();
             nodes = forward(distinct(nodes, closed)?, closed)?;
             let pts: Vec<Point3> = nodes.iter().map(|n| n.p).collect();
             let params = chord_params(&pts, closed).map_err(numerical)?;
@@ -1131,6 +1300,32 @@ impl IntersectionCurve {
                 })
             };
             let last = pts.len() - 1;
+            // At a shallow fold a cluster of short spans can swing
+            // the interpolant in its neighbours. If ordinary splitting
+            // has stalled, hold a common derivative on both sides of
+            // each interior node. Use the bisector of the chords where
+            // the normals give no forward tangent. Keep the original
+            // checks on every span and leave crease joins alone.
+            if ring && round >= ROUNDS && !closed && joins.is_empty() {
+                for j in 1..last {
+                    let left = (pts[j] - pts[j - 1]).unit_or_zero();
+                    let right = (pts[j + 1] - pts[j]).unit_or_zero();
+                    let mut dir = heading(&nodes[j]);
+                    if dir.dot(left + right) < 0. {
+                        dir = -dir;
+                    }
+                    if dir.norm() <= tol::TANGENT
+                        || !regular(nodes[j].uv)
+                        || dir.dot(left) <= 0.
+                        || dir.dot(right) <= 0.
+                    {
+                        dir = left + right;
+                    }
+                    let t = dir.unit_or_zero();
+                    let d = t * speed(&[j - 1, j, j + 1], j, t);
+                    joined.push((j, d, d));
+                }
+            }
             let approx = if closed {
                 BSpline::interpolate_periodic(&pts)
             } else {
@@ -1275,7 +1470,29 @@ impl IntersectionCurve {
                 // Project from the regular end to stay on this arm of the fold.
                 let endpoint = |n: &Node| regular(n.uv).then(|| heading(n));
                 let (h0, h1) = (endpoint(n0), endpoint(n1));
-                let near = if h0.is_none() { n1.uv } else { n0.uv };
+                // Predict from the midpoint of each parameter chord so that
+                // reversing the walk gives the same two starting images.
+                // On a ring use it only when both angular differences
+                // already give the shorter arc, without a period shift.
+                let local = |s: &Surface, delta: Vec2| {
+                    if matches!(s, Surface::Torus(_)) {
+                        short_chord(s, delta)
+                    } else {
+                        s.u_period().is_none() && s.v_period().is_none()
+                    }
+                };
+                let near = if splines
+                    && h0.is_some()
+                    && h1.is_some()
+                    && local(&a, n1.uv.0 - n0.uv.0)
+                    && local(&b, n1.uv.1 - n0.uv.1)
+                {
+                    ((n0.uv.0 + n1.uv.0) * 0.5, (n0.uv.1 + n1.uv.1) * 0.5)
+                } else if h0.is_none() {
+                    n1.uv
+                } else {
+                    n0.uv
+                };
                 // Where the surfaces are nearly tangent, two branches bound a thin lens between
                 // them, and a point off the curve by little is near both; the other branch runs
                 // the other way, so a point heading against its neighbours is on it.
@@ -1290,8 +1507,18 @@ impl IntersectionCurve {
                     (n0.p.lerp(n1.p, 0.5), Some(n1.p - n0.p)),
                     (m, None),
                 ];
-                // From the neighbour's parameters first; from scratch where those settle on the
-                // other branch of a lens.
+                // At a shallow contact the tangent planes at an end
+                // can meet farther away than the chord length.
+                // A split there turns back and `forward` drops it,
+                // leaving the same span to split.
+                // Try the chord within the contact band instead.
+                let forward_split = |n: &Node| (n.p - n0.p).dot(n1.p - n.p) > 0.;
+                let short_contact = ring
+                    && [n0, n1]
+                        .into_iter()
+                        .any(|n| across(n).is_some_and(|d| d > n0.p.dist(n1.p)));
+                let follows = |n: &Node| along(n) && (!short_contact || forward_split(n));
+                // Try without a hint if the first projection settled on the other branch.
                 let q = [Some(near), None]
                     .into_iter()
                     .flat_map(|hint| tries.iter().map(move |&(x, dir)| (x, dir, hint)))
@@ -1299,13 +1526,21 @@ impl IntersectionCurve {
                         refine_to(&a, &b, x, hint, dir.map(|d| d.unit_or_zero()), splines)
                     })
                     .map(|(p, uv)| Node { p, uv })
-                    .find(along)
+                    .find(follows)
                     .or_else(|| {
                         cross_roots(&a, &b, m, d.unit_or_zero(), n0.uv, n0.p.dist(n1.p))
                             .into_iter()
                             .map(|(p, uv)| Node { p, uv })
                             .filter(|n| on_both(n.p, Some(n.uv)))
-                            .find(along)
+                            .find(follows)
+                    })
+                    .or_else(|| {
+                        if !short_contact {
+                            return None;
+                        }
+                        between(n0.p.lerp(n1.p, 0.5), Some(near))
+                            .filter(forward_split)
+                            .filter(along)
                     })
                     .or_else(|| {
                         let middle = between(m, Some(near));
@@ -1333,6 +1568,10 @@ impl IntersectionCurve {
                             .filter(along)
                             .chain(middle)
                             .min_by(|x, y| gap(x.p, x.uv).total_cmp(&gap(y.p, y.uv)))
+                    })
+                    .or_else(|| {
+                        patch_midpoint(&a, &b, n0, n1)
+                            .filter(|q| regular(q.uv) && on_both(q.p, Some(q.uv)) && along(q))
                     })
                     .ok_or_else(failed)?;
                 let q = cylinder
@@ -1876,6 +2115,239 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn two_shallow_sections_can_leave_the_same_tangent_point() {
+        use crate::geom::{NurbsSurface, Torus};
+        let ring = Surface::Torus(Torus {
+            frame: Frame::WORLD,
+            major: 2.,
+            minor: 1.,
+        });
+        // Tangent at (2+c,0,s) on the inner side of the crown.
+        let c = -1e-7_f64;
+        let s = (1. - c * c).sqrt();
+        let point = |x, y| Vec3::new(x, y, (1. - c * (x - 2.)) / s);
+        let net = [1., 3.]
+            .into_iter()
+            .flat_map(|x| [-1., 1.5].map(|y| point(x, y)))
+            .collect();
+        let k = vec![0., 0., 1., 1.];
+        let plane = Surface::Nurbs(Box::new(
+            NurbsSurface::new((1, 1), (k.clone(), k), (2, 2), net, None).unwrap(),
+        ));
+        for sign in [-1., 1.] {
+            // At azimuth u and radius 2+h the plane gives
+            // s z = 1 + d − c h cos(u). Solve h² + z² = 1.
+            let section = |u: f64| {
+                let d = 2. * c * (1. - u.cos());
+                let a = (c * u.sin()).powi(2);
+                let root = (-a - d * (2. + d)).sqrt();
+                let h = ((1. + d) * c * u.cos() + sign * s * root) / (1. - a);
+                point((2. + h) * u.cos(), (2. + h) * u.sin())
+            };
+            // The walk can lie within tolerance of both surfaces yet
+            // miss the branch by twice that much. Keep both ends fixed.
+            for shift in [0., 2. * tol::LINEAR] {
+                let pts = [0., 0.25, 0.5, 0.75, 1.].map(|f| {
+                    let u = 0.75 * f;
+                    let p = section(u);
+                    if f == 0. || f == 1. {
+                        return p;
+                    }
+                    let q = point(p.x + shift * u.cos(), p.y + shift * u.sin());
+                    let uv = ring.project(q);
+                    assert!(q.dist(ring.eval(uv.x, uv.y)) <= tol::LINEAR);
+                    q
+                });
+                for (a, b) in [(&plane, &ring), (&ring, &plane)] {
+                    let uv = pts.map(|p| (a.project(p), b.project(p)));
+                    let fit =
+                        IntersectionCurve::fit_near(&pts, Some(&uv), a.clone(), b.clone(), false)
+                            .unwrap()
+                            .approx;
+                    let (lo, hi) = fit.domain();
+                    for i in 0..=1024 {
+                        let p = fit.eval(lo + (hi - lo) * f64::from(i) / 1024.);
+                        assert!(p.dist(section(p.y.atan2(p.x))) <= tol::LINEAR, "{p:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_shallow_ring_section_follows_each_circle() {
+        use crate::geom::{NurbsSurface, Torus};
+        let ring = Surface::Torus(Torus {
+            frame: Frame::WORLD,
+            major: 2.,
+            minor: 1.,
+        });
+        // At height z the radii are 2 ± sqrt(1 − z²).
+        let z = (1. - 1e-6_f64).sqrt();
+        let k = vec![0., 0., 1., 1.];
+        let net = [1.5, 2.5]
+            .into_iter()
+            .flat_map(|x| [0., 1.].map(move |y| Vec3::new(x, y, z)))
+            .collect();
+        let plane = Surface::Nurbs(Box::new(
+            NurbsSurface::new((1, 1), (k.clone(), k), (2, 2), net, None).unwrap(),
+        ));
+        for r in [1.999_f64, 2.001] {
+            let points = [0.1, 0.3, 0.5, 0.7, 0.9].map(|y| Vec3::new((r * r - y * y).sqrt(), y, z));
+            for (a, b) in [(&ring, &plane), (&plane, &ring)] {
+                let c = IntersectionCurve::fit(&points, a.clone(), b.clone(), false)
+                    .unwrap()
+                    .approx;
+                let (lo, hi) = c.domain();
+                for i in 0..=1024 {
+                    let p = c.eval(lo + (hi - lo) * f64::from(i) / 1024.);
+                    assert!(
+                        (p.x.hypot(p.y) - r).hypot(p.z - z) <= tol::LINEAR,
+                        "{p:?} at radius {r}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_patch_section_does_not_bridge_two_shallow_rings() {
+        use crate::geom::{NurbsSurface, Torus};
+        let ring = Surface::Torus(Torus {
+            frame: Frame::WORLD,
+            major: 2.,
+            minor: 1.,
+        });
+        let k = vec![0., 0., 1., 1.];
+        // At height z the two radii are 2 ± sqrt(1 − z²). Both
+        // crossing angles fall below the tangency threshold.
+        for fraction in [0.25, 0.5, 0.75] {
+            let z = (1. - (fraction * tol::TANGENT).powi(2)).sqrt();
+            let offset = ((1. - z) * (1. + z)).sqrt();
+            assert!(offset > tol::LINEAR && offset < tol::TANGENT);
+            let pts = [1.5, 2.5]
+                .into_iter()
+                .flat_map(|x| [0., 1.].map(move |y| Vec3::new(x, y, z)))
+                .collect();
+            let plane = Surface::Nurbs(Box::new(
+                NurbsSurface::new((1, 1), (k.clone(), k.clone()), (2, 2), pts, None).unwrap(),
+            ));
+            for (a, b) in [(&plane, &ring), (&ring, &plane)] {
+                let node = |y: f64, r: f64| {
+                    let p = Vec3::new((r * r - y * y).sqrt(), y, z);
+                    Node {
+                        p,
+                        uv: (a.project(p), b.project(p)),
+                    }
+                };
+                for d in [-offset, offset] {
+                    let (l, r) = (node(0.1, 2. + d), node(0.2, 2. - d));
+                    assert!(patch_midpoint(a, b, &l, &r).is_none());
+                    assert!(patch_midpoint(a, b, &r, &l).is_none());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_tangent_section_follows_the_crown_of_a_ring() {
+        use crate::geom::{NurbsSurface, Torus};
+        let ring = Surface::Torus(Torus {
+            frame: Frame::WORLD,
+            major: 2.,
+            minor: 1.,
+        });
+        let k = vec![0., 0., 1., 1.];
+        // The horizontal plane z=1 touches the ring along x²+y²=4.
+        // A small positive lift keeps the entire section in the
+        // contact band, but leaves no zero of the signed gap.
+        for lift in [0.125 * tol::LINEAR, 2. * tol::LINEAR] {
+            let pts = [1.5, 2.5]
+                .into_iter()
+                .flat_map(|x| [0., 1.].map(|y| Vec3::new(x, y, 1. + lift)))
+                .collect();
+            let plane = Surface::Nurbs(Box::new(
+                NurbsSurface::new((1, 1), (k.clone(), k.clone()), (2, 2), pts, None).unwrap(),
+            ));
+            for (a, b) in [(&plane, &ring), (&ring, &plane)] {
+                let node = |y: f64| {
+                    let p = Vec3::new((4. - y * y).sqrt(), y, 1. + lift);
+                    Node {
+                        p,
+                        uv: (a.project(p), b.project(p)),
+                    }
+                };
+                let (l, r) = (node(0.1), node(0.2));
+                for (x, y) in [(&l, &r), (&r, &l)] {
+                    let q = patch_midpoint(a, b, x, y);
+                    if lift > tol::LINEAR {
+                        assert!(q.is_none());
+                    } else {
+                        let q = q.unwrap_or_else(|| panic!("missed {lift} {:?} {:?}", x.uv, y.uv));
+                        let p = q.p;
+                        for (s, uv, l, r) in
+                            [(a, q.uv.0, x.uv.0, y.uv.0), (b, q.uv.1, x.uv.1, y.uv.1)]
+                        {
+                            assert!((l.x.min(r.x)..=l.x.max(r.x)).contains(&uv.x));
+                            assert!((l.y.min(r.y)..=l.y.max(r.y)).contains(&uv.y));
+                            assert!(s.eval(uv.x, uv.y).dist(p) <= 0.5 * tol::LINEAR);
+                        }
+                        assert!((0.1..0.2).contains(&p.y));
+                        assert!((p.x.hypot(p.y) - 2.).abs() < tol::LINEAR);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_patch_section_stays_on_the_same_arm_of_a_shallow_cut() {
+        // Cutting (u,v,v²-u) at height zero gives two possible
+        // values of v for each positive u.
+        let net = [-1., 1.]
+            .into_iter()
+            .flat_map(|x| {
+                [(-1., 1.), (0., -1.), (1., 1.)].map(move |(y, yy)| Vec3::new(x, y, yy - x))
+            })
+            .collect();
+        let patch = Surface::Nurbs(Box::new(
+            crate::geom::NurbsSurface::new(
+                (1, 2),
+                (vec![-1., -1., 1., 1.], vec![-1., -1., -1., 1., 1., 1.]),
+                (2, 3),
+                net,
+                None,
+            )
+            .unwrap(),
+        ));
+        let plane = Surface::Plane(Plane {
+            frame: Frame::WORLD,
+        });
+        let node = |y: f64| {
+            let uv = Vec2::new(y * y, y);
+            Node {
+                p: Vec3::new(uv.x, y, 0.),
+                uv: (uv, uv),
+            }
+        };
+        for (a, b) in [(&patch, &plane), (&plane, &patch)] {
+            for sign in [-1., 1.] {
+                let left = node(sign * 0.25);
+                let right = node(sign * 0.375);
+                for (l, r) in [(&left, &right), (&right, &left)] {
+                    let q = patch_midpoint(a, b, l, r).unwrap();
+                    assert!((0.25..0.375).contains(&(q.p.y * sign)));
+                    assert!((q.p.x - q.p.y * q.p.y).abs() <= tol::LINEAR);
+                    assert!(q.p.z.abs() <= tol::LINEAR);
+                }
+            }
+            // A chord joining opposite arms at the same x has
+            // no midpoint on the cut at that x.
+            assert!(patch_midpoint(a, b, &node(-0.25), &node(0.25)).is_none());
         }
     }
 

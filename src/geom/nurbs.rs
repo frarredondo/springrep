@@ -5,8 +5,8 @@
 use std::{
     cell::{Cell, RefCell},
     sync::{
-        Arc, OnceLock,
-        atomic::{AtomicU32, Ordering},
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicBool, AtomicU32, Ordering},
     },
 };
 
@@ -1155,41 +1155,35 @@ fn bernstein_val_der(len: usize, x: f64, val: &mut [f64; M], der: &mut [f64; M])
     }
 }
 
-/// The matrix that turns a polynomial's values at `0, 1/n, …, 1` into its Bézier coefficients.
-fn bernstein_from_values(n: usize) -> Vec<Vec<f64>> {
-    let binomial = |k: usize| (0..k).fold(1.0, |b, i| b * (n - i) as f64 / (i + 1) as f64);
-    let size = n + 1;
-    // Each row: the Bernstein functions at one node, then that row of the identity.
-    let mut m: Vec<Vec<f64>> = (0..size)
-        .map(|j| {
-            let s = j as f64 / n.max(1) as f64;
-            let mut row: Vec<f64> = (0..size)
-                .map(|k| binomial(k) * s.powi(k as i32) * (1.0 - s).powi((n - k) as i32))
-                .collect();
-            row.extend((0..size).map(|k| if k == j { 1.0 } else { 0.0 }));
-            row
-        })
-        .collect();
-    for col in 0..size {
-        let pivot = (col..size)
-            .max_by(|&a, &b| m[a][col].abs().total_cmp(&m[b][col].abs()))
-            .expect("a row is left");
-        m.swap(col, pivot);
-        let by = m[col].clone();
-        for (row, values) in m.iter_mut().enumerate() {
-            let f = if row == col {
-                continue;
-            } else {
-                values[col] / by[col]
-            };
-            for (x, p) in values.iter_mut().zip(&by) {
-                *x -= f * p;
-            }
+// The blossom of the span at p-k copies of a and k copies of b
+// is control k of its restriction to [a,b] (Farin, Curves and Surfaces
+// for CAGD). Keep the span fixed even when b is a repeated knot.
+fn restrict_span(basis: &Basis, span: usize, a: f64, b: f64, points: &mut [[f64; 4]]) {
+    let p = basis.degree;
+    let u = &basis.knots;
+    debug_assert!(u[span] <= a && a < b && b <= u[span + 1]);
+    let mut result = [[0.; 4]; M];
+    let mut work = [[0.; 4]; M];
+    let step = |row: &mut [[f64; 4]], r: usize, t: f64| {
+        for j in (r..=p).rev() {
+            let i = span - p + j;
+            let q = (t - u[i]) / (u[i + p + 1 - r] - u[i]);
+            row[j] = std::array::from_fn(|c| (1. - q) * row[j - 1][c] + q * row[j][c]);
         }
+    };
+    // Visit controls from last to first. Each takes one more copy of a
+    // than the previous one: keep that row and finish with b on a copy.
+    for n in 0..=p {
+        if n > 0 {
+            step(points, n, a);
+        }
+        work[n..=p].copy_from_slice(&points[n..]);
+        for r in n + 1..=p {
+            step(&mut work, r, b);
+        }
+        result[p - n] = work[p];
     }
-    (0..size)
-        .map(|i| (0..size).map(|k| m[i][size + k] / m[i][i]).collect())
-        .collect()
+    points.copy_from_slice(&result[..=p]);
 }
 
 /// Inserts knot `t` once into a curve of homogeneous control points (Boehm's algorithm).
@@ -1652,9 +1646,46 @@ impl NurbsCurve {
         }
     }
 
+    /// Two turns of a polynomial cubic can fall between consecutive samples.
+    /// Its derivative is quadratic. Read all three rates on the same span,
+    /// including the incoming derivative at a repeated right knot.
+    fn cubic_rates(&self, a: f64, b: f64) -> Option<[Vec3; 3]> {
+        if self.degree() != 3 || self.weights.is_some() || self.period.is_some() || a >= b {
+            return None;
+        }
+        let i = self.basis.span(a);
+        Some([a, a + (b - a) * 0.5, b].map(|t| {
+            self.basis
+                .ders_then(i, t, 1, |n| self.ders_from(n, 3, i, 1).1)
+        }))
+    }
+
+    fn cubic_extremes(rates: [Vec3; 3], dir: Vec3, a: f64, b: f64) -> Vec<f64> {
+        let [x, y, z] = rates.map(|v| v.dot(dir));
+        let mut out = Vec::new();
+        super::bspline::extremes_on_piece(
+            &mut out,
+            (x, y, z),
+            a,
+            b,
+            f64::NEG_INFINITY,
+            f64::INFINITY,
+        );
+        out.sort_by(f64::total_cmp);
+        out
+    }
+
     /// Where each of x, y and z is stationary on [a, b], a stretch of one knot span: the roots of
     /// the derivative's coordinates, the three found from one pass of samples.
     fn stationary_on(&self, a: f64, b: f64) -> Stationary {
+        if let Some(rates) = self.cubic_rates(a, b) {
+            return [Vec3::X, Vec3::Y, Vec3::Z].map(|dir| {
+                Self::cubic_extremes(rates, dir, a, b)
+                    .into_iter()
+                    .map(|t| (t, self.eval(t)))
+                    .collect()
+            });
+        }
         let mut rates = |t: f64| {
             let d = self.d1(t).1;
             [d.dot(Vec3::X), d.dot(Vec3::Y), d.dot(Vec3::Z)]
@@ -1690,6 +1721,14 @@ impl NurbsCurve {
             match axis.and_then(|k| Some(&self.stationary_on_span(w[0], w[1])?[k])) {
                 Some(kept) => out.extend(kept.iter().map(|&(t, _)| t).filter(inside)),
                 None => {
+                    if let Some(rates) = self.cubic_rates(w[0], w[1]) {
+                        out.extend(
+                            Self::cubic_extremes(rates, dir, w[0], w[1])
+                                .into_iter()
+                                .filter(inside),
+                        );
+                        continue;
+                    }
                     let mut f = |t: f64| self.d1(t).1.dot(dir);
                     out.extend(
                         numeric::roots(&mut f, w[0], w[1], 12)
@@ -1741,9 +1780,11 @@ pub struct IsoLine<'a> {
     /// Where the span polynomials evaluate the surface: the held parameter's span, its local
     /// parameter about the span's nearer end, that end, and the span's width.
     held: Option<(usize, f64, usize, f64)>,
-    /// For each free span and end used so far, the span polynomial with the held parameter put
-    /// in: the homogeneous point's series and its held derivative's, by power of the free one.
-    series: RefCell<Vec<(usize, usize, IsoSeries)>>,
+    strip: Option<Arc<Strip>>,
+    /// The last free span used at each end and its polynomial with the held parameter put in.
+    /// A rule visits both ends of a span before moving to the next. Retaining earlier spans
+    /// would make each lookup cost more as the rule advances.
+    series: RefCell<[(usize, IsoSeries); 2]>,
     /// The free span the span polynomials last evaluated the line on, `usize::MAX` before the
     /// first: a rule along the line takes its points span by span.
     last_span: Cell<usize>,
@@ -1793,14 +1834,11 @@ impl IsoLine<'_> {
         let x = (t - free.knots[i]) / h;
         let (x, end) = if x > 0.5 { (x - 1.0, 1) } else { (x, 0) };
         let mut cache = self.series.borrow_mut();
-        let k = match cache.iter().position(|c| c.0 == i && c.1 == end) {
-            Some(k) => k,
-            None => {
-                cache.push((i, end, self.collapse(i, end)));
-                cache.len() - 1
-            }
-        };
-        let c = &cache[k].2;
+        let (span, c) = &mut cache[end];
+        if *span != i {
+            self.collapse(i, end, c);
+            *span = i;
+        }
         let p = c.len() - 1;
         let (mut a0, mut a1, mut a2) = (c[p][0], c[p][1], [0.0; 4]);
         for k in (0..p).rev() {
@@ -1822,14 +1860,15 @@ impl IsoLine<'_> {
     }
 
     /// The span polynomial over free span `i` about its end `end`, the held parameter put in.
-    fn collapse(&self, i: usize, end: usize) -> IsoSeries {
+    fn collapse(&self, i: usize, end: usize, out: &mut IsoSeries) {
         let s = self.surface;
         let (hi, hx, he, hw) = self.held.expect("a polynomial iso line");
         let (pu, pv) = (s.bu.degree, s.bv.degree);
+        let slot = self.strip.as_ref().map(|row| &row.cells[2 * i + end]);
         let c = if self.along_v {
-            s.cell(hi, i, he, end)
+            s.cell_in(hi, i, he, end, slot)
         } else {
-            s.cell(i, hi, end, he)
+            s.cell_in(i, hi, end, he, slot)
         };
         let (pf, ph) = if self.along_v { (pv, pu) } else { (pu, pv) };
         let at = |f: usize, g: usize| {
@@ -1839,19 +1878,18 @@ impl IsoLine<'_> {
                 c[f * (pv + 1) + g]
             }
         };
-        (0..=pf)
-            .map(|f| {
-                let (mut val, mut der) = (at(f, ph), [0.0; 4]);
-                for g in (0..ph).rev() {
-                    let next = at(f, g);
-                    for j in 0..4 {
-                        der[j] = der[j] * hx + val[j];
-                        val[j] = val[j] * hx + next[j];
-                    }
+        out.clear();
+        out.extend((0..=pf).map(|f| {
+            let (mut val, mut der) = (at(f, ph), [0.0; 4]);
+            for g in (0..ph).rev() {
+                let next = at(f, g);
+                for j in 0..4 {
+                    der[j] = der[j] * hx + val[j];
+                    val[j] = val[j] * hx + next[j];
                 }
-                [val, der.map(|d| d / hw)]
-            })
-            .collect()
+            }
+            [val, der.map(|d| d / hw)]
+        }));
     }
 
     #[inline(always)]
@@ -1887,7 +1925,9 @@ impl IsoLine<'_> {
 pub struct NurbsSurface {
     bu: Basis,
     bv: Basis,
-    ctrl: Vec<Point3>,
+    // A trimmed face and its intersection curves can all carry
+    // copies of the same surface. They share the immutable net.
+    ctrl: Arc<Vec<Point3>>,
     weights: Option<Vec<f64>>,
     u_period: Option<f64>,
     v_period: Option<f64>,
@@ -1916,12 +1956,24 @@ struct Kept {
     bezier_tree: OnceLock<Bvh>,
     /// The surface over each pair of spans as a polynomial.
     polys: OnceLock<SpanPolys>,
+    strips: [OnceLock<Vec<Mutex<Arc<Strip>>>>; 2],
+    /// Cells computed in a strip, including those since evicted.
+    /// A rigid copy must move their original coefficients.
+    measured: OnceLock<Vec<AtomicBool>>,
     /// What projection's bounded search needs of each Bézier patch, by patch.
-    bound_nets: OnceLock<Vec<OnceLock<Arc<BoundNets>>>>,
+    bound_nets: OnceLock<BoundTable>,
     /// Each control point times its weight, and the weight: `(x·w, y·w, z·w, w)`.
     weighted: OnceLock<Box<[[f64; 4]]>>,
     /// [`NurbsSurface::kinks`] along u and along v.
     kinks: OnceLock<[Vec<f64>; 2]>,
+}
+
+type CellPoly = OnceLock<Box<[[f64; 4]]>>;
+
+#[derive(Debug, Default)]
+struct Strip {
+    span: usize,
+    cells: Vec<CellPoly>,
 }
 
 /// The seeds of global projection: points of the surface with their parameters, row by row along
@@ -1975,7 +2027,7 @@ struct SpanPolys {
     v_basis: Vec<[Vec<Vec<f64>>; 2]>,
     /// Row by row along u, `(degree_u + 1)·(degree_v + 1)` coefficients each, by slot pair and
     /// the end each series is about.
-    cells: Vec<OnceLock<Box<[[f64; 4]]>>>,
+    cells: Vec<CellPoly>,
 }
 
 impl PartialEq for NurbsSurface {
@@ -1999,8 +2051,13 @@ impl NurbsSurface {
         let period = |a: Option<f64>, b: Option<f64>| a.map(f64::to_bits) == b.map(f64::to_bits);
         basis(&self.bu, &o.bu)
             && basis(&self.bv, &o.bv)
-            && self.ctrl.len() == o.ctrl.len()
-            && self.ctrl.iter().zip(&o.ctrl).all(|(a, b)| point(a, b))
+            && (Arc::ptr_eq(&self.ctrl, &o.ctrl)
+                || self.ctrl.len() == o.ctrl.len()
+                    && self
+                        .ctrl
+                        .iter()
+                        .zip(o.ctrl.iter())
+                        .all(|(a, b)| point(a, b)))
             && match (&self.weights, &o.weights) {
                 (None, None) => true,
                 (Some(a), Some(b)) => bits(a, b),
@@ -2034,7 +2091,7 @@ impl NurbsSurface {
         let mut s = NurbsSurface {
             bu,
             bv,
-            ctrl,
+            ctrl: Arc::new(ctrl),
             weights,
             u_period: None,
             v_period: None,
@@ -2072,7 +2129,7 @@ impl NurbsSurface {
         Ok(NurbsSurface {
             bu: Basis::new(degrees.0, knots.0, counts.0)?,
             bv: Basis::new(degrees.1, knots.1, counts.1)?,
-            ctrl,
+            ctrl: Arc::new(ctrl),
             weights,
             u_period: periods.0,
             v_period: periods.1,
@@ -2562,7 +2619,8 @@ impl NurbsSurface {
                 origin: Vec3::ZERO,
                 rows: Vec::new(),
                 held: Some((i, x, end, w)),
-                series: RefCell::new(Vec::new()),
+                strip: None,
+                series: RefCell::new(std::array::from_fn(|_| (usize::MAX, Vec::new()))),
                 last_span: Cell::new(usize::MAX),
             };
         }
@@ -2610,9 +2668,38 @@ impl NurbsSurface {
             origin,
             rows,
             held: None,
-            series: RefCell::new(Vec::new()),
+            strip: None,
+            series: RefCell::new(std::array::from_fn(|_| (usize::MAX, Vec::new()))),
             last_span: Cell::new(usize::MAX),
         }
+    }
+
+    /// A sequence of nearby integration lines reuses each free span's
+    /// coefficients. Keep both ends of as many held spans as can share
+    /// a control point, letting active lines finish on their own copies.
+    pub(crate) fn rule_line(&self, along_v: bool, at: f64) -> IsoLine<'_> {
+        let mut line = self.iso(along_v, at);
+        if let Some((span, _, end, _)) = line.held {
+            let (held, free) = if along_v {
+                (&self.bu, &self.bv)
+            } else {
+                (&self.bv, &self.bu)
+            };
+            let width = held.degree + 1;
+            if held.n - held.degree > width {
+                let rows = self.kept.strips[usize::from(along_v)]
+                    .get_or_init(|| (0..2 * width).map(|_| Mutex::default()).collect());
+                let mut row = rows[2 * (span % width) + end].lock().unwrap();
+                if row.span != span {
+                    *row = Arc::new(Strip {
+                        span,
+                        cells: (0..2 * free.n).map(|_| OnceLock::new()).collect(),
+                    });
+                }
+                line.strip = Some(row.clone());
+            }
+        }
+        line
     }
 
     /// The control points that move the point at `(u, v)`, as `(index, R)`: the point moves by
@@ -2677,12 +2764,32 @@ impl NurbsSurface {
         }
         let polys = OnceLock::new();
         if let Some(sp) = self.kept.polys.get() {
+            // Rebuild an evicted series in the original frame. Recomputing
+            // it from moved controls would round in a different order.
+            let spans = |slots: &[usize]| {
+                slots
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, &k)| (k != usize::MAX).then_some(i))
+                    .collect::<Vec<_>>()
+            };
+            let (us, vs) = (spans(&sp.u_slot), spans(&sp.v_slot));
+            let used = self.kept.measured.get();
             let cells = sp
                 .cells
                 .iter()
-                .map(|cell| {
+                .enumerate()
+                .map(|(at, cell)| {
                     let out = OnceLock::new();
-                    if let Some(c) = cell.get() {
+                    let scratch = OnceLock::new();
+                    let series = cell.get().map(Box::as_ref).or_else(|| {
+                        if !used?[at].load(Ordering::Relaxed) {
+                            return None;
+                        }
+                        let (u, v) = (at / (2 * vs.len()), at % (2 * vs.len()));
+                        Some(self.cell_in(us[u / 2], vs[v / 2], u % 2, v % 2, Some(&scratch)))
+                    });
+                    if let Some(c) = series {
                         let moved: Box<[[f64; 4]]> = c
                             .iter()
                             .map(|&[x, y, z, w]| {
@@ -2706,7 +2813,7 @@ impl NurbsSurface {
         NurbsSurface {
             bu: self.bu.clone(),
             bv: self.bv.clone(),
-            ctrl: self.ctrl.iter().map(|&p| t.point(p)).collect(),
+            ctrl: Arc::new(self.ctrl.iter().map(|&p| t.point(p)).collect()),
             weights: self.weights.clone(),
             u_period: self.u_period,
             v_period: self.v_period,
@@ -2740,7 +2847,7 @@ impl NurbsSurface {
     /// The box of the control points, which holds the surface (its weights are positive).
     pub fn hull_box(&self) -> crate::math::Aabb {
         let mut bb = crate::math::Aabb::EMPTY;
-        for &p in &self.ctrl {
+        for &p in self.ctrl.iter() {
             bb.add(p);
         }
         bb
@@ -3068,51 +3175,32 @@ impl NurbsSurface {
             .get_or_init(|| Bvh::of_boxes(self.patches().iter().map(|q| q.bbox).collect()))
     }
 
-    /// Each of [`NurbsSurface::patches`] as a Bézier patch. A patch lies within one span of each
-    /// parameter, where the surface is a polynomial in homogeneous coordinates, so its values at a
-    /// grid of points fix its Bézier control points.
+    /// Each patch in its own spans, including both one-sided end values.
     pub(crate) fn beziers(&self) -> &[Bezier] {
         self.kept.beziers.get_or_init(|| {
-            let (pu, pv) = (self.bu.degree, self.bv.degree);
-            let (mu, mv) = (bernstein_from_values(pu), bernstein_from_values(pv));
+            let (pu, pv) = self.degrees();
+            let points = self.weighted();
             self.patches()
                 .iter()
                 .map(|patch| {
-                    // Values a hair inside the patch's far sides, on its own spans' polynomial.
-                    let node = |lo: f64, hi: f64, j: usize, n: usize| {
-                        lo + (hi - lo) * (j as f64 / n.max(1) as f64).min(1.0 - 1e-12)
-                    };
-                    let values: Vec<Vec<[f64; 4]>> = (0..=pu)
-                        .map(|i| {
-                            let u = node(patch.lo.x, patch.hi.x, i, pu);
-                            (0..=pv)
-                                .map(|j| self.homogeneous(u, node(patch.lo.y, patch.hi.y, j, pv)))
-                                .collect()
-                        })
-                        .collect();
-                    // Along v in each row, then along u in each column.
-                    let across: Vec<Vec<[f64; 4]>> = values
-                        .iter()
-                        .map(|row| {
-                            (0..=pv)
-                                .map(|k| {
-                                    std::array::from_fn(|c| {
-                                        (0..=pv).map(|j| mv[k][j] * row[j][c]).sum()
-                                    })
-                                })
-                                .collect()
-                        })
-                        .collect();
+                    let (a, b) = (patch.lo, patch.hi);
+                    let i = self.bu.span(a.x);
+                    let j = self.bv.span(a.y);
                     let mut net = Vec::with_capacity((pu + 1) * (pv + 1));
-                    for weights in &mu {
-                        for col in 0..=pv {
-                            net.push(std::array::from_fn(|c| {
-                                weights
-                                    .iter()
-                                    .zip(&across)
-                                    .map(|(w, row)| w * row[col][c])
-                                    .sum()
-                            }));
+                    for row in i - pu..=i {
+                        let end = row * self.bv.n + j;
+                        let start = net.len();
+                        net.extend_from_slice(&points[end - pv..=end]);
+                        restrict_span(&self.bv, j, a.y, b.y, &mut net[start..]);
+                    }
+                    let mut column = [[0.; 4]; M];
+                    for c in 0..=pv {
+                        for (x, row) in column.iter_mut().zip(net.chunks_exact(pv + 1)) {
+                            *x = row[c];
+                        }
+                        restrict_span(&self.bu, i, a.x, b.x, &mut column[..=pu]);
+                        for (x, row) in column.iter().zip(net.chunks_exact_mut(pv + 1)) {
+                            row[c] = *x;
                         }
                     }
                     Bezier {
@@ -3453,17 +3541,32 @@ impl NurbsSurface {
 
     /// The homogeneous coefficients over spans `iu` and `iv`, about the ends `eu` and `ev` (each
     /// 0 for the start, 1 for the end), row by row along u.
-    #[allow(clippy::needless_range_loop)]
     fn cell(&self, iu: usize, iv: usize, eu: usize, ev: usize) -> &[[f64; 4]] {
+        self.cell_in(iu, iv, eu, ev, None)
+    }
+
+    #[allow(clippy::needless_range_loop)]
+    fn cell_in<'a>(
+        &'a self,
+        iu: usize,
+        iv: usize,
+        eu: usize,
+        ev: usize,
+        slot: Option<&'a CellPoly>,
+    ) -> &'a [[f64; 4]] {
         let polys = self.polys();
         let (su, sv) = (polys.u_slot[iu], polys.v_slot[iv]);
         let at = (2 * su + eu) * 2 * polys.v_basis.len() + 2 * sv + ev;
-        polys.cells[at].get_or_init(|| {
+        let kept = &polys.cells[at];
+        if let Some(c) = kept.get() {
+            return c;
+        }
+        slot.unwrap_or(kept).get_or_init(|| {
             let (pu, pv) = (self.bu.degree, self.bv.degree);
             let (cu, cv) = (&polys.u_basis[su][eu], &polys.v_basis[sv][ev]);
             let stride = self.bv.n;
             // Each control row summed against the v polynomials, then the rows against u's.
-            let mut rows = vec![[0.0; 4]; (pu + 1) * (pv + 1)];
+            let mut rows = [[0.0; 4]; (MAX_POLY_DEGREE + 1) * (MAX_POLY_DEGREE + 1)];
             for a in 0..=pu {
                 for b in 0..=pv {
                     let idx = (iu - pu + a) * stride + iv - pv + b;
@@ -3489,6 +3592,14 @@ impl NurbsSurface {
                         }
                     }
                 }
+            }
+            if slot.is_some() {
+                let used = self.kept.measured.get_or_init(|| {
+                    (0..polys.cells.len())
+                        .map(|_| AtomicBool::new(false))
+                        .collect()
+                });
+                used[at].store(true, Ordering::Relaxed);
             }
             out.into_boxed_slice()
         })
@@ -4100,7 +4211,7 @@ impl NurbsSurface {
         point.then_some(free)
     }
 
-    fn wrapped(&self, uv: Vec2) -> Vec2 {
+    pub(crate) fn wrapped(&self, uv: Vec2) -> Vec2 {
         Vec2::new(
             self.bu.wrap(uv.x, self.u_period),
             self.bv.wrap(uv.y, self.v_period),
@@ -4196,53 +4307,66 @@ impl NurbsSurface {
         let patches = self.patches();
         let gap = |k: usize| box_gap2(&patches[k].bbox, p);
         near.sort_by(|&a, &b| gap(a).total_cmp(&gap(b)));
-        let mut bound = Bound {
-            s: self,
-            p,
-            best,
-            margin,
-            enough: within.unwrap_or(f64::NEG_INFINITY),
-            looked: 0,
-            kinks: self
-                .kept
-                .kinks
-                .get_or_init(|| [self.kinks(true), self.kinks(false)]),
-        };
-        for k in near {
-            if bound.best.0 <= bound.enough {
-                break;
-            }
-            if gap(k).sqrt() <= bound.reach() {
-                let bz = &self.beziers()[k];
-                let nets = self.bound_nets(k);
-                // The squared distance's bound first, before the rest is worked out.
-                let qq = nets.at(&nets.qq, p);
-                let m = bound.reach();
-                let far =
-                    qq.c.iter()
-                        .zip(&nets.qq[4].c)
-                        .all(|(a, w)| a - m * m * w > 0.0);
-                if !far {
-                    bound.piece(Piece::of(bz, &nets, qq, p), 0);
+        let search = |check_boxes: bool| {
+            let mut skipped = 0;
+            let mut bound = Bound {
+                s: self,
+                p,
+                best,
+                margin,
+                enough: within.unwrap_or(f64::NEG_INFINITY),
+                looked: 0,
+                kinks: self
+                    .kept
+                    .kinks
+                    .get_or_init(|| [self.kinks(true), self.kinks(false)]),
+            };
+            for &k in &near {
+                if bound.best.0 <= bound.enough {
+                    break;
+                }
+                if gap(k).sqrt() <= bound.reach() {
+                    let bz = &self.beziers()[k];
+                    // The restricted Bézier hull can be much tighter than
+                    // the knot span's hull. Use the same rejection as piece
+                    // before forming the distance and gradient polynomials.
+                    if check_boxes && box_gap2(&bz.bbox(), p).sqrt() > bound.reach() {
+                        skipped += 1;
+                        continue;
+                    }
+                    let nets = self.bound_nets(k);
+                    // The squared distance's bound first, before the rest is worked out.
+                    let qq = nets.at(&nets.qq, p);
+                    let m = bound.reach();
+                    let far =
+                        qq.c.iter()
+                            .zip(&nets.qq[4].c)
+                            .all(|(a, w)| a - m * m * w > 0.0);
+                    if !far {
+                        bound.piece(Piece::of(bz, &nets, qq, p), 0);
+                    }
                 }
             }
+            (bound.best, bound.looked, skipped)
+        };
+        let (answer, looked, skipped) = search(patches.len() > BOUND_KEPT);
+        // A rejected box would have counted once if the distance
+        // polynomial had not already excluded it. When even that upper
+        // bound can affect subdivision, count in the original order.
+        if skipped > 0 && looked + skipped >= BOUND_BUDGET {
+            search(false).0
+        } else {
+            answer
         }
-        bound.best
     }
 
-    /// [`BoundNets`] of patch `k` of [`NurbsSurface::beziers`], worked out on first use and kept
-    /// where the surface has few enough patches for that to be cheap.
+    /// The point-independent polynomials of patch `k` of [`NurbsSurface::beziers`].
     fn bound_nets(&self, k: usize) -> Arc<BoundNets> {
-        let all = self
-            .kept
+        let patches = self.beziers();
+        self.kept
             .bound_nets
-            .get_or_init(|| (0..self.beziers().len()).map(|_| OnceLock::new()).collect());
-        if all.len() > BOUND_KEPT {
-            return Arc::new(BoundNets::of(&self.beziers()[k]));
-        }
-        all[k]
-            .get_or_init(|| Arc::new(BoundNets::of(&self.beziers()[k])))
-            .clone()
+            .get_or_init(|| BoundTable::new(patches.len()))
+            .get(k, &patches[k])
     }
 
     /// The values of u, or of v, along whose lines the surface may kink or end: the ends of its
@@ -4419,8 +4543,52 @@ const BOUND_DEPTH: usize = 64;
 /// settled by their corners.
 const BOUND_BUDGET: usize = 1 << 14;
 
-/// The most Bézier patches a surface keeps [`BoundNets`] for.
+/// The most Bézier patches a surface keeps all visited bounds for.
 const BOUND_KEPT: usize = 1 << 16;
+
+type BoundSlot = Mutex<Option<(usize, Arc<BoundNets>)>>;
+
+/// A large surface keeps a fixed number of patches. Consecutive projections can
+/// revisit a neighbourhood without retaining the whole surface's
+/// distance and gradient polynomials.
+#[derive(Debug)]
+enum BoundTable {
+    Full(Vec<OnceLock<Arc<BoundNets>>>),
+    Recent(Vec<BoundSlot>),
+}
+
+impl BoundTable {
+    fn new(count: usize) -> Self {
+        if count <= BOUND_KEPT {
+            Self::Full((0..count).map(|_| OnceLock::new()).collect())
+        } else {
+            // Beyond the full table budget, retain one row of a square
+            // of that many patches for successive nearby projections.
+            Self::Recent((0..BOUND_KEPT.isqrt()).map(|_| Mutex::default()).collect())
+        }
+    }
+
+    fn get(&self, k: usize, patch: &Bezier) -> Arc<BoundNets> {
+        let build = || Arc::new(BoundNets::of(patch));
+        match self {
+            Self::Full(all) => all[k].get_or_init(build).clone(),
+            Self::Recent(slots) => {
+                // Mix the row into the column so a stride equal to
+                // the table width need not evict its own neighbours.
+                let i = (k ^ (k / slots.len())) % slots.len();
+                let mut entry = slots[i].lock().unwrap();
+                if let Some((index, nets)) = &*entry
+                    && *index == k
+                {
+                    return nets.clone();
+                }
+                let nets = build();
+                *entry = Some((k, nets.clone()));
+                nets
+            }
+        }
+    }
+}
 
 /// What [`NurbsSurface::bounded`] needs of a Bézier patch that does not depend on the point: with
 /// `X` the homogeneous coordinates about the patch's own `centre` and `W` the weight,
@@ -5109,6 +5277,30 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_cubic_can_turn_twice_before_the_first_sample() {
+        // x' = (t - 0.01)(t - 0.04).
+        let x = [
+            0.,
+            0.0004 / 3.,
+            (0.0008 - 0.025) / 3.,
+            1. / 3. - 0.025 + 0.0004,
+        ];
+        let c = NurbsCurve::new(
+            3,
+            vec![0., 0., 0., 0., 1., 1., 1., 1.],
+            x.map(|v| Vec3::X * v).to_vec(),
+            None,
+        )
+        .unwrap();
+        for dir in [Vec3::X, Vec3::X + Vec3::Y] {
+            let ts = c.extremes(dir, 0., 1.);
+            assert_eq!(ts.len(), 2);
+            assert!((ts[0] - 0.01).abs() < 1e-14 && (ts[1] - 0.04).abs() < 1e-14);
+        }
+        assert!(c.bbox(0., 1.).min.x < -0.000002);
+    }
+
+    #[test]
     fn rational_circle_is_exact_and_periodic() {
         let c = circle();
         assert_eq!(c.period(), Some(4.0));
@@ -5264,6 +5456,45 @@ pub(crate) mod tests {
             .collect();
         let q = fold(rows, s);
         Vec3::new(q[0] / q[3], q[1] / q[3], q[2] / q[3])
+    }
+
+    #[test]
+    fn restricting_a_span_matches_each_blossom_to_the_bit() {
+        for p in 1..=MAX_DEGREE {
+            let mut knots = vec![0.; p + 1];
+            knots.push(0.2);
+            knots.extend(std::iter::repeat_n(0.7, p));
+            knots.extend(std::iter::repeat_n(1., p + 1));
+            let basis = Basis::new(p, knots.clone(), knots.len() - p - 1).unwrap();
+            let controls: Vec<_> = (0..=p)
+                .map(|j| {
+                    let x = j as f64 / p as f64;
+                    [x, x * x, 1. - 2. * x, 1. + x]
+                })
+                .collect();
+            for (span, a, b) in [
+                (p, 0., 0.2),
+                (p + 1, 0.2, 0.7),
+                (p + 1, 0.31, 0.56),
+                (2 * p + 1, 0.7, 1.),
+            ] {
+                let mut got = controls.clone();
+                restrict_span(&basis, span, a, b, &mut got);
+                for (k, value) in got.iter().enumerate() {
+                    let mut row = controls.clone();
+                    for r in 1..=p {
+                        let t = if r <= p - k { a } else { b };
+                        for j in (r..=p).rev() {
+                            let i = span - p + j;
+                            let q = (t - knots[i]) / (knots[i + p + 1 - r] - knots[i]);
+                            row[j] =
+                                std::array::from_fn(|c| (1. - q) * row[j - 1][c] + q * row[j][c]);
+                        }
+                    }
+                    assert_eq!(value.map(f64::to_bits), row[p].map(f64::to_bits));
+                }
+            }
+        }
     }
 
     #[test]
@@ -5591,6 +5822,47 @@ pub(crate) mod tests {
         p.to_array().map(f64::to_bits)
     }
 
+    #[test]
+    fn rule_lines_keep_their_span_when_a_row_is_reused() {
+        let knots = vec![0., 0., 0., 0.1, 0.3, 0.6, 0.9, 1., 1., 1.];
+        let make = || {
+            NurbsSurface::new(
+                (2, 2),
+                (knots.clone(), knots.clone()),
+                (7, 7),
+                (0..49)
+                    .map(|k| Vec3::new((k / 7) as f64, (k % 7) as f64, (k * k % 11) as f64))
+                    .collect(),
+                Some((1..=49).map(|k| k as f64).collect()),
+            )
+            .unwrap()
+        };
+        let (s, reference) = (make(), make());
+        for along in [false, true] {
+            let lines = [0.01, 0.08, 0.22, 0.6, 0.81, 0.95, 1.]
+                .map(|at| (s.rule_line(along, at), reference.iso(along, at)));
+            for (line, full) in lines {
+                assert!(line.strip.is_some());
+                for t in [0., 0.03, 0.09, 0.1, 0.42, 0.6, 0.99, 1.] {
+                    let (p, u, v) = line.d1(t);
+                    let (q, x, y) = full.d1(t);
+                    assert_eq!([p, u, v].map(bits), [q, x, y].map(bits));
+                }
+            }
+        }
+        assert!(s.polys().cells.iter().all(|c| c.get().is_none()));
+        let t = Transform::translation(Vec3::new(0.7, -5.2, 3.1));
+        let (moved, full) = (s.transformed(&t), reference.transformed(&t));
+        let values = |c: &CellPoly| {
+            c.get()
+                .map(|v| v.iter().map(|q| q.map(f64::to_bits)).collect::<Vec<_>>())
+        };
+        for (c, d) in moved.polys().cells.iter().zip(&full.polys().cells) {
+            assert_eq!(values(c), values(d));
+        }
+        assert!(s.polys().cells.iter().all(|c| c.get().is_none()));
+    }
+
     /// One iso line asked at points in any order, as a rule along it asks span by span and as
     /// other callers ask at random, answers at each exactly as a fresh line asked there alone:
     /// at knots, beside them by one unit in the last place, inside spans, past the domain's ends
@@ -5655,12 +5927,13 @@ pub(crate) mod tests {
         let s = warped();
         assert!(s.same_bits(&s.clone()));
         let mut moved = s.clone();
-        moved.ctrl[7].x = moved.ctrl[7].x.next_up();
+        assert!(std::sync::Arc::ptr_eq(&s.ctrl, &moved.ctrl));
+        std::sync::Arc::make_mut(&mut moved.ctrl)[7].x = moved.ctrl[7].x.next_up();
         assert!(!s.same_bits(&moved) && s == s.clone());
         let mut flat = s.clone();
-        flat.ctrl[0] = Vec3::new(0.0, 0.0, 0.0);
+        std::sync::Arc::make_mut(&mut flat.ctrl)[0] = Vec3::new(0.0, 0.0, 0.0);
         let mut signed = flat.clone();
-        signed.ctrl[0] = Vec3::new(-0.0, 0.0, 0.0);
+        std::sync::Arc::make_mut(&mut signed.ctrl)[0] = Vec3::new(-0.0, 0.0, 0.0);
         assert!(flat == signed && !flat.same_bits(&signed));
         assert!(!s.same_bits(&tube()) && !tube().same_bits(&s));
     }
@@ -6370,6 +6643,100 @@ pub(crate) mod tests {
             .expect("the flank is that near");
         assert!(s.eval(uv.x, uv.y).dist(p) <= want + 0.01);
         assert_eq!(s.point_within(p, want - 0.01), None);
+    }
+
+    #[test]
+    fn evicted_patch_bounds_keep_each_readers_coefficients() {
+        assert!(matches!(BoundTable::new(BOUND_KEPT), BoundTable::Full(_)));
+        let table = BoundTable::new(BOUND_KEPT + 2);
+        let width = BOUND_KEPT.isqrt();
+        assert!(matches!(&table,BoundTable::Recent(slots) if slots.len()==width));
+        let s = hairpin();
+        let patches = s.beziers()[0].halves(true);
+        let first = &patches[0];
+        let other = &patches[1];
+        let held = table.get(0, first);
+        assert!(Arc::ptr_eq(&held, &table.get(0, first)));
+        let next = table.get(width + 1, other);
+        let again = table.get(0, first);
+        assert!(!Arc::ptr_eq(&held, &again));
+        for (read, patch) in [(held, first), (next, other), (again, first)] {
+            let fresh = BoundNets::of(patch);
+            let bits = |n: &Net| n.c.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+            assert_eq!(read.centre, fresh.centre);
+            for (a, b) in read
+                .qq
+                .iter()
+                .chain(read.grad().iter().flatten())
+                .zip(fresh.qq.iter().chain(fresh.grad().iter().flatten()))
+            {
+                assert_eq!(bits(a), bits(b));
+            }
+        }
+    }
+
+    #[test]
+    fn patch_readers_keep_their_own_bounds_after_a_move_and_eviction() {
+        let original = bump(2., 1e4);
+        let reference = bump(2., 1e4);
+        let turn = Transform::rotation(Vec3::Y, Vec3::new(2., -1., 1.), 0.73);
+        let one_slot = |s: &NurbsSurface| {
+            // Force every pair of distinct patches to contend for one slot.
+            s.kept
+                .bound_nets
+                .set(BoundTable::Recent(vec![Mutex::default()]))
+                .unwrap();
+        };
+        one_slot(&original);
+        let held = original.bound_nets(0);
+        let moved = original.transformed(&turn);
+        one_slot(&moved);
+        let fresh = reference.transformed(&turn);
+        let points = [Vec3::new(4., 6.6, 5. / 3.), Vec3::new(8., 5.4, 5. / 3.)];
+        let read = |s: &NurbsSurface, p: Vec3| {
+            let (d, uv) = s.bounded_to(p, (s.eval(0., 0.).dist(p), Vec2::ZERO), None);
+            [d, uv.x, uv.y].map(f64::to_bits)
+        };
+        let expected = points.map(|p| read(&fresh, turn.point(p)));
+        let verify = |i: usize, nets: &BoundNets| {
+            let check = BoundNets::of(&moved.beziers()[i]);
+            let bits = |n: &BoundNets| {
+                n.grad()
+                    .iter()
+                    .flatten()
+                    .chain(&n.qq)
+                    .chain([&n.w])
+                    .flat_map(|net| net.c.iter().map(|x| x.to_bits()))
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(bits(nets), bits(&check));
+            assert_eq!(read(&moved, turn.point(points[i])), expected[i]);
+        };
+        if std::thread::available_parallelism().is_ok_and(|n| n.get() >= 2) {
+            let barrier = std::sync::Barrier::new(2);
+            std::thread::scope(|scope| {
+                for i in 0..2 {
+                    let (surface, sync, verify) = (&moved, &barrier, &verify);
+                    scope.spawn(move || {
+                        let nets = surface.bound_nets(i);
+                        sync.wait();
+                        verify(i, &nets);
+                    });
+                }
+            });
+        } else {
+            // Hold both readers across eviction even without worker threads.
+            let readers = [0, 1].map(|i| moved.bound_nets(i));
+            for (i, nets) in readers.iter().enumerate() {
+                verify(i, nets);
+            }
+        }
+        assert!(Arc::ptr_eq(&held, &original.bound_nets(0)));
+        assert_ne!(held.centre, moved.bound_nets(0).centre);
+        for (i, p) in points.into_iter().enumerate() {
+            assert_eq!(read(&moved, turn.point(p)), expected[i]);
+            assert_eq!(read(&original, p), read(&reference, p));
+        }
     }
 
     #[test]
