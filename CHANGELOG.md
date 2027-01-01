@@ -44,6 +44,19 @@ the cone's apex lies. It was refused as ending near the apex, however far off
 that was, where the cone narrows ahead of the edge, as along the uprights of a
 slot through a disc whose rim is chamfered, and at a shallow cone inside or out.
 
+A fillet or chamfer as large as a round it runs along is built where the round meets the next side at
+a slight kink, as a line and an arc do whose ends were rounded to a few decimals. It was refused as
+"a blend reaching its circular edge's axis", where a somewhat smaller one was built. The kink can be
+up to 4.4e-4 rad beside a round of 1 mm, and wider beside a smaller one.
+
+A fillet along a rim that meets an arc at a slight kink is built where the arc is barely larger than
+the ball, or far smaller with the ball rolling outside it. It was refused, as rounds that cross at a
+slight kink.
+
+A fillet whose ball is just as wide as the solid at its thickest, as one of radius 1 on the edge of
+half a rod of radius 2, or as wide as the pocket it fills, is built however its position rounds. It
+was refused as touching neither face where rounding had it miss one by a hair.
+
 Measured volume and area can change for solids with torus faces. When an
 edge lies slightly off a ring torus, measurement now accounts for the gap
 as it projects the edge onto the face. This addresses part of #1093.

@@ -126,6 +126,20 @@ struct Lane {
     contacts: [CoedgeId; 2],
     /// The coedge across each end.
     caps: [CoedgeId; 2],
+    /// The face the strip meets only at a point, on its circle's axis. Such a strip is swept to
+    /// just where it ends.
+    pole: Option<usize>,
+    /// How far past the middle of a ring's edge the middle of the turn swept lies, where the strip
+    /// runs on past one end farther than past the other.
+    ahead: f64,
+}
+
+/// How far a strip runs on past an end of its edge, and the turn about a circle that takes in the
+/// corner there, where that is known.
+#[derive(Clone, Copy, Default)]
+struct Reach {
+    length: f64,
+    corner: Option<f64>,
 }
 
 fn plane(origin: Point3, normal: Vec3) -> Result<Surface, String> {
@@ -139,7 +153,7 @@ impl Lane {
         s: &Section,
         o: &Outline,
         closes: [Close; 2],
-        reach: [f64; 2],
+        reach: [Reach; 2],
         walls: [Option<(Point3, Vec3, f64)>; 2],
         feature: &str,
     ) -> Result<Lane, String> {
@@ -156,12 +170,13 @@ impl Lane {
         // read from them, where a long run on past one end reaches past the half turn opposite
         // the edge's middle.
         let mut turned: Option<(Frame, f64, f64)> = None;
+        let mut ahead = 0.0;
         let swept = match s.path {
             // Only the blend face is kept, and the solid it is sewn into is checked whole.
             Path::Prism { frame, length } => sweep::extrude_unchecked(
                 &o.profile,
-                &frame.translated(frame.z * -reach[0]),
-                length + reach[0] + reach[1],
+                &frame.translated(frame.z * -reach[0].length),
+                length + reach[0].length + reach[1].length,
                 feature,
             ),
             Path::Ring {
@@ -174,45 +189,61 @@ impl Lane {
                     return Err("a blend all round a circle has no ends".into());
                 }
                 let inner = nearest_axis(&o.profile.loops[0].segments);
-                if inner <= tol::LINEAR {
-                    return Err("a blend reaching its circular edge's axis".into());
-                }
-                let mut turn = reach.map(|e| e / inner);
+                // About a point on the axis no length is a turn.
+                let on_axis = inner <= tol::LINEAR;
+                let mut turn = reach.map(|e| if on_axis { 0.0 } else { e.length / inner });
                 for k in 0..2 {
-                    if let Close::Plane { origin, normal } = closes[k]
-                        && let Some(past) = meridian_past(&circle, t0, span, k, origin, normal)
-                    {
-                        turn[k] = past;
+                    let cut = match closes[k] {
+                        Close::Plane { origin, normal } => Some((origin, normal)),
+                        Close::Miter { origin, normal, .. } if on_axis => Some((origin, normal)),
+                        _ => None,
+                    };
+                    let past = cut.and_then(|(origin, normal)| {
+                        meridian_past(&circle, t0, span, k, origin, normal)
+                    });
+                    match past {
+                        Some(past) => turn[k] = past,
+                        None if on_axis && closes[k] != Close::Square => {
+                            return Err(ON_AXIS.into());
+                        }
+                        None => {}
                     }
                 }
                 // Where the bound by the nearest point would go most of the way round, the turn
-                // each plane end needs; and where it would come back out through the plane a piece
-                // ends on, the turn that end needs.
+                // each plane end or corner needs; and where it would come back out through the
+                // plane a piece ends on, the turn that end needs.
                 let wide = span + turn[0] + turn[1] >= TAU - 1e-3;
                 for k in 0..2 {
+                    let corner = reach[k].corner.filter(|_| wide);
                     let plane = match closes[k] {
                         Close::Plane { origin, normal } => Some((origin, normal, 0.0)),
                         Close::Miter { origin, normal, .. } if wide => Some((origin, normal, 0.0)),
                         Close::Cross { .. } | Close::Hollow { .. } if wide => walls[k],
                         _ => None,
                     };
-                    let Some((origin, normal, past)) = plane else {
-                        continue;
-                    };
-                    if meridian_past(&circle, t0, span, k, origin, normal).is_some() {
-                        continue;
-                    }
-                    let wall = Clip::Plane {
-                        origin,
-                        keep: normal,
-                    };
                     // Past a corner's wall the strip runs as far on as its section can, up to
                     // its reach there; one that cannot reach the plane at all runs on under it.
-                    match ring_turn(&circle, (t0, span), k, &o.profile, &wall, past) {
-                        Some([_, on, out]) if wide || turn[k] >= out => turn[k] = turn[k].min(on),
-                        None if wide => return Err(super::UNDER_END.into()),
-                        _ => {}
-                    }
+                    let past_plane = plane
+                        .filter(|&(origin, normal, _)| {
+                            meridian_past(&circle, t0, span, k, origin, normal).is_none()
+                        })
+                        .map(|(origin, normal, past)| {
+                            let wall = Clip::Plane {
+                                origin,
+                                keep: normal,
+                            };
+                            ring_turn(&circle, (t0, span), k, &o.profile, &wall, past)
+                        });
+                    let needed = match past_plane {
+                        Some(Some([_, on, out])) if wide || turn[k] >= out => {
+                            Some(on.max(corner.unwrap_or(0.0)))
+                        }
+                        Some(None) if wide && corner.is_none() => {
+                            return Err(super::UNDER_END.into());
+                        }
+                        _ => corner,
+                    };
+                    turn[k] = turn[k].min(needed.unwrap_or(f64::INFINITY));
                 }
                 // Across an upright bent the other way the strips must run on to
                 // their contact crossing. Stop short of the meridian opposite the
@@ -233,6 +264,7 @@ impl Lane {
                 }
                 let f = ring_frame(&circle, t0 - turn[0]);
                 turned = Some((circle, t0 - turn[0], total));
+                ahead = 0.5 * (turn[1] - turn[0]);
                 sweep::revolve_unchecked(&o.profile, &f, circle.origin, circle.z, total, feature)
             }
         }
@@ -255,13 +287,21 @@ impl Lane {
             caps: [order[0]; 2],
             order,
             swept,
+            pole: None,
+            ahead,
         };
         let mut found = [[false; 2]; 2];
         for &c in &lane.order.clone() {
             let e = lane.swept.coedge(c).edge;
             let edge = lane.swept.edge(e);
             let Some(curve) = &edge.curve else {
-                return Err("a blend face that reaches a pole".into());
+                let Some(k) = (0..2).find(|&k| lane.blend.at(k as f64).x <= tol::LINEAR) else {
+                    return Err("a blend face that reaches a pole".into());
+                };
+                lane.contacts[k] = c;
+                lane.pole = Some(k);
+                found[0][k] = true;
+                continue;
             };
             let beside = lane
                 .swept
@@ -318,6 +358,9 @@ impl Lane {
                 let l = circle.to_local(p);
                 let mid = t0 + 0.5 * span;
                 let off = (l.y.atan2(l.x) - mid + PI).rem_euclid(TAU) - PI;
+                // Told apart opposite the middle of the turn swept: run on far past one end, the
+                // strip passes the half turn opposite the edge's own middle.
+                let off = off + TAU * ((self.ahead - off) / TAU).round();
                 (Vec2::new(l.x.hypot(l.y), l.z), 0.5 + off / span)
             }
         };
@@ -819,6 +862,9 @@ fn traced_crease(s: &Surface, other: &Surface, a: Point3, b: Point3, region: &Aa
 /// tolerance. Blends that are not tangent to their walls share a corner only within the tolerance.
 const LEVEL: f64 = 1.5 * tol::LINEAR;
 
+/// Why a strip that narrows to a point on its circle's axis cannot be built.
+const ON_AXIS: &str = "a blend reaching its circular edge's axis";
+
 /// One end of a strip, trimmed: where each contact stops, and the curves across the end from the
 /// contact with face `first` to the other.
 struct Trim {
@@ -1133,7 +1179,16 @@ pub(super) fn miter_tool(
     let lane = |(k, e): (usize, usize)| {
         let reach = reaches(body, picked, sections, outlines, &here, k)?;
         let mut walls = [None; 2];
-        walls[e] = cross_wall(body, picked, sections, outlines, &here, k, e, reach[e]);
+        walls[e] = cross_wall(
+            body,
+            picked,
+            sections,
+            outlines,
+            &here,
+            k,
+            e,
+            reach[e].length,
+        );
         Lane::swept(
             body,
             &sections[k],
@@ -1272,6 +1327,66 @@ fn miter_corner(
         runs: vec![crease.clone()],
     };
     Ok([trim(wi), trim(wj)])
+}
+
+/// The end of strip `i` at a corner with strip `j`, which runs along a circle and narrows to a
+/// point on the circle's axis, where both end on a plane through that axis ([`Close::Miter`]).
+/// Strip `j` is swept to just that plane, and its section there, at its end `end`, is the crease.
+/// The contact of strip `i` with the face both share is as far from its edge as the axis is, so it
+/// comes to that point.
+fn pole_corner(
+    picked: &[Picked],
+    lanes: &[&Lane],
+    i: usize,
+    (j, end): (usize, usize),
+) -> Result<Trim, String> {
+    let (one, narrow) = (lanes[i], lanes[j]);
+    let shared = |a: usize, b: usize| {
+        (0..2)
+            .find(|&k| picked[b].faces.contains(&picked[a].faces[k]))
+            .ok_or("blends at a corner that share no face")
+    };
+    let (ci, cj) = (shared(i, j)?, shared(j, i)?);
+    let section = narrow
+        .swept
+        .edge(narrow.swept.coedge(narrow.caps[end]).edge);
+    let curve = section.curve.as_ref().expect("checked when swept");
+    let parted = "blends whose sections part on the plane they meet on";
+    const SAMPLES: usize = 16;
+    for n in 0..=SAMPLES {
+        let (from, to) = section.range;
+        let p = curve.eval(from + (to - from) * n as f64 / SAMPLES as f64);
+        if !tol::within(signed_distance(one.surface(), p).abs(), tol::LINEAR, p) {
+            return Err(parted.into());
+        }
+    }
+    let mut crease = Run {
+        curve: curve.clone(),
+        t: section.range,
+        from: narrow.swept.vertex(section.start).point,
+        to: narrow.swept.vertex(section.end).point,
+    };
+    let pole = narrow.point(cj as f64, end as f64);
+    if crease.from.dist(pole) < crease.to.dist(pole) {
+        crease = crease.reversed();
+    }
+    // The strip's contacts stop where they pass the crease's ends, within the tolerance of them.
+    let beside = |k: usize, p: Point3| {
+        let (contact, range) = one.contact(k);
+        let (d, t) = curve_distance(contact, range, p);
+        tol::within(d, tol::LINEAR, p).then(|| contact.eval(t))
+    };
+    crease.from = beside(1 - ci, crease.from).ok_or(parted)?;
+    crease.to = beside(ci, crease.to).ok_or(parted)?;
+    let mut stops = [crease.from, crease.to];
+    if ci == 0 {
+        stops.reverse();
+    }
+    Ok(Trim {
+        stops,
+        first: 1 - ci,
+        runs: vec![crease],
+    })
 }
 
 /// Where circles `a` and `b`, in one plane, cross on the side of the line through their centers
@@ -1545,8 +1660,8 @@ fn reaches(
     outlines: &[Outline],
     closes: &[[Close; 2]],
     i: usize,
-) -> Result<[f64; 2], String> {
-    let mut reach = [0.0; 2];
+) -> Result<[Reach; 2], String> {
+    let mut reach = [Reach::default(); 2];
     for k in 0..2 {
         // Straight contacts meet r cot(a/2) past the vertex at angle a, next to nothing at a
         // slight kink, however nearly along the other's wall each edge runs.
@@ -1560,10 +1675,10 @@ fn reaches(
             Ok(straight.max(round.unwrap_or(0.)))
         };
         if let Some(run) = run_to_tip(body, picked, sections, outlines, closes, i, k) {
-            reach[k] = run;
+            reach[k].length = run;
             continue;
         }
-        reach[k] = match closes[i][k] {
+        reach[k].length = match closes[i][k] {
             Close::Square | Close::Upright { .. } => 0.0,
             Close::Plane { origin, normal } | Close::Miter { origin, normal, .. } => {
                 let clip = super::Clip::Plane {
@@ -1617,8 +1732,92 @@ fn reaches(
                 }
             }
         };
+        // Along a circle that length is measured at the section's point nearest the axis. Where
+        // the ball is little smaller than the round it rolls along, or the round far smaller than
+        // the ball, that point is so near that the strip would lap itself: it turns no farther
+        // than its corner needs.
+        if let Close::Kink { other, upright, .. } | Close::Hollow { other, upright, .. } =
+            closes[i][k]
+        {
+            reach[k].corner = corner_turn(body, picked, sections, outlines, (i, k), other, upright);
+        }
     }
     Ok(reach)
+}
+
+/// The turn past end `k` of piece `i`, along a circle, that takes in the whole of the corner it
+/// shares with piece `j` across the edge `upright` between their walls, with a margin: to where
+/// its contact on its wall comes to that edge, and to where its contact on the face they share
+/// meets the other's, whichever lies farther. None for a piece along a line, or where one of the
+/// two is not found.
+fn corner_turn(
+    body: &Brep,
+    picked: &[Picked],
+    sections: &[Section],
+    outlines: &[Outline],
+    (i, k): (usize, usize),
+    j: usize,
+    upright: EdgeId,
+) -> Option<f64> {
+    let Path::Ring {
+        circle, t0, span, ..
+    } = sections[i].path
+    else {
+        return None;
+    };
+    let edge = body.edge(picked[i].edge);
+    let at = body
+        .vertex(if k == 0 { edge.start } else { edge.end })
+        .point;
+    let nearest = |c: &Curve, range: (f64, f64), s: &Surface| -> Option<Point3> {
+        let on = curve_surface(c, range, s).ts.into_iter().map(|t| c.eval(t));
+        on.min_by(|p, q| p.dist(at).total_cmp(&q.dist(at)))
+    };
+    let shared =
+        |a: usize, b: usize| (0..2).find(|&c| picked[b].faces.contains(&picked[a].faces[c]));
+    let on = |a: usize, c: usize| {
+        let (dir, width) = outlines[a].reach[c];
+        sections[a].p + dir * width
+    };
+    let round = |circle: &Frame, q: Vec2| Circle {
+        frame: circle.translated(circle.z * q.y),
+        radius: q.x,
+    };
+    let (ci, cj) = (shared(i, j)?, shared(j, i)?);
+    let (mine, wall) = (round(&circle, on(i, ci)), round(&circle, on(i, 1 - ci)));
+    let (met, theirs, range) = match sections[j].path {
+        Path::Prism { frame, .. } => {
+            let l = Line {
+                origin: sections[j].path.place(on(j, cj), false),
+                dir: frame.z,
+            };
+            let all = (f64::NEG_INFINITY, f64::INFINITY);
+            (line_crossing_from(&l, &mine, at), Curve::Line(l), all)
+        }
+        Path::Ring { circle, .. } => {
+            let c = round(&circle, on(j, cj));
+            let all = (0.0, TAU);
+            (circles_crossing(&mine, &c, at), Curve::Circle(c), all)
+        }
+    };
+    // Contacts that touch within rounding, or do not lie in one plane.
+    let far = met.or_else(|| {
+        let over = Surface::Cylinder(crate::geom::Cylinder {
+            frame: mine.frame,
+            radius: mine.radius,
+        });
+        nearest(&theirs, range, &over)
+    })?;
+    let edge = body.edge(upright);
+    let level = Surface::Plane(Plane { frame: wall.frame });
+    let near = nearest(edge.curve.as_ref()?, edge.range, &level)?;
+    let end = if k == 0 { t0 } else { t0 + span };
+    let turn = [far, near].into_iter().fold(0.0, |most: f64, p| {
+        let l = circle.to_local(p);
+        let past = (l.y.atan2(l.x) - end + PI).rem_euclid(TAU) - PI;
+        most.max(if k == 0 { -past } else { past })
+    });
+    Some(turn + 1e-2)
 }
 
 /// Pieces `a` and `b`, joined where `a`'s edge ends and `b`'s starts, as one section swept along
@@ -1770,7 +1969,8 @@ pub(super) fn strips(
             reaches(body, picked, sections, outlines, closes, b)?[1],
         ];
         let walls = [(a, 0), (b, 1)]
-            .map(|(i, k)| cross_wall(body, picked, sections, outlines, closes, i, k, reach[k]));
+            .map(|(i, k)| (i, k, reach[k].length))
+            .map(|(i, k, on)| cross_wall(body, picked, sections, outlines, closes, i, k, on));
         lanes.push(Lane::swept(
             body,
             &run.section,
@@ -1863,10 +2063,21 @@ pub(super) fn strips(
                     origin,
                     normal,
                 } => {
-                    let [mine, yours] =
-                        miter_corner(picked, &by_piece, (i, other), plane(origin, normal)?, at)?;
-                    trims[i][k] = Some(mine);
-                    trims[other][end] = Some(yours);
+                    match (by_piece[i].pole, by_piece[other].pole) {
+                        (None, None) => {
+                            let cut = plane(origin, normal)?;
+                            let [mine, yours] =
+                                miter_corner(picked, &by_piece, (i, other), cut, at)?;
+                            trims[i][k] = Some(mine);
+                            trims[other][end] = Some(yours);
+                        }
+                        (None, Some(_)) => {
+                            trims[i][k] = Some(pole_corner(picked, &by_piece, i, (other, end))?);
+                        }
+                        // It ends as it was swept.
+                        (Some(_), None) => {}
+                        (Some(_), Some(_)) => return Err(ON_AXIS.into()),
+                    }
                 }
             }
         }
@@ -1917,7 +2128,23 @@ fn trimmed(
         let c = lane.order[(first + step) % n];
         let co = swept.coedge(c);
         let edge = swept.edge(co.edge);
-        let curve = edge.curve.as_ref().expect("checked when swept");
+        let Some(curve) = &edge.curve else {
+            let v = vertex(&mut face, swept.vertex(edge.start).point);
+            let e = face.add_degenerate_edge(v, edge.range);
+            uses.push((e, Use::Pole));
+            let to = if co.reversed {
+                edge.range.0
+            } else {
+                edge.range.1
+            };
+            seed = Some(swept.coedge_uvs(c, &[to])[0]);
+            specs.push(CoedgeSpec {
+                edge: e,
+                reversed: co.reversed,
+                pcurve: co.pcurve.clone(),
+            });
+            continue;
+        };
         if let Some(k) = lane.contacts.iter().position(|&x| x == c) {
             let mut range = edge.range;
             // A stop two strips share within the tolerance is the vertex itself for both.
