@@ -4560,9 +4560,22 @@ fn a_cut_that_ends_inside_both_faces_at_no_vertex_is_refused() {
 #[test]
 fn a_repeated_cut_must_agree_between_quarter_points() {
     use crate::geom::{BSpline, IntersectionCurve};
-    let body = block([0.; 3], [1.; 3]);
+    let floor = block([-1., -1., 0.], [2., 1., 1.]);
+    let wall = block([-1., 0., -1.], [2., 1., 1.]);
     for height in [0., tol::LINEAR / 2., 8. * tol::LINEAR] {
-        let mut w = Work::new([&body, &body]);
+        let mut w = Work::new([&floor, &wall]);
+        let face = |axis: Vec3| {
+            w.faces
+                .iter()
+                .position(|f| match &f.dom.surface {
+                    Surface::Plane(p) => {
+                        p.frame.z.dot(axis).abs() == 1. && p.frame.origin.dot(axis) == 0.
+                    }
+                    _ => false,
+                })
+                .unwrap()
+        };
+        let (fa, fb) = (face(Vec3::Z), face(Vec3::Y));
         // Across, back, across. The last traversal bulges only in its
         // first quarter: there its height is 3h·t·(1−t) in local t.
         let mut knots = vec![0.; 4];
@@ -4585,8 +4598,8 @@ fn a_repeated_cut_must_agree_between_quarter_points() {
         let curve = Curve::Intersection(Box::new(IntersectionCurve {
             approx,
             surfaces: [
-                w.faces[0].dom.surface.clone(),
-                w.faces[1].dom.surface.clone(),
+                w.faces[fa].dom.surface.clone(),
+                w.faces[fb].dom.surface.clone(),
             ],
         }));
         let base = w.bases.len();
@@ -4599,12 +4612,25 @@ fn a_repeated_cut_must_agree_between_quarter_points() {
             v1: None,
             closed: false,
             kind: BaseKind::Cut {
-                fa: 0,
-                fb: 1,
+                fa,
+                fb,
                 tangent: false,
             },
             tol: tol::LINEAR,
         });
+        // Leave off either traversal. The loose end is accounted for
+        // only when the kept traversal covers the whole bulge.
+        let a = w.push_vertex(Vec3::ZERO, tol::LINEAR);
+        let b = w.push_vertex(Vec3::X, tol::LINEAR);
+        for (ts, vs, tail, next) in [
+            (vec![0., 1., 2.], vec![a, b, a], (2., 3.), a),
+            (vec![1., 2., 3.], vec![b, a, b], (0., 1.), b),
+        ] {
+            assert_eq!(
+                w.left_out(&[(base, ts, vs)], 0, tail, Some(next)),
+                0.75 * height > tol::LINEAR
+            );
+        }
         w.pieces = [(0., 1.), (2., 3.)]
             .map(|range| Piece {
                 base,

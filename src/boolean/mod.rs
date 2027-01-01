@@ -3696,6 +3696,25 @@ impl<'a> Work<'a> {
         {
             return false;
         }
+        // A march can pass the same vertex again after a circuit. The
+        // loose end then follows the piece beyond the earlier visit.
+        // Compare only with that kept piece, never with the tail itself.
+        let (_, ts, vs) = &plans[i];
+        if let Some(v) = next
+            && matches!(base.kind, BaseKind::Cut { tangent: false, .. })
+        {
+            let first = lo == base.range.0;
+            for (t, pair) in ts.windows(2).zip(vs.windows(2)) {
+                if pair[usize::from(first)] != v || pair[0] == pair[1] {
+                    continue;
+                }
+                let end = c.project(c.eval(if first { lo } else { hi }), t[0], t[1]);
+                let kept = if first { (end, t[1]) } else { (t[0], end) };
+                if kept.0 < kept.1 && Self::same_traversal(c, (lo, hi), kept) {
+                    return false;
+                }
+            }
+        }
         // An edge, or a stretch of another cut that is kept, running along it within the band where
         // the two faces place their meeting is that meeting.
         !(self.bases.iter().enumerate()).any(|(bj, o)| {
@@ -3988,12 +4007,7 @@ impl<'a> Work<'a> {
     fn repeated_cut(&self, a: usize, b: usize) -> bool {
         let (a, b) = (&self.pieces[a], &self.pieces[b]);
         let base = &self.bases[a.base];
-        let Some(Curve::Intersection(ic)) = base.curve.as_deref() else {
-            return false;
-        };
-        let c = &ic.approx;
         if !matches!(base.kind, BaseKind::Cut { tangent: false, .. })
-            || c.degree() > 3
             || base.closed
             || a.v0 == a.v1
             || a.v0 != b.v0
@@ -4001,7 +4015,20 @@ impl<'a> Work<'a> {
         {
             return false;
         }
-        let mut work = vec![(a.range, b.range)];
+        base.curve
+            .as_deref()
+            .is_some_and(|curve| Self::same_traversal(curve, a.range, b.range))
+    }
+
+    fn same_traversal(curve: &Curve, a: (f64, f64), b: (f64, f64)) -> bool {
+        let Curve::Intersection(ic) = curve else {
+            return false;
+        };
+        let c = &ic.approx;
+        if c.degree() > 3 {
+            return false;
+        }
+        let mut work = vec![(a, b)];
         while let Some(((x, y), (u, v))) = work.pop() {
             let (p, q) = (c.eval(x) - c.eval(u), c.eval(y) - c.eval(v));
             if p.norm() > tol::LINEAR || q.norm() > tol::LINEAR {
@@ -4023,7 +4050,6 @@ impl<'a> Work<'a> {
                     continue;
                 }
             }
-            let curve = base.curve.as_ref().unwrap();
             let (t, s) = if other.len() > knots.len() {
                 let s = other[other.len() / 2];
                 (curve.project(c.eval(s), x, y), s)
