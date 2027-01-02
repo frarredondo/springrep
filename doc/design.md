@@ -527,6 +527,16 @@ open. A ball turned one radian about a line through it was built as two hemisphe
 of torus, which pass through each other beyond the axis along an arc between the two points the axis
 pierces: the check refuses it, and the sweep is built in parts.
 
+A face on a spline is paired by a box of its own, not its whole surface's: a cut may leave many
+small faces on one large wall, as a plane along the axis of a tube twisted for many turns leaves one
+for each half turn, and each would be searched against every other. Each edge of the face is boxed
+over sixteen stretches, each box let out by ten times the edge's tolerance. Every boundary point
+lies on one of the surface's patches whose box meets one of those, so the parameters of the whole
+boundary, and of the face inside it, lie in the range of the patches so met, a periodic parameter
+taken whole; the face's box is that of the edges and of every patch in the range. No sampled outline
+enters the argument. Where the surface has a pole at an end, which a face can reach with no edge
+there, or an edge meets no patch, the face keeps the box of its whole surface.
+
 Faces that share an edge are searched before a ray is believed, in the same two ways: no edge of
 one that the other does not share may meet the other face, and no stretch of the surfaces' curves
 may lie inside both. Two flat faces with straight edges are told apart outright where every vertex
@@ -671,7 +681,11 @@ contact:
   makes one in a disk closed over the axis where the profile runs on from that point off the axis.
 - **Sheets and solids.** Faces joined through partners are a sheet; sheets joined through shared
   edges or vertices are one solid, whose first `Solid::outer` shells are outer sheets and the rest
-  voids.
+  voids. A sheet no thicker on average than ten times `LINEAR`, or whose every face is that narrow,
+  is left out. One with a spline face, dear to integrate, is first held to bounds that cost little
+  (`plainly_thick`): an area no less than each spline face's from its patches' control points, and
+  each face's vector area, which its area is no less than. Where they show it ten times too thick,
+  as they do each piece of a cut twisted tube, nothing is integrated.
 
 [`measure::betti`](../src/measure.rs) gives the point set's Betti numbers. Resolving each contact
 into the manifold boundary of the interior gives a surface `M`, so χ(X) = χ(B) − χ(M)/2, `B` the

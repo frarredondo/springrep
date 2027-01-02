@@ -3000,9 +3000,28 @@ fn crossings_filtered(
     // round's face along a few degrees of an arc fills little: the rounds of a rim of many arcs
     // would each be searched against every other, and the curves two tori meet in, fitted all the
     // way round them, cost thousands of times what the faces' own boxes do.
+    //
+    // That of a face on a spline holds the whole surface too. A plane along the axis of a tube
+    // twisted for many turns leaves a face of half a turn for each half turn, all on the one wall,
+    // and each was searched against every other.
+    let spline_boxes: Vec<std::cell::OnceCell<Aabb>> = vec![Default::default(); faces.len()];
+    let spline_box = |i: usize| match &b.face(faces[i]).surface {
+        Surface::Nurbs(n) if b.memo(faces[i]).loose_box.get().is_none() => *spline_boxes[i]
+            .get_or_init(|| {
+                // Each of the two boxes holds the face, and so does what they share.
+                measure::spline_face_box(b, faces[i], n).map_or(boxes[i], |own| {
+                    let own = padded_box(own);
+                    Aabb {
+                        min: Vec3::from_array([0, 1, 2].map(|k| own.min[k].max(boxes[i].min[k]))),
+                        max: Vec3::from_array([0, 1, 2].map(|k| own.max[k].min(boxes[i].max[k]))),
+                    }
+                })
+            }),
+        _ => boxes[i],
+    };
     let own_box = |i: usize| match b.face(faces[i]).surface {
         Surface::Sphere(_) | Surface::Torus(_) => padded_box(measure::face_box(b, faces[i])),
-        _ => boxes[i],
+        _ => spline_box(i),
     };
     let pair_state = |i: usize, j: usize| -> PairState {
         let (fa, fb) = (faces[i], faces[j]);
@@ -3069,14 +3088,17 @@ fn crossings_filtered(
             };
             ctx.poll()?;
             let mut hit = None;
-            'pair: for (x, y, ybox) in [(fa, fb, &boxes[j]), (fb, fa, &boxes[i])] {
+            'pair: for (x, y, ybox, own) in [
+                (fa, fb, &boxes[j], spline_box(j)),
+                (fb, fa, &boxes[i], spline_box(i)),
+            ] {
                 for &lp in &b.face(x).loops {
                     for &c in &b.lp(lp).coedges {
                         let e = b.coedge(c).edge;
                         let Some(eb) = cache.edge_box(b, e) else {
                             continue;
                         };
-                        if !boxes_meet(&eb, ybox) {
+                        if !boxes_meet(&eb, &own) {
                             continue;
                         }
                         if !cache.meetings.contains_key(&(e, y))
@@ -3114,9 +3136,10 @@ fn crossings_filtered(
                                     {
                                         continue;
                                     }
-                                    for (sx, sy, sybox) in
-                                        [(p_a, p_b, boxes[bj]), (p_b, p_a, boxes[bi])]
-                                    {
+                                    for (sx, sy, sybox, sown) in [
+                                        (p_a, p_b, boxes[bj], spline_box(bj)),
+                                        (p_b, p_a, boxes[bi], spline_box(bi)),
+                                    ] {
                                         let Some(points) = spline_work(&b.face(sy).surface) else {
                                             continue;
                                         };
@@ -3126,7 +3149,7 @@ fn crossings_filtered(
                                                 let Some(seb) = cache.edge_box(b, se) else {
                                                     continue;
                                                 };
-                                                if boxes_meet(&seb, &sybox)
+                                                if boxes_meet(&seb, &sown)
                                                     && !cache.meetings.contains_key(&(se, sy))
                                                     && seen.insert((se, sy))
                                                 {
@@ -3763,8 +3786,9 @@ pub(crate) fn faces_at_contacts(b: &Brep, faces: impl IntoIterator<Item = FaceId
 mod tests {
     use super::*;
     use crate::geom::{BSpline, IntersectionCurve, Plane};
-    use crate::math::{Frame, Vec3};
-    use std::f64::consts::{FRAC_PI_2, PI};
+    use crate::math::{Frame, Transform, Vec3};
+    use crate::profile::Profile;
+    use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
     /// A box with a corner at (1, 2, 2) of the ball of radius 3 and no vertex shared there. Going
     /// out of the ball, each of the corner's three faces only rests on it. Going down z instead,
@@ -5217,6 +5241,138 @@ mod tests {
         let mut near = crate::primitive::sphere(&at(0.0, 0.0, 0.0), 5.0, "s").unwrap();
         near.append(&crate::primitive::sphere(&at(10.5, 0.0, 0.0), 5.0, "s").unwrap());
         assert_eq!(cut_issues(&near), Vec::<String>::new());
+    }
+
+    /// One side of a tube cut by a plane along its axis: a disc of radius 0.5, its centre 1.5 off
+    /// the axis, carried up it by 0.625 a turn. The cut leaves a piece for each half turn, whose
+    /// spline face is one stretch of the one wall. Its edges lie in x = 0 and along the wall's seam,
+    /// which the disc's inmost point draws, so that none passes x = 1, and it bulges out to x = 2.
+    fn half_turns(turns: f64) -> Brep {
+        let path = Curve::Line(crate::geom::Line {
+            origin: Vec3::ZERO,
+            dir: Vec3::Z,
+        });
+        let disc = Profile::circle(Vec2::new(-1.5, 0.0), 1.0);
+        let (len, twist) = (0.625 * turns, TAU * turns);
+        let tube =
+            crate::sweep::along_curve(&disc, &Frame::WORLD, &path, (0.0, len), twist, "t").unwrap();
+        let middle = Vec3::Z * (0.5 * len);
+        crate::boolean::split(&tube, middle, Vec3::X).unwrap().0
+    }
+
+    /// The pieces of the cut tube stand clear of one another, so no edge is tested against the
+    /// wall's faces. Each was against every one, a count that grew with the square of the turns,
+    /// where each face's box held the whole wall.
+    #[test]
+    fn pieces_of_one_twisted_wall_are_not_searched_against_those_far_from_them() {
+        // Built again, so that no face remembers what it was found clear of.
+        let b = rebuilt(&half_turns(4.0), |_| false, false);
+        let walls: Vec<FaceId> = (b.face_ids())
+            .filter(|&f| matches!(b.face(f).surface, Surface::Nurbs(_)))
+            .collect();
+        assert!(walls.len() >= 4, "{} faces", walls.len());
+        let mut cache = PairCache::default();
+        for w in walls.windows(2) {
+            let (p, q) = (cache.face_box(&b, w[0]), cache.face_box(&b, w[1]));
+            assert!(boxes_meet(&p, &q), "boxes of the whole wall");
+        }
+        let found = crossings_on(&Ctx::NONE, 1, &b, false, &mut cache, None, &|_| false);
+        assert!(found.unwrap().is_empty());
+        let tested = cache.meetings.keys().filter(|k| walls.contains(&k.1));
+        assert_eq!(tested.count(), 0);
+    }
+
+    /// The box a spline face is paired by holds all of the face, and with it every point where an
+    /// edge is found to meet the face when searched for without that box.
+    #[test]
+    fn a_spline_face_s_own_box_holds_what_bulges_out_of_its_edges() {
+        let halves = half_turns(3.0);
+        let mut b = halves.clone();
+        // Bars that end inside the bulges of two pieces, and the same pieces again, moved up by
+        // less than they are thick and turned about the line x = 1.9 along z, so that they reach
+        // into the first ones' bulges.
+        for z in [0.3125, 0.9375] {
+            b.append(&block([1.9, -0.05, z - 0.01], [1.0, 0.1, 0.02]));
+        }
+        for (k, up) in [0.02, 0.11].into_iter().enumerate() {
+            let mut moved = halves.clone();
+            if k > 0 {
+                let line = Vec3::new(1.9, 0.0, 0.0);
+                moved.transform(&Transform::rotation(line, Vec3::Z, PI));
+            }
+            moved.transform(&Transform::translation(Vec3::Z * up));
+            b.append(&moved);
+        }
+        let b = rebuilt(&b, |_| false, false);
+        let (mut met, mut inside, mut small) = (0, 0, 0);
+        for f in b.face_ids() {
+            let Surface::Nurbs(n) = &b.face(f).surface else {
+                continue;
+            };
+            let own = measure::spline_face_box(&b, f, n).expect("a face bounded by its edges");
+            let whole = padded_box(n.hull_box());
+            small += usize::from(own.diagonal() < 0.9 * whole.diagonal());
+            let dom = face_domain(&b, f);
+            let ((u0, u1), (v0, v1)) = n.domain();
+            for i in 0..=60 {
+                for j in 0..=12 {
+                    let p = n.eval(
+                        u0 + (u1 - u0) * i as f64 / 60.0,
+                        v0 + (v1 - v0) * j as f64 / 12.0,
+                    );
+                    if matches!(dom.locate(p), Where::Inside(_)) {
+                        inside += 1;
+                        assert!(in_box(p, &own), "{f:?}: {p:?} not in {own:?}");
+                    }
+                }
+            }
+            let vs: Vec<VertexId> = face_edges(&b, f)
+                .iter()
+                .flat_map(|x| [b.edge(x.1).start, b.edge(x.1).end])
+                .collect();
+            let mine: Vec<EdgeId> = face_edges(&b, f).iter().map(|x| x.1).collect();
+            for e in b.edge_ids().filter(|e| !mine.contains(e)) {
+                let mut cache = PairCache::default();
+                if let Some(p) = edge_meets_face(&b, e, f, &whole, &vs, &mut cache) {
+                    met += 1;
+                    let eb = cache.edge_box(&b, e).unwrap();
+                    assert!(in_box(p, &own) && boxes_meet(&eb, &own), "{f:?}: {p:?}");
+                }
+            }
+        }
+        assert!(met > 0 && inside > 0 && small > 0, "{met} {inside} {small}");
+    }
+
+    /// A bar's end stands in the bulge of a piece of the wall, far from the piece's edges, as one
+    /// solid with it: nothing but the bar's own edges meets the wall, and only inside it.
+    #[test]
+    fn a_bar_that_pierces_a_half_turn_out_of_its_edges_reach_is_refused() {
+        let wall = half_turns(3.0);
+        // No edge of the wall comes near the bar.
+        for e in wall.edge_ids() {
+            let edge = wall.edge(e);
+            let bb = edge
+                .curve
+                .as_ref()
+                .unwrap()
+                .bbox(edge.range.0, edge.range.1);
+            assert!(bb.max.x < 1.1, "{e:?}: {bb:?}");
+        }
+        // The disc's far side, at x = 2, passes the plane y = 0 once a turn.
+        let bar = |x: f64, z: f64| block([x, -0.05, z - 0.01], [1.0, 0.1, 0.02]);
+        let meets = |x: f64| {
+            let mut found = Vec::new();
+            for z in [0.3125, 0.9375] {
+                let mut b = wall.clone();
+                b.append(&bar(x, z));
+                let issues = check(&rebuilt(&b, |_| false, true));
+                let crossed = |i: &&Issue| i.message.contains("share no edge but meet at");
+                found.push(issues.iter().filter(crossed).count());
+            }
+            found
+        };
+        assert!(meets(1.9).iter().all(|&n| n > 0), "{:?}", meets(1.9));
+        assert_eq!(meets(2.01), [0, 0]);
     }
 
     #[test]

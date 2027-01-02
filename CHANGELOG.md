@@ -184,6 +184,12 @@ short piece repeated along a screw, so its volume, area and moments come from th
 is projected onto the turn beside it, and a point is placed by a ray that leaves the side at once
 and does not cross every turn.
 
+A plane along the axis of a closely twisted sweep cuts it in time in proportion to its turns. For
+a disc twisted 64 times about a path 10 mm long, `section_area` took 120 s and takes 9, and
+`boolean::split` took 254 s and takes 17. `check` tested each edge of each piece against every
+other piece's face, as all lie on one side surface, and a boolean measured each piece to the last
+digit to tell that it is no sliver, which bounds on its areas now show.
+
 Rays on a solid with faces on spline surfaces are ready sooner: those faces are searched by the
 boxes of their patches, and no longer meshed as well.
 

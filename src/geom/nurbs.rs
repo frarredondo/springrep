@@ -3194,6 +3194,44 @@ impl NurbsSurface {
             .get_or_init(|| Bvh::of_boxes(self.patches().iter().map(|q| q.bbox).collect()))
     }
 
+    /// A box that holds the part of the surface inside a boundary, given boxes that together hold
+    /// every point of the boundary. Each point of the boundary lies on a patch whose box meets the
+    /// box that holds the point, so its parameters lie on one of the patches `rim`'s boxes meet.
+    /// The part inside has no parameter outside the range its boundary spans, except along a
+    /// periodic one, which is taken whole. `None` where a box meets no patch, so that what it holds
+    /// is not on the surface, and where an end of the domain is a pole, which a part can reach with
+    /// no boundary there.
+    pub(crate) fn box_within(&self, rim: &[crate::math::Aabb]) -> Option<crate::math::Aabb> {
+        let ((u0, u1), (v0, v1)) = self.domain();
+        let poles = [(true, u0), (true, u1), (false, v0), (false, v1)];
+        if rim.is_empty() || poles.into_iter().any(|(v, at)| self.line_is_point(v, at)) {
+            return None;
+        }
+        let (patches, tree) = (self.patches(), self.patch_tree());
+        let (mut lo, mut hi) = (Vec2::new(u1, v1), Vec2::new(u0, v0));
+        let mut near = Vec::new();
+        for bb in rim {
+            tree.query(bb, &mut near);
+            if near.is_empty() {
+                return None;
+            }
+            for &k in &near {
+                let q = &patches[k];
+                lo = Vec2::new(lo.x.min(q.lo.x), lo.y.min(q.lo.y));
+                hi = Vec2::new(hi.x.max(q.hi.x), hi.y.max(q.hi.y));
+            }
+        }
+        let (pu, pv) = (self.u_period.is_some(), self.v_period.is_some());
+        let mut out = crate::math::Aabb::EMPTY;
+        for q in patches {
+            if (pu || (q.lo.x < hi.x && lo.x < q.hi.x)) && (pv || (q.lo.y < hi.y && lo.y < q.hi.y))
+            {
+                out.union(&q.bbox);
+            }
+        }
+        Some(out)
+    }
+
     /// Each patch in its own spans, including both one-sided end values.
     pub(crate) fn beziers(&self) -> &[Bezier] {
         self.kept.beziers.get_or_init(|| {

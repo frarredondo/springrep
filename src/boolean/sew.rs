@@ -21,7 +21,8 @@ use crate::{
     math::{Aabb, Point3, Vec2, Vec3},
     measure, tol,
     topo::{
-        Brep, CoedgeId, CoedgeSpec, EdgeId, FaceMemo, FaceName, VertexId, pcurve::extent, radial,
+        Brep, CoedgeId, CoedgeSpec, EdgeId, FaceId, FaceMemo, FaceName, VertexId, pcurve::extent,
+        radial,
     },
 };
 
@@ -1282,6 +1283,55 @@ pub(super) fn build(
 /// The average thickness below which a separate sheet of a result holds no material.
 const THIN: f64 = 10.0 * tol::LINEAR;
 
+/// Whether the closed sheet of `faces`, which encloses `v` as read for its sign, is shown by bounds
+/// alone to be thicker than [`THIN`] both ways [`assemble_checked`] tests it: its volume against an
+/// area no less than its own, and the area of one face, no less than its vector area, against that
+/// face's perimeter. Each has ten times to spare, far more than the rough volume, the vector area and
+/// the trims' places may be off by. So where this holds the exact integrals would say the same, and
+/// they cost far more, as a spline face's area does where its normal turns sharply along a crest.
+pub(super) fn plainly_thick(ctx: &Ctx, b: &Brep, faces: &[FaceId], v: f64) -> Result<bool> {
+    const CLEAR: f64 = 10.0;
+    // A rough volume is off by at most a billionth of the cube of the model's size for each face,
+    // and is ten thousand of those at least.
+    const FACES: usize = 1000;
+    // Only a spline face is dearer to measure than to bound.
+    let spline = |f: FaceId| match &b.face(f).surface {
+        Surface::Nurbs(n) => Some(n),
+        _ => None,
+    };
+    if faces.len() > FACES || !faces.iter().any(|&f| spline(f).is_some()) {
+        return Ok(false);
+    }
+    let mut area = 0.0;
+    for &f in faces {
+        ctx.poll()?;
+        area += match spline(f) {
+            Some(n) => match measure::spline_area_bound(b, f, n) {
+                Some(most) => most,
+                None => return Ok(false),
+            },
+            None => measure::face_area_in(ctx, b, f)?.abs(),
+        };
+    }
+    // Not so where a bound is not a number.
+    let thick = 2.0 * v.abs() > CLEAR * THIN * area;
+    if !thick {
+        return Ok(false);
+    }
+    for &f in faces {
+        let mut rim = 0.0;
+        for &lp in &b.face(f).loops {
+            for &c in &b.lp(lp).coedges {
+                rim += measure::edge_length_in(ctx, b, b.coedge(c).edge)?;
+            }
+        }
+        if 2.0 * measure::face_vector_area_in(ctx, b, f)?.norm() > CLEAR * THIN * rim {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// The result solid from its faces. `vtol` is each pool vertex's local tolerance.
 pub(crate) fn assemble(
     faces: Vec<OutFace>,
@@ -1424,6 +1474,10 @@ fn assemble_checked(
                 continue;
             }
             let faces = trial.solid_faces(s);
+            if plainly_thick(ctx, &trial, &faces, *v)? {
+                flat.push(false);
+                continue;
+            }
             let vol = measure::solid_volume_in(ctx, &trial, s)?;
             let mut total_area = 0.0;
             for &f in &faces {

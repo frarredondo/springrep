@@ -2472,6 +2472,11 @@ pub(crate) fn enclosed_volume_sign_in(ctx: &Ctx, b: &Brep, faces: &[FaceId]) -> 
     Ok(exact)
 }
 
+/// `∬ n dA` over face `f`, whose size is no more than its area, to the rough tolerance.
+pub(crate) fn face_vector_area_in(ctx: &Ctx, b: &Brep, f: FaceId) -> Result<Vec3> {
+    Ok(rough_volume_in(ctx, b, f)?.vector_area)
+}
+
 /// Works out face `f`'s rough volume share now, in its memo: a copy moved rigidly keeps it.
 pub(crate) fn prime_face_volume(b: &Brep, f: FaceId) {
     rough_volume(b, f);
@@ -3782,6 +3787,76 @@ pub fn face_bbox(b: &Brep, f: FaceId) -> Aabb {
 /// One face's share of [`loose_bbox`], from its memo.
 pub(crate) fn face_box(b: &Brep, f: FaceId) -> Aabb {
     *b.memo(f).loose_box.get_or_init(|| face_loose_box(b, f))
+}
+
+/// How many stretches each edge is parted into for [`spline_face_box`].
+const RIM_STRETCHES: usize = 16;
+
+/// A box that holds face `f` on the spline surface `n`, near the size of the face where that is a
+/// small part of the surface: each boundary edge's boxes over short stretches, as far about them
+/// as the edge may lie from the surface, and the patches inside those
+/// ([`NurbsSurface::box_within`]). `None` where they do not bound it.
+pub(crate) fn spline_face_box(b: &Brep, f: FaceId, n: &NurbsSurface) -> Option<Aabb> {
+    let mut rim = Vec::new();
+    for &lp in &b.face(f).loops {
+        for &c in &b.lp(lp).coedges {
+            let e = b.coedge(c).edge;
+            let edge = b.edge(e);
+            let within = crate::check::REACH * b.edge_tolerance(e).max(tol::LINEAR);
+            let pad = Vec3::new(within, within, within);
+            let mut add = |bb: Aabb| {
+                rim.push(Aabb {
+                    min: bb.min - pad,
+                    max: bb.max + pad,
+                });
+            };
+            let Some(curve) = &edge.curve else {
+                let mut at = Aabb::EMPTY;
+                at.add(b.vertex(edge.start).point);
+                add(at);
+                continue;
+            };
+            let (t0, t1) = edge.range;
+            let at = |k: usize| match k {
+                RIM_STRETCHES => t1,
+                _ => t0 + (t1 - t0) * k as f64 / RIM_STRETCHES as f64,
+            };
+            for k in 0..RIM_STRETCHES {
+                add(curve.bbox(at(k), at(k + 1)));
+            }
+        }
+    }
+    let mut bb = n.box_within(&rim)?;
+    for r in &rim {
+        bb.union(r);
+    }
+    Some(bb)
+}
+
+/// An area no less than that of face `f` on the spline surface `n`: the bounds of the patches that
+/// meet its box ([`spline_face_box`]), as every point of it lies on one of them.
+///
+/// Along either parameter of a Bézier patch, taken over `(0, 1)`, a point moves no faster than
+/// `p·(W/w)·d`, with `p` the degree, `W` and `w` the greatest and least weight and `d` the
+/// farthest apart two control points lie: the derivative of a rational Bézier curve is
+/// `p·w₀w₁/(w₀(1 − t) + w₁t)²` times the step between two points of its hull, `w₀` and `w₁` lying
+/// between `w` and `W` (Floater, "Derivatives of rational Bézier curves", CAGD 9, 1992). The
+/// patch's area is at most the two speeds' product.
+pub(crate) fn spline_area_bound(b: &Brep, f: FaceId, n: &NurbsSurface) -> Option<f64> {
+    let own = spline_face_box(b, f, n)?;
+    let (pu, pv) = n.degrees();
+    let mut near = Vec::new();
+    n.bezier_tree().query(&own, &mut near);
+    let beziers = n.beziers();
+    let bound = |k: &usize| {
+        let (mut least, mut most) = (f64::INFINITY, 0.0f64);
+        for q in beziers[*k].points() {
+            (least, most) = (least.min(q[3]), most.max(q[3]));
+        }
+        let speed = most / least * beziers[*k].bbox().diagonal();
+        (pu * pv) as f64 * speed * speed
+    };
+    Some(near.iter().map(bound).sum())
 }
 
 /// One face's share of [`loose_bbox`]: its edges' extremes, and for a B-spline face the boxes of
