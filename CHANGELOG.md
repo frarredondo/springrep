@@ -198,6 +198,10 @@ a disc twisted 64 times about a path 10 mm long, `section_area` took 120 s and t
 other piece's face, as all lie on one side surface, and a boolean measured each piece to the last
 digit to tell that it is no sliver, which bounds on its areas now show.
 
+A small cut in a solid with many faces is faster, and a small boss on it is also faster. For a plate
+with 4,000 faces, the time for one more pocket decreases from 0.28 s to 0.20 s. `check` compares the
+box of a face only with the boxes near it, and not with all boxes at the same x (#1200).
+
 Rays on a solid with faces on spline surfaces are ready sooner: those faces are searched by the
 boxes of their patches, and no longer meshed as well.
 

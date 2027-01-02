@@ -2255,18 +2255,7 @@ fn sharers_apart(
     let mut trees: IdMap<FaceId, Option<Bvh>> = IdMap::default();
     for &(f, g, shared) in pairs {
         let ((ef, vf), (eg, vg)) = (&held[&f], &held[&g]);
-        // The edges of both, sorted and each once as both lists are: the shorter list's edges
-        // that the longer one holds.
-        let (few, many) = if ef.len() <= eg.len() {
-            (ef, eg)
-        } else {
-            (eg, ef)
-        };
-        let both: Vec<EdgeId> = few
-            .iter()
-            .copied()
-            .filter(|e| many.binary_search(e).is_ok())
-            .collect();
+        let (both, corners) = (in_both(ef, eg), in_both(vf, vg));
         let record = || {
             let (mf, mg) = (b.memo(f), b.memo(g));
             if mf.id != mg.id {
@@ -2277,28 +2266,30 @@ fn sharers_apart(
                 }
             }
         };
-        if flat_beside(b, (ef, &b.face(g).surface), &both)
-            || flat_beside(b, (eg, &b.face(f).surface), &both)
+        // Start with the face that has the smaller number of edges. The top of a plate with many
+        // pockets has thousands of edges, but the wall of a pocket has four.
+        let mut sides = [(f, g, ef), (g, f, eg)];
+        sides.sort_by_key(|(_, _, mine)| mine.len());
+        if sides
+            .iter()
+            .any(|&(_, y, mine)| flat_beside(b, (mine, &b.face(y).surface), &both))
         {
             record();
             continue;
         }
-        for (x, y, mine, own) in [(f, g, ef, vg), (g, f, eg, vf)] {
+        for (x, y, mine) in sides {
             let bound = boxes[index[&y]];
             // A face of many edges searches only those whose boxes the tree finds meeting the
             // other face's: every box that meets it, in the order of `mine`. Which are met is
             // the same in any order, and each meeting is kept by its edge and face alone.
-            let near: Option<Vec<usize>> = (mine.len() > 64)
+            let near: Option<Vec<usize>> = (mine.len() > MANY_BOXES)
                 .then(|| {
                     trees
                         .entry(x)
                         .or_insert_with(|| {
                             let boxed: Option<Vec<Aabb>> =
                                 mine.iter().map(|&e| cache.edge_box(b, e)).collect();
-                            let finite = |bb: &Aabb| {
-                                (0..3).all(|k| bb.min[k].is_finite() && bb.max[k].is_finite())
-                            };
-                            boxed.filter(|bs| bs.iter().all(finite)).map(Bvh::of_boxes)
+                            boxed.and_then(|bs| tree_over(&bs))
                         })
                         .as_ref()
                         .map(|tree| {
@@ -2323,7 +2314,7 @@ fn sharers_apart(
                 let met = match cache.meetings.get(&(e, y)) {
                     Some(&m) => m,
                     None => {
-                        let m = edge_meets_face(b, e, y, &bound, own, cache);
+                        let m = edge_meets_face(b, e, y, &bound, &corners, cache);
                         cache.meetings.insert((e, y), m);
                         m
                     }
@@ -2335,7 +2326,7 @@ fn sharers_apart(
         }
         // A crossing no edge shows: a closed curve inside both, or one out of a shared vertex.
         if !matches!(
-            hidden_crossing(b, (f, g), (vf, vg), &both, cache),
+            hidden_crossing(b, (f, g), (&corners, &corners), &both, cache),
             Hidden::Clear
         ) {
             return false;
@@ -2343,6 +2334,13 @@ fn sharers_apart(
         record();
     }
     true
+}
+
+/// The items that are in the two lists. Each list is sorted and has each item one time.
+fn in_both<T: Copy + Ord>(a: &[T], b: &[T]) -> Vec<T> {
+    let (few, many) = if a.len() <= b.len() { (a, b) } else { (b, a) };
+    let held = |x: &T| many.binary_search(x).is_ok();
+    few.iter().copied().filter(held).collect()
 }
 
 /// Whether a flat face with the straight edges `edges` lies to one side of the plane `other`
@@ -2671,6 +2669,47 @@ fn boxes_meet(a: &Aabb, b: &Aabb) -> bool {
 
 fn in_box(p: Point3, bb: &Aabb) -> bool {
     (0..3).all(|k| p[k] >= bb.min[k] && p[k] <= bb.max[k])
+}
+
+/// A tree of boxes is faster than a loop only if there are more boxes than this.
+const MANY_BOXES: usize = 64;
+
+/// A tree of `boxes`, if there are many boxes and all are finite. A tree does not always find a box
+/// that is not finite.
+fn tree_over(boxes: &[Aabb]) -> Option<Bvh> {
+    let finite = |bb: &Aabb| (0..3).all(|k| bb.min[k].is_finite() && bb.max[k].is_finite());
+    (boxes.len() > MANY_BOXES && boxes.iter().all(finite)).then(|| Bvh::of_boxes(boxes.to_vec()))
+}
+
+/// Boxes in the sequence of their lowest `x`.
+struct BoxesAhead {
+    boxes: Vec<Aabb>,
+    tree: Option<Bvh>,
+}
+
+impl BoxesAhead {
+    fn new(boxes: Vec<Aabb>) -> BoxesAhead {
+        BoxesAhead {
+            tree: tree_over(&boxes),
+            boxes,
+        }
+    }
+
+    /// The indices after `k`, in sequence, of the boxes that touch the box at `k`.
+    fn meeting(&self, k: usize) -> Vec<usize> {
+        let own = &self.boxes[k];
+        let Some(tree) = &self.tree else {
+            return (k + 1..self.boxes.len())
+                .take_while(|&i| self.boxes[i].min.x <= own.max.x)
+                .filter(|&i| boxes_meet(own, &self.boxes[i]))
+                .collect();
+        };
+        let mut found = Vec::new();
+        tree.query(own, &mut found);
+        found.retain(|&i| i > k);
+        found.sort_unstable();
+        found
+    }
 }
 
 /// An edge's crossings of a face's spline surface over a stretch: the bits of the stretch's ends,
@@ -3057,12 +3096,11 @@ fn crossings_filtered(
     let workers = threads.min(std::thread::available_parallelism().map_or(1, |n| n.get()));
     let mut scan_from = if workers > 1 { 0 } else { order.len() };
     let mut out = Vec::new();
+    let ahead = BoxesAhead::new(order.iter().map(|&i| boxes[i]).collect());
     for (k, &i) in order.iter().enumerate() {
         ctx.poll()?;
-        for (j_pos, &j) in order[k + 1..].iter().enumerate() {
-            if boxes[j].min.x > boxes[i].max.x {
-                break;
-            }
+        for at in ahead.meeting(k) {
+            let (j_pos, j) = (at - k - 1, order[at]);
             let (fa, fb) = (faces[i], faces[j]);
             let (ma, mb) = (b.memo(fa), b.memo(fb));
             let leave_open = |open: &mut Option<&mut IdSet<SolidId>>| {
@@ -4030,6 +4068,25 @@ mod tests {
             vb.dedup();
             assert_eq!(shared_vertices(&va, &vb), want(&va, &vb));
             assert_eq!(shared_vertices(&vb, &va), want(&va, &vb));
+        }
+    }
+
+    /// The tree finds the same boxes as the loop, in the same sequence.
+    #[test]
+    fn a_tree_finds_the_boxes_ahead_that_a_loop_finds() {
+        let b = holed_plate();
+        let mut cache = PairCache::default();
+        let mut boxes: Vec<Aabb> = b
+            .edge_ids()
+            .filter_map(|e| cache.edge_box(&b, e))
+            .chain(b.face_ids().map(|f| padded_box(measure::face_box(&b, f))))
+            .collect();
+        boxes.sort_by(|p, q| p.min.x.total_cmp(&q.min.x));
+        let by_tree = BoxesAhead::new(boxes.clone());
+        assert!(by_tree.tree.is_some());
+        let by_loop = BoxesAhead { boxes, tree: None };
+        for k in 0..by_loop.boxes.len() {
+            assert_eq!(by_tree.meeting(k), by_loop.meeting(k));
         }
     }
 

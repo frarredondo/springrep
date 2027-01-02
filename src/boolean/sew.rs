@@ -1011,7 +1011,14 @@ pub(super) fn merge_same_domain(
             return same;
         }
         let (sf, sg) = (&faces[f].surface, &faces[g].surface);
-        let planes = matches!((sf, sg), (Surface::Plane(_), Surface::Plane(_)));
+        // A plane has one direction at all its points. If the angle between two planes is more than
+        // the tangency tolerance, `same_domain_faces` is false for all their faces.
+        let planes = match (sf, sg) {
+            (Surface::Plane(p), Surface::Plane(q)) => {
+                p.frame.z.cross(q.frame.z).norm() <= tol::TANGENT
+            }
+            _ => false,
+        };
         // `same_domain_faces` asks `same_domain` itself, which takes long of two that are not closed
         // forms.
         let same = if closed(sf) && closed(sg) {
