@@ -1228,6 +1228,12 @@ fn same_curve(a: &Option<Rc<Curve>>, b: &Option<Rc<Curve>>) -> bool {
 }
 
 impl Sampler {
+    /// True if no domain came from this sampler.
+    #[cfg(test)]
+    pub(super) fn is_unused(&self) -> bool {
+        self.surfaces.borrow().is_empty()
+    }
+
     /// The sampler's copy of `s`, the same one for every surface equal to it.
     fn surface(&self, s: &Surface) -> Rc<Surface> {
         let key = surface_key(s);

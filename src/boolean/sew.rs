@@ -1102,6 +1102,27 @@ pub(super) fn merge_same_domain(
     Ok(out)
 }
 
+#[test]
+fn planes_that_meet_at_an_angle_need_no_domains_to_stay_apart() {
+    use super::{Op, Work};
+    use crate::{math::Frame, primitive::block};
+    let at = |x: f64| Frame::WORLD.translated(Vec3::X * x);
+    let plate = block(&at(0.), Vec3::new(4., 2., 1.), "plate").unwrap();
+    let tool = block(&at(3.), Vec3::new(2., 1., 2.), "tool").unwrap();
+    let mut w = Work::new([&plate, &tool]);
+    w.meet().unwrap();
+    w.split_curves().unwrap();
+    w.dedup();
+    let (frags, _, intact) = w.split_faces().unwrap();
+    let faces = w.select(frags, &intact, Op::Difference).unwrap();
+    let (n, pieces, sampler) = (faces.len(), w.piece_geoms(), Sampler::default());
+    let partners = pair_uses(&faces, &pieces).unwrap();
+    let merged =
+        merge_same_domain(&Ctx::NONE, faces, &pieces, &w.vtol, &partners, &sampler).unwrap();
+    assert_eq!(merged.len(), n);
+    assert!(sampler.is_unused());
+}
+
 /// Whether two faces on one surface use a piece at different parameters of it: where the surface
 /// passes through itself, its two sheets meet along the piece, and the faces are not one.
 fn two_sheets(faces: &[OutFace], x: Use, y: Use) -> bool {
