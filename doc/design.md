@@ -885,6 +885,19 @@ crank and cam took 11 s and take 0.8 s; an imported assembly of 25,676 faces aga
 368 s, mostly in the edge-graze search over 64 samples of every edge pair. Below the threshold
 meshing costs more than it saves: always on, it made builds of small parts 40% slower.
 
+An edge is tested against a face's surface by sampling where no closed form meets the two, and where
+its distance from the surface is least among the samples the minimum is refined by some fifty
+projections. A blend's edge beside the wall it rounds keeps one distance from it, so rounding made
+about one sample in four such a minimum: 77,000 of them in one fillet, none a meeting. Against a
+surface swept from a spline, a circle or an ellipse along a line or about an axis,
+[`near_intervals`](../src/boolean/grid.rs) first leaves out the stretches proved clear. From a
+sample the edge strays no farther than its speed bound times the parameter run, and the whole sweep
+lies over its profile, which is covered by balls of its own speed bound's radius, halved where one
+reaches too near. A stretch is left out only where every ball stays farther off than the edge can
+stray, plus twice the tolerance. A nearest point is not searched for, as the search could return
+another. A spline's speed is bounded by the control vectors of its derivative. Where the edge or the
+profile has no such bound, as an intersection curve or a rational spline, every sample is read.
+
 A large input touched in one place pays per face for work that is only needed where it is touched.
 Three steps skip that work and decide everything as before:
 
@@ -1044,6 +1057,21 @@ are merged last, as pieces. What face–face takes from the steps below it:
   before. Seeds on the edge still start traces: where the two faces nearly coincide (a loft and its
   copy moved 1e-5 mm), an edge of one lies on the other's surface while their intersection crosses
   it, and only a seed there finds that curve.
+
+  A seed off the band of a tangent contact can still settle onto it, as both surfaces are nearest
+  there, and a walk from there follows rounding: a round along a curved rim and the plane it is
+  tangent to gave 16 branches of up to 34,000 points, all dropped after. A seed that settles within
+  `w = √(2·LINEAR / κ)` of such a contact, whichever surface is taken first, is left out where the
+  contact is shown to be alone ([`Along`](../src/boolean/contact.rs)): at 33 points from end to end
+  of the edge the gap across it, read from `2w` to `8w` off and at least a micrometre, is `κ·d²/2`
+  for one `κ` and to one side, and `κ` keeps its sign and at most doubles from each point to the
+  next. A branch that crosses the contact turns `κ`'s sign, and then every seed is kept: two thin
+  rounds that meet at a cusp are tangent round the circle between them, and the branch that leaves
+  it was found by the walk along it alone. A seed that settles on a branch off the band is always
+  kept. Past the edge's ends, off either face, the surfaces can go on touching, and seeds that
+  settle there are left out on the same showing: a walk from one came back along the whole edge, the
+  curve through its points did not fit, and the pair was then taken to meet in the edge alone
+  without a look at anything else the trace had found.
 - **Facts from the operation.** A caller may hand the boolean what its construction makes true
   ([`Facts`](../src/topo/facts.rs)): an edge of one input that lies on a face of the other. The
   boolean checks each at the edge's ends and quarter points against `LINEAR`, and an untrue fact is
@@ -1859,7 +1887,8 @@ C², but only at the second across a section where they are C¹: along a closed 
 whole, 4096 samples still missed it. The sections turn with the chain's tangent and the faces'
 normals, so lose a derivative more than the chain and the faces do. A segment whose fit, from 64
 sections on, falls too slowly for its last fall carried on to the last count to reach the tolerance
-is given up early and cut wherever they fall below C²: where a contact crosses a knot line of its
+is given up early, and one that has not reached it by 512 sections is given up there, and cut
+wherever they fall below C²: where a contact crosses a knot line of its
 face along which the surface is less than C³, found by bisection between even steps along the
 segment; and, where the blend's parameter is the chain's own, at each knot where an edge's own curve
 is less than C³ (a closed outline drawn as a periodic cubic, C² at every knot), and where an edge
@@ -1869,7 +1898,13 @@ path's, whatever the chain's tangent, and the chain's knots kink none. A wall ex
 and standing square to a flat top has its contact cross its knot lines where the rim does. With the
 sections square to the centres' path, which passes through the chain's point and does not turn with
 its tangent, an edge is cut only where it is less than C². A cut within a hundred tolerances of
-another gives way to it, so no face is a sliver. A segment whose fit falls fast enough stays whole,
+another gives way to it, so no face is a sliver. The pieces are joined into one face, each falling
+at the third order or better, and between two knots take 16 to 256 sections. Fitted whole at the
+second order the same segment can just make 4096, and the blend's edges then have as many knots,
+which every boolean after samples span by span: a 1 mm round along a boss between two cubics of 10
+control points each had 4,250 where it has about 430. A segment given up at 512 sections whose
+pieces do not fit, or do not join, is fitted whole after all, with as many as it takes. A segment
+whose fit falls fast enough stays whole,
 so a spline of many small jumps (an offset fitted to a tenth of the tolerance) does not make a face
 of each piece; nor is a blend that gives way to a known pipe cut, its fit only placing the contacts.
 A prism on a closed periodic cubic of ten pieces, its rim rounded 1, makes ten faces, each fitted in

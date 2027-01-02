@@ -3650,6 +3650,23 @@ mod tests {
             }),
             dir: Vec3::Z,
         }));
+        let spline_extr = Surface::Extrusion(Box::new(Extrusion {
+            curve: wave.clone(),
+            dir: Vec3::new(0.0, 0.6, 0.8),
+        }));
+        let spline_rev = Surface::Revolution(Box::new(Revolution {
+            curve: Curve::BSpline(
+                crate::geom::BSpline::interpolate(&[
+                    Vec3::new(2.0, 0.0, -3.0),
+                    Vec3::new(6.0, 0.0, -1.0),
+                    Vec3::new(3.0, 0.0, 1.0),
+                    Vec3::new(5.0, 0.0, 3.0),
+                ])
+                .unwrap(),
+            ),
+            origin: Vec3::ZERO,
+            axis: Vec3::Z,
+        }));
         let ruled = Surface::Ruled(Box::new(Ruled {
             a: Curve::Line(Line {
                 origin: Vec3::new(0.0, -5.0, -5.0),
@@ -3679,6 +3696,27 @@ mod tests {
             ),
             ("wave/torus", &wave, wave.domain(), &torus, Expect::NonEmpty),
             ("wave/extr", &wave, wave.domain(), &extr, Expect::NonEmpty),
+            (
+                "wave/its own extrusion",
+                &wave,
+                wave.domain(),
+                &spline_extr,
+                Expect::OnSurface,
+            ),
+            (
+                "circle/spline extr",
+                &touch_circle,
+                (0.0, TAU),
+                &spline_extr,
+                Expect::Count(2),
+            ),
+            (
+                "wave/spline rev",
+                &wave,
+                wave.domain(),
+                &spline_rev,
+                Expect::NonEmpty,
+            ),
             ("wave/ruled", &wave, wave.domain(), &ruled, Expect::NonEmpty),
         ];
 

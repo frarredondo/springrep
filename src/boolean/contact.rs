@@ -6,9 +6,11 @@
 //! within `reach` of it they lie within the tolerance of each other, so anything a trace finds there
 //! is that point.
 
+use std::rc::Rc;
+
 use super::csi;
 use crate::{
-    geom::Surface,
+    geom::{Curve, Surface},
     math::{Point3, Vec2, Vec3},
     tol,
 };
@@ -200,12 +202,17 @@ fn pole_turn(s: &Surface, uv: Vec2, e: [Vec3; 2]) -> Option<[Vec3; 2]> {
 /// The gap form at `p` between tangent surfaces: the difference of their normals' turn along the
 /// tangent plane, `b`'s normal taken the way `a`'s points, as its entries `[m11, m12, m22]` on the
 /// tangent directions `e`. `a`'s height over `b` along `a`'s normal is `−½ wᵀMw` for a step `w`.
-/// Also both normals at `p`.
+/// Also both normals at `p`. `None` where the sine of the angle between them is over `most`.
 #[allow(clippy::type_complexity)]
-fn gap_matrix(a: &Surface, b: &Surface, p: Point3) -> Option<([f64; 3], [Vec3; 2], Vec3, Vec3)> {
+fn gap_matrix(
+    a: &Surface,
+    b: &Surface,
+    p: Point3,
+    most: f64,
+) -> Option<([f64; 3], [Vec3; 2], Vec3, Vec3)> {
     let (ua, ub) = (a.project(p), b.project(p));
     let (na, nb) = (a.normal(ua.x, ua.y), b.normal(ub.x, ub.y));
-    if na.cross(nb).norm() > tol::TANGENT {
+    if na.cross(nb).norm() > most {
         return None;
     }
     let e0 = na.any_perpendicular().unit()?;
@@ -226,7 +233,7 @@ fn eigenvalues([m11, m12, m22]: [f64; 3]) -> (f64, f64) {
 /// The eigenvalues, least first, of the gap form at `p` between tangent surfaces
 /// ([`gap_matrix`]). Also both normals at `p`.
 fn gap_form(a: &Surface, b: &Surface, p: Point3) -> Option<((f64, f64), Vec3, Vec3)> {
-    let (m, _, na, nb) = gap_matrix(a, b, p)?;
+    let (m, _, na, nb) = gap_matrix(a, b, p, tol::TANGENT)?;
     Some((eigenvalues(m), na, nb))
 }
 
@@ -255,6 +262,169 @@ pub(crate) fn band(a: &Surface, b: &Surface, q: Point3, dir: Vec3) -> f64 {
         return h;
     }
     (2.0 * tol::LINEAR / (2.0 * gap / (h * h))).sqrt()
+}
+
+/// How `a` bends away from `b` across a curve through `q` along `dir` they are tangent along, where
+/// they meet beside it in nothing but that curve; `None` where they are not tangent at `q` or that
+/// is not shown. The bend `κ` is over 0 on the side `b`'s normal points to, and the two stay within
+/// the tolerance of each other as far as `w = √(2·tol/|κ|)` off the curve ([`lone_band`]).
+///
+/// It is shown by the gap across the curve, read at steps that double from `2w` to `8w`, or to a
+/// micrometre where that is farther: a parabola's, `κ·d²/2` with one `κ` to within a factor of
+/// two, and to one side of `b` throughout. A branch of their intersection that crosses the curve
+/// at `q` or near it gives itself away: the gap it leaves is a parabola times the distance from
+/// the branch, which changes sign across it and fades toward it. Where one of the surfaces ends
+/// at the curve, as a round does at its contact, there is nothing on that side for the other to
+/// meet; where both sides are so, nothing is shown.
+pub(super) fn alone(a: &Surface, b: &Surface, q: Point3, dir: Vec3) -> Option<f64> {
+    let (ua, ub) = (a.project(q), b.project(q));
+    let (na, nb) = (a.normal(ua.x, ua.y), b.normal(ub.x, ub.y));
+    if na.cross(nb).norm() > tol::TANGENT {
+        return None;
+    }
+    let across = na.cross(dir).unit()?;
+    // Twice the gap a step `d` off over `d²`, where neither surface ends before it.
+    let bend = |d: f64| {
+        let on = |s: &Surface, p: Point3| {
+            let u = s.project(p);
+            let r = s.eval(u.x, u.y);
+            (r.dist(q) > 0.5 * d.abs()).then_some(r)
+        };
+        let p = on(a, q + across * d)?;
+        on(b, p)?;
+        Some(2.0 * csi::signed_distance(b, p) / (d * d))
+    };
+    let h = 1e-3;
+    let first = [h, -h]
+        .into_iter()
+        .filter_map(bend)
+        .max_by(|x, y| x.abs().total_cmp(&y.abs()))?;
+    if first.abs() < CROSSING_BEND {
+        return None;
+    }
+    let w = lone_band(first);
+    let reach = h.max(8.0 * w);
+    for side in [1.0, -1.0] {
+        let mut d = 2.0 * w;
+        while let Some(k) = bend(side * d) {
+            let share = k / first;
+            if !(0.7..1.4).contains(&share) {
+                return None;
+            }
+            if d >= reach {
+                break;
+            }
+            d = (2.0 * d).min(reach);
+        }
+    }
+    Some(first)
+}
+
+/// How far off a curve two surfaces that bend `bend` apart across it stay within the tolerance.
+fn lone_band(bend: f64) -> f64 {
+    (2.0 * tol::LINEAR / bend.abs()).sqrt()
+}
+
+/// An edge of one face that lies on the other, where the two surfaces are tangent along it.
+pub(super) struct Along {
+    pub curve: Rc<Curve>,
+    pub range: (f64, f64),
+}
+
+impl Along {
+    /// Whether the surfaces are shown to meet beside the whole edge in nothing else: [`alone`] at
+    /// its ends and at 31 points between, bending apart the same way throughout and by no more
+    /// than twice as much at one as at the next. Across a branch that crosses the edge the bend
+    /// changes sign, and toward it fades, so one that does so between two of the points is seen
+    /// at them.
+    fn alone_throughout(&self, a: &Surface, b: &Surface) -> bool {
+        const PARTS: u32 = 32;
+        let (t0, t1) = self.range;
+        let mut last: Option<f64> = None;
+        (0..=PARTS).all(|k| {
+            let t = t0 + (t1 - t0) * f64::from(k) / f64::from(PARTS);
+            let (q, dir) = self.curve.d1(t);
+            let Some(bend) = alone(a, b, q, dir) else {
+                return false;
+            };
+            let like = last.is_none_or(|l| (0.5..=2.0).contains(&(bend / l)));
+            last = Some(bend);
+            like
+        })
+    }
+}
+
+/// The point nearest `p` of a curve `a` and `b` are tangent along, and the curve's direction there,
+/// where `p` lies within the band of one where they stay within the tolerance of each other and
+/// meet in nothing else ([`alone`]).
+/// Read off the gap form at `p`, which has one direction the surfaces do not bend apart in and one
+/// they do: the normals' tilt along that, over the bend, is how far off the curve is.
+fn lone_contact(a: &Surface, b: &Surface, p: Point3) -> Option<(Point3, Vec3)> {
+    let mut q = p;
+    let mut dir = Vec3::ZERO;
+    for _ in 0..3 {
+        let (m, e, na, nb) = gap_matrix(a, b, q, 100.0 * tol::TANGENT)?;
+        let (l1, l2) = eigenvalues(m);
+        let (flat, bend) = if l1.abs() < l2.abs() {
+            (l1, l2)
+        } else {
+            (l2, l1)
+        };
+        if bend.abs() < CROSSING_BEND || flat.abs() > 1e-3 * bend.abs() {
+            return None;
+        }
+        // The columns of `m − flat` both lie along the other direction: the longer is taken.
+        let (x, y) = (m[0] - flat, m[2] - flat);
+        let across = if x.abs() > y.abs() {
+            e[0] * x + e[1] * m[1]
+        } else {
+            e[0] * m[1] + e[1] * y
+        };
+        let across = across.unit()?;
+        dir = na.cross(across);
+        let off = nb.dot(across) * na.dot(nb).signum() / bend;
+        q += across * off;
+        if off.abs() <= 1e-3 * tol::LINEAR {
+            break;
+        }
+    }
+    alone(a, b, q, dir)
+        .is_some_and(|k| q.dist(p) <= lone_band(k))
+        .then_some((q, dir))
+}
+
+/// Drops the seeds that settle onto the contact along one of `contacts`, whichever surface is
+/// taken first, where the surfaces meet in nothing but the contact ([`alone`]). Where it runs on
+/// past the edge's ends, outside one of the faces as `off` tells, a seed that settles on it is
+/// dropped too: from there a walk comes back along the edge.
+///
+/// A branch that crosses a contact can be found by a walk along the contact alone, where no seed
+/// settles on the branch itself: two thin rounds that meet at a cusp are tangent round the circle
+/// between them, and a branch leaves it at either end. So no seed is dropped unless every one of
+/// `contacts` is alone from end to end ([`Along::alone_throughout`]). A seed that settles on a
+/// branch off the contact's band is always kept.
+pub(super) fn drop_sliding(
+    seeds: &mut Vec<Point3>,
+    a: &Surface,
+    b: &Surface,
+    contacts: &[Along],
+    off: impl Fn(Point3) -> bool,
+) {
+    if contacts.is_empty() || !contacts.iter().all(|c| c.alone_throughout(a, b)) {
+        return;
+    }
+    let onto = |p: Point3| {
+        contacts.iter().any(|c| {
+            let (d, t) = csi::curve_distance(&c.curve, c.range, p);
+            let (q, dir) = c.curve.d1(t);
+            alone(a, b, q, dir).is_some_and(|k| d <= lone_band(k))
+        }) || off(p) && lone_contact(a, b, p).is_some()
+    };
+    seeds.retain(|&s| {
+        ![(a, b), (b, a)]
+            .into_iter()
+            .all(|(x, y)| super::march::settled(x, y, s).is_some_and(onto))
+    });
 }
 
 /// How deep the surfaces pass through each other beside `q`, a point of a curve along `dir` where
@@ -316,7 +486,7 @@ fn saddle_reach((l1, l2): (f64, f64)) -> Option<f64> {
 /// have an arm along the side. Test the side's direction against both
 /// zero lines of the quadratic gap before starting arms there.
 pub(super) fn crossing_on_patch(a: &Surface, b: &Surface, p: Point3, uv: (Vec2, Vec2)) -> bool {
-    let Some(([xx, xy, yy], e, _, _)) = gap_matrix(a, b, p) else {
+    let Some(([xx, xy, yy], e, _, _)) = gap_matrix(a, b, p, tol::TANGENT) else {
         return false;
     };
     let (lo, hi) = eigenvalues([xx, xy, yy]);
@@ -406,7 +576,7 @@ pub(crate) fn touch_at(a: &Surface, b: &Surface, p: Point3) -> Option<Touch> {
             return pole_touch(s, other, p, &lines);
         }
     }
-    let (m, e, _, _) = gap_matrix(a, b, p)?;
+    let (m, e, _, _) = gap_matrix(a, b, p, tol::TANGENT)?;
     let (l1, l2) = eigenvalues(m);
     // Nearer zero than the guard the form may be only semidefinite, the surfaces touching along a
     // curve.
@@ -461,6 +631,157 @@ mod tests {
         let t = touch_at(&plane, &sphere, Vec3::new(0.0, 0.0, 2.0)).expect("a point touch");
         let want = (4.0 * tol::LINEAR).sqrt();
         assert!((t.reach - want).abs() <= 1e-4 * want, "{}", t.reach);
+    }
+
+    /// The spline surface `z = x²·(x·a + y·b + c)` over `x` from `lo` to `hi` and `y` from
+    /// -3 to 3.
+    /// It touches the plane z = 0 along the y axis, and crosses it where the bracket is nil.
+    fn cubic([lo, hi]: [f64; 2], [a, b, c]: [f64; 3]) -> Surface {
+        // The Bernstein coefficients of x, x² and x³ over [lo, hi], the blossoms at (lo, …, hi, …).
+        let mut net = Vec::new();
+        for i in 0..4 {
+            let t = [0, 1, 2].map(|k| if k < i { hi } else { lo });
+            let x1 = (t[0] + t[1] + t[2]) / 3.0;
+            let x2 = (t[0] * t[1] + t[1] * t[2] + t[2] * t[0]) / 3.0;
+            let x3 = t[0] * t[1] * t[2];
+            for y in [-3.0, 3.0] {
+                net.push(Vec3::new(x1, y, a * x3 + (b * y + c) * x2));
+            }
+        }
+        let knots = (
+            vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+            vec![0.0, 0.0, 1.0, 1.0],
+        );
+        Surface::Nurbs(Box::new(
+            crate::geom::NurbsSurface::new((3, 1), knots, (4, 2), net, None).unwrap(),
+        ))
+    }
+
+    fn floor() -> Surface {
+        Surface::Plane(Plane {
+            frame: Frame::WORLD,
+        })
+    }
+
+    #[test]
+    fn a_contact_is_alone_but_where_another_branch_crosses_it_or_runs_beside_it() {
+        let alone_at = |s: &Surface, y: f64| {
+            let q = Vec3::new(0.0, y, 0.0);
+            let both = [
+                alone(s, &floor(), q, Vec3::Y).is_some(),
+                alone(&floor(), s, q, Vec3::Y).is_some(),
+            ];
+            assert_eq!(both[0], both[1], "{y}");
+            both[0]
+        };
+        // It bends 2c apart, on both sides of the contact or where it ends there.
+        for lo in [-1.0, 0.0] {
+            assert!(alone_at(&cubic([lo, 2.0], [0.1, 0.0, 1.0]), 0.0), "{lo}");
+            assert!(alone_at(&cubic([lo, 2.0], [0.1, 0.0, -1.0]), 1.0), "{lo}");
+        }
+        // However wide the round, and as wide as the band it leaves then: `√(2·tol·r)`.
+        for r in [0.05, 1.28, 30.0, 400.0] {
+            let wide = cubic([-1.0, 2.0], [0.0, 0.0, 0.5 / r]);
+            let w = lone_band(alone(&wide, &floor(), Vec3::ZERO, Vec3::Y).expect("alone"));
+            let want = (2.0 * tol::LINEAR * r).sqrt();
+            assert!((w - want).abs() < 1e-3 * want, "{r}: {w} {want}");
+        }
+        // Another branch runs beside it, at x = c, within the micrometre.
+        for c in [5e-4, 8e-4] {
+            for lo in [-0.01, 0.0] {
+                let beside = cubic([lo, 0.01], [-1e5, 0.0, 1e5 * c]);
+                assert!(!alone_at(&beside, 0.0), "{lo} {c}");
+            }
+        }
+        // Another crosses it at y = 0, along x = -y: not alone there nor near it, and alone a
+        // tenth of a millimetre off.
+        let crossed = cubic([-1.0, 2.0], [1.0, 1.0, 0.0]);
+        let steeply = cubic([-0.01, 0.01], [1e3, 1e3, 0.0]);
+        for y in [0.0, 1e-5, -1e-4, 5e-4] {
+            assert!(!alone_at(&crossed, y), "{y}");
+            assert!(!alone_at(&steeply, y), "{y}");
+        }
+        for y in [0.5, -2.0] {
+            assert!(alone_at(&crossed, y), "{y}");
+        }
+    }
+
+    /// The seeds a boolean would lay over `s`, and those left beside its contact with the floor.
+    fn seeds_left(s: &Surface, ends: [f64; 2]) -> (usize, Vec<Point3>) {
+        let mut seeds: Vec<Point3> = (0..81)
+            .map(|k| {
+                let (u, v) = ((k / 9) as f64 + 0.37, (k % 9) as f64 + 0.61);
+                let p = s.eval(u / 9.0, v / 9.0);
+                if k % 2 == 0 {
+                    p
+                } else {
+                    Vec3::new(p.x, p.y, 0.0)
+                }
+            })
+            .collect();
+        let count = seeds.len();
+        let contact = Along {
+            curve: Rc::new(Curve::Line(crate::geom::Line {
+                origin: Vec3::ZERO,
+                dir: Vec3::Y,
+            })),
+            range: (ends[0], ends[1]),
+        };
+        let off = |p: Point3| p.y < ends[0] || p.y > ends[1];
+        drop_sliding(&mut seeds, s, &floor(), &[contact], off);
+        (count, seeds)
+    }
+
+    fn walked(s: &Surface, seeds: &[Point3]) -> Vec<Vec<Point3>> {
+        let region = crate::math::Aabb {
+            min: Vec3::new(-1.1, -3.0, -1.0),
+            max: Vec3::new(2.1, 3.0, 1.0),
+        };
+        super::super::march::trace(&crate::ctx::Ctx::NONE, s, &floor(), &region, seeds)
+            .unwrap()
+            .0
+            .iter()
+            .map(|c| {
+                let at = |k: usize| c.range.0 + (c.range.1 - c.range.0) * k as f64 / 32.0;
+                (0..=32).map(|k| c.curve.eval(at(k))).collect()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn seeds_that_slide_onto_a_contact_are_dropped_and_branches_off_it_still_found() {
+        // Nothing but the contact: no seed is left to walk from.
+        for lo in [-1.0, 0.0] {
+            // Nor where the edge is the contact's middle third and the faces end with it.
+            for ends in [[-3.0, 3.0], [-1.0, 1.0]] {
+                let (count, left) = seeds_left(&cubic([lo, 2.0], [0.1, 0.0, 1.0]), ends);
+                let n = left.len();
+                assert!(count == 81 && n == 0, "{lo} {ends:?}: {n}");
+            }
+        }
+        // A branch along x = 1 beside the contact, and one along x = 0.5 - y/4 that crosses it at
+        // y = 2, are each walked whole from the seeds that are left.
+        let beside = cubic([-1.0, 2.0], [1.0, 0.0, -1.0]);
+        let (count, left) = seeds_left(&beside, [-3.0, 3.0]);
+        assert!(left.len() < count, "{}", left.len());
+        let found = walked(&beside, &left);
+        assert!(!found.is_empty());
+        for y in [-2.9, 0.0, 2.9] {
+            let p = Vec3::new(1.0, y, 0.0);
+            assert!(found.iter().flatten().any(|q| q.dist(p) < 0.2), "{y}");
+        }
+        let across = cubic([-1.0, 2.0], [1.0, 0.25, -0.5]);
+        for ends in [[-3.0, 3.0], [-1.0, 1.0]] {
+            let (count, left) = seeds_left(&across, ends);
+            // Where the branch crosses the edge itself every seed is kept.
+            assert_eq!(left.len() == count, ends[1] > 2.0, "{ends:?}");
+            let found = walked(&across, &left);
+            for y in [-2.9, 0.0, 1.5, 2.9] {
+                let p = Vec3::new(0.5 - 0.25 * y, y, 0.0);
+                let near = found.iter().flatten().any(|q| q.dist(p) < 0.2);
+                assert!(near, "{ends:?} {y}");
+            }
+        }
     }
 
     #[test]

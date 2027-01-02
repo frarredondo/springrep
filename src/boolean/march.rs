@@ -1158,6 +1158,24 @@ fn on_both(a: &Surface, b: &Surface, p: Point3, hint: Option<UvPair>) -> Option<
     (near(a, uv.0) && near(b, uv.1)).then_some((p, uv))
 }
 
+/// Where a seed settles on both surfaces before [`trace`] walks from it.
+pub(super) fn settled(a: &Surface, b: &Surface, seed: Point3) -> Option<Point3> {
+    settled_near(a, b, seed, None).map(|x| x.0)
+}
+
+/// A seed already on both to the tolerance, as an edge's meeting with the other face is, starts a
+/// branch where Newton's steps cannot settle it closer: beside a bounded surface's edge, where its
+/// nearest point stalls on the boundary, or where the surfaces cross at so shallow an angle that
+/// the steps wander along the band they share.
+fn settled_near(
+    a: &Surface,
+    b: &Surface,
+    seed: Point3,
+    hint: Option<UvPair>,
+) -> Option<(Point3, UvPair)> {
+    refine_onto_both_near(a, b, seed, hint).or_else(|| on_both(a, b, seed, hint))
+}
+
 fn ring_patch(a: &Surface, b: &Surface) -> bool {
     matches!(
         (a, b),
@@ -1378,13 +1396,7 @@ fn walk_branches(
     let mut crossings = Vec::new();
     for &(s, uv_hint) in seeds {
         ctx.poll()?;
-        // A seed already on both to the tolerance, as an edge's meeting with the other face is,
-        // starts a branch where Newton's steps cannot settle it closer: beside a bounded surface's
-        // edge, where its nearest point stalls on the boundary, or where the surfaces cross at so
-        // shallow an angle that the steps wander along the band they share.
-        let Some((p, uv)) =
-            refine_onto_both_near(a, b, s, uv_hint).or_else(|| on_both(a, b, s, uv_hint))
-        else {
+        let Some((p, uv)) = settled_near(a, b, s, uv_hint) else {
             continue;
         };
         if same_surface && uv_sep(a, uv.0, uv.1) <= min_sep {

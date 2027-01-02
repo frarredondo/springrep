@@ -157,6 +157,20 @@ as the other traced again, without an error: along the axis of a disc twisted 12
 path 10 mm long, `section_area` gave half the area and `split` two unequal halves. Booleans of
 other surfaces that meet in closed loops so near each other lost them likewise.
 
+A fillet or chamfer along a wall extruded from a spline is fitted in pieces between the
+spline's knots where it would need more than 512 sections fitted whole. Its faces and edges
+then have hundreds of knots where they could have thousands, and every later operation on
+them is faster. Filleting the rim of a boss between two splines of 10 control points each
+took about 20 s and takes 4.
+
+Booleans are faster where an edge runs beside a wall extruded or revolved from a spline, as
+the edges of a fillet do. Each sample of the edge that rounding left nearest was searched
+about for a crossing. Stretches proved too far from the wall to meet it are now left out.
+
+Booleans no longer trace two faces along an edge where they only touch, as a fillet and the
+flat face it runs out into do. The trace followed rounding for thousands of steps and was
+dropped. With this the fillet of a boss between two splines takes about 1 s.
+
 Measuring a closely twisted sweep, or asking which points it holds, no longer slows with its
 turns. For a disc twisted 128 times about a path 10 mm long, the first volume took 6 s and placing
 4096 points 32 s, 13 s and 1 GB of it on a mesh; they now take 0.03 s and 0.6 s. The side is one

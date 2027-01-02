@@ -151,6 +151,12 @@ const REACH_STEPS: usize = 16;
 const SETTLED: f64 = 0.1 * FIT * tol::LINEAR;
 /// Section counts tried in turn for a segment; the last that still misses [`FIT`] refuses.
 const SAMPLES: [usize; 10] = [8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096];
+/// The most sections a span is first fitted whole with, before it is cut at the knots its rows
+/// lose smoothness at ([`fit_or_slow`]). Cut there, the fit falls by 8 to 16 each time the
+/// sections double, and a piece takes 16 to 256 of them; whole, it falls by 4. The sections become
+/// the knots of the blend's edges, which every boolean after reads, so a span fitted too finely
+/// costs far more than its own fit.
+const WHOLE: usize = 512;
 /// Even steps along an edge, or between two bounds, at which the edge's or the contacts' face
 /// parameters are read, to find where they cross a knot line of the face.
 const KNOT_STEPS: usize = 32;
@@ -4472,9 +4478,19 @@ impl Segment {
 /// sections until it lies within [`FIT`] of the true one.
 fn fit(roll: &Roll, a: f64, b: f64) -> Result<Segment> {
     match fit_or_slow(roll, a, b, Fit::Piece)? {
-        Some(s) => Ok(s),
-        None => unsupported("whose sections do not fit within the tolerance"),
+        Fitted::Yes(s) => Ok(*s),
+        Fitted::No { .. } => unsupported("whose sections do not fit within the tolerance"),
     }
+}
+
+/// What came of fitting a span.
+enum Fitted {
+    Yes(Box<Segment>),
+    /// Given up, `slow` where the last fall still promised a fit by the last of [`SAMPLES`] and
+    /// only [`WHOLE`] stopped it.
+    No {
+        slow: bool,
+    },
 }
 
 #[derive(PartialEq)]
@@ -4499,9 +4515,9 @@ fn fit_halves(roll: &Roll, a: f64, b: f64) -> Result<Option<Segment>> {
     while let Some((lo, hi, count)) = pending.pop() {
         // The caller has already tried the whole span at this spacing.
         if count > LOCAL_STEPS
-            && let Some(piece) = fit_or_slow(roll, lo, hi, Fit::Local)?
+            && let Fitted::Yes(piece) = fit_or_slow(roll, lo, hi, Fit::Local)?
         {
-            pieces.push(piece);
+            pieces.push(*piece);
             continue;
         }
         if count >= SAMPLES[SAMPLES.len() - 1] {
@@ -4517,11 +4533,12 @@ fn fit_halves(roll: &Roll, a: f64, b: f64) -> Result<Option<Segment>> {
     Ok(joined_pieces(roll, &pieces.iter().collect::<Vec<_>>()))
 }
 
-/// [`fit`], or `None` for a whole span when the fit falls too slowly to reach [`FIT`] by the last of
-/// [`SAMPLES`]. Where the rows are C³ the error falls by 16 each time the sections double, where
-/// C² by 8 at least, but across a section where they are only C¹ by 4: from 64 sections on, the
-/// last fall, at most 16, carried on to the last count, must reach the fit.
-fn fit_or_slow(roll: &Roll, a: f64, b: f64, mode: Fit) -> Result<Option<Segment>> {
+/// [`fit`], or given up for a whole span when it has not reached [`FIT`] by [`WHOLE`] sections, or
+/// when it falls too slowly to reach it by the last of [`SAMPLES`]. Where the rows are C³ the error
+/// falls by 16 each time the sections double, where C² by 8 at least, but across a section where
+/// they are only C¹ by 4: from 64 sections on, the last fall, at most 16, carried on to the last
+/// count, must reach the fit.
+fn fit_or_slow(roll: &Roll, a: f64, b: f64, mode: Fit) -> Result<Fitted> {
     let link = roll.link_at(0.5 * (a + b));
     let dies_at = [a, b].map(|t| {
         roll.shape.ball() && {
@@ -4779,10 +4796,10 @@ fn fit_or_slow(roll: &Roll, a: f64, b: f64, mode: Fit) -> Result<Option<Segment>
             }
         };
         if worst <= FIT * tol::LINEAR {
-            return Ok(Some(segment(splines, surface)));
+            return Ok(Fitted::Yes(Box::new(segment(splines, surface))));
         }
         if n == LOCAL_STEPS && mode == Fit::Local {
-            return Ok(None);
+            return Ok(Fitted::No { slow: false });
         }
         if n == LOCAL_STEPS
             && mode == Fit::Whole
@@ -4794,7 +4811,7 @@ fn fit_or_slow(roll: &Roll, a: f64, b: f64, mode: Fit) -> Result<Option<Segment>
                 .all(|&f| matches!(roll.surface(f), Surface::Nurbs(_)))
         {
             match fit_halves(roll, a, b) {
-                Ok(Some(whole)) => return Ok(Some(whole)),
+                Ok(Some(whole)) => return Ok(Fitted::Yes(Box::new(whole))),
                 Err(Error::Canceled) => return Err(Error::Canceled),
                 _ => {}
             }
@@ -4812,12 +4829,18 @@ fn fit_or_slow(roll: &Roll, a: f64, b: f64, mode: Fit) -> Result<Option<Segment>
             let fall = (prev / worst).clamp(1.0, 16.0);
             let left = (SAMPLES.len() - 1 - step) as i32;
             if worst / fall.powi(left) > FIT * tol::LINEAR {
-                return Ok(None);
+                return Ok(Fitted::No { slow: false });
+            }
+            if n >= WHOLE {
+                return Ok(Fitted::No { slow: true });
             }
         }
         last = Some(worst);
     }
-    Ok(best.map(|(_, s)| s))
+    Ok(match best {
+        Some((_, s)) => Fitted::Yes(Box::new(s)),
+        None => Fitted::No { slow: false },
+    })
 }
 
 /// Fitted segments that follow one another along one span, each cut from the next only where the
@@ -7625,10 +7648,13 @@ fn rolled(
         }
         // The whole span first, given up as soon as its fit falls too slowly; where it fits so,
         // it fits as it would given every sample count.
-        if let Some(sg) = fit_or_slow(&roll, a, b, Fit::Whole)? {
-            segments.push(sg);
-            continue;
-        }
+        let slow = match fit_or_slow(&roll, a, b, Fit::Whole)? {
+            Fitted::Yes(sg) => {
+                segments.push(*sg);
+                continue;
+            }
+            Fitted::No { slow } => slow,
+        };
         // The chain's knots are in its raw parameter, which is the blend's outside a stretch.
         // Inside one the blend's parameter is the centres' path's length, and the sections at a
         // length are the path's, whatever the chain's tangent: its knots kink them no more.
@@ -7695,13 +7721,39 @@ fn rolled(
         }
         let mut from = a;
         let mut pieces = Vec::with_capacity(knots.len() + 1);
+        let mut refused = None;
         for t in knots.into_iter().chain([b]) {
-            pieces.push(fit(&roll, from, t)?);
+            match fit(&roll, from, t) {
+                Ok(piece) => pieces.push(piece),
+                Err(Error::Canceled) => return Err(Error::Canceled),
+                Err(e) => {
+                    refused = Some(e);
+                    break;
+                }
+            }
             from = t;
         }
         // The pieces are one face: a spline whose knots stand where they meet.
-        match joined_pieces(&roll, &pieces.iter().collect::<Vec<_>>()) {
-            Some(whole) => segments.push(whole),
+        if refused.is_none()
+            && let Some(whole) = joined_pieces(&roll, &pieces.iter().collect::<Vec<_>>())
+        {
+            segments.push(whole);
+            continue;
+        }
+        // A span cut only to save sections, whose pieces do not make the one face it fits as, is
+        // fitted whole after all.
+        if slow {
+            match fit(&roll, a, b) {
+                Ok(whole) => {
+                    segments.push(whole);
+                    continue;
+                }
+                Err(Error::Canceled) => return Err(Error::Canceled),
+                Err(_) => {}
+            }
+        }
+        match refused {
+            Some(e) => return Err(e),
             None => segments.extend(pieces),
         }
     }

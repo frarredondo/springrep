@@ -2877,6 +2877,23 @@ impl<'a> Work<'a> {
                     Some((b.curve.clone()?, b.range, width))
                 })
                 .collect();
+            // A seed off such a band settles onto both surfaces before it is walked from, and slides
+            // down the gap onto the contact when nothing else is as near. The walk from there is
+            // noise too: it follows the direction rounding gives the contact's normals, a tenth of
+            // a millimetre in thousands of steps, and the next seed starts on a stretch of the
+            // contact it did not reach.
+            let contacts: Vec<contact::Along> = on_edges
+                .iter()
+                .map(|&bi| &self.bases[bi])
+                .filter(|b| b.tol <= tol::LINEAR)
+                .filter(|b| tangent_band(b).is_some())
+                .filter_map(|b| {
+                    Some(contact::Along {
+                        curve: b.curve.clone()?,
+                        range: b.range,
+                    })
+                })
+                .collect();
             // Where the caller gave curves the faces touch along, the rest of their meeting is
             // looked for from seeds on both faces and off the band about each curve. A branch that
             // reaches either face from outside it crosses that face's boundary where an edge meets
@@ -2913,6 +2930,9 @@ impl<'a> Work<'a> {
                         !tubes
                             .iter()
                             .any(|(c, r, w)| csi::curve_distance(c, *r, p).0 <= *w)
+                    });
+                    contact::drop_sliding(&mut out, sa, sb, &contacts, |p| {
+                        da.locate(p) == Where::Outside || db.locate(p) == Where::Outside
                     });
                     if !given_touch.is_empty() {
                         out.retain(|&p| {
