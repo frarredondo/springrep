@@ -1214,6 +1214,15 @@ fn crossing_segments(
     }
     let mut by_x: Vec<Vec2> = segs.iter().map(|s| s.0).collect();
     by_x.sort_by(|p, q| p.x.total_cmp(&q.x));
+    // On a plane the parameters are physical distances. A boundary
+    // vertex within linear resolution of a chord can change sides
+    // when the triangulation scales the coordinates. Refine that
+    // chord locally; leave the crossing test itself unchanged.
+    let margin = if matches!(surface, Surface::Plane(_)) {
+        crate::tol::LINEAR
+    } else {
+        0.
+    };
     for (i, &(a, c, e, k)) in segs.iter().enumerate() {
         let Some(m) = mids[i] else { continue };
         let turn = orient(a, c, m);
@@ -1221,14 +1230,18 @@ fn crossing_segments(
             continue;
         }
         let (x0, x1) = (a.x.min(c.x).min(m.x), a.x.max(c.x).max(m.x));
-        let from = by_x.partition_point(|p| p.x < x0);
+        let from = by_x.partition_point(|p| p.x < x0 - margin);
+        let chord = c - a;
+        let band = margin * chord.norm();
         let inside = by_x[from..]
             .iter()
-            .take_while(|p| p.x <= x1)
+            .take_while(|p| p.x <= x1 + margin)
             .filter(|&&p| p != a && p != c)
             .any(|&p| {
                 // On the chord counts: a loop whose points all lie on one line bounds nothing.
-                orient(a, c, p) * turn >= 0.0
+                let side = orient(a, c, p);
+                (side * turn >= 0.0
+                    || side.abs() <= band && (p - a).dot(chord) > 0. && (p - c).dot(chord) < 0.)
                     && orient(c, m, p) * turn > 0.0
                     && orient(m, a, p) * turn > 0.0
             });

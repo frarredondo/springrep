@@ -380,6 +380,54 @@ fn a_loft_from_a_circle_to_a_square_meshes_without_slivers() {
 }
 
 #[test]
+fn a_planar_arc_is_split_when_its_chord_nearly_passes_through_a_vertex() {
+    let (s, c) = 0.2_f64.sin_cos();
+    // The two straight sides meet just inside the chord. A single
+    // chord would reduce the entire end face to a rounding sliver.
+    let tip = Vec2::new(c - 4. * f64::EPSILON, 0.);
+    let profile = Profile {
+        loops: vec![ProfileLoop {
+            segments: vec![
+                NamedSegment::new(
+                    Segment::Arc {
+                        center: Vec2::ZERO,
+                        radius: 1.,
+                        start: -0.2,
+                        sweep: 0.4,
+                    },
+                    "arc",
+                ),
+                NamedSegment::new(
+                    Segment::Line {
+                        a: Vec2::new(c, s),
+                        b: tip,
+                    },
+                    "upper",
+                ),
+                NamedSegment::new(
+                    Segment::Line {
+                        a: tip,
+                        b: Vec2::new(c, -s),
+                    },
+                    "lower",
+                ),
+            ],
+        }],
+    };
+    let part = extrude(&profile, &Frame::WORLD, 1., "cap").unwrap();
+    let mesh = tessellate(
+        &part,
+        &MeshOptions {
+            linear: 0.05,
+            angular: 0.5,
+        },
+    )
+    .unwrap();
+    assert!(mesh.positions.iter().any(|p| p.x > c + (1. - c) / 2.));
+    assert!(report(&part, &mesh, part.solid_ids().next().unwrap()).watertight());
+}
+
+#[test]
 fn a_coarse_chord_never_leaves_another_loop_on_its_wrong_side() {
     // At 20 mm and 3 rad the Ø100 rim is a square or a triangle whose sides pass inside the bolt
     // holes at r 40 or leave them outside the face.
