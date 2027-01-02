@@ -1415,6 +1415,26 @@ impl<T: Run, C: Cells> DomainOf<T, C> {
         })
     }
 
+    /// A box of parameters no loop encloses any outside of, a whole number of periods apart or not:
+    /// unbounded along a periodic parameter, and where a loop does not close.
+    pub(crate) fn window(&self) -> (Vec2, Vec2) {
+        let inf = f64::INFINITY;
+        let none = (Vec2::new(inf, inf), Vec2::new(-inf, -inf));
+        let (mut lo, mut hi) = self.reach_boxes().iter().fold(none, |(lo, hi), b| {
+            (
+                Vec2::new(lo.x.min(b.0.x), lo.y.min(b.0.y)),
+                Vec2::new(hi.x.max(b.1.x), hi.y.max(b.1.y)),
+            )
+        });
+        if self.surface.u_period().is_some() {
+            (lo.x, hi.x) = (-inf, inf);
+        }
+        if self.surface.v_period().is_some() {
+            (lo.y, hi.y) = (-inf, inf);
+        }
+        (lo, hi)
+    }
+
     /// A box hierarchy over [`DomainOf::reach_boxes`] when there are many finite loops.
     fn reach_bvh(&self) -> Option<&Bvh> {
         let reach = self.reach_boxes();

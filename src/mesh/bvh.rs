@@ -267,6 +267,11 @@ impl Bvh {
         best
     }
 
+    /// How far `p` lies from the nearest box.
+    pub(crate) fn gap(&self, p: Point3) -> f64 {
+        self.nearest_to(p, f64::INFINITY, |i| point_gap(&self.boxes[i], p))
+    }
+
     /// Whether `visit` returns true for any box within straight-line distance `d` of `p`.
     pub(crate) fn any_within_point(
         &self,

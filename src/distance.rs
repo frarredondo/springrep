@@ -17,7 +17,8 @@
 //! distance from it, two convex polyhedra a plane parts or that meet, two convex solids turned
 //! about one axis, and two cylinders side by side. Nor is anything a ball is measured against
 //! whose faces lie on planes, spheres and cylinders and whose edges are lines and circles: the
-//! ball's centre's nearest point of it has a closed form (see `ball_from`).
+//! ball's centre's nearest point of it has a closed form (see `ball_from`). Nor is a face on a
+//! spline surface, where the distances asked are all from points (see [`Nearest`]).
 
 use crate::hash::HashMap;
 use std::cell::OnceCell;
@@ -32,10 +33,10 @@ use crate::{
         face_domain,
     },
     error::Result,
-    geom::{Curve, Surface},
+    geom::{Curve, NurbsSurface, Surface},
     math::{Aabb, Point3, Vec2, Vec3},
     mesh::{
-        self,
+        self, Mesh, MeshOptions,
         bvh::{Bvh, on_segment, on_triangle, segment_triangle, segments},
     },
     rays::{Rays, Region, Ring},
@@ -153,9 +154,17 @@ struct Extent<'a> {
     vertices: Vec<VertexId>,
     /// The faces of the selected solids, for whether a point lies inside one.
     solid_faces: Vec<FaceId>,
-    /// The arena's own memo of the selection's mesh pieces, where the selection is every solid of
+    /// The arena's own memos of the selection's mesh pieces, where the selection is every solid of
     /// the arena or every face.
-    kept: Option<&'a OnceLock<Result<Arc<Meshed>>>>,
+    kept: Option<&'a KeptPieces>,
+}
+
+/// The mesh pieces of one selection of an arena, kept in its memo: all of them, and those of a
+/// selection whose spline faces are left out (see [`Meshed::but_splines`]).
+#[derive(Debug, Default)]
+pub(crate) struct KeptPieces {
+    all: OnceLock<Result<Arc<Meshed>>>,
+    but_splines: OnceLock<Result<Arc<Meshed>>>,
 }
 
 /// A side's solids' exact faces, each with its box widened by the tolerance: worked out when a
@@ -246,6 +255,15 @@ impl<'a> Extent<'a> {
             .collect()
     }
 
+    /// Whether the box round this side's solids holds `p`, as it does where one of them does.
+    fn may_hold(&self, p: Point3) -> bool {
+        let mut bb = Aabb::EMPTY;
+        for &f in &self.solid_faces {
+            bb.union(&crate::measure::face_box(self.b, f));
+        }
+        (0..3).all(|k| p[k] >= bb.min[k] && p[k] <= bb.max[k])
+    }
+
     /// Face `f`'s exact domain, where it is a face of this side's solids and theirs are worked out.
     fn domain<'d>(&self, kept: &'d Domains, f: FaceId) -> Option<&'d Domain> {
         let i = self.solid_faces.binary_search(&f).ok()?;
@@ -289,9 +307,22 @@ impl<'a> Extent<'a> {
 
 impl Meshed {
     fn new(on: &Extent) -> Result<Meshed> {
+        let seed = mesh::seed_mesh(on.b)?;
+        Ok(Meshed::of(on, &seed.mesh, &seed.options))
+    }
+
+    /// The pieces of the extent but for its faces on spline surfaces, whose mesh is not made.
+    fn but_splines(on: &Extent) -> Result<Meshed> {
+        let plain: Vec<FaceId> = (on.faces.iter().copied())
+            .filter(|&f| !matches!(on.b.face(f).surface, Surface::Nurbs(_)))
+            .collect();
+        let (m, opt) = mesh::seed_mesh_faces(on.b, &plain)?;
+        Ok(Meshed::of(on, &m, &opt))
+    }
+
+    /// The pieces of the extent's edges and vertices, and of those of its faces `m` has.
+    fn of(on: &Extent, m: &Mesh, opt: &MeshOptions) -> Meshed {
         let b = on.b;
-        let seed = mesh::seed_mesh(b)?;
-        let (m, opt) = (&seed.mesh, &seed.options);
         let tri = |t: &[u32; 3]| t.map(|i| m.positions[i as usize]);
         let mut pieces = Vec::new();
         for (f, range) in &m.faces {
@@ -318,12 +349,12 @@ impl Meshed {
         let boxes: Vec<Aabb> = pieces.iter().map(Piece::bbox).collect();
         let mut bbox = Aabb::EMPTY;
         boxes.iter().for_each(|bb| bbox.union(bb));
-        Ok(Meshed {
+        Meshed {
             pieces,
             tree: Bvh::of_boxes(boxes),
             bbox,
             deflection: opt.linear,
-        })
+        }
     }
 }
 
@@ -335,7 +366,17 @@ impl<'a> Side<'a> {
     fn meshed(on: Extent<'a>) -> Result<Side<'a>> {
         let build = || Meshed::new(&on).map(Arc::new);
         let mesh = match on.kept {
-            Some(kept) => kept.get_or_init(build).clone()?,
+            Some(kept) => kept.all.get_or_init(build).clone()?,
+            None => build()?,
+        };
+        Ok(Side { on, mesh })
+    }
+
+    /// The side with its faces on spline surfaces left out of its mesh.
+    fn but_splines(on: Extent<'a>) -> Result<Side<'a>> {
+        let build = || Meshed::but_splines(&on).map(Arc::new);
+        let mesh = match on.kept {
+            Some(kept) => kept.but_splines.get_or_init(build).clone()?,
             None => build()?,
         };
         Ok(Side { on, mesh })
@@ -814,6 +855,7 @@ pub fn closest(a: &Brep, sa: &Selection, b: &Brep, sb: &Selection) -> Result<Clo
         &Side::meshed(on_b)?,
         [&kept_a, &kept_b],
         None,
+        true,
     )
 }
 
@@ -1806,15 +1848,37 @@ fn on_edge(c: &Curve, t0: f64, t1: f64, p: Point3) -> Point3 {
 }
 
 /// An arena prepared for asking which of its points is nearest a point: its faces, edges and
-/// vertices, meshed once; or, for a solid in closed form, that form alone.
+/// vertices, meshed once but for its faces on spline surfaces, whose surfaces' Bézier patches are
+/// searched instead (see [`Sheet`]); or, for a solid in closed form, that form alone.
 pub struct Nearest<'a> {
-    /// The selection, meshed; none for a solid in closed form.
+    /// The selection, meshed but for the faces of `sheets`; none for a solid in closed form.
     side: Option<Side<'a>>,
+    /// The selection's faces on spline surfaces.
+    sheets: Vec<Sheet<'a>>,
     /// Whether the selection's solids are every face of the arena, so that whether they hold a
     /// point is asked of the arena's rays, whose search is kept with the arena.
     by_rays: bool,
     /// The closed form of the arena's one solid, where the selection is all of it.
     form: Option<Form>,
+}
+
+/// A face on a spline surface, in a [`Nearest`]: its nearest point comes from its surface's Bézier
+/// patches, with no mesh of it.
+///
+/// Let `d` be the distance of the nearest point known of the rest. The boxes of the patches hold
+/// the surface, so where none comes within `d` the face has no nearer point. Else the surface's
+/// own nearest point, a search of the patches with a certificate ([`NurbsSurface::nearest`]), is
+/// the face's where it lies inside the face, and where it is no nearer than `d` the face has none
+/// nearer. Where it is nearer and lies off the face, the face's nearest point is another: on its
+/// boundary, which its edges' pieces cover, or inside it, where the distance is stationary. The
+/// patches are searched again for the nearest of those ([`NurbsSurface::nearest_held`]). Only
+/// where that gives up is the face meshed, and searched as [`between`] searches any other.
+struct Sheet<'a> {
+    b: &'a Brep,
+    face: FaceId,
+    surface: &'a NurbsSurface,
+    /// The face meshed with its edges and vertices, once a search of its patches has given up.
+    meshed: OnceLock<Result<Side<'a>>>,
 }
 
 impl<'a> Nearest<'a> {
@@ -1824,13 +1888,33 @@ impl<'a> Nearest<'a> {
             faces: b.face_ids().collect(),
             ..Selection::default()
         };
-        Nearest::new(Side::new(b, &faces)?)
+        Nearest::of(b, &faces)
     }
 
     /// The faces, edges, vertices and solids `selection` names: the nearest point of one face, say,
     /// wherever the rest of the arena lies.
     pub fn of(b: &'a Brep, selection: &Selection) -> Result<Nearest<'a>> {
-        Nearest::new(Side::new(b, selection)?)
+        let on = Extent::new(b, selection);
+        let sheets: Vec<Sheet> = (on.faces.iter())
+            .filter_map(|&face| match &b.face(face).surface {
+                Surface::Nurbs(surface) => Some(Sheet {
+                    b,
+                    face,
+                    surface,
+                    meshed: OnceLock::new(),
+                }),
+                _ => None,
+            })
+            .collect();
+        let side = if sheets.is_empty() {
+            Side::meshed(on)?
+        } else {
+            Side::but_splines(on)?
+        };
+        Ok(Nearest {
+            sheets,
+            ..Nearest::new(side)
+        })
     }
 
     /// The arena's solids, insides counted in: a point a solid holds is its own nearest point.
@@ -1842,23 +1926,26 @@ impl<'a> Nearest<'a> {
         if let Some(form) = Form::of(b, &selection) {
             return Ok(Nearest {
                 side: None,
+                sheets: Vec::new(),
                 by_rays: false,
                 form: Some(form),
             });
         }
-        Nearest::new(Side::new(b, &selection)?)
+        Nearest::of(b, &selection)
     }
 
-    fn new(side: Side<'a>) -> Result<Nearest<'a>> {
+    /// The query of a side with every face meshed.
+    fn new(side: Side<'a>) -> Nearest<'a> {
         let on = &side.on;
         let whole = !on.solid_faces.is_empty() && on.solid_faces.len() == on.b.face_count();
         // Prepared once here: each query then finds the arena's search kept.
         let by_rays = whole && Rays::new(on.b).is_ok();
-        Ok(Nearest {
+        Nearest {
             side: Some(side),
+            sheets: Vec::new(),
             by_rays,
             form: None,
-        })
+        }
     }
 
     /// The nearest point to `p`, as `on_b`, and its distance; `on_a` is `p`.
@@ -1883,12 +1970,107 @@ impl<'a> Nearest<'a> {
         } else {
             None
         };
-        between(
-            &side,
-            side_b,
-            [&Domains::new(), &Domains::new()],
-            rays.as_ref(),
-        )
+        let kept = Domains::new();
+        if self.sheets.is_empty() {
+            return between(&side, side_b, [&Domains::new(), &kept], rays.as_ref(), true);
+        }
+        // The rest's nearest point first, whatever the solids hold.
+        let mut best = Closest {
+            distance: f64::INFINITY,
+            on_a: p,
+            on_b: p,
+        };
+        if !side_b.mesh.pieces.is_empty() {
+            best = between(
+                &side,
+                side_b,
+                [&Domains::new(), &kept],
+                rays.as_ref(),
+                false,
+            )?;
+        }
+        let held = best.distance > tol::LINEAR
+            && match &rays {
+                Some(rays) => rays.parity(p) == Some(true),
+                None => {
+                    side_b.on.may_hold(p)
+                        && classify::contains(&side_b.on.domains(&kept), p) == Some(true)
+                }
+            };
+        if held {
+            // Nearer the boundary than the tolerance it is a point of it, else of the inside.
+            best = self
+                .nearest_sheet(&side, p, 2.0 * tol::LINEAR)?
+                .filter(|c| c.distance <= tol::LINEAR)
+                .unwrap_or(Closest {
+                    distance: 0.0,
+                    on_a: p,
+                    on_b: p,
+                });
+            return Ok(best);
+        }
+        Ok(self.nearest_sheet(&side, p, best.distance)?.unwrap_or(best))
+    }
+
+    /// The nearest point to `p`, side `point`, of the faces on spline surfaces, where one is nearer
+    /// than `reach`.
+    fn nearest_sheet(&self, point: &Side, p: Point3, reach: f64) -> Result<Option<Closest>> {
+        let mut order: Vec<(f64, &Sheet)> = (self.sheets.iter())
+            .filter_map(|s| {
+                let gap = s.surface.patch_tree().gap(p);
+                (gap < reach).then_some((gap, s))
+            })
+            .collect();
+        order.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let (mut reach, mut best) = (reach, None);
+        for (gap, sheet) in order {
+            if gap >= reach {
+                break;
+            }
+            if let Some((d, q)) = sheet.nearer(point, p, reach)? {
+                reach = d;
+                best = Some(Closest {
+                    distance: d,
+                    on_a: p,
+                    on_b: q,
+                });
+            }
+        }
+        Ok(best)
+    }
+}
+
+impl Sheet<'_> {
+    /// The face's nearest point to `p`, side `point`, and its distance, where it is nearer than
+    /// `reach`, no farther than the nearest point of the face's edges.
+    fn nearer(&self, point: &Side, p: Point3, reach: f64) -> Result<Option<(f64, Point3)>> {
+        let (d, uv) = self.surface.nearest(p);
+        if d >= reach {
+            return Ok(None);
+        }
+        let dom = crate::rays::domain(self.b, self.face);
+        let holds = |uv: Vec2| dom.inside_image(uv).is_some();
+        let at = |uv: Vec2| self.surface.eval(uv.x, uv.y);
+        if holds(uv) {
+            return Ok(Some((d, at(uv))));
+        }
+        if let Ok(found) = self.surface.nearest_held(p, reach, dom.window(), &holds) {
+            return Ok(found.map(|(d, uv)| (d, at(uv))));
+        }
+        self.nearer_by_mesh(point, reach)
+    }
+
+    /// [`Sheet::nearer`] from a mesh of the face, its edges and its vertices, made once.
+    fn nearer_by_mesh(&self, point: &Side, reach: f64) -> Result<Option<(f64, Point3)>> {
+        let side = self.meshed.get_or_init(|| {
+            let on = Extent::new(self.b, &Selection::face(self.face));
+            let (m, opt) = mesh::seed_mesh_faces(self.b, &[self.face])?;
+            let mesh = Arc::new(Meshed::of(&on, &m, &opt));
+            Ok(Side { on, mesh })
+        });
+        let side = side.as_ref().map_err(Clone::clone)?;
+        let found = between(point, side, [&Domains::new(), &Domains::new()], None, false)?;
+        Ok((found.distance < reach).then_some((found.distance, found.on_b)))
     }
 }
 
@@ -1941,12 +2123,14 @@ fn near_pairs(a: &Meshed, b: &Meshed, reach: f64, known: &Known) -> Vec<Near> {
 
 /// [`closest`] between two sides already expanded and meshed, each with its solids' faces;
 /// `rays`, where given, are side `b`'s arena's, whose solids are all its faces, and say whether
-/// they hold a point and give its faces' domains.
+/// they hold a point and give its faces' domains. Where `solids` is false only the two boundaries
+/// count, and a point one of the solids holds is as far as its nearest wall.
 fn between(
     side_a: &Side,
     side_b: &Side,
     [kept_a, kept_b]: [&Domains; 2],
     rays: Option<&Rays>,
+    solids: bool,
 ) -> Result<Closest> {
     let (a, b) = (side_a.on.b, side_b.on.b);
     let (pa, pb) = (&side_a.mesh.pieces, &side_b.mesh.pieces);
@@ -1962,7 +2146,9 @@ fn between(
     // can err meet nowhere, so only a solid holding the other can; nearer, a corner of one inside
     // the other shows the overlap before the search below, which would find it on the crossing.
     let apart = best > margin;
-    let held = if apart {
+    let held = if !solids {
+        None
+    } else if apart {
         side_b
             .holds(side_a, kept_b, rays)
             .or_else(|| side_a.holds(side_b, kept_a, None))
@@ -2065,7 +2251,8 @@ fn between(
         }
     };
     // Boundaries apart, however little, one solid may still hold the other.
-    if !apart
+    if solids
+        && !apart
         && answer.distance > tol::LINEAR
         && let Some(p) = side_b
             .holds(side_a, kept_b, rays)
@@ -2097,7 +2284,14 @@ mod tests {
     /// The distance by the search alone, with no point asked about before the sides are meshed.
     fn searched(a: &Brep, sa: &Selection, b: &Brep, sb: &Selection) -> Closest {
         let (side_a, side_b) = (Side::new(a, sa).unwrap(), Side::new(b, sb).unwrap());
-        between(&side_a, &side_b, [&Domains::new(), &Domains::new()], None).unwrap()
+        between(
+            &side_a,
+            &side_b,
+            [&Domains::new(), &Domains::new()],
+            None,
+            true,
+        )
+        .unwrap()
     }
 
     fn is_meshed(b: &Brep) -> bool {
@@ -2295,7 +2489,7 @@ mod tests {
         for b in [&plain, &bored] {
             // Meshed and asked of rays, as `Nearest::solid` prepares a solid of no closed form:
             // the plain block has one, which it would answer from instead.
-            let nearest = Nearest::new(Side::new(b, &Selection::body(b)).unwrap()).unwrap();
+            let nearest = Nearest::new(Side::new(b, &Selection::body(b)).unwrap());
             assert!(nearest.by_rays);
             let bb = crate::measure::bbox(b);
             let n = 120;
@@ -2716,6 +2910,153 @@ mod tests {
         for b in [&drilled, &horn, &bitten] {
             assert!(Form::of(b, &Selection::body(b)).is_none());
         }
+    }
+
+    /// A disc of radius 0.5, 1.5 off a straight path of length 10, swept along it as it turns.
+    fn twisted(turns: f64) -> Brep {
+        use crate::{geom::BSpline, profile::Profile};
+        let ctrl = (0..4).map(|k| Vec3::Z * (10.0 * k as f64 / 3.0)).collect();
+        let knots = vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
+        let path = Curve::BSpline(BSpline::new(3, knots, ctrl).unwrap());
+        let disc = Profile::circle(Vec2::new(1.5, 0.0), 1.0);
+        let twist = std::f64::consts::TAU * turns;
+        crate::sweep::along_curve(&disc, &Frame::WORLD, &path, (0.0, 1.0), twist, "t").unwrap()
+    }
+
+    /// The search of spline faces' patches against the one seeded by a mesh of them, which
+    /// [`closest`] keeps: on whole walls and on trimmed ones, where the surface's own nearest point
+    /// is often off the face, for the solid, its boundary and a spline face alone, from points
+    /// round it, in it and on its axis.
+    #[test]
+    fn spline_faces_searched_by_their_patches_are_as_near_as_by_their_mesh() {
+        let frame = |o: [f64; 3], z: [f64; 3]| {
+            Frame::new(
+                Vec3::from_array(o),
+                Vec3::from_array(z),
+                Vec3::new(0.3, 0.2, -0.5),
+            )
+            .unwrap()
+        };
+        let egg = primitive::ellipsoid(
+            &frame([0.0; 3], [0.1, 0.2, 1.0]),
+            Vec3::new(3.0, 2.0, 1.5),
+            "e",
+        )
+        .unwrap();
+        let cube = primitive::block(
+            &frame([0.3, 0.2, -0.4], [0.3, 0.1, 1.0]),
+            Vec3::new(3.0, 3.0, 3.0),
+            "b",
+        )
+        .unwrap();
+        let drill = |o, z, r| primitive::cylinder(&frame(o, z), r, 10.0, "d").unwrap();
+        let wall = twisted(1.0);
+        let hole = drill([-4.0, 0.2, 5.1], [1.0, 0.03, 0.05], 0.2);
+        let bodies = [
+            boolean::difference(&egg, &cube).unwrap(),
+            boolean::difference(&cube, &egg).unwrap(),
+            boolean::difference(&egg, &drill([0.5, 0.3, -5.0], [0.05, 0.1, 1.0], 0.6)).unwrap(),
+            boolean::difference(&wall, &hole).unwrap(),
+            wall,
+        ];
+        let mut off_face = 0;
+        for (k, b) in bodies.iter().enumerate() {
+            let sheet = (b.face_ids())
+                .find(|&f| matches!(b.face(f).surface, Surface::Nurbs(_)))
+                .unwrap();
+            let Surface::Nurbs(surface) = &b.face(sheet).surface else {
+                unreachable!("a spline face was found")
+            };
+            let bb = crate::measure::bbox(b);
+            let mut lcg = Lcg(0x5eed_1187 + k as u64);
+            let mut points: Vec<Point3> = (0..120).map(|_| lcg.within(&bb, 0.2)).collect();
+            points.extend((0..12).map(|i| Vec3::Z * (bb.max.z * i as f64 / 11.0)));
+            for sel in [
+                Selection::body(b),
+                Selection::faces(b.face_ids()),
+                Selection::face(sheet),
+            ] {
+                let nearest = Nearest::of(b, &sel).unwrap();
+                for &p in &points {
+                    let got = nearest.to(p).unwrap();
+                    let mut point = Brep::new();
+                    let v = point.add_vertex(p);
+                    let want = closest(&point, &Selection::vertex(v), b, &sel).unwrap();
+                    assert!(
+                        (got.distance - want.distance).abs() <= 2.0 * tol::LINEAR,
+                        "body {k}, {sel:?}, {p:?}: {got:?} for {want:?}"
+                    );
+                    assert!((got.on_a.dist(got.on_b) - got.distance).abs() <= 1e-12);
+                    let whole = surface.nearest(p).0;
+                    off_face += usize::from(sel.faces == [sheet] && whole < want.distance - 1e-3);
+                }
+                assert!(nearest.sheets.iter().all(|s| s.meshed.get().is_none()));
+            }
+        }
+        assert!(off_face > 50, "{off_face} nearer the surface than its face");
+    }
+
+    /// From the middle of an egg about its long axis its whole equator is equally near, and where a
+    /// slab has cut the equator out, no point of it is on a face: the nearest of each cap is its
+    /// rim, whether its patches are searched or, as where that search gives up, a mesh of it. The
+    /// egg's section at height 0.3 is a circle of squared radius 1 - 0.01, which the boolean keeps
+    /// as a fitted curve, to the tolerance.
+    #[test]
+    fn a_cap_is_as_near_by_its_mesh_as_by_its_patches() {
+        let egg = primitive::ellipsoid(&Frame::WORLD, Vec3::new(1.0, 1.0, 3.0), "e").unwrap();
+        let caps = boolean::difference(&egg, &block([-2.0, -2.0, -0.3], [4.0, 4.0, 0.6])).unwrap();
+        let p = Vec3::ZERO;
+        let mut point = Brep::new();
+        let v = point.add_vertex(p);
+        let point = Side::new(&point, &Selection::vertex(v)).unwrap();
+        let want = (0.99f64 + 0.09).sqrt();
+        let nearest = Nearest::boundary(&caps).unwrap();
+        assert!(nearest.sheets.len() >= 2);
+        for sheet in &nearest.sheets {
+            let alone = Nearest::of(&caps, &Selection::face(sheet.face)).unwrap();
+            let got = alone.to(p).unwrap();
+            assert!((got.distance - want).abs() <= tol::LINEAR, "{got:?}");
+            let (d, q) = sheet.nearer_by_mesh(&point, 2.0).unwrap().unwrap();
+            assert!((d - want).abs() <= tol::LINEAR, "{d} at {q:?}");
+            assert!((q.dist(p) - d).abs() <= 1e-12);
+            assert!(sheet.nearer_by_mesh(&point, 1.0).unwrap().is_none());
+            let side = sheet.meshed.get().unwrap().as_ref().unwrap();
+            let of_face = |x: &&Piece| x.entity() == Entity::Face(sheet.face);
+            assert!(side.mesh.pieces.iter().any(|x| of_face(&x)));
+        }
+    }
+
+    /// A wall of many turns is not meshed, and is as far from a point past its ends, or on its
+    /// axis, as the discs swept say: at height `z` the solid's section is the disc of radius 0.5
+    /// whose centre is 1.5 off the axis, so from the axis no section is nearer than 1, and the one
+    /// at the point's own height is that near.
+    #[test]
+    fn a_wall_of_many_turns_is_asked_for_its_nearest_point_with_no_mesh() {
+        let b = twisted(64.0);
+        let nearest = Nearest::solid(&b).unwrap();
+        for k in 0..50 {
+            let z = 0.1 + 9.8 * k as f64 / 49.0;
+            let got = nearest.to(Vec3::Z * z).unwrap();
+            assert!((got.distance - 1.0).abs() <= tol::LINEAR, "{z}: {got:?}");
+            assert!((got.on_b.z - z).abs() <= 1e-3, "{z}: {got:?}");
+            // Above the end, whose disc is centred on the x axis after whole turns.
+            let over = Vec3::new(1.2 + 0.6 * k as f64 / 49.0, 0.1, 10.0 + z);
+            let got = nearest.to(over).unwrap();
+            assert!((got.distance - z).abs() <= 1e-9, "{z}: {got:?}");
+        }
+        assert!(b.arena().seed.get().is_none(), "the whole arena meshed");
+        let side = nearest.side.as_ref().unwrap();
+        let wall = nearest.sheets[0].face;
+        assert_eq!(nearest.sheets.len(), 1);
+        assert!(nearest.sheets[0].meshed.get().is_none());
+        let pieces = &side.mesh.pieces;
+        let meshed = |f: FaceId| {
+            (pieces.iter())
+                .filter(|p| p.entity() == Entity::Face(f))
+                .count()
+        };
+        assert_eq!(meshed(wall), 0);
+        assert!(b.face_ids().filter(|&f| f != wall).all(|f| meshed(f) > 0));
     }
 
     #[test]

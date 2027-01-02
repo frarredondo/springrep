@@ -1178,10 +1178,10 @@ of a closed shell sum to zero, the volume sign is the sum of the memoed shares m
 An arena also keeps what queries derive from the whole of it: the mesh that seeds
 [`distance`](../src/distance.rs), the cells where [`rays`](../src/rays.rs) start their search under
 a box tree (a face's box, its patches' boxes or that mesh's triangles) with the regions of a solid
-proved convex, and the mesh pieces and box tree of every solid and of every face. A `clone` shares
-them. Any method that adds an entity, or changes one's geometry, tolerance or place in the topology,
-drops them (`transform` and `transform_similar` among them), so nothing kept outlives the geometry
-it was made from.
+proved convex, and the mesh pieces and box tree of every solid and of every face, with and without
+the faces on spline surfaces. A `clone` shares them. Any method that adds an entity, or changes
+one's geometry, tolerance or place in the topology, drops them (`transform` and `transform_similar`
+among them), so nothing kept outlives the geometry it was made from.
 
 [`unify`](../src/boolean/unify.rs) runs step 4's merge and sewing on any valid solid, so faces no
 boolean made (an imported file's coplanar triangles) merge as a boolean's do. A solid with nothing
@@ -3483,6 +3483,20 @@ face's edges, and a solid wholly inside another, by its winding number in the ot
 zero. Before either side is meshed, a vertex of one side or the middle of one of its edges that a
 solid of the other holds, farther than the tolerance from the surface of every face whose box
 reaches it, is a point of both: the distance is zero, and no mesh is made.
+
+`distance::Nearest` asks a point's distance from one arena many times, and meshes none of its faces
+on spline surfaces: the mesh of a wall twisted 128 turns took a gigabyte. The rest, those faces'
+edges among it, is searched as above, and gives a distance `d`. A spline face has a nearer point
+only where a box of its surface's Bézier patches, which hold the surface, comes within `d`. The
+surface's own nearest point, which its projection finds with a certificate (above; on a wall of many
+turns, in one of them), is then the face's if the face holds it, and where that is no nearer than
+`d` neither is the face. Where it is nearer but off the face, the face's nearest point is on its
+boundary, which its edges cover, or is another stationary point of the distance inside it. The same
+branch and bound finds that one (`NurbsSurface::nearest_held`): it takes a point for the nearest only
+where the face's loops enclose its parameters, and starts from `d`, so it sets aside every patch no
+nearer. Each certificate is good to the tolerance, so the distance is within it of the least. That
+search has a budget, thousands of pieces and a few for each patch in reach, and only where it runs
+out is that one face meshed and searched like any other.
 
 A whole arena that is one solid of a closed form is not meshed at all where the answer has a closed
 form. A ball, a ring torus (every face on one torus whose tube stays clear of its axis, which

@@ -4277,7 +4277,64 @@ impl NurbsSurface {
 
     /// The parameters of the surface point nearest `p`, periodic parameters in the knot domain.
     pub fn project(&self, p: Point3) -> Vec2 {
-        self.bounded(p, self.seeded(p)).1
+        self.nearest(p).1
+    }
+
+    /// [`NurbsSurface::project`] with the distance: no point of the surface is nearer `p` by more
+    /// than the tolerance.
+    pub(crate) fn nearest(&self, p: Point3) -> (f64, Vec2) {
+        self.bounded(p, self.seeded(p))
+    }
+
+    /// The point nearest `p`, to within the tolerance, of those whose parameters `holds` takes and
+    /// that are nearer than `reach` by more than the tolerance, as its distance and parameters, or
+    /// `None` where there is none: [`NurbsSurface::bounded`]'s search, which takes a point for the
+    /// nearest only where `holds` does. `holds` is a part of the surface, a face's inside, and a
+    /// nearest point on the part's boundary is the caller's to know: inside it, the nearest is a
+    /// stationary point of the distance, or a corner or a stationary point along a line the
+    /// surface kinks or ends on, and the search finds every one nearer than the nearest it has.
+    /// It takes none outside the box `window`, so no patch wholly outside it is searched.
+    ///
+    /// An error where the search stops with pieces unsettled, past [`HELD_BUDGET`] of them and a few
+    /// for each patch in reach.
+    pub(crate) fn nearest_held(
+        &self,
+        p: Point3,
+        reach: f64,
+        window: (Vec2, Vec2),
+        holds: &dyn Fn(Vec2) -> bool,
+    ) -> std::result::Result<Option<(f64, Vec2)>, Unsettled> {
+        self.held_within(p, reach, window, holds, |patches| HELD_BUDGET + 4 * patches)
+    }
+
+    /// [`NurbsSurface::nearest_held`] with a budget of pieces for the number of patches in reach.
+    fn held_within(
+        &self,
+        p: Point3,
+        reach: f64,
+        (lo, hi): (Vec2, Vec2),
+        holds: &dyn Fn(Vec2) -> bool,
+        budget: impl Fn(usize) -> usize,
+    ) -> std::result::Result<Option<(f64, Vec2)>, Unsettled> {
+        let none = Vec2::new(f64::NAN, f64::NAN);
+        // As [`NurbsSurface::bounded`]'s, of a reach that may have no end.
+        let size = if reach.is_finite() { reach } else { 0.0 };
+        let margin = tol::LINEAR.max(1e-12 * (p.norm() + size));
+        if reach <= margin {
+            return Ok(None);
+        }
+        let patches = self.patches();
+        let mut near = self.patches_near(p, reach - margin);
+        near.retain(|&k| {
+            let q = &patches[k];
+            q.lo.x <= hi.x && q.hi.x >= lo.x && q.lo.y <= hi.y && q.hi.y >= lo.y
+        });
+        let held = Some((holds, budget(near.len())));
+        let (bound, _) = self.bound_over(p, (reach, none), margin, &near, None, held, false);
+        if bound.unsettled {
+            return Err(Unsettled);
+        }
+        Ok((!bound.best.1.x.is_nan()).then_some(bound.best))
     }
 
     /// The nearest point to `p` that searches from the seeds nearest it find, as its distance and
@@ -4375,66 +4432,94 @@ impl NurbsSurface {
         if best.0 <= margin {
             return best;
         }
-        let mut near = Vec::new();
-        self.patch_tree()
-            .within(&Aabb { min: p, max: p }, best.0 - margin, &mut near);
+        let near = self.patches_near(p, best.0 - margin);
         if near.is_empty() {
             return best;
         }
-        let patches = self.patches();
-        let gap = |k: usize| box_gap2(&patches[k].bbox, p);
-        near.sort_by(|&a, &b| gap(a).total_cmp(&gap(b)));
-        let search = |check_boxes: bool| {
-            let mut skipped = 0;
-            let mut bound = Bound {
-                s: self,
-                p,
-                best,
-                margin,
-                enough: within.unwrap_or(f64::NEG_INFINITY),
-                looked: 0,
-                kinks: self
-                    .kept
-                    .kinks
-                    .get_or_init(|| [self.kinks(true), self.kinks(false)]),
-            };
-            for &k in &near {
-                if bound.best.0 <= bound.enough {
-                    break;
-                }
-                if gap(k).sqrt() <= bound.reach() {
-                    let bz = &self.beziers()[k];
-                    // The restricted Bézier hull can be much tighter than
-                    // the knot span's hull. Use the same rejection as piece
-                    // before forming the distance and gradient polynomials.
-                    if check_boxes && box_gap2(&bz.bbox(), p).sqrt() > bound.reach() {
-                        skipped += 1;
-                        continue;
-                    }
-                    let nets = self.bound_nets(k);
-                    // The squared distance's bound first, before the rest is worked out.
-                    let qq = nets.at(&nets.qq, p);
-                    let m = bound.reach();
-                    let far =
-                        qq.c.iter()
-                            .zip(&nets.qq[4].c)
-                            .all(|(a, w)| a - m * m * w > 0.0);
-                    if !far {
-                        bound.piece(Piece::of(bz, &nets, qq, p), 0);
-                    }
-                }
-            }
-            (bound.best, bound.looked, skipped)
-        };
-        let (answer, looked, skipped) = search(patches.len() > BOUND_KEPT);
+        let check_boxes = self.patches().len() > BOUND_KEPT;
+        let (bound, skipped) = self.bound_over(p, best, margin, &near, within, None, check_boxes);
         // A rejected box would have counted once if the distance
         // polynomial had not already excluded it. When even that upper
         // bound can affect subdivision, count in the original order.
-        if skipped > 0 && looked + skipped >= BOUND_BUDGET {
-            search(false).0
+        if skipped > 0 && bound.looked + skipped >= BOUND_BUDGET {
+            self.bound_over(p, best, margin, &near, within, None, false)
+                .0
+                .best
         } else {
-            answer
+            bound.best
         }
+    }
+
+    /// The patches whose boxes come within `reach` of `p`, nearest first.
+    fn patches_near(&self, p: Point3, reach: f64) -> Vec<usize> {
+        let mut near = Vec::new();
+        self.patch_tree()
+            .within(&Aabb { min: p, max: p }, reach, &mut near);
+        let patches = self.patches();
+        let gap = |k: usize| box_gap2(&patches[k].bbox, p);
+        near.sort_by(|&a, &b| gap(a).total_cmp(&gap(b)));
+        near
+    }
+
+    /// The search of patches `near` for a point nearer `p` than `best` by more than `margin`, of
+    /// those `held` takes where given, with its budget of pieces, which stops at once within
+    /// `within`; and how many patches it set aside by the boxes of their own control points, where
+    /// `check_boxes` has it do so.
+    #[allow(clippy::too_many_arguments)]
+    fn bound_over<'a>(
+        &'a self,
+        p: Point3,
+        best: (f64, Vec2),
+        margin: f64,
+        near: &[usize],
+        within: Option<f64>,
+        held: Option<Held<'a>>,
+        check_boxes: bool,
+    ) -> (Bound<'a>, usize) {
+        let patches = self.patches();
+        let mut skipped = 0;
+        let mut bound = Bound {
+            s: self,
+            p,
+            best,
+            margin,
+            enough: within.unwrap_or(f64::NEG_INFINITY),
+            looked: 0,
+            holds: held.map(|h| h.0),
+            budget: held.map_or(BOUND_BUDGET, |h| h.1),
+            unsettled: false,
+            kinks: self
+                .kept
+                .kinks
+                .get_or_init(|| [self.kinks(true), self.kinks(false)]),
+        };
+        for &k in near {
+            if bound.best.0 <= bound.enough {
+                break;
+            }
+            if box_gap2(&patches[k].bbox, p).sqrt() <= bound.reach() {
+                let bz = &self.beziers()[k];
+                // The restricted Bézier hull can be much tighter than
+                // the knot span's hull. Use the same rejection as piece
+                // before forming the distance and gradient polynomials.
+                if check_boxes && box_gap2(&bz.bbox(), p).sqrt() > bound.reach() {
+                    skipped += 1;
+                    continue;
+                }
+                let nets = self.bound_nets(k);
+                // The squared distance's bound first, before the rest is worked out.
+                let qq = nets.at(&nets.qq, p);
+                let m = bound.reach();
+                let far =
+                    qq.c.iter()
+                        .zip(&nets.qq[4].c)
+                        .all(|(a, w)| a - m * m * w > 0.0);
+                if !far {
+                    bound.piece(Piece::of(bz, &nets, qq, p), 0);
+                }
+            }
+        }
+        (bound, skipped)
     }
 
     /// The point-independent polynomials of patch `k` of [`NurbsSurface::beziers`].
@@ -4619,6 +4704,16 @@ const BOUND_DEPTH: usize = 64;
 /// Pieces [`NurbsSurface::bounded`] looks at in one projection before it takes the rest as
 /// settled by their corners.
 const BOUND_BUDGET: usize = 1 << 14;
+
+/// Pieces [`NurbsSurface::nearest_held`] looks at, past a few for each patch, before it gives up.
+const HELD_BUDGET: usize = 1 << 12;
+
+/// The parameters a search may take a point at, and the pieces it may look at.
+type Held<'a> = (&'a dyn Fn(Vec2) -> bool, usize);
+
+/// [`NurbsSurface::nearest_held`] stopped with pieces it had not settled.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Unsettled;
 
 /// The most Bézier patches a surface keeps all visited bounds for.
 const BOUND_KEPT: usize = 1 << 16;
@@ -4824,6 +4919,12 @@ struct Bound<'a> {
     /// A distance the search stops at once it has a point that near.
     enough: f64,
     looked: usize,
+    /// The parameters a point may have to be the nearest, where not all may.
+    holds: Option<&'a dyn Fn(Vec2) -> bool>,
+    /// The pieces to look at before those not settled are taken as settled by their corners.
+    budget: usize,
+    /// Whether the budget ran out on a piece not settled.
+    unsettled: bool,
     /// [`NurbsSurface::kinks`] along u and along v.
     kinks: &'a [Vec<f64>; 2],
 }
@@ -4839,9 +4940,14 @@ impl Bound<'_> {
     /// gave wherever it was right.
     fn offer(&mut self, uv: Vec2) {
         let d = self.s.eval(uv.x, uv.y).dist(self.p);
-        if d < self.best.0 - self.margin {
+        if d < self.best.0 - self.margin && self.may_take(uv) {
             self.best = (d, uv);
         }
+    }
+
+    /// Whether the point at `uv` may be the nearest.
+    fn may_take(&self, uv: Vec2) -> bool {
+        self.holds.is_none_or(|holds| holds(uv))
     }
 
     /// Searches `pc`, at `depth` halvings into its patch.
@@ -4860,7 +4966,10 @@ impl Bound<'_> {
             let d = pc.point(i, j).dist(self.p);
             if d < self.best.0 - self.margin {
                 let st = Vec2::new(f64::from(u8::from(i > 0)), f64::from(u8::from(j > 0)));
-                self.best = (d, pc.at(st));
+                let uv = pc.at(st);
+                if self.may_take(uv) {
+                    self.best = (d, uv);
+                }
             }
         }
         let m = self.reach();
@@ -4877,11 +4986,11 @@ impl Bound<'_> {
         let [gu, gv] = &pc.grad;
         let settled = (gu.clear_of_zero() || gv.clear_of_zero() || self.inside(&pc, gu, gv))
             && (0..4).all(|side| self.side(&pc, gu, gv, side));
-        if settled
-            || (bb.max - bb.min).norm() <= self.margin
-            || depth >= BOUND_DEPTH
-            || self.looked >= BOUND_BUDGET
-        {
+        if settled || (bb.max - bb.min).norm() <= self.margin || depth >= BOUND_DEPTH {
+            return;
+        }
+        if self.looked >= self.budget {
+            self.unsettled = true;
             return;
         }
         let [a, b] = pc.halves(pc.longer_along_u());
@@ -5351,6 +5460,94 @@ pub(crate) mod tests {
                 assert_eq!(bits3(&[at]), bits3(&want[..1]), "point at {u}, {v}");
             }
         }
+    }
+
+    /// The nearest point of a part of a bumpy sheet: of the points a fine grid has in the part,
+    /// and the part's boundary left out, none is nearer by more than the tolerance; where the
+    /// search has one, it lies in the part. The part is a disc of parameters or the sheet but for
+    /// that disc, so the sheet's own nearest point is often in the other.
+    #[test]
+    fn the_nearest_point_a_part_of_a_surface_holds_is_found_past_nearer_ones_it_does_not() {
+        let n = 8;
+        let ctrl = (0..n * n)
+            .map(|k| {
+                let (i, j) = (k / n, k % n);
+                let z = ((i * 7 + j * 5) % 11) as f64 / 11.0;
+                Vec3::new(i as f64, j as f64, 2.0 * z)
+            })
+            .collect();
+        let knots = || {
+            let inner = (1..n - 3).map(|k| k as f64);
+            let end = (n - 3) as f64;
+            [0.0; 4].into_iter().chain(inner).chain([end; 4]).collect()
+        };
+        let s = NurbsSurface::new((3, 3), (knots(), knots()), (n, n), ctrl, None).unwrap();
+        let (_, (_, end)) = s.domain();
+        let fine = 160;
+        let grid: Vec<(Vec2, Point3)> = (0..=fine * fine)
+            .map(|k| {
+                let uv = Vec2::new((k / fine) as f64, (k % fine) as f64) * (end / fine as f64);
+                (uv, s.eval(uv.x, uv.y))
+            })
+            .collect();
+        let middle = Vec2::new(0.45, 0.55) * end;
+        let (mut past, mut none) = (0, 0);
+        for k in 0..120 {
+            let h = |base: f64| (k as f64 * base).fract();
+            let p = Vec3::new(
+                9.0 * h(0.618_033_988_75) - 1.0,
+                9.0 * h(0.414_213_562_37) - 1.0,
+                5.0 * h(0.732_050_807_57) - 1.5,
+            );
+            for outside in [false, true] {
+                let holds = |uv: Vec2| (uv.dist(middle) > 0.25 * end) == outside;
+                let reach = 2.5;
+                let all = Vec2::new(f64::INFINITY, f64::INFINITY);
+                let found = s.nearest_held(p, reach, (-all, all), &holds).unwrap();
+                let d = found.map_or(reach, |(d, uv)| {
+                    assert!(holds(uv));
+                    assert!((s.eval(uv.x, uv.y).dist(p) - d).abs() <= 1e-12);
+                    d
+                });
+                // A stationary point of the distance is as near as any about it, so a point of the
+                // grid is no nearer unless the part's boundary passes beside it.
+                let by_edge = grid
+                    .iter()
+                    .filter(|(uv, _)| (uv.dist(middle) - 0.25 * end).abs() <= 0.02 * end)
+                    .map(|(_, q)| q.dist(p))
+                    .fold(f64::INFINITY, f64::min);
+                let sampled = (grid.iter().filter(|(uv, _)| holds(*uv)))
+                    .map(|(_, q)| q.dist(p))
+                    .fold(f64::INFINITY, f64::min);
+                assert!(
+                    d <= sampled.max(0.0) + tol::LINEAR || by_edge <= sampled,
+                    "{p:?}, outside {outside}: {d} for {sampled}"
+                );
+                past += usize::from(found.is_some() && s.nearest(p).0 < d - 1e-3);
+                none += usize::from(found.is_none());
+            }
+        }
+        assert!(
+            past >= 10 && none >= 10,
+            "{past} past a nearer one, {none} none"
+        );
+    }
+
+    /// With no point of an egg it may take, a search finds none, and one cut short says that it has
+    /// not settled it: from the egg's middle every point of its equator is equally near.
+    #[test]
+    fn a_search_cut_short_says_it_is_not_settled() {
+        use crate::{geom::Surface, math::Frame, primitive};
+        let egg = primitive::ellipsoid(&Frame::WORLD, Vec3::new(1.0, 1.0, 3.0), "e").unwrap();
+        let Surface::Nurbs(s) = &egg.face(egg.face_ids().next().unwrap()).surface else {
+            unreachable!("an egg's skin is a spline")
+        };
+        let end = Vec2::new(f64::INFINITY, f64::INFINITY);
+        let off = Vec3::new(0.1, 0.2, 0.3);
+        let whole = s.nearest_held(off, 4.0, (-end, end), &|_| false);
+        assert!(matches!(whole, Ok(None)));
+        let cut = s.held_within(Vec3::ZERO, 2.0, (-end, end), &|_| false, |_| 1);
+        assert!(matches!(cut, Err(Unsettled)));
     }
 
     #[test]

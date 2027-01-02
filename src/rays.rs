@@ -393,6 +393,20 @@ impl Seeds {
     }
 }
 
+/// Each face's trimmed domain, made when a ray or a point first asks about the face and kept in the
+/// arena's memo, which every copy of the arena shares, on any thread, until the arena changes and
+/// drops it: a face's domain is a function of the arena alone.
+fn domains(b: &Brep) -> &[OnceLock<Frozen>] {
+    b.arena()
+        .domains
+        .get_or_init(|| b.face_ids().map(|_| OnceLock::new()).collect())
+}
+
+/// Face `f`'s trimmed domain, as [`domains`] keeps it.
+pub(crate) fn domain(b: &Brep, f: FaceId) -> &Frozen {
+    domains(b)[f.index()].get_or_init(|| face_domain(b, f).frozen())
+}
+
 /// Whether [`face_box_exact`] bounds face `f`: where `f` lies on a plane, cylinder, cone or
 /// sphere, a torus or a spline surface. A line meets all but the last in closed form, so a box
 /// seeds a ray's search of them as well as a mesh would.
@@ -540,16 +554,6 @@ impl<'a> Rays<'a> {
         })
     }
 
-    /// Each face's trimmed domain, made when a ray or a point first asks about the face and kept
-    /// in the arena's memo, which every copy of the arena shares, on any thread, until the arena
-    /// changes and drops it: a face's domain is a function of the arena alone.
-    fn domains(&self) -> &'a [OnceLock<Frozen>] {
-        let b = self.b;
-        b.arena()
-            .domains
-            .get_or_init(|| b.face_ids().map(|_| OnceLock::new()).collect())
-    }
-
     /// The regions of a convex solid's faces, proved once for the arena's seeds.
     fn convex(&self) -> Option<&Convex> {
         self.convex
@@ -564,7 +568,7 @@ impl<'a> Rays<'a> {
 
     /// Face `f`'s trimmed domain.
     pub(crate) fn domain(&self, f: FaceId) -> &'a Frozen {
-        self.domains()[f.index()].get_or_init(|| face_domain(self.b, f).frozen())
+        domain(self.b, f)
     }
 
     /// The regions of the solid's faces, where it is proved convex.
@@ -1993,8 +1997,7 @@ mod tests {
             (0.0, 200.0),
             |_| true,
         ));
-        let built_early = rays_early
-            .domains()
+        let built_early = domains(&stack_early)
             .iter()
             .filter(|d| d.get().is_some())
             .count();
@@ -2002,8 +2005,7 @@ mod tests {
         let rays_full = Rays::new(&stack_full).unwrap();
         let hits = rays_full.crossings(Point3::new(5.0, 5.0, -5.0), Vec3::Z, (0.0, 200.0));
         assert_eq!(hits.len(), 40);
-        let built_full = rays_full
-            .domains()
+        let built_full = domains(&stack_full)
             .iter()
             .filter(|d| d.get().is_some())
             .count();

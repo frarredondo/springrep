@@ -201,6 +201,11 @@ digit to tell that it is no sliver, which bounds on its areas now show.
 Rays on a solid with faces on spline surfaces are ready sooner: those faces are searched by the
 boxes of their patches, and no longer meshed as well.
 
+`distance::Nearest` no longer meshes faces on spline surfaces either, but searches their patches
+for the point nearest each point asked about. Preparing it for the disc twisted 128 times took
+1.2 GB and kept 950 MB; it now takes 2 MB. The distances are the same, to within the tolerance.
+Such a face is meshed only where the search of its patches runs on too long.
+
 ## 2.7.0
 
 STEP export now rotates non-slit `EDGE_LOOP`s that omit degenerate pole edges to

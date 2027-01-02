@@ -133,11 +133,12 @@ pub(crate) fn seed_mesh(b: &Brep) -> Result<Arc<SeedMesh>> {
 }
 
 /// Builds a seed mesh covering only `faces` of `b`, using the same seeding deflection ladder as
-/// [`seed_mesh`].
+/// [`seed_mesh`]. No other face is meshed: its triangles only say where to look, so nothing is lost
+/// where they do not fit a neighbour's.
 pub(crate) fn seed_mesh_faces(b: &Brep, faces: &[FaceId]) -> Result<(Mesh, MeshOptions)> {
     let mut err = None;
     for options in SEEDS.iter().map(|o| seeding(o, b)) {
-        match tessellate_faces(b, faces, &options) {
+        match Ctx::NONE.finish(tessellate_listed(&Ctx::NONE, b, faces, &options, false)) {
             Ok(mesh) => return Ok((mesh, options)),
             Err(e) => err = Some(e),
         }
@@ -403,7 +404,7 @@ pub(crate) mod twins {
         faces: &[FaceId],
         opt: &MeshOptions,
     ) -> Result<Mesh> {
-        ctx.finish(super::tessellate_listed(ctx, b, faces, opt))
+        ctx.finish(super::tessellate_listed(ctx, b, faces, opt, true))
     }
 }
 
@@ -444,8 +445,15 @@ pub(crate) fn tessellate_placed(
     Ok((mesh, placed))
 }
 
-/// [`tessellate_faces`] under `ctx`.
-fn tessellate_listed(ctx: &Ctx, b: &Brep, listed: &[FaceId], opt: &MeshOptions) -> Result<Mesh> {
+/// [`tessellate_faces`] under `ctx`. Where `joined` is false the mesh is not made to fit those of
+/// the faces round `listed`, whose meshes are then not made at all.
+fn tessellate_listed(
+    ctx: &Ctx,
+    b: &Brep,
+    listed: &[FaceId],
+    opt: &MeshOptions,
+    joined: bool,
+) -> Result<Mesh> {
     start(ctx, listed.len(), opt)?;
     let mut own = vec![false; b.face_count()];
     for &f in listed {
@@ -460,7 +468,11 @@ fn tessellate_listed(ctx: &Ctx, b: &Brep, listed: &[FaceId], opt: &MeshOptions) 
         return Ok(mesh);
     }
     let threads = if plain(b) { 1 } else { usize::MAX };
-    let mut near = faces_round(b, listed);
+    let mut near = if joined {
+        faces_round(b, listed)
+    } else {
+        listed.to_vec()
+    };
     let mut edges: Vec<EdgeId> = near.iter().flat_map(|&f| edges_of(b, f)).collect();
     edges.sort_unstable();
     edges.dedup();
@@ -475,7 +487,7 @@ fn tessellate_listed(ctx: &Ctx, b: &Brep, listed: &[FaceId], opt: &MeshOptions) 
     let mut meshes = mesh_faces(ctx, threads, b, opt, &samples, &mesh.positions, listed)?;
     // The faces round them that may draw a side of theirs too are meshed only to split it. One that
     // cannot be meshed is no error of theirs.
-    near.retain(|f| !own[f.index()]);
+    near.retain(|f| joined && !own[f.index()]);
     let near = sharing_sides(b, &meshes, &samples, near);
     let others = threads::map(threads, near.len(), |i| {
         ctx.poll()?;

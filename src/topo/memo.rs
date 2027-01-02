@@ -221,8 +221,8 @@ pub(crate) struct ArenaMemo {
     /// Each face's trimmed domain, for rays, made when a ray or a point first asks about the face.
     pub domains: OnceLock<Box<[OnceLock<crate::boolean::domain::Frozen>]>>,
     /// The mesh pieces of every solid, and of every face, for distances.
-    pub solids: OnceLock<Result<Arc<crate::distance::Meshed>>>,
-    pub faces: OnceLock<Result<Arc<crate::distance::Meshed>>>,
+    pub solids: crate::distance::KeptPieces,
+    pub faces: crate::distance::KeptPieces,
     /// The solid the arena is an affine image of, where [`crate::edit::affine`] built it so.
     pub preimage: OnceLock<crate::rays::Preimage>,
     /// `step::turns::within_turns` cut geometry and piece-to-source map, kept so repeated writes
