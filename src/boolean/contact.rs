@@ -427,6 +427,19 @@ pub(super) fn drop_sliding(
     });
 }
 
+/// Whether `p`, a point of both surfaces, belongs to their contact along `c`: they stay within the
+/// tolerance of each other all the way across from the curve to it. So they do within [`band`] of a
+/// curve they bend apart from, and farther from one they leave more slowly, as the fourth power of
+/// the distance.
+pub(super) fn shared(a: &Surface, b: &Surface, c: &Curve, range: (f64, f64), p: Point3) -> bool {
+    const PARTS: u32 = 8;
+    let q = c.eval(csi::curve_distance(c, range, p).1);
+    (0..PARTS).all(|k| {
+        let u = a.project(q.lerp(p, f64::from(k) / f64::from(PARTS)));
+        csi::signed_distance(b, a.eval(u.x, u.y)).abs() <= tol::LINEAR
+    })
+}
+
 /// How deep the surfaces pass through each other beside `q`, a point of a curve along `dir` where
 /// they meet without crossing; `None` where they cross there. The gap is read a step `h` off the
 /// curve each way, as [`band`] reads it.
@@ -704,6 +717,34 @@ mod tests {
         for y in [0.5, -2.0] {
             assert!(alone_at(&crossed, y), "{y}");
         }
+    }
+
+    #[test]
+    fn a_point_is_of_a_contact_as_far_as_the_surfaces_share_the_band_to_it() {
+        let axis = Curve::Line(crate::geom::Line {
+            origin: Vec3::ZERO,
+            dir: Vec3::Y,
+        });
+        let of = |s: &Surface, x: f64, y: f64| {
+            let p = Vec3::new(x, y, 0.0);
+            let both = [
+                shared(s, &floor(), &axis, (-3.0, 3.0), p),
+                shared(&floor(), s, &axis, (-3.0, 3.0), p),
+            ];
+            assert_eq!(both[0], both[1], "{x} {y}");
+            both[0]
+        };
+        // `z = x²` leaves the plane by the tolerance at its root.
+        let parabola = cubic([-1.0, 2.0], [0.0, 0.0, 1.0]);
+        let reach = tol::LINEAR.sqrt();
+        assert!(of(&parabola, 0.9 * reach, 1.0) && of(&parabola, -0.9 * reach, 0.0));
+        assert!(!of(&parabola, 1.3 * reach, 1.0));
+        // `z = x³` leaves it more slowly, by the tolerance at its cube root.
+        let cube = cubic([-1.0, 2.0], [1.0, 0.0, 0.0]);
+        let reach = tol::LINEAR.cbrt();
+        assert!(of(&cube, 0.9 * reach, 1.0) && !of(&cube, 1.3 * reach, 1.0));
+        // A branch of `z = x²·(x − 1)` along x = 1 lies on both, and is none of the contact.
+        assert!(!of(&cubic([-1.0, 2.0], [1.0, 0.0, -1.0]), 1.0, 0.0));
     }
 
     /// The seeds a boolean would lay over `s`, and those left beside its contact with the floor.

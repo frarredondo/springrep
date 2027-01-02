@@ -86,6 +86,12 @@ from the end of the next such curve, the two are joined there, and the vertex ta
 most 1e-5 mm, as its tolerance. Where the curve ends inside both faces with nothing that near, or
 with two vertices that near, the boolean is refused.
 
+Booleans no longer lose a cut between two faces that also touch along an edge lying on both, where
+the search for their meetings runs along that edge and comes out as no curve. All else it had found
+was dropped with it. Where that was a loop inside both faces, as round a hump that stands through the
+other face, the result kept the hump, or came back empty, and `check` passed it. The loop is now cut.
+Where the search fails on what may be another cut, the boolean is refused.
+
 `offset_faces` widens a hole until it breaks out through a side or into another hole,
 which leaves a notch or one opening. It was refused as a face moved past the face it
 meets. The hole may be blind, and may be anywhere in the part, but all of the part must

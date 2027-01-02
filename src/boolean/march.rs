@@ -1188,10 +1188,28 @@ fn max_step(region: &Aabb) -> f64 {
     (region.diagonal() / 40.).max(1e-6)
 }
 
+/// What a trace finds.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Found {
+    pub curves: Vec<SsiCurve>,
+    /// Where branches cross because the surfaces touch there.
+    pub points: Vec<Point3>,
+    /// The branches walked that no curve fits, each with why, the first met first.
+    pub lost: Vec<Lost>,
+}
+
+/// A branch that was walked and that no curve fits.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Lost {
+    pub points: Vec<Point3>,
+    pub why: Error,
+}
+
 /// Every branch of `a ∩ b` through the seeds, within `region`, and the points where branches
-/// cross because the surfaces touch there.
+/// cross because the surfaces touch there. The first branch that no curve fits is an error.
 ///
 /// It polls `ctx` before each seed, each crossing and each fit of the branches.
+#[cfg(test)]
 pub(crate) fn trace(
     ctx: &Ctx,
     a: &Surface,
@@ -1199,6 +1217,22 @@ pub(crate) fn trace(
     region: &Aabb,
     seeds: &[Point3],
 ) -> Result<(Vec<SsiCurve>, Vec<Point3>)> {
+    let mut found = trace_all(ctx, a, b, region, seeds)?;
+    if !found.lost.is_empty() {
+        return Err(found.lost.swap_remove(0).why);
+    }
+    Ok((found.curves, found.points))
+}
+
+/// Every branch of `a ∩ b` through the seeds, as [`trace`] finds them, those that no curve fits
+/// told apart from the rest rather than ending the trace.
+pub(super) fn trace_all(
+    ctx: &Ctx,
+    a: &Surface,
+    b: &Surface,
+    region: &Aabb,
+    seeds: &[Point3],
+) -> Result<Found> {
     trace_from(ctx, a, b, region, seeds, None)
 }
 
@@ -1209,7 +1243,7 @@ fn trace_from(
     region: &Aabb,
     seeds: &[Point3],
     prior: Option<(&[Branch], &[Point3])>,
-) -> Result<(Vec<SsiCurve>, Vec<Point3>)> {
+) -> Result<Found> {
     let seeded: Vec<(Point3, Option<UvPair>)> = seeds.iter().map(|&p| (p, None)).collect();
     let (mut branches, mut crossings) =
         walk_branches(ctx, a, b, region, &seeded, seeds, Walk::Traced, None)?;
@@ -1217,13 +1251,15 @@ fn trace_from(
         (a, b),
         (Surface::Nurbs(_), Surface::Torus(_)) | (Surface::Torus(_), Surface::Nurbs(_))
     );
+    let mut lost: Vec<Lost> = Vec::new();
     // A crossing found where the walk stalls in a band the surfaces share within the tolerance can
     // lie off the curve the walk was on, so no curve fits through both; the branch then ends where
     // the walk stopped, as it would have without the crossing.
+    let mut fits: Vec<SsiCurve> = Vec::new();
     loop {
         ctx.poll()?;
-        match fit_branches(a, b, &branches) {
-            Ok(out) => {
+        match fit_branches(a, b, &branches, &mut fits) {
+            Ok(()) => {
                 if let Some((previous, junctions)) = prior {
                     // Passing near a junction on a single arm does
                     // not preserve the crossing of two branches.
@@ -1272,9 +1308,13 @@ fn trace_from(
                         }
                     }
                 }
-                return Ok((out, crossings));
+                return Ok(Found {
+                    curves: fits,
+                    points: crossings,
+                    lost,
+                });
             }
-            Err((i, e)) => {
+            Err((i, mut e)) => {
                 let bad = std::mem::take(&mut branches[i].ends);
                 // A walk that leaves a known point of both surfaces and comes back to it within
                 // the tolerance found no curve: where a curve leaves a bounded surface at its
@@ -1295,6 +1335,7 @@ fn trace_from(
                     // the failed walk appeared to cover.
                     if retry && matches!(&e, Error::Numerical(_)) {
                         retry = false;
+                        fits.clear();
                         (branches, crossings) = walk_branches(
                             ctx,
                             a,
@@ -1310,11 +1351,25 @@ fn trace_from(
                     // The gap contour on the ring can be regular
                     // where the spline folds, and conversely. Walk
                     // the same seeds once on the other surface.
-                    if prior.is_none() && matches!(e, Error::Numerical(_)) && ring_patch(a, b) {
-                        return trace_from(ctx, b, a, region, seeds, Some((&branches, &crossings)));
+                    if prior.is_some() {
+                        return Err(e);
                     }
-                    return Err(e);
+                    if lost.is_empty() && matches!(e, Error::Numerical(_)) && ring_patch(a, b) {
+                        let again = Some((&branches[..], &crossings[..]));
+                        match trace_from(ctx, b, a, region, seeds, again) {
+                            Err(Error::Canceled) => return Err(Error::Canceled),
+                            Err(other) => e = other,
+                            found => return found,
+                        }
+                    }
+                    // The others are fitted without it.
+                    lost.push(Lost {
+                        points: branches.remove(i).points,
+                        why: e,
+                    });
+                    continue;
                 }
+                fits.clear();
                 let is_bad = |p: Point3| bad.iter().any(|q| q.dist(p) <= tol::LINEAR);
                 crossings.retain(|&c| !is_bad(c));
                 branches.retain(|br| br.from.is_none_or(|c| !is_bad(c)));
@@ -1660,14 +1715,15 @@ fn merge_crossings(
     kept
 }
 
-/// Each branch's fitted curve, or the index of the first branch that does not fit and why.
+/// Adds each branch's fitted curve to `out`, which holds those of the first ones already, or gives
+/// the index of the first branch that does not fit and why.
 fn fit_branches(
     a: &Surface,
     b: &Surface,
     branches: &[Branch],
-) -> std::result::Result<Vec<SsiCurve>, (usize, Error)> {
-    let mut out = Vec::new();
-    for (i, br) in branches.iter().enumerate() {
+    out: &mut Vec<SsiCurve>,
+) -> std::result::Result<(), (usize, Error)> {
+    for (i, br) in branches.iter().enumerate().skip(out.len()) {
         if br.closed && br.points.len() < 3 {
             return Err((
                 i,
@@ -1696,7 +1752,7 @@ fn fit_branches(
             tangent: false,
         });
     }
-    Ok(out)
+    Ok(())
 }
 
 #[cfg(test)]

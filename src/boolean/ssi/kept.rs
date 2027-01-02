@@ -13,7 +13,7 @@
 
 use std::sync::{Arc, MutexGuard, Weak};
 
-use super::SsiCurve;
+use super::Found;
 use crate::{
     Result,
     codec::{Codec, Writer},
@@ -23,7 +23,7 @@ use crate::{
 };
 
 /// What one trace returns.
-pub(super) type Traced = Result<(Vec<SsiCurve>, Vec<Point3>)>;
+pub(super) type Traced = Result<Found>;
 
 /// How many traces one face keeps: a boolean of two solids traces each face against a few faces
 /// of the other, and the next boolean of the same two traces them again. A face carried through a
@@ -355,19 +355,21 @@ pub(super) fn traced(
 /// Whether two traces' answers are the same to the last bit.
 #[cfg(test)]
 fn alike(x: &Traced, y: &Traced) -> bool {
-    let bits = |r: &(Vec<SsiCurve>, Vec<Point3>)| {
+    let bits = |r: &Found| {
         let mut w = Writer::default();
-        for c in &r.0 {
+        for c in &r.curves {
             c.curve.put(&mut w);
             c.range.put(&mut w);
             c.closed.put(&mut w);
             c.tangent.put(&mut w);
         }
-        r.1.put(&mut w);
+        r.points.put(&mut w);
         w.0
     };
     match (x, y) {
-        (Ok(x), Ok(y)) => x.0.len() == y.0.len() && bits(x) == bits(y),
+        (Ok(x), Ok(y)) => {
+            x.curves.len() == y.curves.len() && bits(x) == bits(y) && x.lost == y.lost
+        }
         (Err(x), Err(y)) => x == y,
         _ => false,
     }
@@ -597,7 +599,7 @@ mod tests {
         let was = hits();
         for _ in 0..2 {
             traced(Some(faces), &a, &b, &Aabb::EMPTY, &[], || {
-                Ok((vec![], vec![]))
+                Ok(Found::default())
             })
             .unwrap();
         }
@@ -723,9 +725,7 @@ mod tests {
             a: owner,
             b: partner,
         };
-        let _ = traced(Some(faces), &s, &s, &region, &[], || {
-            Ok((Vec::new(), Vec::new()))
-        });
+        let _ = traced(Some(faces), &s, &s, &region, &[], || Ok(Found::default()));
     }
 
     #[test]

@@ -22,6 +22,7 @@ mod kept;
 pub(crate) use kept::{Faces, Meetings};
 #[cfg(test)]
 pub(crate) use kept::{forget, kept};
+pub(super) use march::{Found, Lost};
 mod orbits;
 mod parallel_arc;
 pub(crate) use parallel_arc::rolled_contact;
@@ -889,23 +890,41 @@ pub(crate) fn intersect_in(
     region: &Aabb,
     seeds: &mut dyn FnMut() -> Vec<Point3>,
 ) -> Result<Ssi> {
+    let (found, mut lost) = intersect_all(ctx, faces, a, b, region, seeds)?;
+    if !lost.is_empty() {
+        return Err(lost.swap_remove(0).why);
+    }
+    Ok(found)
+}
+
+/// [`intersect_in`], with the branches that were walked and that no curve fits given beside the
+/// rest, rather than the first of them as an error.
+pub(super) fn intersect_all(
+    ctx: &Ctx,
+    faces: Option<Faces>,
+    a: &Surface,
+    b: &Surface,
+    region: &Aabb,
+    seeds: &mut dyn FnMut() -> Vec<Point3>,
+) -> Result<(Ssi, Vec<Lost>)> {
+    let all = |found| Ok((found, Vec::new()));
     if same_domain(a, b) {
-        return Ok(Ssi::Coincident);
+        return all(Ssi::Coincident);
     }
     if let Some(r) = closed_either_way(a, b, region, Fitted::Crossing) {
-        return Ok(r);
+        return all(r);
     }
     if let Some(r) = apex::intersect(a, b) {
-        return Ok(r);
+        return all(r);
     }
     if let (Surface::Cone(c), Surface::Cone(d)) = (a, b)
         && let Some(r) = apex::rays(c, d, region)
     {
-        return Ok(r);
+        return all(r);
     }
     let seeds = seeds();
     ctx.poll()?;
-    let (curves, points) = kept::traced(faces, a, b, region, &seeds, || {
+    let found = kept::traced(faces, a, b, region, &seeds, || {
         let mut remaining = std::borrow::Cow::Borrowed(seeds.as_slice());
         let (arcs, swap) = match (a, b) {
             (Surface::Nurbs(n), Surface::Nurbs(m)) => shared_iso::take(n, m, &mut remaining),
@@ -927,21 +946,21 @@ pub(crate) fn intersect_in(
         // At a corner the spline walk can turn back onto its seed
         // and refine to a single point. In that case trace the whole
         // pair on the cylinder with the same seeds.
-        let (mut curves, points) = match march::trace(ctx, first, second, region, &remaining) {
-            Err(crate::Error::Numerical(m))
-                if m == crate::geom::SHORT_BRANCH
-                    && matches!((first, second), (Surface::Nurbs(_), Surface::Cylinder(_))) =>
-            {
-                march::trace(ctx, second, first, region, &remaining)?
-            }
-            result => result?,
-        };
+        let mut found = march::trace_all(ctx, first, second, region, &remaining)?;
+        let short = |m: &str| m == crate::geom::SHORT_BRANCH;
+        if matches!(found.lost.first(), Some(Lost { why: crate::Error::Numerical(m), .. }) if short(m))
+            && matches!((first, second), (Surface::Nurbs(_), Surface::Cylinder(_)))
+        {
+            found = march::trace_all(ctx, second, first, region, &remaining)?;
+        }
+        let curves = &mut found.curves;
         curves.retain(|c| !sides.iter().any(|side| common_side::covers(side, c)));
         curves.extend(sides);
         curves.extend(arcs);
-        Ok((curves, points))
+        Ok(found)
     })?;
-    Ok(Ssi::Curves { curves, points })
+    let (curves, points) = (found.curves, found.points);
+    Ok((Ssi::Curves { curves, points }, found.lost))
 }
 
 /// The intersection of `a` and `b` within `region` where a closed form gives all of it outright:
