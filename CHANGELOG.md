@@ -177,6 +177,14 @@ Booleans no longer trace two faces along an edge where they only touch, as a fil
 flat face it runs out into do. The trace followed rounding for thousands of steps and was
 dropped. With this the fillet of a boss between two splines takes about 1 s.
 
+A plane cuts a sweep twisted more closely still. A walk along a loop the plane cuts from the wall
+stopped where the loop turns back at its ends too sharply to step round, and its other side, or the
+whole loop, could be left out. The boolean was then mostly refused, with an edge that "would be used
+by 1 faces", and now and then gave a solid without the loops: along the axis of a disc of radius 0.5
+turned about a path 1.5 from its centre, from about 0.005 mm a turn down. The two sides of such a
+loop now meet at its tips, and the cut is made down to about 0.0002 mm a turn. In some positions, and
+finer than that, it can still be refused.
+
 Measuring a closely twisted sweep, or asking which points it holds, no longer slows with its
 turns. For a disc twisted 128 times about a path 10 mm long, the first volume took 6 s and placing
 4096 points 32 s, 13 s and 1 GB of it on a mesh; they now take 0.03 s and 0.6 s. The side is one

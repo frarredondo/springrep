@@ -2060,12 +2060,12 @@ fn a_closely_twisted_disc_taken_in_common_with_a_block_round_it_is_itself() {
     assert!((a - area).abs() <= 1e-6 * area, "area {a} vs {area}");
 }
 
-// A disc of radius r, its centre d off z, is carried up z as it turns about it. A plane that holds
-// z cuts the tube once a half turn, in loops that run nearer those of the next turn than a quarter
-// of a step of the walk along them. Every second turn's were dropped as others traced again.
-#[test]
-fn a_plane_along_the_axis_of_a_closely_twisted_tube_cuts_every_turn() {
-    let (r, d, turns, pitch) = (0.5, 1.5, 3, 0.02);
+// A disc of radius r, its centre d off z, is carried up z by `pitch` a turn as it turns about it, and
+// cut by the plane x = 0, which holds z. The cut's area is compared to `within` of its own, and the
+// volumes of the two sides with half the tube's each: over a whole turn the disc is as long on either
+// side.
+fn cut_twisted_tube_along_its_axis(turns: u32, pitch: f64, within: f64) {
+    let (r, d) = (0.5, 1.5);
     let height = f64::from(turns) * pitch;
     let path = Curve::Line(Line {
         origin: Vec3::ZERO,
@@ -2087,7 +2087,7 @@ fn a_plane_along_the_axis_of_a_closely_twisted_tube_cuts_every_turn() {
     }
     let area = height * r * r / d * sum;
     let got = measure::section_area(&tube, o, Vec3::X).unwrap();
-    assert!((got - area).abs() <= 1e-5 * area, "area {got} vs {area}");
+    assert!((got - area).abs() <= within * area, "area {got} vs {area}");
 
     let half = 0.5 * PI * r * r * height;
     let (above, below) = boolean::split(&tube, o, Vec3::X).unwrap();
@@ -2097,4 +2097,20 @@ fn a_plane_along_the_axis_of_a_closely_twisted_tube_cuts_every_turn() {
         let v = measure::volume(part);
         assert!((v - half).abs() <= 1e-6 * half, "volume {v} vs {half}");
     }
+}
+
+// The plane cuts the tube once a half turn, in loops that run nearer those of the next turn than a
+// quarter of a step of the walk along them. Every second turn's were dropped as others traced again.
+#[test]
+fn a_plane_along_the_axis_of_a_closely_twisted_tube_cuts_every_turn() {
+    cut_twisted_tube_along_its_axis(3, 0.02, 1e-5);
+}
+
+// Each loop comes round its ends, at r from the disc's centre, on a radius of pitch²/(4π²·3) or half
+// that: here 8e-8, less than the tolerance, though the loop is 3e-4 wide and 1.2e-3 from the next.
+// The walk along it stopped there and left its other side out, and the cut was refused. An outline
+// 3e-4 wide and placed to half the tolerance holds its area to about 2e-4 of it.
+#[test]
+fn a_plane_cuts_a_twisted_tube_in_loops_with_ends_sharper_than_the_tolerance() {
+    cut_twisted_tube_along_its_axis(3, 0.003, 5e-5);
 }

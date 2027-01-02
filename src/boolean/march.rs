@@ -1007,6 +1007,33 @@ fn walk(
     // the other way stalls there too: the point ends both, as a crossing does, and becomes their
     // vertex.
     let at_fold = super::arrange::folded(a, uv.0) || super::arrange::folded(b, uv.1);
+
+    // Where the curve instead comes round a tip there, too sharp to step round, and runs back along
+    // the fold's other flank, the two flanks meet at the tip itself. A walk that starts on the tip
+    // has nowhere to go.
+    if kind.traced()
+        && stalled
+        && at_fold
+        && end.is_none()
+        && onto.is_none()
+        && let Some((flanks, tip)) = fold_tip(a, b, (p, uv), h_max)
+    {
+        if pts.len() == 1 && p.dist(tip.at.0) <= tol::LINEAR {
+            return (pts, false, None);
+        }
+        let side = &tip.flanks[flanks.flank(&tip, uv)];
+        let short = p.dist(tip.at.0) - tol::LINEAR;
+        let rest = side.iter().filter(|x| {
+            let d = x.0.dist(tip.at.0);
+            d > tol::LINEAR && d < short
+        });
+        pts.extend(rest.rev());
+        if p.dist(tip.at.0) <= tol::LINEAR {
+            pts.pop();
+        }
+        pts.push(tip.at);
+        return (pts, false, Some(tip.at.0));
+    }
     let end = end.or((stalled && at_fold && onto.is_none() && pts.len() > 1).then_some(p));
     // A trace that stalls at a line along which a spline surface creases, where the surface's
     // normal turns, and the curve's tangent with it, by more than a step may, ends on the line
@@ -1098,7 +1125,13 @@ fn stalled_onto(
                 || super::arrange::folded(a, ua)
                 || super::arrange::folded(b, ub)
         })
-        .filter(|&q| (1..4).all(|k| on_both(p.lerp(q, k as f64 / 4.0)) <= 0.5 * tol::LINEAR))
+        // Not at even parts of the chord alone: the turns of a twisted sheet pass it evenly spaced.
+        .filter(|&q| {
+            let parts = [0.25, 0.382, 0.5, 0.618, 0.75];
+            parts
+                .iter()
+                .all(|&f| on_both(p.lerp(q, f)) <= 0.5 * tol::LINEAR)
+        })
         .max_by(|x, y| (*x - p).dot(t).total_cmp(&(*y - p).dot(t)))
 }
 
@@ -1112,6 +1145,232 @@ fn sharp(s: &Surface, uv: Vec2) -> bool {
             let u = uv.x + std::f64::consts::FRAC_PI_2 * k as f64;
             s.normal(uv.x, uv.y).cross(s.normal(u, uv.y)).norm() > tol::TANGENT
         })
+}
+
+/// The intersection of `a` and `b` followed in the parameters of the one of them that folds, where
+/// it stays regular however sharply the curve turns in space: along a fold's two flanks it runs out
+/// and back with a tip between them that can be far narrower than the tolerance, and a step taken
+/// in space lands on either flank.
+struct Flanks<'a> {
+    sheet: &'a Surface,
+    other: &'a Surface,
+    /// Whether the sheet is `b`.
+    swapped: bool,
+    sides: (Vec2, Vec2),
+}
+
+/// A tip of the intersection at a fold, and its two flanks: points of each out from the tip.
+struct Tip {
+    at: (Point3, UvPair),
+    flanks: [Vec<(Point3, UvPair)>; 2],
+}
+
+impl<'a> Flanks<'a> {
+    fn at(a: &'a Surface, b: &'a Surface, uv: UvPair) -> Option<Self> {
+        [(a, b, uv.0, false), (b, a, uv.1, true)]
+            .into_iter()
+            .find_map(|(sheet, other, at, swapped)| {
+                let Surface::Nurbs(n) = sheet else {
+                    return None;
+                };
+                let ((u0, u1), (v0, v1)) = n.domain();
+                super::arrange::folded(sheet, at).then_some(Flanks {
+                    sheet,
+                    other,
+                    swapped,
+                    sides: (Vec2::new(u0, v0), Vec2::new(u1 - u0, v1 - v0)),
+                })
+            })
+    }
+
+    /// `uv` with the sheet's parameters first, or back in the order of `a` and `b`.
+    fn order(&self, (x, y): UvPair) -> UvPair {
+        if self.swapped { (y, x) } else { (x, y) }
+    }
+
+    /// From `x` to `y` in the sheet's parameters, each over the length of its range.
+    fn apart(&self, x: UvPair, y: UvPair) -> Vec2 {
+        let d = self.order(y).0 - self.order(x).0;
+        let turns = |d: f64, per: Option<f64>| per.map_or(d, |p| d - (d / p).round() * p);
+        Vec2::new(
+            turns(d.x, self.sheet.u_period()) / self.sides.1.x,
+            turns(d.y, self.sheet.v_period()) / self.sides.1.y,
+        )
+    }
+
+    /// Whether the point with parameters `uv` lies on the branch `br`: whether it is beside the
+    /// chord of `br` nearest it in the sheet's parameters, and the intersection, followed toward it
+    /// from that chord's nearer end, comes to it within the chord's length. Followed farther, one
+    /// flank of a fold leads round its tip onto the other.
+    fn on_branch(&self, uv: UvPair, br: &Branch) -> bool {
+        let n = br.uvs.len();
+        let feet = (0..if br.closed { n } else { n - 1 }).map(|i| {
+            let (x, y) = (br.uvs[i], br.uvs[(i + 1) % n]);
+            let (d, e) = (self.apart(x, y), self.apart(x, uv));
+            let t = (e.dot(d) / d.dot(d).max(f64::MIN_POSITIVE)).clamp(0.0, 1.0);
+            ((e - d * t).norm(), if t < 0.5 { x } else { y }, d.norm())
+        });
+        let Some((off, mut at, chord)) = feet.min_by(|x, y| x.0.total_cmp(&y.0)) else {
+            return false;
+        };
+        if off > 0.25 * chord {
+            return false;
+        }
+        let mut left = chord;
+        while left > 0.0 {
+            let gap = self.apart(at, uv);
+            if gap.norm() <= 1e-9 {
+                return true;
+            }
+            let way = self.way(at).0;
+            let way = Vec2::new(way.x / self.sides.1.x, way.y / self.sides.1.y);
+            let t = gap.dot(way) / way.dot(way);
+            // No farther at once than a part of the chord, along which the curve can bend.
+            let most = 0.25 * chord / way.norm();
+            let t = t.clamp(-most, most);
+            left -= (t.abs() * way.norm()).max(0.01 * chord);
+            match self.on(at, t) {
+                Some(q) => at = q.1,
+                None => return false,
+            }
+        }
+        false
+    }
+
+    /// The way the intersection runs in the sheet's parameters, and in space.
+    fn way(&self, uv: UvPair) -> (Vec2, Vec3) {
+        let (w, o) = self.order(uv);
+        let (_, du, dv) = self.sheet.d1(w.x, w.y);
+        let n = self.other.normal(o.x, o.y);
+        let d = Vec2::new(dv.dot(n), -du.dot(n));
+        (d, du * d.x + dv * d.y)
+    }
+
+    /// The point `t` times [`Flanks::way`] on from `uv`, settled onto the other surface across the
+    /// way in the sheet's parameters. None past the edge of them.
+    fn on(&self, uv: UvPair, t: f64) -> Option<(Point3, UvPair)> {
+        let (lo, size) = self.sides;
+        let (w, mut o) = self.order(uv);
+        let mut w = w + self.way(uv).0 * t;
+        for _ in 0..16 {
+            let wrap =
+                |x: f64, lo: f64, per: Option<f64>| per.map_or(x, |p| lo + (x - lo).rem_euclid(p));
+            w.x = wrap(w.x, lo.x, self.sheet.u_period());
+            w.y = wrap(w.y, lo.y, self.sheet.v_period());
+            let (x, y) = ((w.x - lo.x) / size.x, (w.y - lo.y) / size.y);
+            if !(0.0..=1.0).contains(&x) || !(0.0..=1.0).contains(&y) {
+                return None;
+            }
+            let (q, du, dv) = self.sheet.d1(w.x, w.y);
+            let (foot, qo, n) = self.other.project_onward_at(q, o);
+            o = foot;
+            let gap = (q - qo).dot(n);
+            if gap.abs() <= (1e-6 * tol::LINEAR).max(tol::rounding(q)) {
+                return (q.dist(qo) <= 1e-3 * tol::LINEAR).then(|| (q, self.order((w, o))));
+            }
+            let g = Vec2::new(du.dot(n) * size.x, dv.dot(n) * size.y);
+            let k = gap / g.dot(g);
+            if !k.is_finite() {
+                return None;
+            }
+            w = w - Vec2::new(g.x * size.x, g.y * size.y) * k;
+        }
+        None
+    }
+
+    /// Points from `from` out to `reach` from it, on the side `sign` of it, by steps of `h` in
+    /// space that grow with the distance.
+    fn out(
+        &self,
+        from: (Point3, UvPair),
+        sign: f64,
+        h: f64,
+        reach: f64,
+    ) -> Option<Vec<(Point3, UvPair)>> {
+        let mut pts = Vec::new();
+        let (mut at, mut last) = (from, f64::INFINITY);
+        for _ in 0..200 {
+            let d = at.0.dist(from.0);
+            if d >= reach {
+                return Some(pts);
+            }
+            // At a cusp the speed in space falls to nothing; the steps in the parameters do not
+            // grow past that without end.
+            let t = (h.max(0.5 * d) / self.way(at.1).1.norm()).min(2.0 * last);
+            if !t.is_finite() {
+                return None;
+            }
+            at = self.on(at.1, sign * t)?;
+            last = t;
+            pts.push(at);
+        }
+        None
+    }
+
+    /// The tip within a tenth of `reach` of `p`, where both flanks run that far out from it. A
+    /// curve that runs on past `p`, however sharply it bends there, has none.
+    fn tip(&self, p: (Point3, UvPair), h: f64, reach: f64) -> Option<Tip> {
+        let ends = |p| Some([self.out(p, -1.0, h, reach)?, self.out(p, 1.0, h, reach)?]);
+        let [back, on] = ends(p)?;
+        let far = [&back, &on].map(|side| (side[side.len() - 1].0 - p.0).unit_or_zero());
+        if far[0].dot(far[1]) < 0.5 {
+            return None;
+        }
+        // Along the axis between the flanks the curve runs in on one and out on the other.
+        let axis = far[0] + far[1];
+        let outward = |uv: UvPair| self.way(uv).1.dot(axis) > 0.0;
+        let run: Vec<UvPair> = (back.iter().rev().chain([&p]).chain(&on))
+            .map(|x| x.1)
+            .collect();
+        let turn = run.windows(2).find(|w| !outward(w[0]) && outward(w[1]))?;
+        let mut at = (
+            self.sheet
+                .eval(self.order(turn[0]).0.x, self.order(turn[0]).0.y),
+            turn[0],
+        );
+        let way = self.way(turn[0]).0;
+        let way = Vec2::new(way.x / self.sides.1.x, way.y / self.sides.1.y);
+        let mut t = self.apart(turn[0], turn[1]).norm() / way.norm();
+        for _ in 0..60 {
+            t *= 0.5;
+            if let Some(q) = self.on(at.1, t)
+                && !outward(q.1)
+            {
+                at = q;
+            }
+        }
+        (at.0.dist(p.0) <= 0.1 * reach).then_some(())?;
+        Some(Tip {
+            at,
+            flanks: ends(at)?,
+        })
+    }
+
+    /// Which flank of `tip` the point with parameters `uv`, near the tip on one of them, is on.
+    fn flank(&self, tip: &Tip, uv: UvPair) -> usize {
+        let near = |side: &Vec<(Point3, UvPair)>| {
+            let gap = |x: &(Point3, UvPair)| self.apart(x.1, uv).norm();
+            side.iter().map(gap).fold(f64::INFINITY, f64::min)
+        };
+        usize::from(near(&tip.flanks[1]) < near(&tip.flanks[0]))
+    }
+}
+
+/// The tip at a fold that `p`, a point where a walk ended, is at or beside. Where the surfaces
+/// touch at `p` branches cross there instead.
+fn fold_tip<'a>(
+    a: &'a Surface,
+    b: &'a Surface,
+    p: (Point3, UvPair),
+    h_max: f64,
+) -> Option<(Flanks<'a>, Tip)> {
+    let (na, nb) = (a.normal(p.1.0.x, p.1.0.y), b.normal(p.1.1.x, p.1.1.y));
+    if na.cross(nb).norm() <= tol::TANGENT {
+        return None;
+    }
+    let flanks = Flanks::at(a, b, p.1)?;
+    let tip = flanks.tip(p, 1e-7 * h_max, 1e-3 * h_max)?;
+    Some((flanks, tip))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1449,6 +1708,8 @@ fn walk_branches(
     let min_sep = if same_surface { sheet_min_sep(a) } else { 0.0 };
     let mut branches: Vec<Branch> = Vec::new();
     let mut crossings = Vec::new();
+    // Seeds no walk leaves.
+    let mut stuck: Vec<(Point3, UvPair)> = Vec::new();
     for &(s, uv_hint) in seeds {
         ctx.poll()?;
         let Some((p, uv)) = settled_near(a, b, s, uv_hint) else {
@@ -1497,7 +1758,94 @@ fn walk_branches(
         // branch, and the branches through the crossing are traced from it below.
         if br.points.iter().any(|q| q.dist(br.points[0]) > tol::LINEAR) {
             branches.push(br);
+        } else if kind.traced() {
+            stuck.push((p, uv));
         }
+    }
+    // A branch that ends at the tip of a fold goes on along the fold's other flank, where no seed
+    // may lie: a loop needs one alone where the walk comes round its tips. Nor does a walk leave a
+    // seed at a tip, and a loop can have no other: its flanks are followed from there.
+    let along = |tip: &Tip, side: usize, (q, quv): (Point3, UvPair)| {
+        let on = &tip.flanks[side];
+        let r = on[on.len() - 1];
+        let sign = tangent(a, b, r.1)?.dot(r.0 - q).signum();
+        let (mut walked, closed, last) = walk(a, b, region, r, sign, h_max, &seed_pts, kind, leave);
+        if closed {
+            // Round the far tip and back past this one, where it ends.
+            let half = walked.len() / 2;
+            let near = |i: &usize| walked[*i].0.dist(q);
+            let back = (half..walked.len()).min_by(|i, j| near(i).total_cmp(&near(j)))?;
+            walked.truncate(back);
+            while walked.len() > 1 && walked[walked.len() - 1].0.dist(q) <= tol::LINEAR {
+                walked.pop();
+            }
+            walked.push((q, quv));
+        }
+        let mut all = vec![(q, quv)];
+        all.extend(on.iter().filter(|x| x.0.dist(q) > tol::LINEAR));
+        all.extend(&walked[1..]);
+        Some((all, last))
+    };
+    let mut tips: Vec<Point3> = Vec::new();
+    let mut k = 0;
+    while kind.traced() {
+        ctx.poll()?;
+        if k == branches.len() {
+            let Some((q, quv)) = stuck.pop() else {
+                break;
+            };
+            let Some((flanks, tip)) = fold_tip(a, b, (q, quv), h_max) else {
+                continue;
+            };
+            let out = tip.flanks[0][tip.flanks[0].len() - 1].1;
+            if tip.at.0.dist(q) > tol::LINEAR || branches.iter().any(|br| flanks.on_branch(out, br))
+            {
+                continue;
+            }
+            if let Some((all, last)) = along(&tip, 0, (q, quv)) {
+                crossings.extend(last);
+                branches.push(Branch::new(all, false, last.into_iter().collect()));
+            }
+            continue;
+        }
+        for end in [true, false] {
+            let br = &branches[k];
+            let n = br.points.len();
+            if br.closed || n < 2 {
+                continue;
+            }
+            let (i, beside) = if end { (n - 1, n - 2) } else { (0, 1) };
+            let (q, quv) = (br.points[i], br.uvs[i]);
+            let Some((flanks, tip)) = fold_tip(a, b, (q, quv), h_max) else {
+                continue;
+            };
+            // A tip has two flanks to go on along, one from each side.
+            let met = tips.iter().filter(|x| x.dist(q) <= tol::LINEAR).count();
+            if tip.at.0.dist(q) > tol::LINEAR || met >= 2 {
+                continue;
+            }
+            tips.push(q);
+            let side = 1 - flanks.flank(&tip, br.uvs[beside]);
+            let Some((all, last)) = along(&tip, side, (q, quv)) else {
+                continue;
+            };
+            // The flanks run together at the tips, and are told apart between them.
+            let far = |p: Point3| p.dist(q).min(p.dist(all[all.len() - 1].0));
+            let mid = all.iter().max_by(|x, y| far(x.0).total_cmp(&far(y.0)));
+            if mid.is_some_and(|m| branches.iter().any(|br| flanks.on_branch(m.1, br))) {
+                continue;
+            }
+            crossings.extend(last);
+            let ends = crossings
+                .iter()
+                .copied()
+                .filter(|c| c.dist(q) <= tol::LINEAR)
+                .take(1)
+                .chain(last)
+                .collect();
+            branches.push(Branch::new(all, false, ends));
+        }
+        k += 1;
     }
     // Every branch through a crossing is traced from it, since seeds may reach only one of them.
     let mut k = 0;
@@ -1508,6 +1856,7 @@ fn walk_branches(
         if crossings[..k - 1]
             .iter()
             .any(|&q| same_crossing(a, b, q, c, h_max))
+            || tips.iter().any(|q| q.dist(c) <= tol::LINEAR)
         {
             continue;
         }
@@ -2332,6 +2681,70 @@ mod tests {
     // A disc of radius 0.5, its centre 1.5 off z, is carried up z as it turns about it, and the
     // plane x = 0 cuts its wall in two loops a turn, each within a quarter step of the next turns'.
     // Each comes back once from a dozen seeds round it.
+    // A disc of radius r, its centre `off` from z, carried up z as it turns about it. The plane x = 0
+    // cuts its wall in a thin loop each half turn, from off − r to off + r from z, whose tips turn on
+    // radii under the tolerance. Seeded at its outer tip alone, each loop is two flanks, one each
+    // side of the line between its tips. Eight turns put every fourth tip at an even part of the
+    // way to another, which a walk from it once took for the curve.
+    #[test]
+    fn a_loop_with_sharp_tips_is_traced_along_both_flanks_from_a_seed_at_one() {
+        let (turns, off, r, pitch) = (8, 1.5, 0.5, 0.004);
+        let path = Curve::Line(crate::geom::Line {
+            origin: Vec3::ZERO,
+            dir: Vec3::Z,
+        });
+        let height = f64::from(turns) * pitch;
+        let twist = std::f64::consts::TAU * f64::from(turns);
+        let disc = Profile::circle(Vec2::new(off, 0.0), 2.0 * r);
+        let range = (0.0, height);
+        let tube = crate::sweep::along_curve(&disc, &Frame::WORLD, &path, range, twist, "tube");
+        let tube = tube.unwrap();
+        let wall = tube
+            .face_ids()
+            .map(|f| &tube.face(f).surface)
+            .find(|s| matches!(s, Surface::Nurbs(_)))
+            .unwrap();
+        let plane = Surface::Plane(Plane {
+            frame: Frame::new(Vec3::ZERO, Vec3::X, Vec3::Y).unwrap(),
+        });
+        let region = Aabb {
+            min: Vec3::new(-2.0, -2.0, 0.0),
+            max: Vec3::new(2.0, 2.0, height),
+        };
+        let tip = |k: i32, s: f64| {
+            let y = if k % 2 == 0 { s } else { -s };
+            Vec3::new(0.0, y, pitch * (0.25 + 0.5 * f64::from(k)))
+        };
+        let seeds: Vec<Point3> = (0..2 * turns).map(|k| tip(k, off + r)).collect();
+        for (a, b) in [(wall, &plane), (&plane, wall)] {
+            let curves = trace(&Ctx::NONE, a, b, &region, &seeds).unwrap().0;
+            assert_eq!(curves.len(), 4 * turns as usize);
+            for k in 0..2 * turns {
+                let (inner, outer) = (tip(k, off - r), tip(k, off + r));
+                let mut sides = Vec::new();
+                for c in &curves {
+                    let (p, q) = (c.curve.eval(c.range.0), c.curve.eval(c.range.1));
+                    let joins = |p: Point3, q: Point3| {
+                        p.dist(inner) <= tol::LINEAR && q.dist(outer) <= tol::LINEAR
+                    };
+                    if joins(p, q) || joins(q, p) {
+                        let m = c.curve.eval(0.5 * (c.range.0 + c.range.1));
+                        // At the distance s from z the disc spans an angle of
+                        // 2·acos((s² + off² − r²)/2·s·off).
+                        let s = m.y.abs();
+                        let half = ((s * s + off * off - r * r) / (2.0 * s * off)).acos();
+                        let z = m.z - inner.z;
+                        let want = pitch * half / std::f64::consts::TAU;
+                        assert!((z.abs() - want).abs() <= 2.0 * tol::LINEAR, "{z} {want}");
+                        sides.push(z > 0.0);
+                    }
+                }
+                sides.sort_unstable();
+                assert_eq!(sides, [false, true], "loop {k}");
+            }
+        }
+    }
+
     #[test]
     fn loops_nearer_than_a_step_are_each_traced_once() {
         let (turns, off, r) = (6, 1.5, 0.5);
